@@ -900,6 +900,7 @@ impl Launcher {
         };
         self.dark = dark;
         crate::theme::set_highlight(self.config.highlight());
+        crate::theme::set_transparency(self.config.transparency);
         let tint = self.config.dock_tint();
         let key = crate::theme::MaterialKey::new(dark, self.config.backdrop, tint);
         if let Some(dock) = &mut self.dock {

@@ -41,6 +41,8 @@ pub struct Config {
     pub dock_screen: String,
     /// `#RRGGBB`, or empty for the Windows accent.
     pub highlight_color: String,
+    /// 0 (opaque) to 100 (only the backdrop).
+    pub transparency: i64,
     pub hide_taskbar: bool,
     pub window_list: String,
     pub dock_status_group: Vec<String>,
@@ -93,6 +95,11 @@ impl Config {
             .min(24);
         let dock_color = string("dock_color")?;
         validate_color(&dock_color)?;
+        let transparency = get("transparency")
+            .as_integer()
+            .filter(|value| *value >= 0)
+            .ok_or("transparency must be a whole number from 0 to 100.")?
+            .min(100);
         let highlight_color = string("highlight_color")?;
         validate_color(&highlight_color)?;
         let max_results = get("max_results")
@@ -146,6 +153,7 @@ impl Config {
             dock_color,
             dock_screen: string("dock_screen")?,
             highlight_color,
+            transparency,
             hide_taskbar: boolean("hide_taskbar")?,
             window_list,
             dock_status_group: placement.names(true),
@@ -307,6 +315,9 @@ fn validate_edit(key: &str, value: &Value) -> Result<(), String> {
         "dock_icon_size" if !value.as_integer().is_some_and(|size| (24..=40).contains(&size)) => {
             return Err("Choose an app icon size between 24 and 40 DIP.".into());
         }
+        "transparency" if !value.as_integer().is_some_and(|t| (0..=100).contains(&t)) => {
+            return Err("Choose a transparency between 0 and 100.".into());
+        }
         "dock_margin" if !value.as_integer().is_some_and(|gap| (0..=24).contains(&gap)) => {
             return Err("Choose a gap between 0 and 24 DIP.".into());
         }
@@ -324,6 +335,7 @@ fn validate_edit(key: &str, value: &Value) -> Result<(), String> {
         | "dock_autohide"
         | "dock_search_button"
         | "dock_margin"
+        | "transparency"
         | "dock_icon_size"
         | "dock_screen"
         | "hide_taskbar" => {}

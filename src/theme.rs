@@ -13,6 +13,31 @@ pub fn set_highlight(rgb: Option<u32>) {
     HIGHLIGHT.store(rgb.unwrap_or(NO_HIGHLIGHT), std::sync::atomic::Ordering::Relaxed);
 }
 
+/// How much of the acrylic or mica backdrop shows through, 0 to 100.
+static TRANSPARENCY: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(DEFAULT_TRANSPARENCY);
+/// Gives each theme its usual fill: 40% light, 30% dark.
+pub const DEFAULT_TRANSPARENCY: u32 = 60;
+
+/// Sets the transparency every palette made after this uses, 0 to 100.
+pub fn set_transparency(percent: u32) {
+    TRANSPARENCY.store(percent.min(100), std::sync::atomic::Ordering::Relaxed);
+}
+
+fn transparency() -> u32 {
+    TRANSPARENCY.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The fill's opacity over the backdrop: opaque at 0, the theme's own `usual`
+/// opacity at the default, and the bare backdrop at 100.
+fn fill_alpha(usual: f32, percent: u32) -> f32 {
+    let (t, default) = (percent.min(100) as f32, DEFAULT_TRANSPARENCY as f32);
+    if t <= default {
+        1.0 + (usual - 1.0) * t / default
+    } else {
+        usual * (100.0 - t) / (100.0 - default)
+    }
+}
+
 fn highlight() -> Option<u32> {
     let rgb = HIGHLIGHT.load(std::sync::atomic::Ordering::Relaxed);
     (rgb != NO_HIGHLIGHT).then_some(rgb)
@@ -213,7 +238,7 @@ impl Palette {
         if dark {
             Self {
                 background: if translucent {
-                    rgba(0x1C1B21, 0.3)
+                    rgba(0x1C1B21, fill_alpha(0.3, transparency()))
                 } else {
                     rgba(0x1F1E24, 1.0)
                 },
@@ -235,7 +260,7 @@ impl Palette {
         } else {
             Self {
                 background: if translucent {
-                    rgba(0xF7F7FA, 0.4)
+                    rgba(0xF7F7FA, fill_alpha(0.4, transparency()))
                 } else {
                     rgba(0xF7F7FA, 1.0)
                 },
@@ -508,6 +533,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn transparency_runs_from_opaque_through_the_themes_fill_to_clear() {
+        for usual in [0.3, 0.4] {
+            assert_eq!(fill_alpha(usual, 0), 1.0);
+            assert!((fill_alpha(usual, DEFAULT_TRANSPARENCY) - usual).abs() < 1e-6);
+            assert_eq!(fill_alpha(usual, 100), 0.0);
+            assert!(fill_alpha(usual, 30) > fill_alpha(usual, 50));
+            assert!(fill_alpha(usual, 70) > fill_alpha(usual, 90));
+        }
+    }
+
+    #[test]
     fn a_chosen_highlight_is_lifted_in_the_dark_theme() {
         assert_eq!(mix(0x000000, 0xFFFFFF, 0.4), 0x666666);
         assert_eq!(mix(0x73559C, 0x73559C, 0.4), 0x73559C);
@@ -642,11 +678,20 @@ pub struct MaterialKey(
     pub bool,
     /// The highlight color, so a new one repaints with a new palette.
     pub Option<u32>,
+    /// The transparency, likewise.
+    pub u32,
 );
 
 impl MaterialKey {
     pub fn new(dark: bool, backdrop: crate::config::Backdrop, tint: Option<Tint>) -> Self {
-        Self(dark, backdrop, tint, transparency_available(), highlight())
+        Self(
+            dark,
+            backdrop,
+            tint,
+            transparency_available(),
+            highlight(),
+            transparency(),
+        )
     }
 }
 

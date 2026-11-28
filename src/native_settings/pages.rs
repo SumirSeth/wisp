@@ -112,6 +112,16 @@ impl Settings {
                         },
                     );
                 }
+                add(
+                    "transparency",
+                    "Transparency",
+                    "How much of Acrylic or Mica shows through. Solid ignores it.",
+                    Kind::Slider {
+                        value: c.transparency,
+                        min: 0,
+                        max: 100,
+                    },
+                );
                 // The Windows accent, a few named colors, and a color set in config.toml.
                 let mut choices: Vec<(String, String)> = std::iter::once(("", "Windows accent"))
                     .chain(HIGHLIGHTS.iter().copied())

@@ -76,6 +76,8 @@ pub struct Config {
     pub dock_screen: String,
     /// `#RRGGBB` for selection, matches and switches, or empty for the Windows accent.
     pub highlight_color: String,
+    /// How much of the acrylic or mica backdrop shows through, 0 to 100.
+    pub transparency: u32,
     pub hotkey: String,
     pub win_key: bool,
     pub max_results: usize,

@@ -89,3 +89,7 @@ dock_color = ""
 # The highlight for selected rows, matched letters, switches and sliders, as
 # "#RRGGBB". Empty follows the Windows accent color.
 highlight_color = ""
+
+# How much of the Acrylic or Mica backdrop shows through the launcher, Now and
+# the dock, from 0 (opaque) to 100 (only the blur). Solid ignores it.
+transparency = 60
