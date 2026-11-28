@@ -137,28 +137,15 @@ impl Tint {
 
 /// How strongly composition acrylic tints its blur without a dock color.
 const ACCENT_ALPHA: f32 = 0x70 as f32 / 255.0;
-/// Mica's stronger tint over the same blur: the dock and launcher never stay
-/// active, and DWM only draws its own mica behind an active window.
-const MICA_ALPHA: f32 = 0xCC as f32 / 255.0;
-
-/// The blur's own tint for `percent` transparency. Up to the default it keeps
-/// the theme's color at the backdrop's `usual` strength, and the surface's
-/// fill sets the opacity. Above it the tint fades out, and its color turns
-/// mid-grey too: composition acrylic lights or darkens the blur by the tint's
-/// color even when it is almost transparent, so only grey leaves the blur clear.
-fn blur_tint(theme: D2D1_COLOR_F, usual: f32, percent: u32) -> D2D1_COLOR_F {
-    let (t, default) = (percent.min(100) as f32, DEFAULT_TRANSPARENCY as f32);
-    let keep = if t <= default {
-        1.0
-    } else {
-        (100.0 - t) / (100.0 - default)
-    };
-    let toward_grey = |c: f32| 0.5 + (c - 0.5) * keep;
-    D2D1_COLOR_F {
-        r: toward_grey(theme.r),
-        g: toward_grey(theme.g),
-        b: toward_grey(theme.b),
-        a: (usual * keep).max(2.0 / 255.0),
+/// How opaque the surface's own fill is over the plain blur at the default
+/// transparency, for `dark` and `mica`: close to the look Windows' acrylic
+/// and mica gave. Mica is the more solid of the two.
+fn usual_fill(dark: bool, mica: bool) -> f32 {
+    match (dark, mica) {
+        (false, false) => 0.9,
+        (false, true) => 0.95,
+        (true, false) => 0.75,
+        (true, true) => 0.85,
     }
 }
 
@@ -238,13 +225,18 @@ impl Palette {
     /// color's brightness, or the theme's while the color is too faint to set
     /// the surface's look.
     pub fn with_tint(dark: bool, translucent: bool, tint: Option<Tint>) -> Self {
+        Self::with_tint_on(dark, translucent, false, tint)
+    }
+
+    /// `with_tint`, over mica's more solid fill when `mica`.
+    fn with_tint_on(dark: bool, translucent: bool, mica: bool, tint: Option<Tint>) -> Self {
         let Some(tint) = tint else {
-            return Self::new(dark, translucent);
+            return Self::new_on(dark, translucent, mica);
         };
         let alpha = tint.alpha.unwrap_or(Tint::DEFAULT_ALPHA);
         let text_dark = if alpha < Tint::TEXT_ALPHA { dark } else { tint.is_dark() };
-        let theme = Self::new(dark, translucent);
-        let mut palette = Self::new(text_dark, translucent);
+        let theme = Self::new_on(dark, translucent, mica);
+        let mut palette = Self::new_on(text_dark, translucent, mica);
         if translucent {
             palette.background = over(theme.background, tint.rgb, alpha);
             palette.acrylic_tint = theme.acrylic_tint;
@@ -258,11 +250,17 @@ impl Palette {
     /// Fills are one cool violet-grey at different strengths, so rows, tiles
     /// and tracks read the same over any backdrop; the accent is Windows'.
     pub fn new(dark: bool, translucent: bool) -> Self {
+        Self::new_on(dark, translucent, false)
+    }
+
+    /// `new`, over mica's more solid fill when `mica`.
+    fn new_on(dark: bool, translucent: bool, mica: bool) -> Self {
+        let fill = fill_alpha(usual_fill(dark, mica), transparency());
         let accent = accent_for(dark);
         if dark {
             Self {
                 background: if translucent {
-                    rgba(0x1C1B21, fill_alpha(0.3, transparency()))
+                    rgba(0x1C1B21, fill)
                 } else {
                     rgba(0x1F1E24, 1.0)
                 },
@@ -284,7 +282,7 @@ impl Palette {
         } else {
             Self {
                 background: if translucent {
-                    rgba(0xF7F7FA, fill_alpha(0.4, transparency()))
+                    rgba(0xF7F7FA, fill)
                 } else {
                     rgba(0xF7F7FA, 1.0)
                 },
@@ -390,9 +388,11 @@ fn composition_accent(hwnd: windows::Win32::Foundation::HWND, accent: Accent, pa
             state: match accent {
                 Accent::Off => 0,
                 Accent::Tint => 2,
-                Accent::Blur => 4,
+                // Plain blur: acrylic's own layer pulls everything behind it
+                // toward the tint's brightness, so a white window turned grey.
+                Accent::Blur => 3,
             },
-            flags: 2,
+            flags: if matches!(accent, Accent::Blur) { 0 } else { 2 },
             tint: alpha << 24
                 | ((palette.acrylic_tint.b * 255.0) as u32) << 16
                 | ((palette.acrylic_tint.g * 255.0) as u32) << 8
@@ -423,7 +423,8 @@ pub fn apply_backdrop(
     use windows::Win32::UI::Controls::MARGINS;
     let tint = tint.map(|tint| tint.on(backdrop));
     let translucent = backdrop != Backdrop::Solid && transparency_available();
-    let mut palette = Palette::with_tint(dark, translucent, tint);
+    let mica = backdrop == Backdrop::Mica;
+    let mut palette = Palette::with_tint_on(dark, translucent, mica, tint);
     // DWM's caption and dark-mode flags follow the text the tint chose.
     let caption_dark = palette.text.r > 0.5;
     unsafe {
@@ -431,18 +432,10 @@ pub fn apply_backdrop(
         let _ = set(DWMWA_USE_IMMERSIVE_DARK_MODE, i32::from(caption_dark));
         let _ = set(DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND.0);
         let _ = set(DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE as i32);
-        // Persistent surfaces are rarely active, so both acrylic and mica use
-        // composition blur there, with their own tint strengths.
+        // Persistent surfaces are rarely active, and DWM draws its acrylic and
+        // mica only behind an active window. Both use composition blur there,
+        // with the surface's fill setting how much shows through.
         let accent = persistent && translucent;
-        palette.acrylic_tint = blur_tint(
-            palette.acrylic_tint,
-            if backdrop == Backdrop::Mica {
-                MICA_ALPHA
-            } else {
-                ACCENT_ALPHA
-            },
-            transparency(),
-        );
         let material = if !translucent || accent {
             DWMSBT_NONE
         } else {
@@ -568,21 +561,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_blur_tint_fades_only_above_the_default_transparency() {
-        let white = rgba(0xFFFFFF, 1.0);
-        for usual in [ACCENT_ALPHA, MICA_ALPHA] {
-            assert_eq!(blur_tint(white, usual, 0).a, usual);
-            let default = blur_tint(white, usual, DEFAULT_TRANSPARENCY);
-            assert_eq!((default.r, default.a), (1.0, usual));
-            assert!(blur_tint(white, usual, 80).a < usual);
-            let clear = blur_tint(white, usual, 100);
-            assert!(clear.a < 0.01 && (clear.r - 0.5).abs() < 1e-6);
-        }
-    }
-
-    #[test]
     fn transparency_runs_from_opaque_through_the_themes_fill_to_clear() {
-        for usual in [0.3, 0.4] {
+        for usual in [usual_fill(false, false), usual_fill(true, true)] {
             assert_eq!(fill_alpha(usual, 0), 1.0);
             assert!((fill_alpha(usual, DEFAULT_TRANSPARENCY) - usual).abs() < 1e-6);
             assert_eq!(fill_alpha(usual, 100), 0.0);
@@ -638,8 +618,9 @@ mod tests {
         // Light text on a dark tint, whatever the theme says.
         let palette = Palette::with_tint(false, true, Tint::parse("#101010"));
         assert!(palette.text.r > 0.5);
-        // The default strength over the light theme's 40% fill.
-        assert!((palette.background.a - 0.85).abs() < 1e-6);
+        // The default strength over the light theme's own fill.
+        let fill = usual_fill(false, false);
+        assert!((palette.background.a - (Tint::DEFAULT_ALPHA + fill * (1.0 - Tint::DEFAULT_ALPHA))).abs() < 1e-6);
         // A solid surface is always opaque.
         assert_eq!(
             Palette::with_tint(true, false, Tint::parse("#10101040")).background.a,
