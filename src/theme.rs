@@ -137,6 +137,30 @@ impl Tint {
 
 /// How strongly composition acrylic tints its blur without a dock color.
 const ACCENT_ALPHA: f32 = 0x70 as f32 / 255.0;
+/// Mica's stronger tint over the same blur: the dock and launcher never stay
+/// active, and DWM only draws its own mica behind an active window.
+const MICA_ALPHA: f32 = 0xCC as f32 / 255.0;
+
+/// The blur's own tint for `percent` transparency. Up to the default it keeps
+/// the theme's color at the backdrop's `usual` strength, and the surface's
+/// fill sets the opacity. Above it the tint fades out, and its color turns
+/// mid-grey too: composition acrylic lights or darkens the blur by the tint's
+/// color even when it is almost transparent, so only grey leaves the blur clear.
+fn blur_tint(theme: D2D1_COLOR_F, usual: f32, percent: u32) -> D2D1_COLOR_F {
+    let (t, default) = (percent.min(100) as f32, DEFAULT_TRANSPARENCY as f32);
+    let keep = if t <= default {
+        1.0
+    } else {
+        (100.0 - t) / (100.0 - default)
+    };
+    let toward_grey = |c: f32| 0.5 + (c - 0.5) * keep;
+    D2D1_COLOR_F {
+        r: toward_grey(theme.r),
+        g: toward_grey(theme.g),
+        b: toward_grey(theme.b),
+        a: (usual * keep).max(2.0 / 255.0),
+    }
+}
 
 /// `rgb` at opacity `alpha` laid over `below`, as one color.
 fn over(below: D2D1_COLOR_F, rgb: u32, alpha: f32) -> D2D1_COLOR_F {
@@ -407,7 +431,18 @@ pub fn apply_backdrop(
         let _ = set(DWMWA_USE_IMMERSIVE_DARK_MODE, i32::from(caption_dark));
         let _ = set(DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND.0);
         let _ = set(DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE as i32);
-        let accent = persistent && backdrop == Backdrop::Acrylic && translucent;
+        // Persistent surfaces are rarely active, so both acrylic and mica use
+        // composition blur there, with their own tint strengths.
+        let accent = persistent && translucent;
+        palette.acrylic_tint = blur_tint(
+            palette.acrylic_tint,
+            if backdrop == Backdrop::Mica {
+                MICA_ALPHA
+            } else {
+                ACCENT_ALPHA
+            },
+            transparency(),
+        );
         let material = if !translucent || accent {
             DWMSBT_NONE
         } else {
@@ -531,6 +566,19 @@ pub fn paint_background(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_blur_tint_fades_only_above_the_default_transparency() {
+        let white = rgba(0xFFFFFF, 1.0);
+        for usual in [ACCENT_ALPHA, MICA_ALPHA] {
+            assert_eq!(blur_tint(white, usual, 0).a, usual);
+            let default = blur_tint(white, usual, DEFAULT_TRANSPARENCY);
+            assert_eq!((default.r, default.a), (1.0, usual));
+            assert!(blur_tint(white, usual, 80).a < usual);
+            let clear = blur_tint(white, usual, 100);
+            assert!(clear.a < 0.01 && (clear.r - 0.5).abs() < 1e-6);
+        }
+    }
 
     #[test]
     fn transparency_runs_from_opaque_through_the_themes_fill_to_clear() {
