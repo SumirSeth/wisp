@@ -62,7 +62,7 @@ pub(super) unsafe fn draw(
             _ => tile,
         };
         if !header && !segment {
-            brush.SetColor(&p.tile);
+            brush.SetColor(if focused { &p.row_selected } else { &p.tile });
             rt.FillRoundedRectangle(&rounded(shared, 8.0), brush);
         }
         if segment {
@@ -75,16 +75,18 @@ pub(super) unsafe fn draw(
                 None,
             );
         }
-        if focused && !header {
-            let inset = if segment { 4.0 } else { 0.75 };
-            rt.DrawRoundedRectangle(
-                &rounded(
-                    rect(shared.left + inset, top + inset, shared.right - inset, bottom - inset),
-                    if segment { 6.0 } else { 7.0 },
-                ),
+        if focused && segment {
+            brush.SetColor(&p.row_selected);
+            rt.FillRoundedRectangle(
+                &rounded(rect(l + 4.0, top + 4.0, right - 4.0, bottom - 4.0), 6.0),
+                brush,
+            );
+        } else if focused && !header {
+            // A filled tile and an accent bar beside the text, as for a selected result.
+            let mid = (top + bottom) / 2.0;
+            rt.FillRoundedRectangle(
+                &rounded(rect(shared.left, mid - 10.0, shared.left + 3.0, mid + 10.0), 1.5),
                 accent,
-                1.5,
-                None,
             );
         }
         if cache.len() > 256 {

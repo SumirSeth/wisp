@@ -74,6 +74,8 @@ pub struct Config {
     pub dock_color: String,
     /// `"pointer"`, `"main"`, or a screen's ID from Settings.
     pub dock_screen: String,
+    /// `#RRGGBB` for selection, matches and switches, or empty for the Windows accent.
+    pub highlight_color: String,
     pub hotkey: String,
     pub win_key: bool,
     pub max_results: usize,
@@ -98,6 +100,12 @@ impl Config {
     /// The dock's color, or `None` for the theme's colors.
     pub fn dock_tint(&self) -> Option<crate::theme::Tint> {
         crate::theme::Tint::parse(&self.dock_color)
+    }
+
+    /// The chosen highlight as `0xRRGGBB`, or `None` for the Windows accent.
+    /// Any opacity in the value is ignored: highlights are always opaque.
+    pub fn highlight(&self) -> Option<u32> {
+        crate::theme::Tint::parse(&self.highlight_color).map(|tint| tint.rgb)
     }
 
     pub fn path() -> PathBuf {

@@ -899,6 +899,7 @@ impl Launcher {
             Theme::System => !system::system_uses_light_theme(),
         };
         self.dark = dark;
+        crate::theme::set_highlight(self.config.highlight());
         let tint = self.config.dock_tint();
         let key = crate::theme::MaterialKey::new(dark, self.config.backdrop, tint);
         if let Some(dock) = &mut self.dock {

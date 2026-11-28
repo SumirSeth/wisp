@@ -39,6 +39,8 @@ pub struct Config {
     pub dock_color: String,
     /// `"pointer"`, `"main"`, or a screen's ID.
     pub dock_screen: String,
+    /// `#RRGGBB`, or empty for the Windows accent.
+    pub highlight_color: String,
     pub hide_taskbar: bool,
     pub window_list: String,
     pub dock_status_group: Vec<String>,
@@ -91,6 +93,8 @@ impl Config {
             .min(24);
         let dock_color = string("dock_color")?;
         validate_color(&dock_color)?;
+        let highlight_color = string("highlight_color")?;
+        validate_color(&highlight_color)?;
         let max_results = get("max_results")
             .as_integer()
             .filter(|value| *value >= 0)
@@ -141,6 +145,7 @@ impl Config {
             dock_icon_size,
             dock_color,
             dock_screen: string("dock_screen")?,
+            highlight_color,
             hide_taskbar: boolean("hide_taskbar")?,
             window_list,
             dock_status_group: placement.names(true),
@@ -297,6 +302,7 @@ fn validate_edit(key: &str, value: &Value) -> Result<(), String> {
             return Err("position must be center or bottom.".into());
         }
         "dock_color" => validate_color(value.as_str().ok_or("Dock color must be text.")?)?,
+        "highlight_color" => validate_color(value.as_str().ok_or("Highlight color must be text.")?)?,
         "dock_screen" if !value.is_str() => return Err("dock_screen must be text.".into()),
         "dock_icon_size" if !value.as_integer().is_some_and(|size| (24..=40).contains(&size)) => {
             return Err("Choose an app icon size between 24 and 40 DIP.".into());

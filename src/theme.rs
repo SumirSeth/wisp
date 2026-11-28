@@ -3,6 +3,40 @@ use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
 /// The accent when Windows has none to give, for the light and dark themes.
 const FALLBACK_ACCENT: (u32, u32) = (0x73559C, 0xB9A2DA);
 
+/// The highlight color chosen in Settings, or `NO_HIGHLIGHT` for Windows' accent.
+static HIGHLIGHT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(NO_HIGHLIGHT);
+const NO_HIGHLIGHT: u32 = u32::MAX;
+
+/// Sets the highlight color every palette made after this uses, as `0xRRGGBB`.
+/// `None` follows the Windows accent color.
+pub fn set_highlight(rgb: Option<u32>) {
+    HIGHLIGHT.store(rgb.unwrap_or(NO_HIGHLIGHT), std::sync::atomic::Ordering::Relaxed);
+}
+
+fn highlight() -> Option<u32> {
+    let rgb = HIGHLIGHT.load(std::sync::atomic::Ordering::Relaxed);
+    (rgb != NO_HIGHLIGHT).then_some(rgb)
+}
+
+/// The highlight for `dark`: a chosen color is lifted toward white in the dark
+/// theme, as Windows lifts its own accent, so text in it stays readable.
+fn accent_for(dark: bool) -> u32 {
+    match highlight() {
+        Some(rgb) if dark => mix(rgb, 0xFFFFFF, 0.4),
+        Some(rgb) => rgb,
+        None => system_accent(dark).unwrap_or(if dark { FALLBACK_ACCENT.1 } else { FALLBACK_ACCENT.0 }),
+    }
+}
+
+/// `a` moved toward `b` by `t`, channel by channel.
+fn mix(a: u32, b: u32, t: f32) -> u32 {
+    let channel = |shift: u32| {
+        let (x, y) = (((a >> shift) & 0xFF) as f32, ((b >> shift) & 0xFF) as f32);
+        ((x + (y - x) * t).round() as u32) << shift
+    };
+    channel(16) | channel(8) | channel(0)
+}
+
 fn rgba(hex: u32, a: f32) -> D2D1_COLOR_F {
     D2D1_COLOR_F {
         r: ((hex >> 16) & 0xFF) as f32 / 255.0,
@@ -175,7 +209,7 @@ impl Palette {
     /// Fills are one cool violet-grey at different strengths, so rows, tiles
     /// and tracks read the same over any backdrop; the accent is Windows'.
     pub fn new(dark: bool, translucent: bool) -> Self {
-        let accent = system_accent(dark).unwrap_or(if dark { FALLBACK_ACCENT.1 } else { FALLBACK_ACCENT.0 });
+        let accent = accent_for(dark);
         if dark {
             Self {
                 background: if translucent {
@@ -474,6 +508,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_chosen_highlight_is_lifted_in_the_dark_theme() {
+        assert_eq!(mix(0x000000, 0xFFFFFF, 0.4), 0x666666);
+        assert_eq!(mix(0x73559C, 0x73559C, 0.4), 0x73559C);
+        set_highlight(Some(0x0F6CBD));
+        assert_eq!(accent_for(false), 0x0F6CBD);
+        assert_eq!(accent_for(true), mix(0x0F6CBD, 0xFFFFFF, 0.4));
+        set_highlight(None);
+        assert_eq!(highlight(), None);
+    }
+
+    #[test]
     fn accent_shades_come_from_the_palette_by_theme() {
         let mut shades = [0u8; 32];
         shades[4..8].copy_from_slice(&[0xB9, 0xA2, 0xDA, 0]);
@@ -590,11 +635,18 @@ mod tests {
 
 /// The material inputs whose changes require DWM calls.
 #[derive(Clone, Copy, PartialEq)]
-pub struct MaterialKey(pub bool, pub crate::config::Backdrop, pub Option<Tint>, pub bool);
+pub struct MaterialKey(
+    pub bool,
+    pub crate::config::Backdrop,
+    pub Option<Tint>,
+    pub bool,
+    /// The highlight color, so a new one repaints with a new palette.
+    pub Option<u32>,
+);
 
 impl MaterialKey {
     pub fn new(dark: bool, backdrop: crate::config::Backdrop, tint: Option<Tint>) -> Self {
-        Self(dark, backdrop, tint, transparency_available())
+        Self(dark, backdrop, tint, transparency_available(), highlight())
     }
 }
 

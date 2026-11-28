@@ -112,6 +112,22 @@ impl Settings {
                         },
                     );
                 }
+                // The Windows accent, a few named colors, and a color set in config.toml.
+                let mut choices: Vec<(String, String)> = std::iter::once(("", "Windows accent"))
+                    .chain(HIGHLIGHTS.iter().copied())
+                    .map(|(value, label)| (value.into(), label.into()))
+                    .collect();
+                let current = c.highlight_color.trim().to_uppercase();
+                if !current.is_empty() && !choices.iter().any(|(value, _)| *value == current) {
+                    choices.push((current.clone(), format!("Custom {current}")));
+                }
+                let selected = choices.iter().position(|(value, _)| *value == current).unwrap_or(0);
+                add(
+                    "highlight_color",
+                    "Highlight color",
+                    "Selected rows, matched letters, switches and sliders.",
+                    Kind::Select { choices, selected },
+                );
                 add("advanced", "Advanced", "", Kind::Button(String::new()));
                 if self.advanced {
                     add(
@@ -502,3 +518,15 @@ pub(super) fn rgba(text: &str) -> [u8; 4] {
     }
     result
 }
+
+/// Highlight colors offered in Settings, dark enough for text on the light theme.
+const HIGHLIGHTS: [(&str, &str); 8] = [
+    ("#73559C", "Violet"),
+    ("#0F6CBD", "Blue"),
+    ("#0E7C86", "Teal"),
+    ("#107C41", "Green"),
+    ("#C4511F", "Orange"),
+    ("#C42B1C", "Red"),
+    ("#B4178E", "Pink"),
+    ("#5F5F6B", "Graphite"),
+];

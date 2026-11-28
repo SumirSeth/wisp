@@ -107,7 +107,6 @@ const ICON: f32 = 32.0;
 const ICON_X: f32 = PAD + 12.0;
 const TEXT_X: f32 = ICON_X + ICON + 14.0;
 const HINT_W: f32 = 112.0;
-const INPUT_TEXT_X: f32 = 52.0;
 
 pub struct Frame<'a> {
     pub palette: &'a Palette,
@@ -117,7 +116,7 @@ pub struct Frame<'a> {
     pub anchor: u32,
     pub caret_visible: bool,
     pub placeholder: &'a str,
-    /// The open list's name, shown before the query, as in "Wi-Fi ›".
+    /// The open list's name, shown before the query, as in "Wi-Fi â€º".
     pub chip: Option<&'a str>,
     pub results: &'a [ResultItem],
     pub selected: usize,
@@ -443,6 +442,7 @@ impl Renderer {
             rt.SetDpi(self.dpi, self.dpi);
             // Use grayscale text antialiasing because ClearType needs an opaque background.
             rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            crisp_text(&rt, &self.dwrite);
             let white = D2D1_COLOR_F {
                 r: 1.0,
                 g: 1.0,
@@ -460,6 +460,28 @@ impl Renderer {
                 quick_text: HashMap::new(),
                 rt,
             })
+        }
+    }
+}
+
+/// Grayscale text over a translucent surface looks soft, bold weights most of
+/// all: D2D's default leaves grayscale contrast unenhanced and antialiases both
+/// ways. Enhance the contrast and keep stems on whole pixels vertically, as
+/// ClearType's natural mode does, so text reads as crisply as the system's.
+pub(crate) fn crisp_text(rt: &ID2D1RenderTarget, dw: &IDWriteFactory) {
+    unsafe {
+        let (Ok(factory), Ok(system)) = (dw.cast::<IDWriteFactory1>(), dw.CreateRenderingParams()) else {
+            return;
+        };
+        if let Ok(params) = factory.CreateCustomRenderingParams(
+            system.GetGamma(),
+            system.GetEnhancedContrast(),
+            1.0,
+            0.0,
+            system.GetPixelGeometry(),
+            DWRITE_RENDERING_MODE_DEFAULT,
+        ) {
+            rt.SetTextRenderingParams(&params);
         }
     }
 }
@@ -600,9 +622,18 @@ unsafe fn draw_frame(
         rt.SetTransform(&Matrix3x2::translation(ox, oy + input_y));
         let mid = INPUT_H / 2.0;
         brush.SetColor(&p.subtext);
-        draw_text(rt, "\u{E721}", &fm.search_glyph, rect(16.0, 0.0, 44.0, INPUT_H), brush);
+        // The glyph centers on the results' icon column and the query starts on
+        // their title line, so the box reads as one more row.
+        let glyph_mid = ICON_X + ICON / 2.0;
+        draw_text(
+            rt,
+            "\u{E721}",
+            &fm.search_glyph,
+            rect(glyph_mid - 14.0, 0.0, glyph_mid + 14.0, INPUT_H),
+            brush,
+        );
 
-        let mut text_x = INPUT_TEXT_X;
+        let mut text_x = TEXT_X;
         if let Some(chip) = f.chip {
             let label = format!("{chip} \u{203A}");
             let layout = cached_layout(&mut t.chip_layout, dw, &fm.hint, &label, 240.0, INPUT_H)?;
@@ -992,13 +1023,10 @@ unsafe fn draw_surface(
                 brush.SetColor(if focused { &p.row_selected } else { &p.tile });
                 rt.FillRoundedRectangle(&rounded(tile, 8.0), brush);
             }
-            if focused && !widget.quiet {
-                rt.DrawRoundedRectangle(
-                    &rounded(rect(left + 0.75, top + 0.75, right - 0.75, tile.bottom - 0.75), 7.5),
-                    accent,
-                    1.5,
-                    None,
-                );
+            if focused {
+                // As in the results: a filled row and an accent bar beside its first line.
+                let line = top + r.h.min(56.0) / 2.0;
+                rt.FillRoundedRectangle(&rounded(rect(left, line - 10.0, left + 3.0, line + 10.0), 1.5), accent);
             }
             if widget.quiet
                 && matches!(
@@ -1176,7 +1204,7 @@ unsafe fn draw_surface(
                     let label = if widget.detail.is_empty() {
                         widget.label.clone()
                     } else {
-                        format!("{} · {}", widget.label, widget.detail)
+                        format!("{} Â· {}", widget.label, widget.detail)
                     };
                     draw_text(
                         rt,
@@ -1233,11 +1261,11 @@ unsafe fn draw_surface(
                 }
                 Input::Slider { value, muted, .. } => {
                     let label = if *muted {
-                        format!("{} · Muted", widget.label)
+                        format!("{} Â· Muted", widget.label)
                     } else if widget.detail.is_empty() {
                         widget.label.clone()
                     } else {
-                        format!("{} · {}", widget.label, widget.detail)
+                        format!("{} Â· {}", widget.label, widget.detail)
                     };
                     brush.SetColor(&p.text);
                     draw_text(

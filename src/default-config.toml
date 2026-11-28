@@ -85,3 +85,7 @@ dock_status_icons = []
 # AA (00 to FF) sets how strongly the color covers the theme's acrylic. Mica
 # and solid show it at full strength. Empty uses the theme's colors.
 dock_color = ""
+
+# The highlight for selected rows, matched letters, switches and sliders, as
+# "#RRGGBB". Empty follows the Windows accent color.
+highlight_color = ""
