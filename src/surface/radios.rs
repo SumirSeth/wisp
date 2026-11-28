@@ -345,13 +345,13 @@ impl Panel {
         if self.on && wifi_view {
             if let Some(networks) = &self.networks {
                 for n in &networks.list {
-                    let bars = match n.signal {
-                        Some(0..=24) => "▂",
-                        Some(25..=49) => "▂▄",
-                        Some(50..=74) => "▂▄▆",
-                        Some(_) => "▂▄▆█",
-                        None => "",
-                    };
+                    // Windows' own Wi-Fi strength icons, one to three arcs or full.
+                    let strength = glyph::WIFI_STRENGTH[match n.signal {
+                        Some(0..=24) => 0,
+                        Some(25..=49) => 1,
+                        Some(50..=74) => 2,
+                        _ => 3,
+                    }];
                     let state = match &self.phase {
                         Phase::Password(id) if id == &n.name => String::new(),
                         Phase::Pending(id) if id == &n.name => {
@@ -368,8 +368,10 @@ impl Panel {
                     };
                     widgets.push(row(
                         &n.name,
-                        format!("{bars} {} {state}", if n.secured { "🔒" } else { "" }),
-                        glyph::WIFI,
+                        format!("{} {state}", if n.secured { "🔒" } else { "" })
+                            .trim()
+                            .to_string(),
+                        strength,
                         Command::RadioSelect(n.name.clone()),
                     ));
                 }
@@ -530,7 +532,10 @@ mod tests {
             assert!(widgets[0].quiet && widgets[0].wide);
             assert_eq!(widgets[0].detail, "Changing\u{2026}");
             assert!(matches!(widgets[0].input, Input::Toggle { on: true, .. }));
-            assert_eq!(super::super::nav::layout(&widgets, 664.0)[0].h, 44.0);
+            assert_eq!(
+                super::super::nav::layout(&widgets, 664.0)[0].h,
+                crate::render::layout::ROW_H
+            );
         }
     }
     #[test]

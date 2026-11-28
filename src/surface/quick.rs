@@ -237,7 +237,7 @@ pub fn layout(widgets: &[Widget], width: f32) -> Vec<Rect> {
         .collect()
 }
 /// One grid row: a card with an icon tile, a label and a detail line.
-const ROW: f32 = 68.0;
+pub const ROW: f32 = 68.0;
 fn col_width(width: f32) -> f32 {
     (width - 30.0) / 4.0
 }

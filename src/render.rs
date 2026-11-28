@@ -117,7 +117,7 @@ pub struct Frame<'a> {
     pub anchor: u32,
     pub caret_visible: bool,
     pub placeholder: &'a str,
-    /// The open list's name, shown before the query, as in "Wi-Fi â€º".
+    /// The open list's name, shown before the query, as in "Wi-Fi ›".
     pub chip: Option<&'a str>,
     pub results: &'a [ResultItem],
     pub selected: usize,
@@ -1004,13 +1004,15 @@ unsafe fn draw_surface(
                 )
             {
                 let end = right - 12.0;
+                // Quiet rows are as tall as a result row; text sits on its middle.
+                let line = top + (r.h.min(ROW_H) - 44.0) / 2.0;
                 if widget.footer {
                     brush.SetColor(&p.subtext);
                     draw_text(
                         rt,
                         &widget.label,
                         &fm.title,
-                        rect(left + 12.0, top + 11.0, end, top + 33.0),
+                        rect(left + 12.0, line + 11.0, end, line + 33.0),
                         brush,
                     );
                     if !widget.detail.is_empty() {
@@ -1018,7 +1020,7 @@ unsafe fn draw_surface(
                             rt,
                             &widget.detail,
                             &fm.subtitle,
-                            rect(left + 12.0, top + 35.0, end, top + 57.0),
+                            rect(left + 12.0, line + 35.0, end, line + 57.0),
                             brush,
                         );
                     }
@@ -1030,7 +1032,7 @@ unsafe fn draw_surface(
                     rt,
                     &widget.label,
                     &fm.title,
-                    rect(left + 12.0, top + 11.0, label_end, top + 33.0),
+                    rect(left + 12.0, line + 11.0, label_end, line + 33.0),
                     brush,
                 );
                 brush.SetColor(&p.subtext);
@@ -1040,10 +1042,10 @@ unsafe fn draw_surface(
                             rt,
                             &widget.detail,
                             &fm.hint,
-                            rect(label_end, top + 11.0, end - 48.0, top + 33.0),
+                            rect(label_end, line + 11.0, end - 48.0, line + 33.0),
                             brush,
                         );
-                        let pill = rect(end - 36.0, top + 13.0, end, top + 31.0);
+                        let pill = rect(end - 36.0, line + 13.0, end, line + 31.0);
                         if *on {
                             rt.FillRoundedRectangle(&rounded(pill, 9.0), accent);
                         } else {
@@ -1055,7 +1057,7 @@ unsafe fn draw_surface(
                             &D2D1_ELLIPSE {
                                 point: Vector2 {
                                     X: if *on { end - 9.0 } else { end - 27.0 },
-                                    Y: top + 22.0,
+                                    Y: line + 22.0,
                                 },
                                 radiusX: 6.0,
                                 radiusY: 6.0,
@@ -1075,7 +1077,7 @@ unsafe fn draw_surface(
                             rt,
                             &detail,
                             &fm.hint,
-                            rect(label_end, top + 11.0, end, top + 33.0),
+                            rect(label_end, line + 11.0, end, line + 33.0),
                             brush,
                         );
                     }
@@ -1089,11 +1091,27 @@ unsafe fn draw_surface(
                         } else {
                             widget.detail.clone()
                         };
+                        // A network's signal strength, as an icon at the row's end.
+                        let strength = !opens_view && crate::commands::glyph::WIFI_STRENGTH.contains(&widget.glyph);
+                        let detail_end = if strength {
+                            brush.SetColor(&p.icon);
+                            draw_text(
+                                rt,
+                                widget.glyph,
+                                &fm.glyph,
+                                rect(end - 20.0, line + 12.0, end, line + 32.0),
+                                brush,
+                            );
+                            brush.SetColor(&p.subtext);
+                            end - 28.0
+                        } else {
+                            end
+                        };
                         draw_text(
                             rt,
                             &detail,
                             &fm.hint,
-                            rect(label_end, top + 11.0, end, top + 33.0),
+                            rect(label_end, line + 11.0, detail_end, line + 33.0),
                             brush,
                         );
                     }
@@ -1102,7 +1120,7 @@ unsafe fn draw_surface(
                 if let Some(password) = &widget.editor {
                     brush.SetColor(&p.divider);
                     rt.DrawRoundedRectangle(
-                        &rounded(rect(left + 12.0, top + 45.0, end, top + 81.0), 6.0),
+                        &rounded(rect(left + 12.0, line + 45.0, end, line + 81.0), 6.0),
                         brush,
                         1.0,
                         None,
@@ -1112,13 +1130,21 @@ unsafe fn draw_surface(
                         rt,
                         password,
                         &fm.subtitle,
-                        rect(left + 22.0, top + 51.0, end - 10.0, top + 75.0),
+                        rect(left + 22.0, line + 51.0, end - 10.0, line + 75.0),
                         brush,
                     );
                 }
                 continue;
             }
 
+            // Sliders and media are laid out for 52 DIPs; they sit on the
+            // middle of their taller grid row.
+            let top = top
+                + if matches!(widget.input, Input::Slider { .. } | Input::Buttons { .. }) {
+                    ((r.h - ROW_H) / 2.0).max(0.0)
+                } else {
+                    0.0
+                };
             // The icon or glyph, then the label and detail.
             let icon_rect = rect(left + 12.0, top + 12.0, left + 36.0, top + 36.0);
             let icon = widget
@@ -1173,7 +1199,7 @@ unsafe fn draw_surface(
                     let label = if widget.detail.is_empty() {
                         widget.label.clone()
                     } else {
-                        format!("{} Â· {}", widget.label, widget.detail)
+                        format!("{} · {}", widget.label, widget.detail)
                     };
                     draw_text(
                         rt,
@@ -1230,11 +1256,11 @@ unsafe fn draw_surface(
                 }
                 Input::Slider { value, muted, .. } => {
                     let label = if *muted {
-                        format!("{} Â· Muted", widget.label)
+                        format!("{} · Muted", widget.label)
                     } else if widget.detail.is_empty() {
                         widget.label.clone()
                     } else {
-                        format!("{} Â· {}", widget.label, widget.detail)
+                        format!("{} · {}", widget.label, widget.detail)
                     };
                     brush.SetColor(&p.text);
                     draw_text(
@@ -1336,7 +1362,7 @@ unsafe fn draw_surface(
                         rect(text_x, top + 33.0, text_right, top + 51.0),
                         brush,
                     );
-                    let mid = top + r.h / 2.0;
+                    let mid = top + ROW_H.min(r.h) / 2.0;
                     for (stop, (glyph, _)) in buttons.iter().enumerate() {
                         let x = text_right + 8.0 + stop as f32 * 40.0;
                         let button = rect(x, mid - 16.0, x + 32.0, mid + 16.0);

@@ -53,6 +53,8 @@ const MAX_BATCH_TIME: Duration = Duration::from_millis(250);
 
 pub mod glyph {
     pub const WIFI: &str = "\u{E701}";
+    /// Wi-Fi at one, two or three arcs of signal, then full.
+    pub const WIFI_STRENGTH: [&str; 4] = ["\u{E872}", "\u{E873}", "\u{E874}", WIFI];
     pub const BLUETOOTH: &str = "\u{E702}";
     pub const VOLUME: &str = "\u{E767}";
     pub const MUTED: &str = "\u{E74F}";

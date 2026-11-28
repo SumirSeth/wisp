@@ -3,6 +3,8 @@
 use super::{Input, Widget};
 
 pub const GAP: f32 = 8.0;
+/// A quiet row: the launcher's result row height.
+const QUIET_ROW: f32 = crate::render::layout::ROW_H;
 
 /// A widget's place in DIPs, relative to the surface's top-left corner.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -28,19 +30,19 @@ impl Rect {
 }
 
 pub fn height(widget: &Widget, width: f32) -> f32 {
+    // Quiet rows, as in the Wi-Fi, Bluetooth and Sound lists, are as tall as
+    // the launcher's result rows; a password field or second line adds to that.
     if widget.quiet {
         return if widget.footer && !widget.detail.is_empty() {
-            64.0
+            QUIET_ROW + 16.0
         } else if widget.editor.is_some() {
-            88.0
-        } else if matches!(widget.input, Input::Slider { .. } | Input::Buttons { .. }) {
-            64.0
+            QUIET_ROW + 44.0
         } else {
-            44.0
+            QUIET_ROW
         };
     }
+    // Cards are one row of the Now grid tall, like Now's own.
     match &widget.input {
-        Input::Slider { .. } => 56.0,
         Input::Choice { options, .. } => {
             let names: Vec<&str> = options.iter().map(|(name, _)| name.as_str()).collect();
             let rect = Rect {
@@ -53,8 +55,7 @@ pub fn height(widget: &Widget, width: f32) -> f32 {
                 .last()
                 .map_or(76.0, |chip| chip.bottom() + 10.0)
         }
-        Input::Buttons { .. } => 64.0,
-        _ => 68.0,
+        _ => crate::surface::quick::ROW,
     }
 }
 
@@ -98,7 +99,8 @@ pub fn layout(widgets: &[Widget], width: f32) -> Vec<Rect> {
                 column = 0;
             }
             rects.push(Rect { x: 0.0, y, w: width, h });
-            y += h + GAP;
+            // Quiet rows follow on directly, like the launcher's results.
+            y += h + if widget.quiet { 0.0 } else { GAP };
         } else if column == 0 {
             rects.push(Rect { x: 0.0, y, w: half, h });
             column = 1;
@@ -235,10 +237,10 @@ mod tests {
         assert_eq!((rects[0].x, rects[0].y, rects[0].w), (0.0, 0.0, 96.0));
         assert_eq!((rects[1].x, rects[1].y), (104.0, 0.0));
         assert_eq!((rects[2].y, rects[2].w), (76.0, 200.0));
-        assert_eq!((rects[3].y, rects[3].w), (140.0, 96.0));
+        assert_eq!((rects[3].y, rects[3].w), (152.0, 96.0));
         // A half tile alone in its row moves the next wide widget down.
-        assert_eq!(rects[4].y, 216.0);
-        assert_eq!(content_height(&rects), 272.0);
+        assert_eq!(rects[4].y, 228.0);
+        assert_eq!(content_height(&rects), 296.0);
     }
 
     #[test]

@@ -1274,8 +1274,8 @@ impl Launcher {
 
     fn begin_morph(&mut self, from: RECT, to: RECT, opening: bool, from_opacity: f32) {
         util::perf::event("morph_begin");
-        // Composition acrylic re-blurs on every resize. Use its solid tint during
-        // motion, then restore the live material once the geometry settles.
+        // Composition blur is redone on every resize. Motion keeps the translucent
+        // fill without it, and the live material returns once the geometry settles.
         self.palette =
             crate::theme::apply_moving_backdrop(self.hwnd, self.dark, self.config.backdrop, self.config.dock_tint());
         // The window no longer has the material `apply_theme` last set.

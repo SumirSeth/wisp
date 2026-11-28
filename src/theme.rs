@@ -489,9 +489,8 @@ pub fn apply_backdrop(
 }
 
 /// The material for a persistent surface while it changes size. Composition
-/// acrylic blurs again on every resize, so motion uses a flat color. A dock
-/// color keeps its strength through the motion, without the blur, so the
-/// surface does not turn solid and back.
+/// blur is redone on every resize, so motion leaves it out but keeps the
+/// surface's translucent fill, so the surface does not turn solid and back.
 pub fn apply_moving_backdrop(
     hwnd: windows::Win32::Foundation::HWND,
     dark: bool,
@@ -500,12 +499,14 @@ pub fn apply_moving_backdrop(
 ) -> Palette {
     use crate::config::Backdrop;
     let solid = apply_backdrop(hwnd, dark, Backdrop::Solid, true, tint);
-    let Some(tint) = tint.filter(|tint| {
-        backdrop == Backdrop::Acrylic && tint.alpha.unwrap_or(Tint::DEFAULT_ALPHA) < 1.0 && transparency_available()
-    }) else {
+    if backdrop == Backdrop::Solid || !transparency_available() {
         return solid;
-    };
-    let palette = Palette::with_tint(dark, true, Some(tint));
+    }
+    // The surface's own translucent fill over a clear layer, without the blur:
+    // the same opacity as at rest, so the window does not flash solid.
+    let mica = backdrop == Backdrop::Mica;
+    let mut palette = Palette::with_tint_on(dark, true, mica, tint.map(|tint| tint.on(backdrop)));
+    palette.acrylic_tint.a = 1.0 / 255.0;
     if composition_accent(hwnd, Accent::Tint, &palette) {
         palette
     } else {
