@@ -186,8 +186,10 @@ pub fn widgets(state: &State) -> Vec<Widget> {
     out
 }
 
-/// Four columns. Missing radios share their space with media; media never
-/// depends on playback state, and the header never depends on a battery.
+/// Four columns on one row grid: every card is one row tall, and media, or a
+/// lone radio beside it, spans two. Missing radios share their space with
+/// media; media never depends on playback state, and the header never depends
+/// on a battery.
 pub fn layout(widgets: &[Widget], width: f32) -> Vec<Rect> {
     let gap = 10.0;
     let col = (width - 3.0 * gap) / 4.0;
@@ -199,18 +201,19 @@ pub fn layout(widgets: &[Widget], width: f32) -> Vec<Rect> {
                 .any(|w| matches!(w.quick, Some(Slot::Radio(r) | Slot::RadioList(r)) if r == *row))
         })
         .collect();
-    let media_h = 146.0;
-    let small_y = 56.0 + media_h + gap;
+    // Grid row `n` of the cards below the header.
+    let row = |n: f32| 56.0 + n * (ROW + gap);
+    let media_h = 2.0 * ROW + gap;
     widgets
         .iter()
         .map(|w| {
             let (x, y, w, h) = match w.quick {
-                Some(Slot::Hint) => (0.0, small_y + 160.0, width - 210.0, 34.0),
+                Some(Slot::Hint) => (0.0, row(4.0), width - 210.0, 34.0),
                 Some(Slot::Clock) => (0.0, 0.0, width - 150.0, 46.0),
                 Some(Slot::Battery) => (width - 150.0, 0.0, 150.0, 46.0),
-                Some(Slot::Radio(row) | Slot::RadioList(row)) => {
-                    let h = if radios.len() == 1 { media_h } else { 68.0 };
-                    let y = 56.0 + radios.iter().position(|r| *r == row).unwrap_or(0) as f32 * 78.0;
+                Some(Slot::Radio(r) | Slot::RadioList(r)) => {
+                    let h = if radios.len() == 1 { media_h } else { ROW };
+                    let y = row(radios.iter().position(|x| *x == r).unwrap_or(0) as f32);
                     if matches!(w.quick, Some(Slot::RadioList(_))) {
                         (half - 36.0, y, 36.0, h)
                     } else {
@@ -219,20 +222,22 @@ pub fn layout(widgets: &[Widget], width: f32) -> Vec<Rect> {
                 }
                 Some(Slot::Media) => (
                     if radios.is_empty() { 0.0 } else { half + gap },
-                    56.0,
+                    row(0.0),
                     if radios.is_empty() { width } else { half },
                     media_h,
                 ),
-                Some(Slot::Small(col)) => (col as f32 * (col_width(width) + gap), small_y, col_width(width), 82.0),
-                Some(Slot::Volume) => (0.0, small_y + 92.0, width - 178.0, 58.0),
-                Some(Slot::Output) => (width - 178.0, small_y + 92.0, 178.0, 58.0),
-                Some(Slot::Footer(col)) => (width - 5.0 * 40.0 + col as f32 * 40.0, small_y + 160.0, 34.0, 34.0),
-                None => (0.0, small_y + 204.0, width, 44.0),
+                Some(Slot::Small(c)) => (c as f32 * (col_width(width) + gap), row(2.0), col_width(width), ROW),
+                Some(Slot::Volume) => (0.0, row(3.0), width - 178.0, ROW),
+                Some(Slot::Output) => (width - 178.0, row(3.0), 178.0, ROW),
+                Some(Slot::Footer(c)) => (width - 5.0 * 40.0 + c as f32 * 40.0, row(4.0), 34.0, 34.0),
+                None => (0.0, row(4.0) + 44.0, width, 44.0),
             };
             Rect { x, y, w, h }
         })
         .collect()
 }
+/// One grid row: a card with an icon tile, a label and a detail line.
+const ROW: f32 = 68.0;
 fn col_width(width: f32) -> f32 {
     (width - 30.0) / 4.0
 }

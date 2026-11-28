@@ -665,7 +665,6 @@ impl Renderer {
                     },
                 )?;
                 rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-                crate::render::crisp_text(&rt, &self.shared.dw);
                 self.target = Some(Target {
                     brush: rt.CreateSolidColorBrush(&palette.text, None)?,
                     rt,
@@ -979,8 +978,12 @@ unsafe fn draw(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
                 );
             }
             let progress = frame.hover_levels.get(index).copied().unwrap_or(0.0);
-            let lift = 2.0 * crate::ease::smoothstep(progress);
-            let icon_size = *app_icon_size * motion::zoom(opacity);
+            let lift = if item.is_some() {
+                2.0 * crate::ease::smoothstep(progress)
+            } else {
+                0.0
+            };
+            let icon_size = *app_icon_size;
             let icon_top = ICON_CENTER_Y * frame.layout_scale - icon_size / 2.0 - lift * frame.layout_scale;
             let icon_rect = frame.snap_rect(
                 draw_x + (slot - icon_size) / 2.0,

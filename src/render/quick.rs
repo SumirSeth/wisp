@@ -249,17 +249,13 @@ pub(super) unsafe fn draw(
                 }
             }
             Slot::Radio(_) | Slot::Small(_) => {
-                let small = matches!(slot, Slot::Small(_));
+                // One row layout for radios and toggles: icon tile, then label and detail.
                 let disabled = matches!(widget.input, Input::Disabled);
                 let mut muted = p.subtext;
                 muted.a *= 0.55;
                 let label_color = if disabled { &muted } else { &p.text };
                 let on = matches!(widget.input, Input::Toggle { on: true, .. });
-                let (cx, cy) = if small {
-                    ((l + right) / 2.0, top + 26.0)
-                } else {
-                    (l + 28.0, top + r.h / 2.0)
-                };
+                let (cx, cy) = (l + 28.0, top + r.h / 2.0);
                 // The same rounded square as every other icon tile; on fills it with the accent.
                 brush.SetColor(&p.scrollbar);
                 rt.FillRoundedRectangle(
@@ -278,41 +274,24 @@ pub(super) unsafe fn draw(
                         &p.icon
                     },
                 )?;
-                if small {
+                if widget.detail.is_empty() {
                     text(
                         &widget.label,
-                        4,
-                        rect(
-                            l + 8.0,
-                            top + 48.0,
-                            right - 8.0,
-                            if widget.detail.is_empty() {
-                                bottom - 4.0
-                            } else {
-                                top + 65.0
-                            },
-                        ),
+                        0,
+                        rect(l + 54.0, cy - 11.0, right - 6.0, cy + 11.0),
                         label_color,
                     )?;
-                    if !widget.detail.is_empty() {
-                        text(
-                            &widget.detail,
-                            4,
-                            rect(l + 8.0, top + 65.0, right - 8.0, bottom),
-                            &p.subtext,
-                        )?;
-                    }
                 } else {
                     text(
                         &widget.label,
                         0,
-                        rect(l + 54.0, cy - 24.0, right - 6.0, cy - 2.0),
-                        &p.text,
+                        rect(l + 54.0, cy - 21.0, right - 6.0, cy + 1.0),
+                        label_color,
                     )?;
                     text(
                         &widget.detail,
                         1,
-                        rect(l + 54.0, cy - 2.0, right - 6.0, cy + 22.0),
+                        rect(l + 54.0, cy + 1.0, right - 6.0, cy + 21.0),
                         &p.subtext,
                     )?;
                 }
