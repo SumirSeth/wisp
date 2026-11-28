@@ -63,7 +63,7 @@ pub(super) unsafe fn draw(
         };
         if !header && !segment {
             brush.SetColor(&p.tile);
-            rt.FillRoundedRectangle(&rounded(shared, 12.0), brush);
+            rt.FillRoundedRectangle(&rounded(shared, 8.0), brush);
         }
         if segment {
             brush.SetColor(&p.scrollbar);
@@ -80,7 +80,7 @@ pub(super) unsafe fn draw(
             rt.DrawRoundedRectangle(
                 &rounded(
                     rect(shared.left + inset, top + inset, shared.right - inset, bottom - inset),
-                    if segment { 8.0 } else { 11.0 },
+                    if segment { 6.0 } else { 7.0 },
                 ),
                 accent,
                 1.5,
@@ -179,7 +179,7 @@ pub(super) unsafe fn draw(
                 )?;
             }
             Slot::Volume => {
-                text(widget.glyph, 2, rect(l + 12.0, top, l + 36.0, bottom), &p.subtext)?;
+                text(widget.glyph, 2, rect(l + 12.0, top, l + 36.0, bottom), &p.icon)?;
                 if let Input::Slider { value, .. } = widget.input {
                     text(
                         &format!("{value}%"),
@@ -192,17 +192,9 @@ pub(super) unsafe fn draw(
                     let mid = (top + bottom) / 2.0;
                     let pos = x0 + (x1 - x0) * value as f32 / 100.0;
                     brush.SetColor(&p.scrollbar);
-                    rt.FillRoundedRectangle(&rounded(rect(x0, mid - 3.0, x1, mid + 3.0), 3.0), brush);
-                    rt.FillRoundedRectangle(&rounded(rect(x0, mid - 3.0, pos, mid + 3.0), 3.0), accent);
-                    brush.SetColor(&p.text);
-                    rt.FillEllipse(
-                        &D2D1_ELLIPSE {
-                            point: Vector2 { X: pos, Y: mid },
-                            radiusX: 7.0,
-                            radiusY: 7.0,
-                        },
-                        brush,
-                    );
+                    rt.FillRoundedRectangle(&rounded(rect(x0, mid - 2.0, x1, mid + 2.0), 2.0), brush);
+                    rt.FillRoundedRectangle(&rounded(rect(x0, mid - 2.0, pos, mid + 2.0), 2.0), accent);
+                    knob(rt, brush, p, &p.accent, Vector2 { X: pos, Y: mid }, 8.0);
                 }
             }
             Slot::Media => {
@@ -266,13 +258,10 @@ pub(super) unsafe fn draw(
                 } else {
                     (l + 28.0, top + r.h / 2.0)
                 };
+                // The same rounded square as every other icon tile; on fills it with the accent.
                 brush.SetColor(&p.scrollbar);
-                rt.FillEllipse(
-                    &D2D1_ELLIPSE {
-                        point: Vector2 { X: cx, Y: cy },
-                        radiusX: 17.0,
-                        radiusY: 17.0,
-                    },
+                rt.FillRoundedRectangle(
+                    &rounded(rect(cx - 17.0, cy - 17.0, cx + 17.0, cy + 17.0), 8.0),
                     if on { accent } else { brush },
                 );
                 text(
@@ -284,7 +273,7 @@ pub(super) unsafe fn draw(
                     } else if on {
                         &p.background_solid
                     } else {
-                        &p.subtext
+                        &p.icon
                     },
                 )?;
                 if small {

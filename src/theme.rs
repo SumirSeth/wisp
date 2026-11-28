@@ -1,7 +1,7 @@
 use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
 
-/// Brand color from `assets/icon.svg`.
-const BRAND: u32 = 0x0891B2;
+/// The accent when Windows has none to give, for the light and dark themes.
+const FALLBACK_ACCENT: (u32, u32) = (0x73559C, 0xB9A2DA);
 
 fn rgba(hex: u32, a: f32) -> D2D1_COLOR_F {
     D2D1_COLOR_F {
@@ -116,6 +116,12 @@ pub struct Palette {
     pub text_selection: D2D1_COLOR_F,
     pub tile: D2D1_COLOR_F,
     pub scrollbar: D2D1_COLOR_F,
+    /// Monochrome glyphs and values: stronger than `subtext`, quieter than `text`.
+    pub icon: D2D1_COLOR_F,
+    /// The dot under a running app.
+    pub indicator: D2D1_COLOR_F,
+    /// A low battery and other states that want attention.
+    pub warning: D2D1_COLOR_F,
     /// An opaque background color, for marks on the accent color.
     pub background_solid: D2D1_COLOR_F,
     /// The color composition acrylic lays over its blur, behind the surface.
@@ -133,6 +139,12 @@ impl Palette {
         p.text = rgba(if dark { 0xf5f5f5 } else { 0x111111 }, 1.);
         p.subtext = rgba(if dark { 0x8f8f8f } else { 0x6b6a66 }, 1.);
         p.accent = rgba(if dark { 0x22d3ee } else { 0x0891b2 }, 1.);
+        // The launcher's violet-grey fills and Windows accent stay out of Settings.
+        let ink = if dark { 0xFFFFFF } else { 0x000000 };
+        p.placeholder = rgba(ink, 0.42);
+        p.row_selected = rgba(ink, if dark { 0.08 } else { 0.055 });
+        p.scrollbar = rgba(ink, if dark { 0.22 } else { 0.25 });
+        p.text_selection = rgba(0x0891B2, if dark { 0.6 } else { 0.3 });
         p
     }
 
@@ -160,47 +172,88 @@ impl Palette {
     }
 
     /// A translucent fill lets the acrylic or mica backdrop show through.
+    /// Fills are one cool violet-grey at different strengths, so rows, tiles
+    /// and tracks read the same over any backdrop; the accent is Windows'.
     pub fn new(dark: bool, translucent: bool) -> Self {
+        let accent = system_accent(dark).unwrap_or(if dark { FALLBACK_ACCENT.1 } else { FALLBACK_ACCENT.0 });
         if dark {
             Self {
                 background: if translucent {
-                    rgba(0x1C1C1C, 0.3)
+                    rgba(0x1C1B21, 0.3)
                 } else {
-                    rgba(0x202020, 1.0)
+                    rgba(0x1F1E24, 1.0)
                 },
-                text: rgba(0xF5F5F5, 1.0),
-                subtext: rgba(0xFFFFFF, 0.58),
-                placeholder: rgba(0xFFFFFF, 0.42),
-                row_selected: rgba(0xFFFFFF, 0.08),
+                text: rgba(0xF4F3F8, 1.0),
+                subtext: rgba(0xE6E3F0, 0.6),
+                placeholder: rgba(0xE6E3F0, 0.42),
+                row_selected: rgba(0xD9D0F2, 0.09),
                 divider: rgba(0xFFFFFF, 0.08),
-                accent: rgba(0x22D3EE, 1.0),
-                text_selection: rgba(BRAND, 0.6),
-                tile: rgba(0xFFFFFF, 0.07),
-                scrollbar: rgba(0xFFFFFF, 0.22),
-                background_solid: rgba(0x1C1C1C, 1.0),
-                acrylic_tint: rgba(0x1C1C1C, ACCENT_ALPHA),
+                accent: rgba(accent, 1.0),
+                text_selection: rgba(accent, 0.45),
+                tile: rgba(0xD9D0F2, 0.065),
+                scrollbar: rgba(0xD9D0F2, 0.2),
+                icon: rgba(0xF4F3F8, 0.82),
+                indicator: rgba(0xE6E3F0, 0.55),
+                warning: rgba(0xF59A62, 1.0),
+                background_solid: rgba(0x1F1E24, 1.0),
+                acrylic_tint: rgba(0x1C1B21, ACCENT_ALPHA),
             }
         } else {
             Self {
                 background: if translucent {
-                    rgba(0xF3F3F3, 0.4)
+                    rgba(0xF7F7FA, 0.4)
                 } else {
-                    rgba(0xF9F9F9, 1.0)
+                    rgba(0xF7F7FA, 1.0)
                 },
-                text: rgba(0x1B1B1B, 1.0),
-                subtext: rgba(0x000000, 0.58),
-                placeholder: rgba(0x000000, 0.42),
-                row_selected: rgba(0x000000, 0.055),
+                text: rgba(0x1B1B1F, 1.0),
+                subtext: rgba(0x5F5F6B, 1.0),
+                placeholder: rgba(0x5F5F6B, 0.75),
+                // Over #F7F7FA these are #E6E4EC, #ECEBF1 and #DAD8E2.
+                row_selected: rgba(0x4D396E, 0.1),
                 divider: rgba(0x000000, 0.08),
-                accent: rgba(BRAND, 1.0),
-                text_selection: rgba(BRAND, 0.3),
-                tile: rgba(0x000000, 0.05),
-                scrollbar: rgba(0x000000, 0.25),
+                accent: rgba(accent, 1.0),
+                text_selection: rgba(accent, 0.3),
+                tile: rgba(0x4D396E, 0.065),
+                scrollbar: rgba(0x4D396E, 0.17),
+                icon: rgba(0x3E3E48, 1.0),
+                indicator: rgba(0x6A6A76, 1.0),
+                warning: rgba(0xA8430A, 1.0),
                 background_solid: rgba(0xFFFFFF, 1.0),
                 acrylic_tint: rgba(0xFFFFFF, ACCENT_ALPHA),
             }
         }
     }
+}
+
+/// The Windows accent color as Settings shows it on filled controls: the
+/// darker shade in the light theme and the lighter one in the dark theme.
+/// `AccentPalette` holds eight RGBA shades, lightest first.
+fn system_accent(dark: bool) -> Option<u32> {
+    use windows::Win32::System::Registry::*;
+    use windows::core::w;
+    let mut shades = [0u8; 32];
+    let mut size = shades.len() as u32;
+    unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Accent"),
+            w!("AccentPalette"),
+            RRF_RT_REG_BINARY,
+            None,
+            Some(shades.as_mut_ptr().cast()),
+            Some(&mut size),
+        )
+        .ok()
+        .ok()?;
+    }
+    accent_shade(&shades[..size as usize], dark)
+}
+
+/// AccentLight2 for the dark theme, AccentDark1 for the light one.
+fn accent_shade(shades: &[u8], dark: bool) -> Option<u32> {
+    let at = if dark { 1 } else { 4 } * 4;
+    let [r, g, b] = [*shades.get(at)?, *shades.get(at + 1)?, *shades.get(at + 2)?];
+    Some(u32::from(r) << 16 | u32::from(g) << 8 | u32::from(b))
 }
 
 pub fn transparency_available() -> bool {
@@ -421,6 +474,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn accent_shades_come_from_the_palette_by_theme() {
+        let mut shades = [0u8; 32];
+        shades[4..8].copy_from_slice(&[0xB9, 0xA2, 0xDA, 0]);
+        shades[16..20].copy_from_slice(&[0x73, 0x55, 0x9C, 0]);
+        assert_eq!(accent_shade(&shades, true), Some(0xB9A2DA));
+        assert_eq!(accent_shade(&shades, false), Some(0x73559C));
+        assert_eq!(accent_shade(&shades[..8], false), None);
+    }
+
+    #[test]
     fn tints_parse_with_and_without_alpha() {
         assert_eq!(
             Tint::parse("#1E3A8A"),
@@ -500,18 +563,18 @@ mod tests {
     }
     #[test]
     fn opaque_fallback_preserves_tint_strength_and_theme() {
-        // Expected RGB bytes are the visible composite over #202020 or #F9F9F9.
+        // Expected RGB bytes are the visible composite over #1F1E24 or #F7F7FA.
         for (dark, tint, rgb) in [
-            (true, "#00000010", [30., 30., 30.]),
-            (true, "#FFFFFF10", [46., 46., 46.]),
-            (true, "#00000000", [32., 32., 32.]),
+            (true, "#00000010", [29., 28., 34.]),
+            (true, "#FFFFFF10", [45., 44., 50.]),
+            (true, "#00000000", [31., 30., 36.]),
             (true, "#FFFFFFFF", [255., 255., 255.]),
-            (false, "#00000010", [233., 233., 233.]),
-            (false, "#FFFFFF10", [249., 249., 249.]),
-            (false, "#00000000", [249., 249., 249.]),
+            (false, "#00000010", [232., 232., 234.]),
+            (false, "#FFFFFF10", [248., 248., 250.]),
+            (false, "#00000000", [247., 247., 250.]),
             (false, "#FFFFFFFF", [255., 255., 255.]),
-            (true, "#FFFFFF80", [144., 144., 144.]),
-            (false, "#00000080", [124., 124., 124.]),
+            (true, "#FFFFFF80", [143., 143., 146.]),
+            (false, "#00000080", [123., 123., 125.]),
         ] {
             let actual = Palette::with_tint(dark, false, Tint::parse(tint)).background;
             assert_eq!([actual.r, actual.g, actual.b].map(|c| (c * 255.).round()), rgb);

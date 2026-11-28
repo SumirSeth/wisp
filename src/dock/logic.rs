@@ -665,7 +665,7 @@ pub const MIN_APP_ICON_SIZE: f32 = 24.0;
 pub const MAX_APP_ICON_SIZE: f32 = 40.0;
 pub const TILE_TOP: f32 = 5.0;
 pub const TILE_BOTTOM: f32 = 51.0;
-pub const TILE_RADIUS: f32 = 8.0;
+pub const TILE_RADIUS: f32 = 6.0;
 pub const ICON_CENTER_Y: f32 = 26.0;
 pub const INDICATOR_TOP: f32 = 46.0;
 

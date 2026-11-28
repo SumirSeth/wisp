@@ -42,7 +42,10 @@ struct Formats {
     /// A fallback tile's initial.
     letter: IDWriteTextFormat,
     time: IDWriteTextFormat,
+    /// Measures the status slots, so their widths stay as they were.
     small: IDWriteTextFormat,
+    /// The date and the status values: 11 px.
+    value: IDWriteTextFormat,
     /// Segoe Fluent Icons, for the search button and the status glyphs.
     search: IDWriteTextFormat,
     chevron: IDWriteTextFormat,
@@ -226,6 +229,7 @@ fn create_formats(dw: &IDWriteFactory, text: PCWSTR, display: PCWSTR, icons: PCW
             letter: format(display, DWRITE_FONT_WEIGHT_SEMI_BOLD, 15.0)?,
             time: format(text, DWRITE_FONT_WEIGHT_SEMI_BOLD, 14.0)?,
             small: format(text, DWRITE_FONT_WEIGHT_NORMAL, 12.5)?,
+            value: format(text, DWRITE_FONT_WEIGHT_NORMAL, 11.0)?,
             search: format(icons, DWRITE_FONT_WEIGHT_NORMAL, 21.0)?,
             chevron: format(icons, DWRITE_FONT_WEIGHT_NORMAL, 12.0)?,
             glyph: format(icons, DWRITE_FONT_WEIGHT_NORMAL, 17.0)?,
@@ -910,7 +914,10 @@ fn draw_flyout(target: &mut Target, frame: &FlyoutFrame) -> Result<()> {
 fn separator(target: &Target, frame: &Frame, x: f32) {
     let x = frame.snap(x);
     unsafe {
-        target.brush.SetColor(&frame.palette.divider);
+        target.brush.SetColor(&D2D1_COLOR_F {
+            a: if frame.palette.text.r > 0.5 { 0.14 } else { 0.12 },
+            ..frame.palette.text
+        });
         target.rt.FillRectangle(
             &frame.snap_rect(
                 x,
@@ -961,31 +968,16 @@ unsafe fn draw(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
                 })
             });
             let active = item.is_some_and(|item| item.windows.iter().any(|window| window.hwnd == foreground));
-            if active {
-                let mut active_color = p.tile;
-                active_color.a *= opacity;
-                tile(
-                    target,
-                    frame,
-                    draw_x + 2.0 * frame.layout_scale,
-                    draw_x + slot - 2.0 * frame.layout_scale,
-                    &active_color,
-                );
-            }
-            let hover_progress = frame.hover_levels.get(index).copied().unwrap_or(0.0);
-            if hover_progress > 0.0 {
-                let eased = hover_progress * hover_progress * (3.0 - 2.0 * hover_progress);
-                let mut color = p.row_selected;
-                color.a *= eased;
+            if *hover == Some(index) {
                 tile(
                     target,
                     frame,
                     x + 2.0 * frame.layout_scale,
                     x + slot - 2.0 * frame.layout_scale,
-                    &color,
+                    &p.row_selected,
                 );
             }
-            let progress = hover_progress;
+            let progress = frame.hover_levels.get(index).copied().unwrap_or(0.0);
             let lift = 2.0 * crate::ease::smoothstep(progress);
             let icon_size = *app_icon_size * motion::zoom(opacity);
             let icon_top = ICON_CENTER_Y * frame.layout_scale - icon_size / 2.0 - lift * frame.layout_scale;
@@ -997,7 +989,7 @@ unsafe fn draw(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
             );
             let Some(item) = item else {
                 // A quiet search affordance leaves the accent to the running indicator.
-                target.brush.SetColor(&p.subtext);
+                target.brush.SetColor(&p.icon);
                 text(&target.rt, &target.brush, &formats.search, "\u{E721}", icon_rect);
                 continue;
             };
@@ -1029,15 +1021,15 @@ unsafe fn draw(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
                 let marks: &[f32] = match (active, item.windows.len() > 1) {
                     (false, false) => &[3.0],
                     (false, true) => &[3.0, 3.0],
-                    (true, false) => &[12.0],
-                    (true, true) => &[12.0, 3.0],
+                    (true, false) => &[11.0],
+                    (true, true) => &[11.0, 3.0],
                 };
                 let total = marks.iter().sum::<f32>() + GAP * (marks.len() - 1) as f32;
-                let mut left = draw_x + slot / 2.0 - total / 2.0 * frame.layout_scale;
-                let mut indicator = if active { p.accent } else { p.subtext };
-                indicator.a *= opacity;
-                target.brush.SetColor(&indicator);
-                for &width in marks {
+                let mut left = x + slot / 2.0 - total / 2.0 * frame.layout_scale;
+                for (mark, &width) in marks.iter().enumerate() {
+                    target
+                        .brush
+                        .SetColor(if active && mark == 0 { &p.accent } else { &p.indicator });
                     target.rt.FillRoundedRectangle(
                         &rounded(
                             frame.snap_rect(
@@ -1186,7 +1178,7 @@ fn draw_status(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
         }
         match part {
             Part::Chevron => {
-                unsafe { target.brush.SetColor(&p.text) };
+                unsafe { target.brush.SetColor(&p.icon) };
                 // Up opens the flyout and down closes it, as on the taskbar.
                 let glyph = if frame.flyout_open { "\u{E70D}" } else { "\u{E70E}" };
                 let area = rect(
@@ -1227,6 +1219,14 @@ fn draw_status(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
         let (rt, brush) = (&target.rt, &target.brush);
         let upper = rect(left, UPPER.0 * frame.layout_scale, right, UPPER.1 * frame.layout_scale);
         let lower = rect(left, LOWER.0 * frame.layout_scale, right, LOWER.1 * frame.layout_scale);
+        // Levels live in the glyphs; numbers appear on hover, or when they need attention.
+        let hovering = matches!(hover_part, Some(Part::Status | Part::Icon(_)));
+        let middle = rect(
+            left,
+            TILE_TOP * frame.layout_scale,
+            right,
+            TILE_BOTTOM * frame.layout_scale,
+        );
         unsafe {
             match part {
                 Part::Status | Part::Icon(_) => {
@@ -1266,10 +1266,18 @@ fn draw_status(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
                                 status.battery.map(|b| b.percent)
                             };
                             if let Some(percent) = percent {
-                                brush.SetColor(if cells[i].2 { &RED } else { &p.text });
-                                text(rt, brush, &formats.glyph, cells[i].0, upper);
-                                brush.SetColor(&p.subtext);
-                                text(rt, brush, &formats.small, &format!("{percent}%"), lower);
+                                let low = cells[i].2;
+                                let muted = i == 0 && status.volume.is_some_and(|v| v.muted);
+                                let color = if low { &p.warning } else { &p.icon };
+                                if hovering || low || muted {
+                                    brush.SetColor(color);
+                                    text(rt, brush, &formats.glyph, cells[i].0, upper);
+                                    let value = if muted { "Muted".into() } else { format!("{percent}%") };
+                                    text(rt, brush, &formats.value, &value, lower);
+                                } else {
+                                    brush.SetColor(color);
+                                    text(rt, brush, &formats.glyph, cells[i].0, middle);
+                                }
                             }
                             continue;
                         }
@@ -1277,7 +1285,7 @@ fn draw_status(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
                         let full = size > logic::STATUS_CELL;
                         let detail = size / logic::STATUS_CELL;
                         let scale = frame.layout_scale;
-                        let mut color = if low { RED } else { p.text };
+                        let mut color = if low { p.warning } else { p.icon };
                         let radio = match i {
                             2 => Some(wifi),
                             3 => Some(bluetooth),
@@ -1345,7 +1353,7 @@ fn draw_status(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
                     brush.SetColor(&p.text);
                     text(rt, brush, &formats.time, &status.time, upper);
                     brush.SetColor(&p.subtext);
-                    text(rt, brush, &formats.small, &status.date, lower);
+                    text(rt, brush, &formats.value, &status.date, lower);
                 }
                 Part::Chevron | Part::Tray(_) => {}
             }
@@ -1374,13 +1382,6 @@ fn draw_status(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
     }
     Ok(())
 }
-
-const RED: D2D1_COLOR_F = D2D1_COLOR_F {
-    r: 0.91,
-    g: 0.30,
-    b: 0.27,
-    a: 1.0,
-};
 
 #[cfg(test)]
 mod own_width_tests {

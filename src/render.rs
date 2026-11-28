@@ -106,7 +106,7 @@ use layout::*;
 const ICON: f32 = 32.0;
 const ICON_X: f32 = PAD + 12.0;
 const TEXT_X: f32 = ICON_X + ICON + 14.0;
-const HINT_W: f32 = 96.0;
+const HINT_W: f32 = 112.0;
 const INPUT_TEXT_X: f32 = 52.0;
 
 pub struct Frame<'a> {
@@ -157,6 +157,11 @@ pub fn surface_width() -> f32 {
 struct Formats {
     query: IDWriteTextFormat,
     title: IDWriteTextFormat,
+    /// Settings keeps the type it was designed with.
+    settings_query: IDWriteTextFormat,
+    settings_title: IDWriteTextFormat,
+    /// Key hints and keycaps: 11 px.
+    keys: IDWriteTextFormat,
     subtitle: IDWriteTextFormat,
     hint: IDWriteTextFormat,
     glyph: IDWriteTextFormat,
@@ -206,6 +211,7 @@ struct Target {
     bitmaps: HashMap<String, ID2D1Bitmap>,
     query_layout: Option<CachedLayout>,
     chip_layout: Option<CachedLayout>,
+    keys_layout: Option<CachedLayout>,
     titles: Vec<Option<CachedTitle>>,
     quick_text: HashMap<(String, u8, u32, u32), IDWriteTextLayout>,
 }
@@ -229,8 +235,11 @@ impl Renderer {
             let fonts = Fonts::installed(&dwrite);
             let (ui, icons) = (fonts.text, fonts.icons);
             let formats = Formats {
-                query: text_format(&dwrite, fonts.display, 20.0, DWRITE_FONT_WEIGHT_NORMAL)?,
-                title: ellipsized(&dwrite, text_format(&dwrite, ui, 14.5, DWRITE_FONT_WEIGHT_NORMAL)?)?,
+                query: text_format(&dwrite, ui, 18.0, DWRITE_FONT_WEIGHT_NORMAL)?,
+                title: ellipsized(&dwrite, text_format(&dwrite, ui, 14.0, DWRITE_FONT_WEIGHT_MEDIUM)?)?,
+                settings_query: text_format(&dwrite, fonts.display, 20.0, DWRITE_FONT_WEIGHT_NORMAL)?,
+                settings_title: ellipsized(&dwrite, text_format(&dwrite, ui, 14.5, DWRITE_FONT_WEIGHT_NORMAL)?)?,
+                keys: text_format(&dwrite, ui, 11.0, DWRITE_FONT_WEIGHT_NORMAL)?,
                 subtitle: ellipsized(&dwrite, text_format(&dwrite, ui, 12.0, DWRITE_FONT_WEIGHT_NORMAL)?)?,
                 hint: text_format(&dwrite, ui, 12.0, DWRITE_FONT_WEIGHT_NORMAL)?,
                 glyph: text_format(&dwrite, icons, 16.0, DWRITE_FONT_WEIGHT_NORMAL)?,
@@ -241,7 +250,7 @@ impl Renderer {
             };
             formats.small.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
             formats.hint.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING)?;
-            for format in [&formats.glyph, &formats.search_glyph, &formats.letter] {
+            for format in [&formats.glyph, &formats.search_glyph, &formats.letter, &formats.keys] {
                 format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
             }
             Ok(Self {
@@ -281,9 +290,9 @@ impl Renderer {
         let result = draw(
             &rt,
             &self.dwrite,
-            &self.formats.title,
+            &self.formats.settings_title,
             &self.formats.subtitle,
-            &self.formats.query,
+            &self.formats.settings_query,
             &self.formats.glyph,
         );
         if let Some(logo) = logo {
@@ -446,6 +455,7 @@ impl Renderer {
                 bitmaps: HashMap::new(),
                 query_layout: None,
                 chip_layout: None,
+                keys_layout: None,
                 titles: Vec::new(),
                 quick_text: HashMap::new(),
                 rt,
@@ -589,7 +599,7 @@ unsafe fn draw_frame(
         let input_y = input_top(window_h, f.bottom);
         rt.SetTransform(&Matrix3x2::translation(ox, oy + input_y));
         let mid = INPUT_H / 2.0;
-        brush.SetColor(&p.placeholder);
+        brush.SetColor(&p.subtext);
         draw_text(rt, "\u{E721}", &fm.search_glyph, rect(16.0, 0.0, 44.0, INPUT_H), brush);
 
         let mut text_x = INPUT_TEXT_X;
@@ -601,10 +611,10 @@ unsafe fn draw_frame(
             let chip_w = metrics.width + 16.0;
             brush.SetColor(&p.tile);
             rt.FillRoundedRectangle(
-                &rounded(rect(text_x, mid - 12.0, text_x + chip_w, mid + 12.0), 5.0),
+                &rounded(rect(text_x, mid - 12.0, text_x + chip_w, mid + 12.0), 6.0),
                 brush,
             );
-            brush.SetColor(&p.text);
+            brush.SetColor(&p.icon);
             draw_text(
                 rt,
                 &label,
@@ -614,7 +624,35 @@ unsafe fn draw_frame(
             );
             text_x += chip_w + 10.0;
         }
-        let text_right = width - 20.0;
+        // Quiet key hints at the box's end, once there is something to move through.
+        let keys = if f.surface.is_some() {
+            "\u{2191}\u{2193} move    \u{2190}\u{2192} adjust    Esc close"
+        } else if f.rows > 0 {
+            "\u{2191}\u{2193} move    Esc close"
+        } else {
+            ""
+        };
+        let mut text_right = width - 20.0;
+        if !keys.is_empty() {
+            let layout = cached_layout(&mut t.keys_layout, dw, &fm.keys, keys, 400.0, INPUT_H)?;
+            layout.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING)?;
+            let mut metrics = DWRITE_TEXT_METRICS::default();
+            layout.GetMetrics(&mut metrics)?;
+            // The query keeps most of the box; hints give way when it is narrow.
+            if width - text_x - metrics.width > 360.0 {
+                text_right -= metrics.width + 16.0;
+                brush.SetColor(&p.subtext);
+                rt.DrawTextLayout(
+                    Vector2 {
+                        X: text_right + 16.0,
+                        Y: 0.0,
+                    },
+                    &layout,
+                    brush,
+                    D2D1_DRAW_TEXT_OPTIONS_NONE,
+                );
+            }
+        }
         let box_w = text_right - text_x;
         let mut caret_at = text_x;
         if f.text.is_empty() {
@@ -687,7 +725,7 @@ unsafe fn draw_frame(
                         &rounded(rect(PAD, top + 1.0, width - PAD, top + ROW_H - 1.0), 6.0),
                         brush,
                     );
-                    rt.FillRoundedRectangle(&rounded(rect(PAD, mid - 9.0, PAD + 3.0, mid + 9.0), 1.5), accent);
+                    rt.FillRoundedRectangle(&rounded(rect(PAD, mid - 10.0, PAD + 3.0, mid + 10.0), 1.5), accent);
                 }
 
                 let icon_rect = rect(ICON_X, mid - ICON / 2.0, ICON_X + ICON, mid + ICON / 2.0);
@@ -705,7 +743,7 @@ unsafe fn draw_frame(
                     );
                 } else {
                     brush.SetColor(&p.tile);
-                    rt.FillRoundedRectangle(&rounded(icon_rect, 7.0), brush);
+                    rt.FillRoundedRectangle(&rounded(icon_rect, 8.0), brush);
                     match item.kind {
                         Kind::App if item.glyph.is_none() => {
                             let letter = item
@@ -726,13 +764,15 @@ unsafe fn draw_frame(
                                 Kind::Shell => "\u{E756}",
                                 _ => "\u{E774}",
                             });
-                            draw_text(rt, glyph, &fm.glyph, icon_rect, accent);
+                            // One quiet color for every glyph; the accent marks matches.
+                            brush.SetColor(&p.icon);
+                            draw_text(rt, glyph, &fm.glyph, icon_rect, brush);
                         }
                     }
                 }
 
                 let more = f.chip.is_none() && item.has_more();
-                let hint_w = if selected && more { HINT_W + 58.0 } else { HINT_W };
+                let hint_w = if selected && more { HINT_W + 44.0 } else { HINT_W };
                 let text_right = width - PAD - hint_w;
                 if t.titles.len() < f.rows {
                     t.titles.resize_with(f.rows, || None);
@@ -786,17 +826,21 @@ unsafe fn draw_frame(
                 }
 
                 if selected && !item.enter_label().is_empty() {
-                    brush.SetColor(&p.subtext);
-                    let hint = format!(
-                        "{} \u{21B5}{}",
-                        item.enter_label(),
-                        if more { "   Tab \u{21E5}" } else { "" }
-                    );
+                    // "Open [Enter]", then "[Tab]" when the item has more to show.
+                    let mut right = width - PAD - 14.0;
+                    let caps: &[&str] = if more { &["Enter", "Tab"] } else { &["Enter"] };
+                    for (i, cap) in caps.iter().rev().enumerate() {
+                        if i > 0 {
+                            right -= 10.0;
+                        }
+                        right -= keycap(dw, fm, rt, brush, p, cap, right, mid)? + 6.0;
+                    }
+                    brush.SetColor(&p.icon);
                     draw_text(
                         rt,
-                        &hint,
+                        item.enter_label(),
                         &fm.hint,
-                        rect(width - PAD - hint_w, top, width - PAD - 14.0, top + ROW_H),
+                        rect(width - PAD - hint_w, top, right, top + ROW_H),
                         brush,
                     );
                 }
@@ -820,6 +864,66 @@ unsafe fn draw_frame(
         }
 
         Ok(())
+    }
+}
+
+/// A keycap ending at `right`, centered on `mid`; returns its width.
+#[allow(clippy::too_many_arguments)]
+unsafe fn keycap(
+    dw: &IDWriteFactory,
+    fm: &Formats,
+    rt: &ID2D1RenderTarget,
+    brush: &ID2D1SolidColorBrush,
+    p: &Palette,
+    key: &str,
+    right: f32,
+    mid: f32,
+) -> Result<f32> {
+    unsafe {
+        let layout = dw.CreateTextLayout(&wide(key), &fm.keys, 200.0, 18.0)?;
+        let mut metrics = DWRITE_TEXT_METRICS::default();
+        layout.GetMetrics(&mut metrics)?;
+        let w = metrics.width.ceil() + 12.0;
+        let cap = rect(right - w, mid - 9.0, right, mid + 9.0);
+        brush.SetColor(&p.background_solid);
+        rt.FillRoundedRectangle(&rounded(cap, 4.0), brush);
+        brush.SetColor(&D2D1_COLOR_F { a: 0.14, ..p.text });
+        rt.DrawRoundedRectangle(
+            &rounded(
+                rect(cap.left + 0.5, cap.top + 0.5, cap.right - 0.5, cap.bottom - 0.5),
+                3.5,
+            ),
+            brush,
+            1.0,
+            None,
+        );
+        brush.SetColor(&p.icon);
+        draw_text(rt, key, &fm.keys, cap, brush);
+        Ok(w)
+    }
+}
+
+/// A slider's thumb: a light disc with a soft hairline ring and a colored center.
+unsafe fn knob(
+    rt: &ID2D1RenderTarget,
+    brush: &ID2D1SolidColorBrush,
+    p: &Palette,
+    center: &D2D1_COLOR_F,
+    at: Vector2,
+    radius: f32,
+) {
+    unsafe {
+        let disc = |r: f32| D2D1_ELLIPSE {
+            point: at,
+            radiusX: r,
+            radiusY: r,
+        };
+        brush.SetColor(&D2D1_COLOR_F { a: 0.16, ..p.text });
+        rt.FillEllipse(&disc(radius + 1.0), brush);
+        brush.SetColor(&p.background_solid);
+        rt.FillEllipse(&disc(radius), brush);
+        brush.SetColor(center);
+        rt.FillEllipse(&disc(radius / 2.0), brush);
     }
 }
 
@@ -943,9 +1047,13 @@ unsafe fn draw_surface(
                             brush,
                         );
                         let pill = rect(end - 36.0, top + 13.0, end, top + 31.0);
-                        brush.SetColor(if *on { &p.text } else { &p.scrollbar });
-                        rt.FillRoundedRectangle(&rounded(pill, 9.0), brush);
-                        brush.SetColor(if *on { &p.background_solid } else { &p.text });
+                        if *on {
+                            rt.FillRoundedRectangle(&rounded(pill, 9.0), accent);
+                        } else {
+                            brush.SetColor(&p.scrollbar);
+                            rt.FillRoundedRectangle(&rounded(pill, 9.0), brush);
+                        }
+                        brush.SetColor(if *on { &p.background_solid } else { &p.icon });
                         rt.FillEllipse(
                             &D2D1_ELLIPSE {
                                 point: Vector2 {
@@ -1034,14 +1142,14 @@ unsafe fn draw_surface(
                     None,
                 );
             } else {
-                brush.SetColor(&p.subtext);
-                draw_text(
-                    rt,
-                    widget.glyph,
-                    &fm.glyph,
-                    icon_rect,
-                    if active { accent } else { brush },
+                // A quiet 32 px tile, as for the launcher's results.
+                brush.SetColor(&p.tile);
+                rt.FillRoundedRectangle(
+                    &rounded(rect(left + 8.0, top + 8.0, left + 40.0, top + 40.0), 8.0),
+                    brush,
                 );
+                brush.SetColor(if active { &p.icon } else { &p.subtext });
+                draw_text(rt, widget.glyph, &fm.glyph, icon_rect, brush);
             }
             let text_x = left + 48.0;
 
@@ -1113,7 +1221,7 @@ unsafe fn draw_surface(
                         rt.FillRoundedRectangle(&rounded(pill, 9.0), brush);
                     }
                     let knob_x = if *on { pill.right - 9.0 } else { pill.left + 9.0 };
-                    brush.SetColor(if *on { &p.background_solid } else { &p.text });
+                    brush.SetColor(if *on { &p.background_solid } else { &p.icon });
                     rt.FillEllipse(
                         &D2D1_ELLIPSE {
                             point: Vector2 { X: knob_x, Y: mid },
@@ -1139,7 +1247,7 @@ unsafe fn draw_surface(
                         rect(text_x, top + 8.0, right - 64.0, top + 28.0),
                         brush,
                     );
-                    brush.SetColor(&p.subtext);
+                    brush.SetColor(&p.icon);
                     draw_text(
                         rt,
                         &format!("{value}%"),
@@ -1159,14 +1267,14 @@ unsafe fn draw_surface(
                     } else {
                         rt.FillRoundedRectangle(&rounded(rect(x0, y - 2.0, at, y + 2.0), 2.0), accent);
                     }
-                    brush.SetColor(&p.text);
-                    rt.FillEllipse(
-                        &D2D1_ELLIPSE {
-                            point: Vector2 { X: at, Y: y },
-                            radiusX: if focused { 7.0 } else { 6.0 },
-                            radiusY: if focused { 7.0 } else { 6.0 },
-                        },
+                    let center = if *muted { &p.subtext } else { &p.accent };
+                    knob(
+                        rt,
                         brush,
+                        p,
+                        center,
+                        Vector2 { X: at, Y: y },
+                        if focused { 9.0 } else { 8.0 },
                     );
                 }
                 Input::Choice { options, selected } => {
