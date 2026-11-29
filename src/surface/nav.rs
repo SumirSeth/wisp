@@ -209,6 +209,7 @@ mod tests {
             quiet: false,
             footer: false,
             editor: None,
+            locked: false,
             label: label.into(),
             detail: String::new(),
             glyph: "",

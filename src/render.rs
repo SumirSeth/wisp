@@ -164,6 +164,8 @@ struct Formats {
     keys: IDWriteTextFormat,
     subtitle: IDWriteTextFormat,
     hint: IDWriteTextFormat,
+    /// The lock beside a secured Wi-Fi network.
+    lock: IDWriteTextFormat,
     glyph: IDWriteTextFormat,
     search_glyph: IDWriteTextFormat,
     letter: IDWriteTextFormat,
@@ -242,6 +244,7 @@ impl Renderer {
                 keys: text_format(&dwrite, ui, 11.0, DWRITE_FONT_WEIGHT_NORMAL)?,
                 subtitle: ellipsized(&dwrite, text_format(&dwrite, ui, 12.0, DWRITE_FONT_WEIGHT_NORMAL)?)?,
                 hint: text_format(&dwrite, ui, 12.0, DWRITE_FONT_WEIGHT_NORMAL)?,
+                lock: text_format(&dwrite, icons, 13.0, DWRITE_FONT_WEIGHT_NORMAL)?,
                 glyph: text_format(&dwrite, icons, 16.0, DWRITE_FONT_WEIGHT_NORMAL)?,
                 search_glyph: text_format(&dwrite, icons, 17.0, DWRITE_FONT_WEIGHT_NORMAL)?,
                 letter: text_format(&dwrite, ui, 15.0, DWRITE_FONT_WEIGHT_SEMI_BOLD)?,
@@ -464,6 +467,13 @@ impl Renderer {
     }
 }
 
+fn weight_axis(value: f32) -> DWRITE_FONT_AXIS_VALUE {
+    DWRITE_FONT_AXIS_VALUE {
+        axisTag: DWRITE_FONT_AXIS_TAG_WEIGHT,
+        value,
+    }
+}
+
 pub(crate) unsafe fn text_format(
     dw: &IDWriteFactory,
     family: PCWSTR,
@@ -482,6 +492,13 @@ pub(crate) unsafe fn text_format(
         )?;
         format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
         format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+        // Segoe UI Variable has no Medium instance, so DirectWrite draws
+        // Semibold for it. Its weight axis gives the real thing.
+        if weight == DWRITE_FONT_WEIGHT_MEDIUM
+            && let Ok(format) = format.cast::<IDWriteTextFormat3>()
+        {
+            let _ = format.SetFontAxisValues(&[weight_axis(500.0)]);
+        }
         Ok(format)
     }
 }
@@ -517,6 +534,18 @@ impl Fonts {
             display: pick(w!("Segoe UI Variable Display"), w!("Segoe UI")),
             icons: pick(w!("Segoe Fluent Icons"), w!("Segoe MDL2 Assets")),
         }
+    }
+}
+
+/// The vertical middle of a surface row or card at `top`, `h` tall: a quiet
+/// row's or a grid card's own middle, or a taller card's first line.
+fn card_middle(widget: &Widget, top: f32, h: f32) -> f32 {
+    if widget.quiet {
+        top + h.min(ROW_H) / 2.0
+    } else if h > crate::surface::quick::ROW {
+        top + 24.0
+    } else {
+        top + h / 2.0
     }
 }
 
@@ -790,6 +819,10 @@ unsafe fn draw_frame(
                         };
                         title.SetDrawingEffect(&accent.cast::<windows::core::IUnknown>()?, range)?;
                         title.SetFontWeight(DWRITE_FONT_WEIGHT_SEMI_BOLD, range)?;
+                        // The format's weight axis outranks the weight above.
+                        if let Ok(layout) = title.cast::<IDWriteTextLayout4>() {
+                            let _ = layout.SetFontAxisValues(&[weight_axis(650.0)], range);
+                        }
                     }
                     t.titles[row] = Some(CachedTitle {
                         text: item.title.clone(),
@@ -993,8 +1026,9 @@ unsafe fn draw_surface(
                 rt.FillRoundedRectangle(&rounded(tile, 8.0), brush);
             }
             if focused {
-                // As in the results: a filled row and an accent bar beside its first line.
-                let line = top + r.h.min(56.0) / 2.0;
+                // As in the results: a filled row and an accent bar on the middle of
+                // a row or card, or beside a taller card's first line.
+                let line = card_middle(widget, top, r.h);
                 rt.FillRoundedRectangle(&rounded(rect(left, line - 10.0, left + 3.0, line + 10.0), 1.5), accent);
             }
             if widget.quiet
@@ -1102,8 +1136,18 @@ unsafe fn draw_surface(
                                 rect(end - 20.0, line + 12.0, end, line + 32.0),
                                 brush,
                             );
+                            // The lock has its own column, so every lock lines up.
+                            if widget.locked {
+                                draw_text(
+                                    rt,
+                                    "\u{E72E}",
+                                    &fm.lock,
+                                    rect(end - 46.0, line + 12.0, end - 30.0, line + 32.0),
+                                    brush,
+                                );
+                            }
                             brush.SetColor(&p.subtext);
-                            end - 28.0
+                            end - 54.0
                         } else {
                             end
                         };
@@ -1146,7 +1190,8 @@ unsafe fn draw_surface(
                     0.0
                 };
             // The icon or glyph, then the label and detail.
-            let icon_rect = rect(left + 12.0, top + 12.0, left + 36.0, top + 36.0);
+            let mid = card_middle(widget, tile.top, r.h);
+            let icon_rect = rect(left + 12.0, mid - 12.0, left + 36.0, mid + 12.0);
             let icon = widget
                 .icon
                 .as_ref()
@@ -1168,7 +1213,7 @@ unsafe fn draw_surface(
                 // A quiet 32 px tile, as for the launcher's results.
                 brush.SetColor(&p.tile);
                 rt.FillRoundedRectangle(
-                    &rounded(rect(left + 8.0, top + 8.0, left + 40.0, top + 40.0), 8.0),
+                    &rounded(rect(left + 8.0, mid - 16.0, left + 40.0, mid + 16.0), 8.0),
                     brush,
                 );
                 brush.SetColor(if active { &p.icon } else { &p.subtext });
@@ -1392,12 +1437,18 @@ unsafe fn draw_surface(
                     }
                 }
                 Input::Link { .. } => {
+                    // One line sits on the card's middle; two share it.
+                    let label_y = if widget.detail.is_empty() {
+                        mid - 10.0
+                    } else {
+                        mid - 21.0
+                    };
                     brush.SetColor(&p.text);
                     draw_text(
                         rt,
                         &widget.label,
                         &fm.title,
-                        rect(text_x, top + 13.0, right - 32.0, top + 33.0),
+                        rect(text_x, label_y, right - 32.0, label_y + 20.0),
                         brush,
                     );
                     brush.SetColor(&p.subtext);
@@ -1405,15 +1456,14 @@ unsafe fn draw_surface(
                         rt,
                         &widget.detail,
                         &fm.subtitle,
-                        rect(text_x, top + 35.0, right - 32.0, top + 53.0),
+                        rect(text_x, mid + 1.0, right - 32.0, mid + 19.0),
                         brush,
                     );
-                    brush.SetColor(&p.subtext);
                     draw_text(
                         rt,
                         "\u{E76C}",
                         &fm.glyph,
-                        rect(right - 28.0, top + 22.0, right - 12.0, top + 42.0),
+                        rect(right - 28.0, mid - 10.0, right - 12.0, mid + 10.0),
                         brush,
                     );
                 }

@@ -366,14 +366,9 @@ impl Panel {
                         _ if n.profile.is_some() => "Saved".into(),
                         _ => String::new(),
                     };
-                    widgets.push(row(
-                        &n.name,
-                        format!("{} {state}", if n.secured { "🔒" } else { "" })
-                            .trim()
-                            .to_string(),
-                        strength,
-                        Command::RadioSelect(n.name.clone()),
-                    ));
+                    let mut network = row(&n.name, state, strength, Command::RadioSelect(n.name.clone()));
+                    network.locked = n.secured;
+                    widgets.push(network);
                 }
                 if networks.location_off {
                     widgets.push(link(

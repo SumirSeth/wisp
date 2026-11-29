@@ -1274,12 +1274,9 @@ impl Launcher {
 
     fn begin_morph(&mut self, from: RECT, to: RECT, opening: bool, from_opacity: f32) {
         util::perf::event("morph_begin");
-        // Composition blur is redone on every resize. Motion keeps the translucent
-        // fill without it, and the live material returns once the geometry settles.
-        self.palette =
-            crate::theme::apply_moving_backdrop(self.hwnd, self.dark, self.config.backdrop, self.config.dock_tint());
-        // The window no longer has the material `apply_theme` last set.
-        self.material = None;
+        // The live blur stays on while the window grows or shrinks: plain
+        // composition blur keeps up with the resize, so the surface looks the
+        // same in motion as at rest.
         // The clock starts once the backdrop is set, which can take a moment.
         self.morph = Some(Morph {
             from,

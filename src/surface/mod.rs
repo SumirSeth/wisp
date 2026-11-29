@@ -143,6 +143,8 @@ pub struct Widget {
     pub quiet: bool,
     pub footer: bool,
     pub editor: Option<String>,
+    /// A secured Wi-Fi network, drawn with a lock.
+    pub locked: bool,
 }
 
 impl Widget {
@@ -163,6 +165,7 @@ impl Widget {
             quiet: false,
             footer: false,
             editor: None,
+            locked: false,
         }
     }
 

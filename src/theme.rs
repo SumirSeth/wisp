@@ -169,9 +169,7 @@ fn over(below: D2D1_COLOR_F, rgb: u32, alpha: f32) -> D2D1_COLOR_F {
 #[derive(Clone, Copy, PartialEq)]
 enum Accent {
     Off,
-    /// The tint alone. Cheap enough to redraw on every frame of a resize.
-    Tint,
-    /// The tint over a blur of what is behind the surface.
+    /// A plain blur of what is behind the surface; its fill does the rest.
     Blur,
 }
 
@@ -387,12 +385,11 @@ fn composition_accent(hwnd: windows::Win32::Foundation::HWND, accent: Accent, pa
         let mut accent = Policy {
             state: match accent {
                 Accent::Off => 0,
-                Accent::Tint => 2,
                 // Plain blur: acrylic's own layer pulls everything behind it
                 // toward the tint's brightness, so a white window turned grey.
                 Accent::Blur => 3,
             },
-            flags: if matches!(accent, Accent::Blur) { 0 } else { 2 },
+            flags: 0,
             tint: alpha << 24
                 | ((palette.acrylic_tint.b * 255.0) as u32) << 16
                 | ((palette.acrylic_tint.g * 255.0) as u32) << 8
@@ -486,32 +483,6 @@ pub fn apply_backdrop(
         }
     }
     palette
-}
-
-/// The material for a persistent surface while it changes size. Composition
-/// blur is redone on every resize, so motion leaves it out but keeps the
-/// surface's translucent fill, so the surface does not turn solid and back.
-pub fn apply_moving_backdrop(
-    hwnd: windows::Win32::Foundation::HWND,
-    dark: bool,
-    backdrop: crate::config::Backdrop,
-    tint: Option<Tint>,
-) -> Palette {
-    use crate::config::Backdrop;
-    let solid = apply_backdrop(hwnd, dark, Backdrop::Solid, true, tint);
-    if backdrop == Backdrop::Solid || !transparency_available() {
-        return solid;
-    }
-    // The surface's own translucent fill over a clear layer, without the blur:
-    // the same opacity as at rest, so the window does not flash solid.
-    let mica = backdrop == Backdrop::Mica;
-    let mut palette = Palette::with_tint_on(dark, true, mica, tint.map(|tint| tint.on(backdrop)));
-    palette.acrylic_tint.a = 1.0 / 255.0;
-    if composition_accent(hwnd, Accent::Tint, &palette) {
-        palette
-    } else {
-        solid
-    }
 }
 
 /// The shared tint and hairline, in device-independent coordinates.
