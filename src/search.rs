@@ -459,7 +459,11 @@ fn app_result(app: &AppEntry, highlights: Vec<(u32, u32)>) -> ResultItem {
     let mut item = ResultItem::new(
         Kind::App,
         app.name.clone(),
-        app.path.clone().unwrap_or_else(|| "App".into()),
+        // Where the app lives, as for files; "App" only when Windows has no place.
+        app.path
+            .clone()
+            .or_else(|| app.location.clone())
+            .unwrap_or_else(|| "App".into()),
         Action::Launch {
             id: app.id.clone(),
             path: app.path.clone(),
@@ -572,6 +576,7 @@ mod tests {
 
     fn app(name: &str) -> AppEntry {
         AppEntry {
+            location: None,
             aliases: Vec::new(),
             name: name.into(),
             id: name.into(),

@@ -2060,6 +2060,7 @@ impl State {
                 .unwrap_or_else(|| {
                     let id = aumid.filter(|s| !s.is_empty()).unwrap_or_else(|| window.exe.clone());
                     AppEntry {
+                        location: None,
                         aliases: Vec::new(),
                         name: open_windows::program_name(&window.exe).into(),
                         id,
@@ -2236,6 +2237,7 @@ impl State {
         self.items = logic::pinned_first(
             self.pinned.iter().map(|pin| Item {
                 app: AppEntry {
+                    location: None,
                     aliases: Vec::new(),
                     id: pin.id.clone(),
                     name: pin.name.clone(),
@@ -4359,6 +4361,7 @@ impl State {
             self.pinned.remove(at);
         } else if let Some(item) = self.items.iter().find(|item| item.app.id.eq_ignore_ascii_case(id)) {
             self.pinned.push(AppEntry {
+                location: None,
                 aliases: Vec::new(),
                 id: item.app.id.clone(),
                 name: item.app.name.clone(),
@@ -4390,6 +4393,7 @@ fn load_pins() -> Vec<AppEntry> {
     pins::load(&crate::util::data_dir().join("dock-pins.toml"))
         .into_iter()
         .map(|pin| AppEntry {
+            location: None,
             aliases: Vec::new(),
             id: pin.id,
             name: pin.name,

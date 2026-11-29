@@ -23,6 +23,9 @@ pub struct AppEntry {
     pub id: String,
     /// File path for desktop apps, if Windows can resolve it.
     pub path: Option<String>,
+    /// Where the app lives, shown under its name when `path` is unknown: the
+    /// program a desktop app's ID stands for, or a Store app's package folder.
+    pub location: Option<String>,
 }
 
 /// Premultiplied BGRA pixels.
@@ -138,6 +141,11 @@ unsafe fn enumerate_apps() -> Result<Vec<(AppEntry, IShellItem)>> {
             let aliases = app_aliases(&id, path.as_deref(), target.as_deref());
             apps.push((
                 AppEntry {
+                    location: if path.is_none() {
+                        target.clone().or_else(|| package_folder(&item))
+                    } else {
+                        None
+                    },
                     name,
                     id,
                     path,
@@ -201,6 +209,21 @@ unsafe fn shell_target(item: &IShellItem) -> Option<String> {
         let target = ptr.to_string().ok().filter(|s| !s.is_empty());
         CoTaskMemFree(Some(ptr.0 as _));
         target
+    }
+}
+
+/// A Store app's install folder, from its AppsFolder item.
+unsafe fn package_folder(item: &IShellItem) -> Option<String> {
+    const INSTALL_PATH: windows::Win32::Foundation::PROPERTYKEY = windows::Win32::Foundation::PROPERTYKEY {
+        fmtid: windows::core::GUID::from_u128(0x9f4c2855_9f79_4b39_a8d0_e1d42de1d5f3),
+        pid: 15, // System.AppUserModel.PackageInstallPath
+    };
+    unsafe {
+        let item: IShellItem2 = item.cast().ok()?;
+        let ptr = item.GetString(&INSTALL_PATH).ok()?;
+        let folder = ptr.to_string().ok().filter(|s| !s.is_empty());
+        CoTaskMemFree(Some(ptr.0 as _));
+        folder
     }
 }
 
@@ -280,6 +303,7 @@ unsafe fn add_tool_shortcuts(
             if is_launchable(&name, &id) {
                 apps.push((
                     AppEntry {
+                        location: None,
                         name,
                         aliases,
                         path: Some(id.clone()),
