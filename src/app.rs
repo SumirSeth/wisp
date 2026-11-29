@@ -2438,14 +2438,14 @@ impl Launcher {
         }
     }
 
-    /// A surface's height: the list's, or the whole Now grid where it is
-    /// taller, such as with a brightness row, as far as the screen has room.
+    /// A surface's height: the list's, or for the Now grid exactly what the
+    /// grid needs, as far as the screen has room, whatever the result count.
     fn view_height(&self) -> f32 {
         let list = self.list_rows() as f32 * layout::ROW_H;
         match &self.surface {
             Some(open) if open.widgets.iter().any(|w| w.quick.is_some()) => {
-                let room = (self.rows_that_fit as f32 * layout::ROW_H).max(list);
-                nav::content_height(&open.rects).clamp(list, room)
+                let room = self.rows_that_fit as f32 * layout::ROW_H;
+                nav::content_height(&open.rects).min(room)
             }
             _ => list,
         }

@@ -238,11 +238,11 @@ mod tests {
         let rects = layout(&widgets, 200.0);
         assert_eq!((rects[0].x, rects[0].y, rects[0].w), (0.0, 0.0, 96.0));
         assert_eq!((rects[1].x, rects[1].y), (104.0, 0.0));
-        assert_eq!((rects[2].y, rects[2].w), (76.0, 200.0));
-        assert_eq!((rects[3].y, rects[3].w), (152.0, 96.0));
+        assert_eq!((rects[2].y, rects[2].w), (60.0, 200.0));
+        assert_eq!((rects[3].y, rects[3].w), (120.0, 96.0));
         // A half tile alone in its row moves the next wide widget down.
-        assert_eq!(rects[4].y, 228.0);
-        assert_eq!(content_height(&rects), 296.0);
+        assert_eq!(rects[4].y, 180.0);
+        assert_eq!(content_height(&rects), 232.0);
     }
 
     #[test]

@@ -261,9 +261,13 @@ pub(super) unsafe fn draw(
             Slot::Radio(_) | Slot::Small(_) => {
                 // One row layout for radios and toggles: icon tile, then label and detail.
                 let disabled = matches!(widget.input, Input::Disabled);
-                let mut muted = p.subtext;
+                // Disabled dims both lines alike, so the detail stays the quieter
+                // subtitle under its title, as in a search row.
+                let (mut muted, mut muted_text) = (p.subtext, p.text);
                 muted.a *= 0.55;
-                let label_color = if disabled { &muted } else { &p.text };
+                muted_text.a *= 0.55;
+                let label_color = if disabled { &muted_text } else { &p.text };
+                let detail_color = if disabled { &muted } else { &p.subtext };
                 let on = matches!(widget.input, Input::Toggle { on: true, .. });
                 let (cx, cy) = (l + 28.0, top + r.h / 2.0);
                 // The same rounded square as every other icon tile; on fills it with the accent.
@@ -284,10 +288,11 @@ pub(super) unsafe fn draw(
                         &p.icon
                     },
                 )?;
+                // The same boxes as a search row's title and subtitle.
                 let (y0, y1) = if widget.detail.is_empty() {
                     (cy - 11.0, cy + 11.0)
                 } else {
-                    (cy - 21.0, cy + 1.0)
+                    (cy - 19.0, cy + 1.0)
                 };
                 if widget.tag.is_empty() {
                     text(&widget.label, 0, rect(l + 54.0, y0, right - 6.0, y1), label_color)?;
@@ -301,8 +306,8 @@ pub(super) unsafe fn draw(
                     text(
                         &widget.detail,
                         1,
-                        rect(l + 54.0, cy + 1.0, right - 6.0, cy + 21.0),
-                        &p.subtext,
+                        rect(l + 54.0, cy + 1.0, right - 6.0, cy + 18.0),
+                        detail_color,
                     )?;
                 }
             }
