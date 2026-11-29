@@ -1,11 +1,14 @@
 //! Energy Saver status (including AC on 24H2+) and the battery threshold fallback.
 //!
 //! There is no documented direct saver setter. Unlike a power-mode overlay,
-//! ESBATTTHRESHOLD actually requests saver. On systems exposing that setting,
-//! battery requests apply 100% (on) or 0% (off), then restore the stored threshold
-//! without reapplying it. A subsequent plan reload resumes the user's policy.
-//! Failed requests also reapply the original threshold. We never change brightness,
-//! switch plans, elevate, or invent settings missing on newer Windows builds.
+//! ESBATTTHRESHOLD actually requests saver. Windows re-checks the threshold
+//! about a second after any change, so a request lasts only as long as the
+//! threshold does: on battery, "on" holds it at 100% and keeps the user's own
+//! value in Wisp's data folder, and "off" or plugging in puts that value back.
+//! Turning off a saver Windows started itself applies 0%, then restores the
+//! stored threshold without reapplying it. Failed requests reapply the original
+//! threshold. We never change brightness, switch plans, elevate, or invent
+//! settings missing on newer Windows builds.
 use std::sync::{
     OnceLock,
     atomic::{AtomicU32, Ordering},
@@ -108,6 +111,85 @@ pub fn plugged_in() -> Option<bool> {
     }
 }
 
+/// The user's own threshold while Wisp holds saver on, kept on disk so a
+/// restart or crash still restores it.
+fn held_path() -> std::path::PathBuf {
+    crate::util::data_dir().join("power-saver-threshold")
+}
+fn held() -> Option<u32> {
+    std::fs::read_to_string(held_path()).ok()?.trim().parse().ok()
+}
+
+/// The active scheme and its battery threshold.
+unsafe fn threshold() -> Result<(GUID, u32), String> {
+    unsafe {
+        let mut allocated = std::ptr::null_mut();
+        PowerGetActiveScheme(None, &mut allocated)
+            .ok()
+            .map_err(|e| e.message())?;
+        let scheme = *allocated;
+        let _ = LocalFree(Some(HLOCAL(allocated.cast())));
+        let mut value = 0;
+        WIN32_ERROR(PowerReadDCValueIndex(
+            None,
+            Some(&scheme),
+            Some(&SUBGROUP),
+            Some(&THRESHOLD),
+            &mut value,
+        ))
+        .ok()
+        .map_err(|e| e.message())?;
+        Ok((scheme, value))
+    }
+}
+/// PowerWrite changes storage; `apply` makes Windows act on it.
+unsafe fn write(scheme: &GUID, value: u32) -> Result<(), String> {
+    unsafe {
+        WIN32_ERROR(PowerWriteDCValueIndex(
+            None,
+            scheme,
+            Some(&SUBGROUP),
+            Some(&THRESHOLD),
+            value,
+        ))
+        .ok()
+        .map_err(|e| format!("Could not set the Power saver threshold: {}", e.message()))
+    }
+}
+unsafe fn apply(scheme: &GUID) -> Result<(), String> {
+    unsafe {
+        PowerSetActiveScheme(None, Some(scheme))
+            .ok()
+            .map_err(|e| format!("Could not apply the Power saver policy: {}", e.message()))
+    }
+}
+fn reaches(on: bool) -> bool {
+    for _ in 0..20 {
+        std::thread::sleep(Duration::from_millis(100));
+        if read() == Some(on) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Ends Wisp's hold once the PC is plugged in, as Windows ends a manual
+/// saver on AC, so the user's threshold is back for the next unplug.
+pub fn release_on_ac() {
+    if plugged_in() == Some(true)
+        && let Some(original) = held()
+    {
+        unsafe {
+            if let Ok((scheme, _)) = threshold()
+                && write(&scheme, original).is_ok()
+            {
+                let _ = apply(&scheme);
+                let _ = std::fs::remove_file(held_path());
+            }
+        }
+    }
+}
+
 pub fn set(on: bool) -> Result<(), String> {
     let Some(current) = read() else {
         return Ok(());
@@ -128,54 +210,41 @@ pub fn set(on: bool) -> Result<(), String> {
         return Err(unsupported.into());
     }
     unsafe {
-        let mut allocated = std::ptr::null_mut();
-        PowerGetActiveScheme(None, &mut allocated)
-            .ok()
-            .map_err(|e| e.message())?;
-        let scheme = *allocated;
-        let _ = LocalFree(Some(HLOCAL(allocated.cast())));
-        let mut original = 0;
-        WIN32_ERROR(PowerReadDCValueIndex(
-            None,
-            Some(&scheme),
-            Some(&SUBGROUP),
-            Some(&THRESHOLD),
-            &mut original,
-        ))
-        .ok()
-        .map_err(|_| unsupported.to_string())?;
-        let write = |value| {
-            WIN32_ERROR(PowerWriteDCValueIndex(
-                None,
-                &scheme,
-                Some(&SUBGROUP),
-                Some(&THRESHOLD),
-                value,
-            ))
-            .ok()
-        };
-        write(if on { 100 } else { 0 }).map_err(|e| e.message())?;
-        let applied = PowerSetActiveScheme(None, Some(&scheme)).ok();
-        if applied.is_ok() {
-            for _ in 0..20 {
-                std::thread::sleep(Duration::from_millis(100));
-                if self::read() == Some(on) {
-                    // PowerWrite changes storage; PowerSetActiveScheme applies it.
-                    // Keep the temporary runtime request, never persist a new threshold.
-                    write(original).map_err(|e| format!("Could not restore Power saver threshold: {}", e.message()))?;
-                    std::thread::sleep(Duration::from_millis(100));
-                    if self::read() == Some(on) {
-                        return Ok(());
-                    }
-                    break;
-                }
+        let (scheme, stored) = threshold().map_err(|_| unsupported.to_string())?;
+        if on {
+            // Live testing on build 26300: restoring the threshold right after
+            // saver came on turned it off again one second later. Hold 100%.
+            let original = held().unwrap_or(stored);
+            std::fs::write(held_path(), original.to_string())
+                .map_err(|e| format!("Could not save the Power saver threshold: {e}"))?;
+            write(&scheme, 100)?;
+            if apply(&scheme).is_ok() && reaches(true) {
+                return Ok(());
+            }
+            // Roll back unsupported/ignored writes, including the applied runtime policy.
+            write(&scheme, original)?;
+            apply(&scheme)?;
+            let _ = std::fs::remove_file(held_path());
+            return Err(unsupported.into());
+        }
+        let original = held().unwrap_or(stored);
+        if held().is_some() {
+            write(&scheme, original)?;
+            apply(&scheme)?;
+            let _ = std::fs::remove_file(held_path());
+            if reaches(false) {
+                return Ok(());
             }
         }
-        // Roll back unsupported/ignored writes, including the applied runtime policy.
-        write(original).map_err(|e| format!("Could not restore Power saver threshold: {}", e.message()))?;
-        PowerSetActiveScheme(None, Some(&scheme))
-            .ok()
-            .map_err(|e| format!("Could not restore Power saver policy: {}", e.message()))?;
+        // Saver Windows started at its own threshold: request off with 0%,
+        // then keep the stored threshold for Windows' next decision.
+        write(&scheme, 0)?;
+        if apply(&scheme).is_ok() && reaches(false) {
+            write(&scheme, original)?;
+            return Ok(());
+        }
+        write(&scheme, original)?;
+        apply(&scheme)?;
     }
     Err(unsupported.into())
 }
@@ -240,8 +309,9 @@ mod tests {
                 STATUS.load(Ordering::SeqCst),
                 status.SystemStatusFlag
             );
+            // Saver must last past Windows' re-check a second after a change.
+            std::thread::sleep(Duration::from_millis(2000));
             assert_eq!(read(), Some(on));
-            assert_eq!(thresholds(), saved);
         }
         assert_eq!(thresholds(), saved, "the saved thresholds must not change");
         assert_eq!(read(), Some(false));

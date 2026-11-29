@@ -355,7 +355,10 @@ fn read_state() -> State {
         };
     }
     State {
-        power_saver: power_saver::read(),
+        power_saver: {
+            power_saver::release_on_ac();
+            power_saver::read()
+        },
         plugged_in: power_saver::plugged_in(),
         night_light: night_light::read(),
         color_modes: appearance::read(),
