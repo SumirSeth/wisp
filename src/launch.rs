@@ -62,6 +62,14 @@ pub fn properties(path: &str) -> Result<()> {
 }
 
 pub fn reveal(path: &str) -> Result<()> {
+    // A file manager set as the folder handler, such as rustyfiles or Files,
+    // opens the folder; only Explorer takes /select.
+    if other_file_manager()
+        && let Some(folder) = std::path::Path::new(path).parent().and_then(|p| p.to_str())
+        && !folder.is_empty()
+    {
+        return open(folder);
+    }
     execute(
         &system_tool("explorer.exe"),
         Some(&format!("/select,\"{path}\"")),
@@ -97,6 +105,32 @@ pub fn update_settings() -> Result<()> {
     Ok(())
 }
 
+/// Whether the user made another file manager open folders: a per-user
+/// command for the folder's `open` verb, as such apps register themselves.
+fn other_file_manager() -> bool {
+    use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW};
+    let mut buffer = [0u16; 1024];
+    let mut size = (buffer.len() * 2) as u32;
+    let found = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!(r"Software\Classes\Folder\shell\open\command"),
+            PCWSTR::null(),
+            RRF_RT_REG_SZ,
+            None,
+            Some(buffer.as_mut_ptr().cast()),
+            Some(&mut size),
+        )
+    }
+    .is_ok();
+    let command = String::from_utf16_lossy(&buffer[..(size as usize / 2).min(buffer.len())]);
+    found && is_other_file_manager(command.trim_end_matches('\0'))
+}
+
+fn is_other_file_manager(command: &str) -> bool {
+    !command.trim().is_empty() && !command.to_lowercase().contains("explorer.exe")
+}
+
 /// Uses an absolute path to avoid running a same-named executable in the
 /// current directory.
 fn system_tool(relative: &str) -> String {
@@ -128,4 +162,16 @@ fn execute(file: &str, params: Option<&str>, admin: bool) -> Result<()> {
 /// Identifies user cancellation, including a dismissed UAC prompt.
 pub fn is_cancelled(error: &windows::core::Error) -> bool {
     error.code() == ERROR_CANCELLED.to_hresult()
+}
+
+#[cfg(test)]
+mod file_manager_tests {
+    #[test]
+    fn a_folder_handler_other_than_explorer_counts() {
+        assert!(super::is_other_file_manager(
+            r#""C:\Users\me\AppData\Local\rustyfiles\current\rustyfiles.exe" "%1""#
+        ));
+        assert!(!super::is_other_file_manager(r"C:\Windows\Explorer.exe /idlist,%I,%L"));
+        assert!(!super::is_other_file_manager("  "));
+    }
 }
