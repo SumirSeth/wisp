@@ -29,6 +29,33 @@ pub enum Kind {
 }
 
 impl Kind {
+    /// The section this kind is listed under, from 1. Results show grouped by
+    /// section, in the order of each section's best match.
+    pub fn section(self) -> u8 {
+        match self {
+            Kind::App => 1,
+            Kind::Command => 2,
+            Kind::File | Kind::Folder => 3,
+            Kind::Calc => 4,
+            Kind::Url => 5,
+            Kind::Shell => 6,
+            Kind::Web => 7,
+        }
+    }
+
+    /// The title above the results of `section`.
+    pub fn section_title(section: u8) -> &'static str {
+        match section {
+            1 => "Apps",
+            2 => "Commands",
+            3 => "Files and folders",
+            4 => "Calculator",
+            5 => "Links",
+            6 => "Run",
+            _ => "Web",
+        }
+    }
+
     /// Enter action shown beside the selected result.
     pub fn verb(self) -> &'static str {
         match self {

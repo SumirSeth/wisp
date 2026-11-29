@@ -30,6 +30,8 @@ pub mod layout {
     pub const PAD: f32 = 8.0;
     pub const LIST_PAD: f32 = 6.0;
     pub const LIST_TOP: f32 = INPUT_H + 1.0 + LIST_PAD;
+    /// A section's title above its results, such as "Apps".
+    pub const HEADER_H: f32 = 28.0;
 
     pub fn height(rows: usize) -> f32 {
         if rows == 0 {
@@ -45,24 +47,61 @@ pub mod layout {
         if bottom { window_h - INPUT_H } else { 0.0 }
     }
 
-    /// The top of visible row `row`. At the bottom of the screen, results
-    /// stack upward so the best match sits next to the query box.
-    pub fn row_top(row: usize, window_h: f32, bottom: bool) -> f32 {
-        if bottom {
-            window_h - LIST_TOP - (row + 1) as f32 * ROW_H
+    // `sections` holds the section of each visible row, or 0 where results
+    // have no sections. A header sits above each run of one section, where
+    // the run starts on screen: at its first row, or at its last when results
+    // stack upward from a query box at the bottom.
+
+    /// Whether visible row `row` has its section's header above it.
+    pub fn header_at(sections: &[u8], row: usize, bottom: bool) -> bool {
+        let section = sections[row];
+        if section == 0 {
+            false
+        } else if bottom {
+            sections.get(row + 1) != Some(&section)
         } else {
-            LIST_TOP + row as f32 * ROW_H
+            row == 0 || sections[row - 1] != section
         }
     }
 
-    /// The visible row at window DIP `y`, if any of `rows` rows is there.
-    pub fn row_at(y: f32, rows: usize, window_h: f32, bottom: bool) -> Option<usize> {
-        let offset = if bottom { window_h - LIST_TOP - y } else { y - LIST_TOP };
-        if offset < 0.0 {
-            return None;
+    /// The headers between the query box and visible row `row`.
+    fn headers_before(sections: &[u8], row: usize, bottom: bool) -> usize {
+        let rows = if bottom { 0..row } else { 0..row + 1 };
+        rows.filter(|&r| header_at(sections, r, bottom)).count()
+    }
+
+    /// The height of the visible rows and their headers.
+    pub fn rows_h(sections: &[u8]) -> f32 {
+        let headers = (0..sections.len()).filter(|&r| header_at(sections, r, false)).count();
+        sections.len() as f32 * ROW_H + headers as f32 * HEADER_H
+    }
+
+    /// The window's height for these visible rows.
+    pub fn list_height(sections: &[u8]) -> f32 {
+        if sections.is_empty() {
+            INPUT_H
+        } else {
+            LIST_TOP + rows_h(sections) + LIST_PAD
         }
-        let row = (offset / ROW_H) as usize;
-        (row < rows).then_some(row)
+    }
+
+    /// The top of visible row `row`. At the bottom of the screen, results
+    /// stack upward so the best match sits next to the query box.
+    pub fn row_top(row: usize, sections: &[u8], window_h: f32, bottom: bool) -> f32 {
+        let offset = row as f32 * ROW_H + headers_before(sections, row, bottom) as f32 * HEADER_H;
+        if bottom {
+            window_h - LIST_TOP - offset - ROW_H
+        } else {
+            LIST_TOP + offset
+        }
+    }
+
+    /// The visible row at window DIP `y`, if one is there. Headers are no row.
+    pub fn row_at(y: f32, sections: &[u8], window_h: f32, bottom: bool) -> Option<usize> {
+        (0..sections.len()).find(|&row| {
+            let top = row_top(row, sections, window_h, bottom);
+            y >= top && y < top + ROW_H
+        })
     }
 
     /// Where a surface's widgets start. At the bottom of the screen the
@@ -79,11 +118,12 @@ pub mod layout {
         fn bottom_rows_stack_upward_from_the_query_box() {
             let h = height(3);
             assert_eq!(h, 227.0);
+            assert_eq!(list_height(&[0; 3]), h);
             assert_eq!(input_top(h, true), 169.0);
             // The first result sits directly above the divider and padding.
-            assert_eq!(row_top(0, h, true), 110.0);
-            assert_eq!(row_top(2, h, true), 6.0);
-            assert_eq!(row_top(1, h, false), 117.0);
+            assert_eq!(row_top(0, &[0; 3], h, true), 110.0);
+            assert_eq!(row_top(2, &[0; 3], h, true), 6.0);
+            assert_eq!(row_top(1, &[0; 3], h, false), 117.0);
         }
 
         #[test]
@@ -93,11 +133,42 @@ pub mod layout {
                 (true, [188., 136., 84., 32.], 222., 7.),
             ] {
                 for (row, mid) in centers.into_iter().enumerate() {
-                    assert_eq!(row_at(mid, 4, 279., bottom), Some(row));
+                    assert_eq!(row_at(mid, &[0; 4], 279., bottom), Some(row));
                 }
-                assert_eq!(row_at(query_y, 4, 279., bottom), None);
-                assert_eq!(row_at(empty_y, 2, 279., bottom), None);
+                assert_eq!(row_at(query_y, &[0; 4], 279., bottom), None);
+                assert_eq!(row_at(empty_y, &[0; 2], 279., bottom), None);
             }
+        }
+
+        #[test]
+        fn a_header_opens_each_section_where_it_starts_on_screen() {
+            let sections = [1, 1, 3, 7];
+            let h = list_height(&sections);
+            assert_eq!(h, LIST_TOP + 4.0 * ROW_H + 3.0 * HEADER_H + LIST_PAD);
+            // From the top: a header above rows 0, 2 and 3.
+            assert_eq!(row_top(0, &sections, h, false), LIST_TOP + HEADER_H);
+            assert_eq!(row_top(1, &sections, h, false), LIST_TOP + HEADER_H + ROW_H);
+            assert_eq!(row_top(2, &sections, h, false), LIST_TOP + 2.0 * HEADER_H + 2.0 * ROW_H);
+            // From the bottom: the best match sits on the query box, and each
+            // header above the run's last row.
+            assert!(header_at(&sections, 1, true) && !header_at(&sections, 0, true));
+            assert_eq!(row_top(0, &sections, h, true), h - LIST_TOP - ROW_H);
+            assert_eq!(row_top(2, &sections, h, true), h - LIST_TOP - 3.0 * ROW_H - HEADER_H);
+            for bottom in [false, true] {
+                for row in 0..4 {
+                    let mid = row_top(row, &sections, h, bottom) + ROW_H / 2.0;
+                    assert_eq!(row_at(mid, &sections, h, bottom), Some(row));
+                }
+                // The first header, above the first row, is no row.
+                let header = if bottom {
+                    row_top(1, &sections, h, true) - HEADER_H / 2.0
+                } else {
+                    LIST_TOP + HEADER_H / 2.0
+                };
+                assert_eq!(row_at(header, &sections, h, bottom), None);
+            }
+            // Without sections, there are no headers.
+            assert!(!(0..3).any(|row| header_at(&[0; 3], row, false)));
         }
     }
 }
@@ -123,6 +194,8 @@ pub struct Frame<'a> {
     pub selected: usize,
     pub scroll: usize,
     pub rows: usize,
+    /// Each visible row's section, for the headers; see `layout::header_at`.
+    pub sections: Vec<u8>,
     pub icons: &'a HashMap<String, Arc<IconPixels>>,
     /// Drawn instead of the results while a surface is open.
     pub surface: Option<SurfaceFrame<'a>>,
@@ -166,6 +239,8 @@ struct Formats {
     hint: IDWriteTextFormat,
     /// The lock beside a secured Wi-Fi network.
     lock: IDWriteTextFormat,
+    /// A results section's title, such as "Apps".
+    section: IDWriteTextFormat,
     glyph: IDWriteTextFormat,
     search_glyph: IDWriteTextFormat,
     letter: IDWriteTextFormat,
@@ -245,6 +320,7 @@ impl Renderer {
                 subtitle: ellipsized(&dwrite, text_format(&dwrite, ui, 12.0, DWRITE_FONT_WEIGHT_NORMAL)?)?,
                 hint: text_format(&dwrite, ui, 12.0, DWRITE_FONT_WEIGHT_NORMAL)?,
                 lock: text_format(&dwrite, icons, 13.0, DWRITE_FONT_WEIGHT_NORMAL)?,
+                section: text_format(&dwrite, ui, 12.0, DWRITE_FONT_WEIGHT_NORMAL)?,
                 glyph: text_format(&dwrite, icons, 16.0, DWRITE_FONT_WEIGHT_NORMAL)?,
                 search_glyph: text_format(&dwrite, icons, 17.0, DWRITE_FONT_WEIGHT_NORMAL)?,
                 letter: text_format(&dwrite, ui, 15.0, DWRITE_FONT_WEIGHT_SEMI_BOLD)?,
@@ -744,7 +820,18 @@ unsafe fn draw_frame(
             rt.FillRectangle(&rect(0.0, divider, width, divider + 1.0), brush);
 
             for (row, (index, item)) in f.results.iter().enumerate().skip(f.scroll).take(f.rows).enumerate() {
-                let top = row_top(row, window_h, f.bottom);
+                let top = row_top(row, &f.sections, window_h, f.bottom);
+                if header_at(&f.sections, row, f.bottom) {
+                    // The section's title, as quiet as a hint, over its first row.
+                    brush.SetColor(&p.subtext);
+                    draw_text(
+                        rt,
+                        crate::search::Kind::section_title(f.sections[row]),
+                        &fm.section,
+                        rect(ICON_X, top - HEADER_H + 6.0, width - PAD, top),
+                        brush,
+                    );
+                }
                 let mid = top + ROW_H / 2.0;
                 let selected = index == f.selected;
 
@@ -881,8 +968,19 @@ unsafe fn draw_frame(
 
             if f.results.len() > f.rows {
                 // Rows run upward at the bottom, so the track does too.
-                let track_top = row_top(if f.bottom { f.rows - 1 } else { 0 }, window_h, f.bottom);
-                let track_h = f.rows as f32 * ROW_H;
+                let track_top = row_top(if f.bottom { f.rows - 1 } else { 0 }, &f.sections, window_h, f.bottom);
+                let track_h = rows_h(&f.sections);
+                // From the bottom, the top row's header is above the track.
+                let track_top = if f.bottom && header_at(&f.sections, f.rows - 1, true) {
+                    track_top - HEADER_H
+                } else {
+                    track_top
+                        - if header_at(&f.sections, 0, false) {
+                            HEADER_H
+                        } else {
+                            0.0
+                        }
+                };
                 let thumb_h = (track_h * f.rows as f32 / f.results.len() as f32).max(24.0);
                 let max_scroll = (f.results.len() - f.rows) as f32;
                 let progress = f.scroll as f32 / max_scroll;

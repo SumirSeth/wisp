@@ -1127,9 +1127,41 @@ impl Launcher {
         self.config.position == Position::Bottom
     }
 
-    /// The launcher's height in DIPs.
+    /// The launcher's height in DIPs. Surfaces reserve their widget budget,
+    /// and so does search away from the dock; beside it, search uses only
+    /// its populated rows and their section headers.
     fn window_h(&self) -> f32 {
-        layout::height(self.window_rows())
+        if self.surface.is_some() {
+            layout::height(self.list_rows())
+        } else if self.unified() {
+            layout::list_height(&self.sections(self.scroll, self.visible_rows()))
+        } else if self.results.is_empty() {
+            layout::height(0)
+        } else {
+            layout::height(self.list_rows())
+        }
+    }
+
+    /// The section of each of `rows` results from `from`, for their headers.
+    /// A scoped list, such as Wi-Fi networks, is one list without sections.
+    fn sections(&self, from: usize, rows: usize) -> Vec<u8> {
+        self.results
+            .iter()
+            .skip(from)
+            .take(rows)
+            .map(|r| if self.scope.is_some() { 0 } else { r.kind.section() })
+            .collect()
+    }
+
+    /// The results that fit from `from`, headers included, in the room of
+    /// `list_rows` plain rows.
+    fn rows_from(&self, from: usize) -> usize {
+        let room = self.list_rows() as f32 * layout::ROW_H;
+        let mut rows = self.results.len().saturating_sub(from).min(self.list_rows());
+        while rows > 1 && layout::rows_h(&self.sections(from, rows)) > room {
+            rows -= 1;
+        }
+        rows
     }
 
     fn px(&self, dips: f32) -> i32 {
@@ -1141,20 +1173,7 @@ impl Launcher {
     }
 
     fn visible_rows(&self) -> usize {
-        self.results.len().min(self.list_rows())
-    }
-
-    /// Surfaces reserve their widget budget; search uses only populated rows.
-    fn window_rows(&self) -> usize {
-        if self.surface.is_some() {
-            self.list_rows()
-        } else if self.unified() {
-            self.visible_rows()
-        } else if self.results.is_empty() {
-            0
-        } else {
-            self.list_rows()
-        }
+        self.rows_from(self.scroll)
     }
 
     fn apply_size(&mut self) {
@@ -1376,10 +1395,10 @@ impl Launcher {
 
     fn update_results(&mut self) {
         let _span = util::perf::Span::new("search");
-        let rows_before = self.window_rows();
+        let height_before = self.window_h();
         if self.surface.is_some() {
             self.update_surface();
-            if self.window_rows() != rows_before {
+            if self.window_h() != height_before {
                 self.apply_size();
             }
             return;
@@ -1400,7 +1419,7 @@ impl Launcher {
             self.merge_results();
             self.selected = 0;
             self.scroll = 0;
-            if self.window_rows() != rows_before {
+            if self.window_h() != height_before {
                 self.apply_size();
             }
             self.invalidate();
@@ -1485,7 +1504,7 @@ impl Launcher {
         self.merge_results();
         self.selected = 0;
         self.scroll = 0;
-        if self.window_rows() != rows_before {
+        if self.window_h() != height_before {
             self.apply_size();
         }
         self.invalidate();
@@ -1500,6 +1519,9 @@ impl Launcher {
         self.results.extend(self.file_results.iter().cloned());
         self.results.extend(base[web..].iter().cloned());
         self.base_results = base;
+        if self.scope.is_none() {
+            group_by_section(&mut self.results);
+        }
         capture::limit_rows(&mut self.results);
     }
 
@@ -1534,7 +1556,7 @@ impl Launcher {
             return;
         };
 
-        let rows_before = self.window_rows();
+        let height_before = self.window_h();
         // Keep the web search result selected only if the user selected it.
         // When it is the first result, the top result stays selected instead.
         let web_selected = self.selected > 0 && self.results.get(self.selected).is_some_and(|r| r.kind == Kind::Web);
@@ -1545,7 +1567,7 @@ impl Launcher {
         }
         self.selected = self.selected.min(self.results.len().saturating_sub(1));
         self.move_selection(0, false);
-        if self.window_rows() != rows_before {
+        if self.window_h() != height_before {
             self.apply_size();
         }
         self.invalidate();
@@ -1562,11 +1584,12 @@ impl Launcher {
         } else {
             target.clamp(0, len - 1)
         } as usize;
-        let rows = self.visible_rows();
         if self.selected < self.scroll {
             self.scroll = self.selected;
-        } else if self.selected >= self.scroll + rows {
-            self.scroll = self.selected + 1 - rows;
+        }
+        // Headers take room too, so how many rows fit depends on the scroll.
+        while self.selected >= self.scroll + self.visible_rows() {
+            self.scroll += 1;
         }
         self.invalidate();
     }
@@ -2033,7 +2056,8 @@ impl Launcher {
 
     fn row_at(&self, y: i32) -> Option<usize> {
         let y = y as f32 * 96.0 / self.dpi as f32;
-        layout::row_at(y, self.visible_rows(), self.window_h(), self.bottom()).map(|row| self.scroll + row)
+        let sections = self.sections(self.scroll, self.visible_rows());
+        layout::row_at(y, &sections, self.window_h(), self.bottom()).map(|row| self.scroll + row)
     }
 
     /// Moves the selection by `delta` rows on screen. At the bottom of the
@@ -2131,6 +2155,7 @@ impl Launcher {
             selected: self.selected,
             scroll: self.scroll,
             rows: self.visible_rows(),
+            sections: self.sections(self.scroll, self.visible_rows()),
             icons: &self.icons,
             surface: self.surface.as_ref().map(|open| SurfaceFrame {
                 widgets: &open.widgets,
@@ -2255,7 +2280,7 @@ impl Launcher {
         if let Some(wifi) = radio {
             self.radios.open(wifi, self.hwnd, WM_APP_COMMANDS);
         }
-        let rows_before = self.window_rows();
+        let height_before = self.window_h();
         self.surface = Some(OpenSurface {
             index,
             parent,
@@ -2271,7 +2296,7 @@ impl Launcher {
         self.editor.insert("");
         self.results.clear();
         self.update_surface();
-        if self.window_rows() != rows_before {
+        if self.window_h() != height_before {
             self.apply_size();
         }
         if radio.is_none() {
@@ -3316,9 +3341,38 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
+/// Groups results by section, keeping their order within each section. The
+/// sections follow their best matches, so the best result stays first.
+fn group_by_section(results: &mut [ResultItem]) {
+    let mut first = [usize::MAX; 8];
+    for (index, result) in results.iter().enumerate() {
+        let section = &mut first[result.kind.section() as usize];
+        *section = (*section).min(index);
+    }
+    results.sort_by_key(|result| first[result.kind.section() as usize]);
+}
+
 #[cfg(test)]
 mod tests {
-    use super::mouse_moved;
+    use super::{group_by_section, mouse_moved};
+    use crate::search::{Action, Kind, ResultItem};
+
+    #[test]
+    fn results_group_by_section_in_the_order_of_their_best_match() {
+        let item = |kind, title: &str| ResultItem::new(kind, title, "", Action::Copy(String::new()));
+        let mut results = vec![
+            item(Kind::Command, "wifi"),
+            item(Kind::App, "app 1"),
+            item(Kind::File, "file 1"),
+            item(Kind::Command, "time"),
+            item(Kind::Folder, "folder"),
+            item(Kind::App, "app 2"),
+            item(Kind::Web, "web"),
+        ];
+        group_by_section(&mut results);
+        let titles: Vec<_> = results.iter().map(|r| r.title.as_str()).collect();
+        assert_eq!(titles, ["wifi", "time", "app 1", "app 2", "file 1", "folder", "web"]);
+    }
 
     #[test]
     fn stationary_cursor_keeps_selection_across_layout_changes() {
