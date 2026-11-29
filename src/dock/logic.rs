@@ -1142,6 +1142,8 @@ pub const CLOCK_W: f32 = 88.0;
 pub const LIST_PAD: (f32, f32) = (7.0, 3.0);
 pub const LIST_ROW: f32 = 22.0;
 pub const LIST_TEXT_MAX: f32 = 280.0;
+/// Room between a row's text and the edges of its hover highlight.
+pub const LIST_TEXT_PAD: f32 = 8.0;
 /// Text-list row highlight radius, in DIPs.
 pub const LIST_RADIUS: f32 = 5.0;
 /// Live window previews, in DIPs: previews sit side by side with titles above.

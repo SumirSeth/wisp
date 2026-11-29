@@ -206,6 +206,19 @@ fn create_formats(dw: &IDWriteFactory, text: PCWSTR, display: PCWSTR, icons: PCW
             w!("en-us"),
         )?;
         row.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING)?;
+        row.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+        // One line per window: a long title ends in an ellipsis instead of
+        // wrapping onto a second line the row has no room for.
+        row.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+        let ellipsis = dw.CreateEllipsisTrimmingSign(&row)?;
+        row.SetTrimming(
+            &DWRITE_TRIMMING {
+                granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                delimiter: 0,
+                delimiterCount: 0,
+            },
+            &ellipsis,
+        )?;
         let thumb_row = dw.CreateTextFormat(
             text,
             None,
@@ -534,6 +547,17 @@ impl Renderer {
                     target.brush.SetColor(&color);
                 }
                 let wide: Vec<u16> = row.encode_utf16().collect();
+                // Previews place titles with their own offsets; only the text list pads.
+                let text = if previews.is_some() {
+                    line
+                } else {
+                    rect(
+                        line.left + logic::LIST_TEXT_PAD,
+                        line.top,
+                        line.right - logic::LIST_TEXT_PAD,
+                        line.bottom,
+                    )
+                };
                 unsafe {
                     target.rt.DrawText(
                         &wide,
@@ -542,7 +566,7 @@ impl Renderer {
                         } else {
                             &formats.row
                         },
-                        &line,
+                        &text,
                         &target.brush,
                         D2D1_DRAW_TEXT_OPTIONS_CLIP,
                         DWRITE_MEASURING_MODE_NATURAL,
@@ -569,7 +593,7 @@ impl Renderer {
             }
         }
         Ok((
-            width.ceil().min(logic::LIST_TEXT_MAX) + 2.0 * logic::LIST_PAD.0,
+            width.ceil().min(logic::LIST_TEXT_MAX) + 2.0 * (logic::LIST_PAD.0 + logic::LIST_TEXT_PAD),
             rows.len() as f32 * logic::LIST_ROW + 2.0 * logic::LIST_PAD.1,
         ))
     }
