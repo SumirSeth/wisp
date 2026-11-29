@@ -10,6 +10,7 @@ pub mod audio;
 pub mod battery;
 pub mod bluetooth;
 pub mod bluetooth_audio;
+pub mod brightness;
 pub mod media;
 pub mod night_light;
 pub mod open_windows;
@@ -21,8 +22,8 @@ pub mod time;
 pub mod wifi;
 
 use std::collections::{HashSet, VecDeque};
-use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
@@ -57,6 +58,7 @@ pub mod glyph {
     pub const WIFI_STRENGTH: [&str; 4] = ["\u{E872}", "\u{E873}", "\u{E874}", WIFI];
     pub const BLUETOOTH: &str = "\u{E702}";
     pub const VOLUME: &str = "\u{E767}";
+    pub const BRIGHTNESS: &str = "\u{E706}";
     pub const MUTED: &str = "\u{E74F}";
     pub const SPEAKER: &str = "\u{E7F5}";
     pub const PLAY: &str = "\u{E768}";
@@ -88,6 +90,8 @@ pub enum Command {
     WifiConnect(String),
     BluetoothPower(bool),
     Volume(u32),
+    /// Sets every display that answers to this brightness, 0 to 100.
+    Brightness(u32),
     Mute(bool),
     /// Sets an app's volume, as the Volume mixer does.
     AppVolume {
@@ -134,6 +138,8 @@ pub struct State {
     pub wifi: Option<Option<wifi::State>>,
     pub bluetooth: Option<Option<bluetooth::State>>,
     pub audio: Option<Option<audio::State>>,
+    /// The display's brightness, 0 to 100.
+    pub brightness: Option<Option<u32>>,
     pub media: Option<Option<media::State>>,
     pub battery: Option<Option<battery::State>>,
     pub windows: Vec<open_windows::Window>,
@@ -167,6 +173,13 @@ impl Commands {
         let (requests, rx) = channel();
         let (events, events_rx) = channel();
         let hwnd = hwnd.0 as isize;
+        // A new brightness reading arrives on its own thread; read the state again then.
+        let again = Mutex::new(requests.clone());
+        brightness::start(move || {
+            if let Ok(requests) = again.lock() {
+                let _ = requests.send(Request::Refresh);
+            }
+        });
         std::thread::Builder::new()
             .name("commands".into())
             .spawn(move || {
@@ -247,6 +260,7 @@ fn worker(requests: Receiver<Request>, events: Sender<Event>, icon_size: i32, no
                             Command::WifiConnect(profile) => wifi::connect(profile),
                             Command::BluetoothPower(on) => bluetooth::set_power(*on),
                             Command::Volume(percent) => audio::set_volume(*percent),
+                            Command::Brightness(percent) => brightness::set(*percent),
                             Command::Mute(muted) => audio::set_mute(*muted),
                             Command::AppVolume { pid, percent } => audio::set_app_volume(*pid, *percent),
                             Command::Output(id) => audio::set_output(id),
@@ -311,6 +325,7 @@ fn setting(command: &Command) -> Option<(std::mem::Discriminant<Command>, u32)> 
         | Command::WifiPower(_)
         | Command::BluetoothPower(_)
         | Command::Volume(_)
+        | Command::Brightness(_)
         | Command::Mute(_)
         | Command::Output(_) => 0,
         // Play and pause set a state, unlike a play/pause key that flips it.
@@ -327,6 +342,7 @@ fn read_state() -> State {
             power_saver: Some(false),
             plugged_in: Some(true),
             night_light: Some(true),
+            brightness: Some(Some(70)),
             color_modes: Some([false; 2]),
             wifi: Some(Some(wifi::State {
                 on: true,
@@ -367,6 +383,7 @@ fn read_state() -> State {
         wifi: Some(wifi::state()),
         bluetooth: Some(bluetooth::state()),
         audio: Some(audio::state()),
+        brightness: brightness::state(),
         media: Some(media::state()),
         battery: Some(battery::state()),
         windows: open_windows::list(),

@@ -1132,7 +1132,7 @@ impl Launcher {
     /// its populated rows and their section headers.
     fn window_h(&self) -> f32 {
         if self.surface.is_some() {
-            layout::height(self.list_rows())
+            layout::LIST_TOP + self.view_height() + layout::LIST_PAD
         } else if self.unified() {
             layout::list_height(&self.sections(self.scroll, self.visible_rows()))
         } else if self.results.is_empty() {
@@ -1780,6 +1780,11 @@ impl Launcher {
                     audio.muted = *muted;
                 }
             }
+            Command::Brightness(percent) => {
+                if let Some(Some(level)) = &mut self.command_state.brightness {
+                    *level = *percent;
+                }
+            }
             Command::CloseWindow(hwnd) => self.command_state.windows.retain(|w| w.hwnd != *hwnd),
             _ => {}
         }
@@ -1873,6 +1878,7 @@ impl Launcher {
                         state.wifi = shown.wifi.clone();
                         state.bluetooth = shown.bluetooth.clone();
                         state.audio = shown.audio.clone();
+                        state.brightness = shown.brightness;
                         // Keep the shown play state, but take a new track's details.
                         if let (Some(Some(media)), Some(Some(old))) = (&mut state.media, &shown.media) {
                             media.playing = old.playing;
@@ -2163,7 +2169,7 @@ impl Launcher {
                 focus: open.focus,
                 stop: open.stop,
                 scroll: open.scroll,
-                rows: self.list_rows(),
+                view_h: self.view_height(),
             }),
             bottom: self.bottom(),
             opacity: crate::morph::fades(opacity).1,
@@ -2340,6 +2346,7 @@ impl Launcher {
     /// Resolves the open surface against the latest state, keeping the focus
     /// on the same widget.
     fn update_surface(&mut self) {
+        let height = self.window_h();
         let Some(open) = &mut self.surface else {
             return;
         };
@@ -2410,6 +2417,10 @@ impl Launcher {
             }
         };
         self.results.clear();
+        // A brightness row that comes or goes changes the Now grid's height.
+        if self.window_h() != height && self.visible {
+            self.apply_size();
+        }
         // Keep a scroll position the user chose unless the focus moved.
         if moved {
             self.scroll_surface_to_focus();
@@ -2427,8 +2438,17 @@ impl Launcher {
         }
     }
 
+    /// A surface's height: the list's, or the whole Now grid where it is
+    /// taller, such as with a brightness row, as far as the screen has room.
     fn view_height(&self) -> f32 {
-        self.list_rows() as f32 * layout::ROW_H
+        let list = self.list_rows() as f32 * layout::ROW_H;
+        match &self.surface {
+            Some(open) if open.widgets.iter().any(|w| w.quick.is_some()) => {
+                let room = (self.rows_that_fit as f32 * layout::ROW_H).max(list);
+                nav::content_height(&open.rects).clamp(list, room)
+            }
+            _ => list,
+        }
     }
 
     fn scroll_surface_to_focus(&mut self) {

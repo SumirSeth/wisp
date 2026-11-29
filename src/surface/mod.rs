@@ -62,6 +62,8 @@ pub enum Part {
     Bluetooth,
     /// The default output device's volume.
     Volume,
+    /// The display's brightness.
+    Brightness,
     /// Opens the Sound controls inside the current surface.
     Sound,
     /// Output devices to switch between.
@@ -83,6 +85,7 @@ pub enum Part {
 pub enum Target {
     Master,
     App(u32),
+    Brightness,
 }
 
 impl Target {
@@ -91,6 +94,7 @@ impl Target {
         match self {
             Target::Master => Command::Volume(percent),
             Target::App(pid) => Command::AppVolume { pid, percent },
+            Target::Brightness => Command::Brightness(percent),
         }
     }
 }
@@ -208,7 +212,7 @@ impl Widget {
             Input::Toggle { command, .. } => Some(Action::Command(command.clone())),
             Input::Slider { muted, target, .. } => match target {
                 Target::Master => Some(Action::Command(Command::Mute(!muted))),
-                Target::App(_) => None,
+                Target::App(_) | Target::Brightness => None,
             },
             Input::Choice { options, selected } => options
                 .get(stop)
@@ -553,6 +557,20 @@ fn widgets(part: &Part, state: &State) -> Vec<Widget> {
                     value: audio.volume,
                     muted: audio.muted,
                     target: Target::Master,
+                },
+            )],
+        },
+        Part::Brightness => match state.brightness {
+            None => vec![checking("Brightness", glyph::BRIGHTNESS)],
+            Some(None) => Vec::new(),
+            Some(Some(level)) => vec![Widget::new(
+                "Brightness",
+                "",
+                glyph::BRIGHTNESS,
+                Input::Slider {
+                    value: level,
+                    muted: false,
+                    target: Target::Brightness,
                 },
             )],
         },

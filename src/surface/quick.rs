@@ -14,6 +14,7 @@ pub enum Slot {
     RadioList(u8),
     Media,
     Small(u8),
+    Brightness,
     Volume,
     Output,
     Footer(u8),
@@ -111,7 +112,7 @@ pub fn widgets(state: &State) -> Vec<Widget> {
         (
             0,
             "Night light",
-            "\u{E706}",
+            "\u{F08C}",
             state.night_light.unwrap_or(false),
             Command::NightLight(!state.night_light.unwrap_or(false)),
         ),
@@ -147,6 +148,11 @@ pub fn widgets(state: &State) -> Vec<Widget> {
             }
         }
         out.push(tile(Slot::Small(col), label, body));
+    }
+    if matches!(state.brightness, Some(Some(_)))
+        && let Some(brightness) = super::widgets(&Part::Brightness, state).pop()
+    {
+        out.push(tile(Slot::Brightness, "brightness", brightness));
     }
     if let Some(mut volume) = super::widgets(&Part::Volume, state).pop() {
         volume.detail.clear();
@@ -201,14 +207,20 @@ pub fn layout(widgets: &[Widget], width: f32) -> Vec<Rect> {
                 .any(|w| matches!(w.quick, Some(Slot::Radio(r) | Slot::RadioList(r)) if r == *row))
         })
         .collect();
-    // Grid row `n` of the cards below the header.
+    // Grid row `n` of the cards below the header. Brightness, when a display
+    // answers, takes a row of its own above the volume.
     let row = |n: f32| 56.0 + n * (ROW + gap);
+    let below = if widgets.iter().any(|w| w.quick == Some(Slot::Brightness)) {
+        1.0
+    } else {
+        0.0
+    };
     let media_h = 2.0 * ROW + gap;
     widgets
         .iter()
         .map(|w| {
             let (x, y, w, h) = match w.quick {
-                Some(Slot::Hint) => (0.0, row(4.0), width - 210.0, 34.0),
+                Some(Slot::Hint) => (0.0, row(4.0 + below), width - 210.0, 34.0),
                 Some(Slot::Clock) => (0.0, 0.0, width - 150.0, 46.0),
                 Some(Slot::Battery) => (width - 150.0, 0.0, 150.0, 46.0),
                 Some(Slot::Radio(r) | Slot::RadioList(r)) => {
@@ -227,10 +239,11 @@ pub fn layout(widgets: &[Widget], width: f32) -> Vec<Rect> {
                     media_h,
                 ),
                 Some(Slot::Small(c)) => (c as f32 * (col_width(width) + gap), row(2.0), col_width(width), ROW),
-                Some(Slot::Volume) => (0.0, row(3.0), width - 178.0, ROW),
-                Some(Slot::Output) => (width - 178.0, row(3.0), 178.0, ROW),
-                Some(Slot::Footer(c)) => (width - 5.0 * 40.0 + c as f32 * 40.0, row(4.0), 34.0, 34.0),
-                None => (0.0, row(4.0) + 44.0, width, 44.0),
+                Some(Slot::Brightness) => (0.0, row(3.0), width, ROW),
+                Some(Slot::Volume) => (0.0, row(3.0 + below), width - 178.0, ROW),
+                Some(Slot::Output) => (width - 178.0, row(3.0 + below), 178.0, ROW),
+                Some(Slot::Footer(c)) => (width - 5.0 * 40.0 + c as f32 * 40.0, row(4.0 + below), 34.0, 34.0),
+                None => (0.0, row(4.0 + below) + 44.0, width, 44.0),
             };
             Rect { x, y, w, h }
         })
@@ -319,6 +332,38 @@ mod tests {
             layout(&missing, width)[index(&missing, Slot::Small(0))].y,
             rects[index(&widgets, Slot::Small(0))].y
         );
+    }
+    #[test]
+    fn brightness_takes_a_row_above_the_volume_only_when_a_display_answers() {
+        let width = crate::render::surface_width();
+        let without = widgets(&state());
+        assert!(!without.iter().any(|w| w.quick == Some(Slot::Brightness)));
+        let volume_y = layout(&without, width)[index(&without, Slot::Volume)].y;
+        let mut state = state();
+        state.brightness = Some(None);
+        assert!(!widgets(&state).iter().any(|w| w.quick == Some(Slot::Brightness)));
+        state.brightness = Some(Some(40));
+        let with = widgets(&state);
+        let rects = layout(&with, width);
+        let brightness = rects[index(&with, Slot::Brightness)];
+        assert_eq!((brightness.y, brightness.w), (volume_y, width));
+        assert_eq!(rects[index(&with, Slot::Volume)].y, volume_y + ROW + 10.0);
+        for (i, a) in rects.iter().enumerate() {
+            for b in &rects[i + 1..] {
+                assert!(a.x + a.w <= b.x || b.x + b.w <= a.x || a.bottom() <= b.y || b.bottom() <= a.y);
+            }
+        }
+        let tile = &with[index(&with, Slot::Brightness)];
+        assert!(matches!(
+            tile.input,
+            Input::Slider {
+                value: 40,
+                target: Target::Brightness,
+                ..
+            }
+        ));
+        assert_eq!(tile.activate(0), None, "Enter does not mute a display");
+        assert_eq!(Target::Brightness.command(130), Command::Brightness(100));
     }
     #[test]
     fn saver_tile_tracks_supply_changes_and_batteryless_pcs() {

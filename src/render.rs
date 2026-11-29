@@ -215,7 +215,8 @@ pub struct SurfaceFrame<'a> {
     /// The cursor inside the focused widget, such as an output device.
     pub stop: usize,
     pub scroll: f32,
-    pub rows: usize,
+    /// The height the widgets are shown in; taller ones scroll.
+    pub view_h: f32,
 }
 
 /// Where the surface's widgets start, in window DIPs.
@@ -1202,7 +1203,7 @@ unsafe fn draw_surface(
         let brush = &t.brush;
         let accent = &t.accent;
         let (ox, oy) = surface_origin(f.bottom);
-        let view_h = s.rows as f32 * ROW_H;
+        let view_h = s.view_h;
         let dy = oy - s.scroll;
         rt.PushAxisAlignedClip(
             &rect(0.0, oy - 2.0, WIDTH, oy + view_h + 2.0),

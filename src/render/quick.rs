@@ -180,7 +180,7 @@ pub(super) unsafe fn draw(
                     &p.subtext,
                 )?;
             }
-            Slot::Volume => {
+            Slot::Volume | Slot::Brightness => {
                 text(widget.glyph, 2, rect(l + 12.0, top, l + 36.0, bottom), &p.icon)?;
                 if let Input::Slider { value, .. } = widget.input {
                     text(

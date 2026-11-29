@@ -82,6 +82,9 @@ pub struct Panel {
     power: Option<bool>,
     queued_power: Option<bool>,
     last_scan: Option<Instant>,
+    /// The cached list is shown and the worker is still scanning; choosing a
+    /// network leaves that scan behind.
+    scanning: bool,
     confirmed_on: bool,
     read: bool,
     access: Option<crate::commands::radio::Access>,
@@ -91,6 +94,8 @@ struct Reading {
     networks: Option<wifi::Networks>,
     devices: Vec<bluetooth::Device>,
     result: Result<(), String>,
+    /// Windows' cached list, shown while a scan runs; another reading follows.
+    more: bool,
 }
 pub enum Job {
     Scan,
@@ -113,6 +118,7 @@ impl Panel {
         self.access = None;
         self.queued_power = None;
         self.last_scan = None;
+        self.scanning = false;
     }
     pub fn open(&mut self, wifi: bool, hwnd: HWND, message: u32) {
         self.close();
@@ -166,6 +172,12 @@ impl Panel {
         }
     }
     pub fn start(&mut self, job: Job, hwnd: HWND, message: u32) {
+        // A scan whose cached list is already shown gives way to the user's choice.
+        if self.scanning && !matches!(job, Job::Scan | Job::Read) {
+            self.active.store(false, Ordering::Release);
+            self.pending = None;
+            self.scanning = false;
+        }
         if self.pending.is_some() {
             return;
         }
@@ -178,6 +190,9 @@ impl Panel {
         let active = self.active.clone();
         let window = hwnd.0 as usize;
         let was_on = self.confirmed_on;
+        // Opening or rescanning shows Windows' last list at once, as its own
+        // flyout does; the scan's list replaces it a few seconds later.
+        let early = matches!(job, Job::Scan) && wifi_view;
         self.pending = Some(rx);
         self.last = Some(Instant::now());
         let spawn = std::thread::Builder::new().name("now-radios".into()).spawn(move || {
@@ -190,6 +205,7 @@ impl Panel {
                 networks: None,
                 devices: Vec::new(),
                 result: Err("Windows could not read the radio.".into()),
+                more: false,
             };
             if initialized {
                 let scan = matches!(&job, Job::Scan | Job::Power(true, _)) || !was_on;
@@ -223,6 +239,26 @@ impl Panel {
                 if active.load(Ordering::Acquire) {
                     if wifi_view {
                         reading.on = wifi::state().is_some_and(|s| s.on);
+                        if early
+                            && reading.on
+                            && scan
+                            && let Ok(list) = wifi::cached_networks()
+                            && (list.location_off || !list.list.is_empty())
+                            && active.load(Ordering::Acquire)
+                        {
+                            let cached = Reading {
+                                on: true,
+                                networks: Some(list),
+                                devices: Vec::new(),
+                                result: Ok(()),
+                                more: true,
+                            };
+                            if tx.send(cached).is_ok() {
+                                unsafe {
+                                    let _ = PostMessageW(Some(HWND(window as _)), message, WPARAM(0), LPARAM(0));
+                                }
+                            }
+                        }
                         if reading.on && active.load(Ordering::Acquire) {
                             match if scan {
                                 wifi::networks()
@@ -287,7 +323,12 @@ impl Panel {
                 return;
             }
         };
-        self.pending = None;
+        if reading.more {
+            self.scanning = true;
+        } else {
+            self.pending = None;
+            self.scanning = false;
+        }
         self.last = Some(Instant::now());
         self.confirmed_on = reading.on;
         self.read = true;
@@ -314,8 +355,9 @@ impl Panel {
             }
         }
     }
+    /// Waiting for Windows; a scan behind a shown list does not count.
     pub fn busy(&self) -> bool {
-        self.pending.is_some()
+        self.pending.is_some() && !self.scanning
     }
     pub fn widgets(&self, filter: &str) -> Vec<Widget> {
         let wifi_view = self.wifi == Some(true);
@@ -510,9 +552,42 @@ mod tests {
             networks: None,
             devices: Vec::new(),
             result,
+            more: false,
         })
         .unwrap();
         panel.take();
+    }
+    #[test]
+    fn the_cached_list_shows_at_once_and_the_scan_replaces_it() {
+        let mut panel = Panel::default();
+        panel.wifi = Some(true);
+        let (tx, rx) = mpsc::channel();
+        panel.pending = Some(rx);
+        let list = |names: &[&str]| wifi::Networks {
+            list: names
+                .iter()
+                .map(|n| wifi::Network {
+                    name: (*n).into(),
+                    ..network()
+                })
+                .collect(),
+            location_off: false,
+        };
+        for (names, more) in [(&["Home"][..], true), (&["Home", "Cafe"][..], false)] {
+            tx.send(Reading {
+                on: true,
+                networks: Some(list(names)),
+                devices: Vec::new(),
+                result: Ok(()),
+                more,
+            })
+            .unwrap();
+            panel.take();
+            assert_eq!(panel.networks.as_ref().map(|n| n.list.len()), Some(names.len()));
+            // Networks can be chosen while the scan runs on; only the scan's list ends it.
+            assert!(!panel.busy());
+            assert_eq!(panel.pending.is_some(), more);
+        }
     }
     #[test]
     fn both_headers_are_first_focus_target_and_keep_target_while_pending() {
@@ -614,6 +689,7 @@ mod tests {
             password: "secret".encode_utf16().collect(),
             devices: Vec::new(),
             pending: None,
+            scanning: false,
             active: Arc::default(),
             last: None,
             error: None,
