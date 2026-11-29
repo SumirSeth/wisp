@@ -373,7 +373,7 @@ impl<F: Fn()> Output<F> {
         }
         let missing: Vec<(String, String)> = hits
             .iter()
-            .filter(|hit| !self.icons_sent.contains(&hit.icon_key))
+            .filter(|hit| is_per_file_icon(&hit.icon_key) && !self.icons_sent.contains(&hit.icon_key))
             .map(|hit| (hit.icon_key.clone(), hit.path.clone()))
             .collect();
         let sent = self.results.send(FileResults {

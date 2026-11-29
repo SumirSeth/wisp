@@ -241,6 +241,8 @@ struct Formats {
     lock: IDWriteTextFormat,
     /// A results section's title, such as "Apps".
     section: IDWriteTextFormat,
+    /// A file's extension, printed on its page icon.
+    extension: IDWriteTextFormat,
     glyph: IDWriteTextFormat,
     search_glyph: IDWriteTextFormat,
     letter: IDWriteTextFormat,
@@ -321,6 +323,7 @@ impl Renderer {
                 hint: text_format(&dwrite, ui, 12.0, DWRITE_FONT_WEIGHT_NORMAL)?,
                 lock: text_format(&dwrite, icons, 13.0, DWRITE_FONT_WEIGHT_NORMAL)?,
                 section: text_format(&dwrite, ui, 12.0, DWRITE_FONT_WEIGHT_NORMAL)?,
+                extension: text_format(&dwrite, ui, 6.5, DWRITE_FONT_WEIGHT_SEMI_BOLD)?,
                 glyph: text_format(&dwrite, icons, 16.0, DWRITE_FONT_WEIGHT_NORMAL)?,
                 search_glyph: text_format(&dwrite, icons, 17.0, DWRITE_FONT_WEIGHT_NORMAL)?,
                 letter: text_format(&dwrite, ui, 15.0, DWRITE_FONT_WEIGHT_SEMI_BOLD)?,
@@ -329,7 +332,13 @@ impl Renderer {
             };
             formats.small.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
             formats.hint.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING)?;
-            for format in [&formats.glyph, &formats.search_glyph, &formats.letter, &formats.keys] {
+            for format in [
+                &formats.glyph,
+                &formats.search_glyph,
+                &formats.letter,
+                &formats.keys,
+                &formats.extension,
+            ] {
                 format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
             }
             Ok(Self {
@@ -613,6 +622,110 @@ impl Fonts {
     }
 }
 
+/// Lines of a 1.25 DIP outline, as Segoe Fluent's glyphs draw them: round
+/// caps and joins. Each figure is its points and whether it closes.
+unsafe fn outline(rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, figures: &[(&[Vector2], bool)]) -> Result<()> {
+    unsafe {
+        let factory = rt.GetFactory()?;
+        let path = factory.CreatePathGeometry()?;
+        let sink = path.Open()?;
+        for (points, closed) in figures {
+            sink.BeginFigure(points[0], D2D1_FIGURE_BEGIN_HOLLOW);
+            sink.AddLines(&points[1..]);
+            sink.EndFigure(if *closed {
+                D2D1_FIGURE_END_CLOSED
+            } else {
+                D2D1_FIGURE_END_OPEN
+            });
+        }
+        sink.Close()?;
+        let style = factory.CreateStrokeStyle(
+            &D2D1_STROKE_STYLE_PROPERTIES {
+                startCap: D2D1_CAP_STYLE_ROUND,
+                endCap: D2D1_CAP_STYLE_ROUND,
+                dashCap: D2D1_CAP_STYLE_FLAT,
+                lineJoin: D2D1_LINE_JOIN_ROUND,
+                miterLimit: 10.0,
+                dashStyle: D2D1_DASH_STYLE_SOLID,
+                dashOffset: 0.0,
+            },
+            None,
+        )?;
+        rt.DrawGeometry(&path, brush, 1.25, &style);
+        Ok(())
+    }
+}
+
+fn at(x: f32, y: f32) -> Vector2 {
+    Vector2 { X: x, Y: y }
+}
+
+/// A page with a folded corner and the file's extension on it, centered on
+/// `c`, in the size of the other result glyphs.
+unsafe fn file_icon(
+    rt: &ID2D1RenderTarget,
+    brush: &ID2D1SolidColorBrush,
+    format: &IDWriteTextFormat,
+    c: Vector2,
+    name: &str,
+) -> Result<()> {
+    let (l, t, r, b, fold) = (c.X - 7.5, c.Y - 10.0, c.X + 7.5, c.Y + 10.0, 5.0);
+    unsafe {
+        outline(
+            rt,
+            brush,
+            &[
+                (&[at(l, t), at(r - fold, t), at(r, t + fold), at(r, b), at(l, b)], true),
+                (&[at(r - fold, t), at(r - fold, t + fold), at(r, t + fold)], false),
+            ],
+        )?;
+        let extension = std::path::Path::new(name)
+            .extension()
+            .and_then(|e| e.to_str())
+            .filter(|e| !e.is_empty() && e.chars().count() <= 4)
+            .map(str::to_uppercase);
+        match extension {
+            Some(extension) => draw_text(rt, &extension, format, rect(l - 3.0, c.Y, r + 3.0, c.Y + 8.0), brush),
+            // Without one, two lines of text.
+            None => outline(
+                rt,
+                brush,
+                &[
+                    (&[at(l + 3.5, c.Y + 1.0), at(r - 3.5, c.Y + 1.0)], false),
+                    (&[at(l + 3.5, c.Y + 4.5), at(r - 5.5, c.Y + 4.5)], false),
+                ],
+            )?,
+        }
+        Ok(())
+    }
+}
+
+/// A folder with a tab, centered on `c`, in the size of the other result glyphs.
+unsafe fn folder_icon(rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, c: Vector2) -> Result<()> {
+    let (l, t, r, b) = (c.X - 10.0, c.Y - 7.5, c.X + 10.0, c.Y + 7.5);
+    unsafe {
+        outline(
+            rt,
+            brush,
+            &[
+                (
+                    &[
+                        at(l, t),
+                        at(l + 7.0, t),
+                        at(l + 9.5, t + 3.0),
+                        at(r, t + 3.0),
+                        at(r, b),
+                        at(l, b),
+                    ],
+                    true,
+                ),
+                // The front's top edge, below the tab.
+                (&[at(l, t + 6.0), at(r, t + 6.0)], false),
+            ],
+        )
+    }
+}
+
 /// The vertical middle of a surface row or card at `top`, `h` tall: a quiet
 /// row's or a grid card's own middle, or a taller card's first line.
 fn card_middle(widget: &Widget, top: f32, h: f32) -> f32 {
@@ -861,6 +974,18 @@ unsafe fn draw_frame(
                     brush.SetColor(&p.tile);
                     rt.FillRoundedRectangle(&rounded(icon_rect, 8.0), brush);
                     match item.kind {
+                        Kind::File | Kind::Folder if item.glyph.is_none() => {
+                            brush.SetColor(&p.icon);
+                            let center = Vector2 {
+                                X: ICON_X + ICON / 2.0,
+                                Y: mid,
+                            };
+                            if item.kind == Kind::Folder {
+                                folder_icon(rt, brush, center)?;
+                            } else {
+                                file_icon(rt, brush, &fm.extension, center, &item.title)?;
+                            }
+                        }
                         Kind::App if item.glyph.is_none() => {
                             let letter = item
                                 .title

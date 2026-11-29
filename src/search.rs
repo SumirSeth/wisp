@@ -479,7 +479,9 @@ pub fn file_result(hit: FileHit) -> ResultItem {
     let kind = if hit.is_folder { Kind::Folder } else { Kind::File };
     let mut item = ResultItem::new(kind, hit.name, hit.path.clone(), Action::Open(hit.path));
     item.highlights = hit.highlights;
-    item.icon = Some(hit.icon_key);
+    // Programs and shortcuts show their own icon, as apps do. Other files and
+    // folders draw Wisp's file and folder icons.
+    item.icon = crate::files::is_per_file_icon(&hit.icon_key).then_some(hit.icon_key);
     item
 }
 
