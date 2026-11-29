@@ -21,6 +21,7 @@ unsafe fn text_layout(
             3 => &fm.value,
             4 => &fm.small,
             5 => &fm.hint,
+            6 => &fm.tag,
             _ => &fm.title,
         };
         cache.insert(key.clone(), unsafe {
@@ -113,6 +114,15 @@ pub(super) unsafe fn draw(
                 label.GetMetrics(&mut metrics)?;
                 battery_width = metrics.width;
             }
+        }
+        // A radio's version after its title: "Wi-Fi 6E", "Bluetooth 5.4".
+        let (mut label_width, mut tag_width) = (0.0, 0.0);
+        if matches!(slot, Slot::Radio(_)) && !widget.tag.is_empty() {
+            let mut metrics = DWRITE_TEXT_METRICS::default();
+            text_layout(dw, fm, cache, &widget.label, 0, r.w, r.h)?.GetMetrics(&mut metrics)?;
+            label_width = metrics.width;
+            text_layout(dw, fm, cache, &widget.tag, 6, r.w, r.h)?.GetMetrics(&mut metrics)?;
+            tag_width = metrics.width;
         }
         let mut text = |value: &str, font: u8, bounds: D2D_RECT_F, color: &D2D1_COLOR_F| -> Result<()> {
             let layout = text_layout(
@@ -274,20 +284,20 @@ pub(super) unsafe fn draw(
                         &p.icon
                     },
                 )?;
-                if widget.detail.is_empty() {
-                    text(
-                        &widget.label,
-                        0,
-                        rect(l + 54.0, cy - 11.0, right - 6.0, cy + 11.0),
-                        label_color,
-                    )?;
+                let (y0, y1) = if widget.detail.is_empty() {
+                    (cy - 11.0, cy + 11.0)
                 } else {
-                    text(
-                        &widget.label,
-                        0,
-                        rect(l + 54.0, cy - 21.0, right - 6.0, cy + 1.0),
-                        label_color,
-                    )?;
+                    (cy - 21.0, cy + 1.0)
+                };
+                if widget.tag.is_empty() {
+                    text(&widget.label, 0, rect(l + 54.0, y0, right - 6.0, y1), label_color)?;
+                } else {
+                    // The version never gives way; a long title is cut short instead.
+                    let end = (l + 54.0 + label_width.ceil()).min(right - 10.0 - tag_width);
+                    text(&widget.label, 0, rect(l + 54.0, y0, end, y1), label_color)?;
+                    text(&widget.tag, 6, rect(end + 4.0, y0, right - 6.0, y1), &p.subtext)?;
+                }
+                if !widget.detail.is_empty() {
                     text(
                         &widget.detail,
                         1,

@@ -149,6 +149,8 @@ pub struct Widget {
     pub editor: Option<String>,
     /// A secured Wi-Fi network, drawn with a lock.
     pub locked: bool,
+    /// The version after the title, lighter: "6E" for "Wi-Fi 6E".
+    pub tag: String,
 }
 
 impl Widget {
@@ -170,6 +172,7 @@ impl Widget {
             footer: false,
             editor: None,
             locked: false,
+            tag: String::new(),
         }
     }
 

@@ -36,6 +36,78 @@ pub fn state() -> Option<State> {
     Some(State { on, connected })
 }
 
+/// The adapter's Bluetooth version ("5.4"), from the LMP version Device
+/// Manager shows on its Advanced tab. Kept once known: the adapter stays.
+pub fn version() -> Option<&'static str> {
+    static KNOWN: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+    if let Some(version) = KNOWN.get() {
+        return Some(version);
+    }
+    let version = lmp_version().and_then(version_of_lmp)?;
+    Some(KNOWN.get_or_init(|| version))
+}
+
+/// The version an LMP version stands for, from the core specification's table.
+fn version_of_lmp(lmp: u8) -> Option<&'static str> {
+    Some(match lmp {
+        6 => "4.0",
+        7 => "4.1",
+        8 => "4.2",
+        9 => "5.0",
+        10 => "5.1",
+        11 => "5.2",
+        12 => "5.3",
+        13 => "5.4",
+        14 => "6.0",
+        15 => "6.1",
+        _ => return None,
+    })
+}
+
+/// The LMP version on the adapter's own device node. The property is not in
+/// Windows' headers; it is the one Device Manager reads.
+fn lmp_version() -> Option<u8> {
+    use windows::{
+        Win32::{
+            Devices::{
+                DeviceAndDriverInstallation::{
+                    DIGCF_PRESENT, GUID_DEVCLASS_BLUETOOTH, SP_DEVINFO_DATA, SetupDiDestroyDeviceInfoList,
+                    SetupDiEnumDeviceInfo, SetupDiGetClassDevsW, SetupDiGetDevicePropertyW,
+                },
+                Properties::{DEVPROP_TYPE_BYTE, DEVPROPTYPE},
+            },
+            Foundation::DEVPROPKEY,
+        },
+        core::{GUID, PCWSTR},
+    };
+    const LMP_VERSION: DEVPROPKEY = DEVPROPKEY {
+        fmtid: GUID::from_u128(0xa92f26ca_eda7_4b1d_9db2_27b68aa5a2eb),
+        pid: 4,
+    };
+    unsafe {
+        let set = SetupDiGetClassDevsW(Some(&GUID_DEVCLASS_BLUETOOTH), PCWSTR::null(), None, DIGCF_PRESENT).ok()?;
+        let mut found = None;
+        for index in 0.. {
+            let mut device = SP_DEVINFO_DATA {
+                cbSize: size_of::<SP_DEVINFO_DATA>() as u32,
+                ..Default::default()
+            };
+            if SetupDiEnumDeviceInfo(set, index, &mut device).is_err() {
+                break;
+            }
+            let (mut kind, mut value) = (DEVPROPTYPE::default(), [0u8; 1]);
+            if SetupDiGetDevicePropertyW(set, &device, &LMP_VERSION, &mut kind, Some(&mut value), None, 0).is_ok()
+                && kind == DEVPROP_TYPE_BYTE
+            {
+                found = Some(value[0]);
+                break;
+            }
+        }
+        let _ = SetupDiDestroyDeviceInfoList(set);
+        found
+    }
+}
+
 pub fn set_power(on: bool) -> Result<(), String> {
     radio::set(RadioKind::Bluetooth, "Bluetooth", on)
 }
@@ -185,5 +257,21 @@ mod tests {
         let mut b = device("b", 1, false);
         b.container = None;
         assert_eq!(model(vec![a, b]).len(), 2);
+    }
+}
+
+#[cfg(test)]
+mod version_tests {
+    #[test]
+    fn lmp_versions_name_the_bluetooth_version() {
+        assert_eq!(
+            [6, 9, 12, 13, 14].map(super::version_of_lmp),
+            [Some("4.0"), Some("5.0"), Some("5.3"), Some("5.4"), Some("6.0")]
+        );
+        assert_eq!(
+            [0, 5, 200].map(super::version_of_lmp),
+            [None; 3],
+            "older and unknown numbers name none"
+        );
     }
 }

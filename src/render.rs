@@ -242,6 +242,8 @@ struct Formats {
     lock: IDWriteTextFormat,
     /// A results section's title, such as "Apps".
     section: IDWriteTextFormat,
+    /// A version after a tile's title, as large as the title but lighter.
+    tag: IDWriteTextFormat,
     /// A file's extension, printed on its page icon.
     extension: IDWriteTextFormat,
     glyph: IDWriteTextFormat,
@@ -324,6 +326,7 @@ impl Renderer {
                 hint: text_format(&dwrite, ui, 12.0, DWRITE_FONT_WEIGHT_NORMAL)?,
                 lock: text_format(&dwrite, icons, 13.0, DWRITE_FONT_WEIGHT_NORMAL)?,
                 section: text_format(&dwrite, ui, 12.0, DWRITE_FONT_WEIGHT_NORMAL)?,
+                tag: text_format(&dwrite, ui, 14.0, DWRITE_FONT_WEIGHT_NORMAL)?,
                 extension: text_format(&dwrite, ui, 6.5, DWRITE_FONT_WEIGHT_SEMI_BOLD)?,
                 glyph: text_format(&dwrite, icons, 16.0, DWRITE_FONT_WEIGHT_NORMAL)?,
                 search_glyph: text_format(&dwrite, icons, 17.0, DWRITE_FONT_WEIGHT_NORMAL)?,

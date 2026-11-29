@@ -210,6 +210,7 @@ mod tests {
             footer: false,
             editor: None,
             locked: false,
+            tag: String::new(),
             label: label.into(),
             detail: String::new(),
             glyph: "",

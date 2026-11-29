@@ -160,6 +160,51 @@ pub fn state() -> Option<State> {
     Some(State { on, network, signal })
 }
 
+/// The Wi-Fi version, short, as its name says it ("6E", "7"): the standard of
+/// the connection in use, else the highest the adapter supports. `None` when
+/// Windows does not tell, or for the older kinds that have no number.
+pub fn version() -> Option<String> {
+    let client = Client::open().ok()?;
+    let interface = client.interface()?;
+    client.standard(&interface).map(Standard::short).or_else(|| {
+        static CARD: std::sync::OnceLock<Option<u8>> = std::sync::OnceLock::new();
+        CARD.get_or_init(|| client.card_generation(&interface))
+            .map(|generation| generation.to_string())
+    })
+}
+
+/// The standard of a connection: its Wi-Fi generation (4 to 7), and whether
+/// it runs on 6 GHz, which makes Wi-Fi 6 "6E".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Standard {
+    pub generation: u8,
+    pub six_ghz: bool,
+}
+
+impl Standard {
+    pub fn short(self) -> String {
+        let e = if self.generation == 6 && self.six_ghz { "E" } else { "" };
+        format!("{}{e}", self.generation)
+    }
+}
+
+/// The generation of a `DOT11_PHY_TYPE`: 802.11n is Wi-Fi 4, ac 5, ax 6 and
+/// be 7. The older kinds have no number.
+fn generation_of_phy(phy: i32) -> Option<u8> {
+    match phy {
+        7 => Some(4),
+        8 => Some(5),
+        10 => Some(6),
+        11 => Some(7),
+        _ => None,
+    }
+}
+
+/// Whether a channel's centre frequency, in kHz, is in the 6 GHz band.
+fn is_six_ghz(khz: u32) -> bool {
+    (5_925_000..=7_125_000).contains(&khz)
+}
+
 pub fn set_power(on: bool) -> Result<(), String> {
     radio::set(RadioKind::WiFi, "Wi-Fi", on)
 }
@@ -374,6 +419,88 @@ impl Client {
         }
         code
     }
+    /// The standard of the connection in use: its radio type and, from the
+    /// access point's channel, the band.
+    fn standard(&self, interface: &GUID) -> Option<Standard> {
+        unsafe {
+            let (mut size, mut data) = (0, std::ptr::null_mut());
+            let code = WlanQueryInterface(
+                self.0,
+                interface,
+                wlan_intf_opcode_current_connection,
+                None,
+                &mut size,
+                &mut data,
+                None,
+            );
+            if code != 0 || data.is_null() {
+                return None;
+            }
+            let attributes = &*(data as *const WLAN_CONNECTION_ATTRIBUTES);
+            let association = &attributes.wlanAssociationAttributes;
+            let connected = attributes.isState == wlan_interface_state_connected;
+            let (phy, bssid, name) = (
+                association.dot11PhyType.0,
+                association.dot11Bssid,
+                association.dot11Ssid,
+            );
+            WlanFreeMemory(data);
+            if !connected {
+                return None;
+            }
+            let generation = generation_of_phy(phy)?;
+            Some(Standard {
+                generation,
+                six_ghz: self.frequency(interface, &name, &bssid).is_some_and(is_six_ghz),
+            })
+        }
+    }
+
+    /// The centre frequency, in kHz, of access point `bssid` of network `name`.
+    fn frequency(&self, interface: &GUID, name: &DOT11_SSID, bssid: &[u8; 6]) -> Option<u32> {
+        unsafe {
+            let mut list: *mut WLAN_BSS_LIST = std::ptr::null_mut();
+            if WlanGetNetworkBssList(
+                self.0,
+                interface,
+                Some(name),
+                dot11_BSS_type_infrastructure,
+                false,
+                None,
+                &mut list,
+            ) != 0
+                || list.is_null()
+            {
+                return None;
+            }
+            let items = std::slice::from_raw_parts((*list).wlanBssEntries.as_ptr(), (*list).dwNumberOfItems as usize);
+            let found = items
+                .iter()
+                .find(|entry| entry.dot11Bssid == *bssid)
+                .map(|entry| entry.ulChCenterFrequency);
+            WlanFreeMemory(list.cast());
+            found
+        }
+    }
+
+    /// The highest Wi-Fi generation among the radio types the adapter supports.
+    fn card_generation(&self, interface: &GUID) -> Option<u8> {
+        unsafe {
+            let mut capability: *mut WLAN_INTERFACE_CAPABILITY = std::ptr::null_mut();
+            if WlanGetInterfaceCapability(self.0, interface, None, &mut capability) != 0 || capability.is_null() {
+                return None;
+            }
+            let c = &*capability;
+            let count = (c.dwNumberOfSupportedPhys as usize).min(c.dot11PhyTypes.len());
+            let best = c.dot11PhyTypes[..count]
+                .iter()
+                .filter_map(|phy| generation_of_phy(phy.0))
+                .max();
+            WlanFreeMemory(capability.cast());
+            best
+        }
+    }
+
     fn current_connection(&self, interface: &GUID) -> Option<(String, u8)> {
         unsafe {
             let (mut size, mut data) = (0, std::ptr::null_mut());
@@ -636,5 +763,40 @@ mod tests {
         ]);
         let names: Vec<_> = list.iter().map(|n| n.name.as_str()).collect();
         assert_eq!(names, ["home", "cafe", "library", "office"]);
+    }
+}
+
+#[cfg(test)]
+mod version_tests {
+    use super::*;
+
+    #[test]
+    fn a_link_is_named_by_its_generation_and_six_ghz_makes_6e() {
+        assert_eq!(
+            [7, 8, 10, 11].map(generation_of_phy),
+            [Some(4), Some(5), Some(6), Some(7)]
+        );
+        assert_eq!(
+            [4, 5, 6, 9, 0].map(generation_of_phy),
+            [None; 5],
+            "a, b, g and ad have no number"
+        );
+        assert!(!is_six_ghz(2_437_000) && !is_six_ghz(5_745_000) && is_six_ghz(5_955_000) && !is_six_ghz(7_200_000));
+        let short = |generation, six_ghz| Standard { generation, six_ghz }.short();
+        assert_eq!(
+            (short(6, true), short(6, false), short(7, true), short(5, false)),
+            ("6E".into(), "6".into(), "7".into(), "5".into())
+        );
+    }
+
+    /// On the PC it runs on, by hand: the versions Windows tells. Reads only.
+    #[test]
+    #[ignore = "reads the adapters of the PC it runs on; run by hand"]
+    fn what_this_pcs_adapters_say() {
+        println!(
+            "wifi {:?} bluetooth {:?}",
+            version(),
+            crate::commands::bluetooth::version()
+        );
     }
 }

@@ -138,6 +138,9 @@ pub struct State {
     pub wifi: Option<Option<wifi::State>>,
     pub bluetooth: Option<Option<bluetooth::State>>,
     pub audio: Option<Option<audio::State>>,
+    /// The Wi-Fi version, such as "6E", and the Bluetooth adapter's, such as "5.4".
+    pub wifi_version: Option<String>,
+    pub bluetooth_version: Option<&'static str>,
     /// The display's brightness, 0 to 100.
     pub brightness: Option<Option<u32>>,
     pub media: Option<Option<media::State>>,
@@ -343,6 +346,8 @@ fn read_state() -> State {
             plugged_in: Some(true),
             night_light: Some(true),
             brightness: Some(Some(70)),
+            wifi_version: Some("6E".into()),
+            bluetooth_version: Some("5.4"),
             color_modes: Some([false; 2]),
             wifi: Some(Some(wifi::State {
                 on: true,
@@ -384,6 +389,8 @@ fn read_state() -> State {
         bluetooth: Some(bluetooth::state()),
         audio: Some(audio::state()),
         brightness: brightness::state(),
+        wifi_version: wifi::version(),
+        bluetooth_version: bluetooth::version(),
         media: Some(media::state()),
         battery: Some(battery::state()),
         windows: open_windows::list(),

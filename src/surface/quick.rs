@@ -71,6 +71,11 @@ pub fn widgets(state: &State) -> Vec<Widget> {
         ),
     ] {
         if let Some(mut body) = super::widgets(&part, state).pop() {
+            body.tag = if row == 0 {
+                state.wifi_version.clone().unwrap_or_default()
+            } else {
+                state.bluetooth_version.unwrap_or_default().to_string()
+            };
             if on == Some(false) {
                 body.detail = "Off".into();
             }
@@ -364,6 +369,22 @@ mod tests {
         ));
         assert_eq!(tile.activate(0), None, "Enter does not mute a display");
         assert_eq!(Target::Brightness.command(130), Command::Brightness(100));
+    }
+    #[test]
+    fn radio_tiles_carry_their_version_after_the_title() {
+        let mut state = state();
+        let tiles = widgets(&state);
+        assert!(
+            tiles[index(&tiles, Slot::Radio(0))].tag.is_empty(),
+            "no version known: the plain name"
+        );
+        state.wifi_version = Some("6E".into());
+        state.bluetooth_version = Some("5.4");
+        let tiles = widgets(&state);
+        let wifi = &tiles[index(&tiles, Slot::Radio(0))];
+        let bluetooth = &tiles[index(&tiles, Slot::Radio(1))];
+        assert_eq!((wifi.label.as_str(), wifi.tag.as_str()), ("Wi-Fi", "6E"));
+        assert_eq!((bluetooth.label.as_str(), bluetooth.tag.as_str()), ("Bluetooth", "5.4"));
     }
     #[test]
     fn saver_tile_tracks_supply_changes_and_batteryless_pcs() {
