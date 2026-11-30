@@ -2721,7 +2721,9 @@ impl State {
         }
         if !moving {
             self.hover_tick = None;
-            unsafe { let _ = KillTimer(Some(self.hwnd), HOVER_TIMER); }
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), HOVER_TIMER);
+            }
         }
     }
 
@@ -3679,6 +3681,7 @@ impl State {
             let _ = InvalidateRect(Some(self.windows), None, false);
         }
         if thumbnails {
+            self.thumbnails.set_base(x, anchor.top - gap - height);
             // A resize can move tiles beneath a stationary pointer.
             if self.windows_hover.is_some() {
                 let mut point = POINT::default();
