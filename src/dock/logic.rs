@@ -505,16 +505,18 @@ pub fn edge_hold(
         return bottom_edge_hold(monitors, previous, current, dock_span, already_held);
     }
     // One quarter turn each way: left turns by -90 degrees, right by 90.
+    // Left mirrors through -1 - x so the seam pixel stays its own pixel
+    // instead of landing one pixel inside the screen.
     let turn = |point: POINT| match edge {
         Edge::Left => POINT {
             x: point.y,
-            y: -point.x,
+            y: -1 - point.x,
         },
         _ => POINT { x: point.y, y: point.x },
     };
     let back = |point: POINT| match edge {
         Edge::Left => POINT {
-            x: -point.y,
+            x: -1 - point.y,
             y: point.x,
         },
         _ => POINT { x: point.y, y: point.x },
@@ -526,15 +528,17 @@ pub fn edge_hold(
                 x: rect.left,
                 y: rect.top,
             });
+            // Turn the last pixel inside, not the exclusive corner, so the
+            // turned rectangle covers exactly the same pixels.
             let b = turn(POINT {
-                x: rect.right,
-                y: rect.bottom,
+                x: rect.right - 1,
+                y: rect.bottom - 1,
             });
             RECT {
                 left: a.x.min(b.x),
                 top: a.y.min(b.y),
-                right: a.x.max(b.x),
-                bottom: a.y.max(b.y),
+                right: a.x.max(b.x) + 1,
+                bottom: a.y.max(b.y) + 1,
             }
         })
         .collect();
@@ -555,7 +559,7 @@ pub fn at_held_edge_on(
     let turn = |point: POINT| match edge {
         Edge::Left => POINT {
             x: point.y,
-            y: -point.x,
+            y: -1 - point.x,
         },
         _ => POINT { x: point.y, y: point.x },
     };
@@ -563,15 +567,17 @@ pub fn at_held_edge_on(
         x: monitor.left,
         y: monitor.top,
     });
+    // Turn the last pixel inside, not the exclusive corner, so the turned
+    // rectangle covers exactly the same pixels.
     let b = turn(POINT {
-        x: monitor.right,
-        y: monitor.bottom,
+        x: monitor.right - 1,
+        y: monitor.bottom - 1,
     });
     let turned = RECT {
         left: a.x.min(b.x),
         top: a.y.min(b.y),
-        right: a.x.max(b.x),
-        bottom: a.y.max(b.y),
+        right: a.x.max(b.x) + 1,
+        bottom: a.y.max(b.y) + 1,
     };
     at_held_edge(turned, turn(cursor), dock_span)
 }
@@ -1859,6 +1865,43 @@ mod tests {
             POINT { x: -1, y: held.y },
             &(400..800)
         ));
+    }
+
+    #[test]
+    fn left_side_edge_holds_on_the_seam_pixel() {
+        use windows::Win32::Foundation::{POINT, RECT};
+        let monitors = [
+            RECT {
+                left: -1920,
+                top: 0,
+                right: 0,
+                bottom: 1080,
+            },
+            RECT {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1080,
+            },
+        ];
+        let held = edge_hold(
+            Edge::Left,
+            &monitors,
+            POINT { x: 8, y: 600 },
+            POINT { x: -8, y: 610 },
+            400..800,
+            false,
+        );
+        assert_eq!(held.map(|p| p.x), Some(0), "held at");
+        let from_seam = edge_hold(
+            Edge::Left,
+            &monitors,
+            POINT { x: 0, y: 600 },
+            POINT { x: -8, y: 610 },
+            400..800,
+            false,
+        );
+        assert!(from_seam.is_some(), "a sample on the seam pixel x=0 slips through");
     }
 
     #[test]
