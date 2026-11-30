@@ -1,7 +1,8 @@
-//! Keeps room for a dock that stays visible: a hidden app bar along the bottom
-//! of the primary screen. Windows keeps maximized windows out of an app bar's
-//! space, shares the screen edge with other app bars, follows display changes,
-//! and gives the space back when the app bar is removed or Wisp exits.
+//! Keeps room for a dock that stays visible: a hidden app bar along the
+//! dock's edge of the primary screen. Windows keeps maximized windows out of
+//! an app bar's space, shares the screen edge with other app bars, follows
+//! display changes, and gives the space back when the app bar is removed or
+//! Wisp exits.
 
 use std::cell::Cell;
 use std::os::windows::io::AsRawHandle;
@@ -17,17 +18,19 @@ use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Shell::{
-    ABE_BOTTOM, ABM_GETTASKBARPOS, ABM_NEW, ABM_QUERYPOS, ABM_REMOVE, ABM_SETPOS, ABN_POSCHANGED, APPBARDATA,
-    SHAllocShared, SHAppBarMessage, SHFreeShared, SHLockShared, SHUnlockShared,
+    ABE_BOTTOM, ABE_LEFT, ABE_RIGHT, ABM_GETTASKBARPOS, ABM_NEW, ABM_QUERYPOS, ABM_REMOVE, ABM_SETPOS, ABN_POSCHANGED,
+    APPBARDATA, SHAllocShared, SHAppBarMessage, SHFreeShared, SHLockShared, SHUnlockShared,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{Error, HRESULT, Result, w};
 
+/// Which edge the app bar keeps, shared with the dock's `dock_edge`.
+use crate::dock::logic::Edge;
 /// Windows sends app bar notifications with this message.
 use crate::messages::WM_APPBAR;
 /// Asks the space's thread to check the space is still kept.
 use crate::messages::WM_CHECK;
-/// Updates the reserved height as the dock's icon size changes.
+/// Updates the reserved extent as the dock's icon size changes.
 use crate::messages::WM_SET_HEIGHT;
 /// Windows sends no message when it works the work area out again without
 /// the space, so the space's thread also checks on a timer.
@@ -35,13 +38,17 @@ const CHECK_TIMER: usize = 1;
 const CHECK_MS: u32 = 1000;
 
 thread_local! {
-    /// The space's height in DIPs, for the window procedure.
-    static HEIGHT: Cell<f32> = const { Cell::new(0.0) };
+    /// The edge the space is kept on, for the window procedure.
+    static EDGE: Cell<Edge> = const { Cell::new(Edge::Bottom) };
+    /// The space's extent in DIPs: a height across the bottom, a width down a side.
+    static EXTENT: Cell<f32> = const { Cell::new(0.0) };
     /// The strip last claimed, in physical pixels.
     static STRIP: Cell<RECT> = const { Cell::new(RECT { left: 0, top: 0, right: 0, bottom: 0 }) };
-    /// The primary screen's bounds and the strip's height in pixels when it
-    /// was last claimed, to tell a real display change from a broadcast.
-    static PLACED_FOR: Cell<(RECT, i32)> = const { Cell::new((RECT { left: 0, top: 0, right: 0, bottom: 0 }, 0)) };
+    /// The edge, screen bounds and strip extent in pixels when it was last
+    /// claimed, to tell a real display change from a broadcast.
+    static PLACED_FOR: Cell<(Edge, RECT, i32)> = const {
+        Cell::new((Edge::Bottom, RECT { left: 0, top: 0, right: 0, bottom: 0 }, 0))
+    };
     /// Explorer broadcasts this after it restarts, which drops every app bar.
     static TASKBAR_CREATED: Cell<u32> = const { Cell::new(0) };
     /// Checks left before the app bar may be registered afresh again.
@@ -60,20 +67,22 @@ const CLOSE_WAIT: Duration = Duration::from_secs(5);
 /// which takes about half a second, too long for the UI thread to wait.
 pub struct DockSpace {
     hwnd: HWND,
+    edge: Edge,
     thread: Option<JoinHandle<()>>,
 }
 
 impl DockSpace {
-    /// Keeps `height` DIPs free at the bottom of the primary screen.
-    pub fn new(height: f32) -> Result<Self> {
+    /// Keeps `extent` DIPs free along `edge` of the primary screen.
+    pub fn new(edge: Edge, extent: f32) -> Result<Self> {
         let (ready, started) = mpsc::channel();
         let thread = std::thread::Builder::new()
             .name("dock space".into())
-            .spawn(move || run(height, ready))
+            .spawn(move || run(edge, extent, ready))
             .map_err(|e| Error::new(E_FAIL, e.to_string()))?;
         match started.recv() {
             Ok(Ok(hwnd)) => Ok(Self {
                 hwnd: HWND(hwnd as _),
+                edge,
                 thread: Some(thread),
             }),
             Ok(Err(code)) => {
@@ -87,20 +96,25 @@ impl DockSpace {
         }
     }
 
+    /// Which edge this space keeps free.
+    pub fn edge(&self) -> Edge {
+        self.edge
+    }
+
     /// Claims the space again if something gave it away, such as the taskbar
-    /// hider reclaiming the bottom of the screen.
+    /// hider reclaiming the dock's strip.
     pub fn check(&self) {
         unsafe {
             let _ = PostMessageW(Some(self.hwnd), WM_CHECK, WPARAM(0), LPARAM(0));
         }
     }
 
-    pub fn set_height(&self, height: f32) {
+    pub fn set_extent(&self, extent: f32) {
         unsafe {
             let _ = PostMessageW(
                 Some(self.hwnd),
                 WM_SET_HEIGHT,
-                WPARAM(height.to_bits() as usize),
+                WPARAM(extent.to_bits() as usize),
                 LPARAM(0),
             );
         }
@@ -149,8 +163,9 @@ impl Drop for DockSpace {
     }
 }
 
-fn run(height: f32, ready: mpsc::Sender<std::result::Result<usize, HRESULT>>) {
-    HEIGHT.set(height);
+fn run(edge: Edge, extent: f32, ready: mpsc::Sender<std::result::Result<usize, HRESULT>>) {
+    EDGE.set(edge);
+    EXTENT.set(extent);
     let hwnd = match create() {
         Ok(hwnd) => hwnd,
         Err(e) => {
@@ -229,17 +244,29 @@ fn check(hwnd: HWND) {
     }
 }
 
-/// Whether the screen's work area stops above the strip. Another app bar
-/// below the strip is fine.
+/// Whether the work area stops before the strip on the dock's edge. Another
+/// app bar further out on the same edge is fine.
 fn kept() -> bool {
-    screen().is_none_or(|(_, work, _)| work.bottom <= STRIP.get().top)
+    let Some((_, work, _)) = screen() else {
+        return true;
+    };
+    let strip = STRIP.get();
+    match EDGE.get() {
+        Edge::Bottom => work.bottom <= strip.top,
+        Edge::Left => work.left >= strip.right,
+        Edge::Right => work.right <= strip.left,
+    }
 }
 
 fn bar(hwnd: HWND) -> APPBARDATA {
     APPBARDATA {
         cbSize: size_of::<APPBARDATA>() as u32,
         hWnd: hwnd,
-        uEdge: ABE_BOTTOM,
+        uEdge: match EDGE.get() {
+            Edge::Bottom => ABE_BOTTOM,
+            Edge::Left => ABE_LEFT,
+            Edge::Right => ABE_RIGHT,
+        },
         ..Default::default()
     }
 }
@@ -338,7 +365,7 @@ fn send(message: u32, data: &mut APPBARDATA) -> usize {
     result
 }
 
-/// The dock's screen's bounds and work area, and its height for the space in
+/// The dock's screen's bounds and work area, and its extent for the space in
 /// physical pixels. The main screen unless the user chose another.
 fn screen() -> Option<(RECT, RECT, i32)> {
     unsafe {
@@ -355,33 +382,42 @@ fn screen() -> Option<(RECT, RECT, i32)> {
         }
         let (mut x, mut y) = (96, 96);
         let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut x, &mut y);
-        let height = (HEIGHT.get() * y.max(96) as f32 / 96.0).round() as i32;
-        Some((info.rcMonitor, info.rcWork, height))
+        let extent = (EXTENT.get() * y.max(96) as f32 / 96.0).round() as i32;
+        Some((info.rcMonitor, info.rcWork, extent))
     }
 }
 
-/// Claims a strip at the bottom of the dock's screen, above any app bar
+/// Claims a strip on the dock's edge of its screen, inside any app bar
 /// already there, at the screen's current scale.
 fn place(hwnd: HWND) {
-    let Some((monitor, _, height)) = screen() else { return };
+    let Some((monitor, _, extent)) = screen() else { return };
     let mut data = bar(hwnd);
     data.rc = monitor;
-    data.rc.top = data.rc.bottom - height;
-    // Windows moves the strip up past other app bars on the same edge.
+    // Windows moves the strip inward past other app bars on the same edge.
+    match EDGE.get() {
+        Edge::Bottom => data.rc.top = data.rc.bottom - extent,
+        Edge::Left => data.rc.right = data.rc.left + extent,
+        Edge::Right => data.rc.left = data.rc.right - extent,
+    }
     send(ABM_QUERYPOS, &mut data);
-    data.rc.top = data.rc.bottom - height;
+    // Keep the outward edge Windows moved, restoring only the strip's extent.
+    match EDGE.get() {
+        Edge::Bottom => data.rc.top = data.rc.bottom - extent,
+        Edge::Left => data.rc.right = data.rc.left + extent,
+        Edge::Right => data.rc.left = data.rc.right - extent,
+    }
     send(ABM_SETPOS, &mut data);
     // The window itself never moves or shows, so it needs no
     // ABM_WINDOWPOSCHANGED.
     STRIP.set(data.rc);
-    PLACED_FOR.set((monitor, height));
+    PLACED_FOR.set((EDGE.get(), monitor, extent));
 }
 
-/// Places the strip again only if the screen or strip height changed, so a
-/// broadcast caused by the strip itself does not repeat forever.
+/// Places the strip again only if the edge, screen or strip extent changed,
+/// so a broadcast caused by the strip itself does not repeat forever.
 fn place_if_changed(hwnd: HWND) {
-    let Some((monitor, _, height)) = screen() else { return };
-    if PLACED_FOR.get() != (monitor, height) {
+    let Some((monitor, _, extent)) = screen() else { return };
+    if PLACED_FOR.get() != (EDGE.get(), monitor, extent) {
         place(hwnd);
     }
 }
@@ -400,7 +436,7 @@ unsafe extern "system" fn space_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpara
             LRESULT(0)
         }
         WM_SET_HEIGHT => {
-            HEIGHT.set(f32::from_bits(wparam.0 as u32));
+            EXTENT.set(f32::from_bits(wparam.0 as u32));
             place_if_changed(hwnd);
             LRESULT(0)
         }

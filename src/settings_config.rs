@@ -39,6 +39,8 @@ pub struct Config {
     pub dock_color: String,
     /// `"pointer"`, `"main"`, or a screen's ID.
     pub dock_screen: String,
+    /// `"bottom"`, `"left"`, or `"right"`: the edge the dock sits on.
+    pub dock_edge: String,
     pub hide_taskbar: bool,
     pub window_list: String,
     pub dock_status_group: Vec<String>,
@@ -89,6 +91,8 @@ impl Config {
             .filter(|value| *value >= 0)
             .ok_or("dock_margin must be a positive whole number of DIP.")?
             .min(24);
+        let dock_edge = string("dock_edge")?;
+        choice(&dock_edge, &["bottom", "left", "right"], "dock_edge")?;
         let dock_color = string("dock_color")?;
         validate_color(&dock_color)?;
         let max_results = get("max_results")
@@ -141,6 +145,7 @@ impl Config {
             dock_icon_size,
             dock_color,
             dock_screen: string("dock_screen")?,
+            dock_edge,
             hide_taskbar: boolean("hide_taskbar")?,
             window_list,
             dock_status_group: placement.names(true),
@@ -298,6 +303,9 @@ fn validate_edit(key: &str, value: &Value) -> Result<(), String> {
         }
         "dock_color" => validate_color(value.as_str().ok_or("Dock color must be text.")?)?,
         "dock_screen" if !value.is_str() => return Err("dock_screen must be text.".into()),
+        "dock_edge" if !matches!(value.as_str(), Some("bottom" | "left" | "right")) => {
+            return Err("dock_edge must be bottom, left or right.".into());
+        }
         "dock_icon_size" if !value.as_integer().is_some_and(|size| (24..=40).contains(&size)) => {
             return Err("Choose an app icon size between 24 and 40 DIP.".into());
         }
@@ -320,6 +328,7 @@ fn validate_edit(key: &str, value: &Value) -> Result<(), String> {
         | "dock_margin"
         | "dock_icon_size"
         | "dock_screen"
+        | "dock_edge"
         | "hide_taskbar" => {}
         "window_list" if !matches!(value.as_str(), Some("always" | "multiple" | "thumbnails" | "off")) => {
             return Err("window_list must be always, multiple, thumbnails or off.".into());
@@ -560,6 +569,20 @@ mod tests {
         assert!(std::fs::read_to_string(&store.path).unwrap().contains("# keep me"));
         let doc = "dock_margin = 90".parse().unwrap();
         assert_eq!(Config::from_document(&doc).unwrap().dock_margin, 24);
+    }
+
+    #[test]
+    fn dock_edge_round_trips_and_validates() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().join("config.toml"));
+        std::fs::write(&store.path, "# keep me\n").unwrap();
+        assert_eq!(store.load().unwrap().dock_edge, "bottom");
+        assert_eq!(store.set("dock_edge", "left".into()).unwrap().dock_edge, "left");
+        assert_eq!(store.set("dock_edge", "right".into()).unwrap().dock_edge, "right");
+        assert!(store.set("dock_edge", "top".into()).is_err());
+        assert!(std::fs::read_to_string(&store.path).unwrap().contains("# keep me"));
+        let doc = "dock_edge = 'top'".parse().unwrap();
+        assert!(Config::from_document(&doc).is_err());
     }
 
     #[test]

@@ -47,21 +47,28 @@ hide_taskbar = true
 # Show the dock: running apps, notification icons, status and the clock.
 dock = true
 
-# Hide the dock until the pointer touches the bottom edge of a screen. With
-# false, the dock stays on the main screen and windows stop above it while the
-# taskbar is hidden.
+# Hide the dock until the pointer touches its screen edge. With false, the
+# dock stays on the main screen and windows stop clear of it while the taskbar
+# is hidden.
 dock_autohide = true
 # With autohide on, stay visible until a window overlaps the dock.
 dock_dodge_windows = false
 
-# The gap below the dock, in DIPs (0 to 24). 0 puts the dock on the bottom
-# edge of the screen. With the dock kept visible, the space kept for it
-# shrinks with the gap.
+# The gap between the dock and its edge, in DIPs (0 to 24). 0 puts the dock
+# flush against the screen edge. With the dock kept visible, the space kept
+# for it shrinks with the gap.
 dock_margin = 9
 
 # The screen the dock shows on: "pointer", "main", or a screen chosen in
 # Settings. A chosen screen that isn't connected falls back to the main one.
 dock_screen = "pointer"
+
+# The edge the dock sits on: "bottom" (the default), "left", or "right".
+# Down a side the row becomes a column as thick as the bottom bar. Its clock
+# shows only the time and opens Notifications when clicked, as on the bottom.
+# The launcher grows out of the same edge, and windows minimize to and restore
+# from it.
+dock_edge = "bottom"
 
 # Show the search button at the start of the dock.
 dock_search_button = true
