@@ -88,23 +88,25 @@ fn short(value: i32) -> i16 {
 }
 
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    if msg == SHELL_MESSAGE.get() && wparam.0 == HSHELL_GETMINRECT && lparam.0 != 0 {
-        if let Some(rect) = answer() {
-            unsafe {
-                let info = lparam.0 as *mut ShellHookRect;
-                (*info).left = short(rect.left);
-                (*info).top = short(rect.top);
-                (*info).right = short(rect.right);
-                (*info).bottom = short(rect.bottom);
-            }
-            // Tell the system to use the rectangle we just wrote.
-            return LRESULT(1);
+    if msg == SHELL_MESSAGE.get()
+        && wparam.0 == HSHELL_GETMINRECT
+        && lparam.0 != 0
+        && let Some(rect) = answer()
+    {
+        unsafe {
+            let info = lparam.0 as *mut ShellHookRect;
+            (*info).left = short(rect.left);
+            (*info).top = short(rect.top);
+            (*info).right = short(rect.right);
+            (*info).bottom = short(rect.bottom);
         }
+        // Tell the system to use the rectangle we just wrote.
+        return LRESULT(1);
     }
     if msg == WM_CLOSE {
         unsafe {
             let _ = DestroyWindow(hwnd);
-            let _ = PostQuitMessage(0);
+            PostQuitMessage(0);
         }
         return LRESULT(0);
     }
