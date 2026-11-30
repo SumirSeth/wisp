@@ -461,7 +461,7 @@ impl Settings {
             add(
                 "dock_edge",
                 "Edge",
-                "Down a side the dock becomes a column as thick as the bottom bar, with a time-only clock that opens Notifications when clicked. Windows animate to and from that edge.",
+                "",
                 Kind::Select {
                     choices: edge_choices
                         .into_iter()

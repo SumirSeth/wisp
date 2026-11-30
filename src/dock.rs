@@ -3878,7 +3878,13 @@ impl State {
         } else {
             anchor.top - gap - (info.rcWork.top + gap)
         };
-        let wide = info.rcWork.right - info.rcWork.left - 2 * gap;
+        // Previews stay in one horizontal row, so the room beside a side dock
+        // limits how many columns fit.
+        let wide = match self.edge {
+            logic::Edge::Bottom => info.rcWork.right - info.rcWork.left - 2 * gap,
+            logic::Edge::Left => info.rcWork.right - (self.left + self.cross_px() + gap) - gap,
+            logic::Edge::Right => self.left - gap - info.rcWork.left - gap,
+        };
         if thumbnails {
             unsafe {
                 let style = GetWindowLongPtrW(self.windows, GWL_EXSTYLE);
