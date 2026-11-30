@@ -27,8 +27,9 @@ mod thumbnails;
 #[path = "dock/tray.rs"]
 mod tray;
 
-/// Reserved height in DIPs at the default app icon size.
-pub const DEFAULT_RESERVED_HEIGHT: f32 = logic::HEIGHT + 2.0 * logic::MARGIN;
+/// Reserved extent in DIPs at the default app icon size: a height across the
+/// bottom, a width down a side.
+pub const DEFAULT_RESERVED_EXTENT: f32 = logic::HEIGHT + 2.0 * logic::MARGIN;
 
 /// The gap below the dock for the launcher at the bottom, in DIPs.
 pub fn margin(config: &crate::config::Config) -> f32 {
@@ -667,12 +668,14 @@ struct State {
     /// Stays revealed regardless of the pointer, for the demo's screenshots,
     /// optionally at another DPI than the monitor's.
     held: bool,
-    /// Whether the dock hides until the pointer touches a bottom edge. When
+    /// Whether the dock hides until the pointer touches its screen edge. When
     /// false it stays on the primary screen.
     autohide: bool,
     over_fullscreen: bool,
-    /// The gap below the dock, in DIPs at the default icon size.
+    /// The gap between the dock and its screen edge, in DIPs at the default icon size.
     margin: f32,
+    /// Which screen edge the dock sits on, from `dock_edge`.
+    edge: logic::Edge,
     dodge_windows: bool,
     search_button: bool,
     suspended: bool,
@@ -923,6 +926,7 @@ pub struct DockConfig {
     dodge_windows: bool,
     screen: ScreenChoice,
     margin: f32,
+    edge: logic::Edge,
 }
 impl From<&crate::config::Config> for DockConfig {
     fn from(config: &crate::config::Config) -> Self {
@@ -935,6 +939,7 @@ impl From<&crate::config::Config> for DockConfig {
         let dodge_windows = autohide && config.dock_dodge_windows;
         let screen = ScreenChoice::parse(&config.dock_screen);
         let margin = (config.dock_margin as f32).min(logic::MAX_MARGIN);
+        let edge = logic::Edge::parse(&config.dock_edge);
         Self {
             placement,
             order,
@@ -946,6 +951,7 @@ impl From<&crate::config::Config> for DockConfig {
             dodge_windows,
             screen,
             margin,
+            edge,
         }
     }
 }
@@ -960,6 +966,7 @@ pub struct Dock {
     autohide: Cell<bool>,
     app_icon_size: Cell<f32>,
     margin: Cell<f32>,
+    edge: Cell<logic::Edge>,
 }
 
 impl Dock {
@@ -1042,6 +1049,7 @@ impl Dock {
             autohide: true,
             over_fullscreen: false,
             margin: logic::MARGIN,
+            edge: logic::Edge::Bottom,
             dodge_windows: false,
             search_button: true,
             suspended: false,
@@ -1143,6 +1151,7 @@ impl Dock {
             autohide: Cell::new(true),
             app_icon_size: Cell::new(logic::DEFAULT_APP_ICON_SIZE),
             margin: Cell::new(logic::MARGIN),
+            edge: Cell::new(logic::Edge::Bottom),
         };
         // The flyout and tooltips are owned by the dock, so they stay above it.
         let popup = WNDCLASSEXW {
@@ -1285,6 +1294,11 @@ impl Dock {
         self.shared
     }
 
+    /// Which screen edge this dock sits on.
+    pub fn edge(&self) -> logic::Edge {
+        self.edge.get()
+    }
+
     pub fn dispatch(&self, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         unsafe { wndproc(self.hwnd, msg, wp, lp) }
     }
@@ -1363,11 +1377,24 @@ impl Dock {
             unsafe {
                 let _ = GetWindowRect(s.hwnd, &mut rect);
                 if !IsWindowVisible(s.hwnd).as_bool() {
+                    let width = rect.right - rect.left;
                     let height = rect.bottom - rect.top;
                     let layout_scale = logic::layout_scale(s.app_icon_size);
-                    rect.top =
-                        s.top + height + (logic::margin(s.margin, layout_scale) * s.dpi as f32 / 96.0).round() as i32;
-                    rect.bottom = rect.top + height;
+                    let travel = (logic::margin(s.margin, layout_scale) * s.dpi as f32 / 96.0).round() as i32;
+                    match s.edge {
+                        logic::Edge::Bottom => {
+                            rect.top = s.top + height + travel;
+                            rect.bottom = rect.top + height;
+                        }
+                        logic::Edge::Left => {
+                            rect.left = s.left - width - travel;
+                            rect.right = rect.left + width;
+                        }
+                        logic::Edge::Right => {
+                            rect.left = s.left + width + travel;
+                            rect.right = rect.left + width;
+                        }
+                    }
                 }
                 let _ = KillTimer(Some(s.hwnd), POLL_TIMER);
             }
@@ -1416,12 +1443,7 @@ impl Dock {
         let Ok(s) = self.state.try_borrow() else {
             return self.native_rect();
         };
-        RECT {
-            left: s.left,
-            top: s.top,
-            right: s.left + s.width,
-            bottom: s.top + (logic::height(logic::layout_scale(s.app_icon_size)) * s.dpi as f32 / 96.0).round() as i32,
-        }
+        s.resting_rect()
     }
 
     /// Call after index or icon batches.
@@ -1450,10 +1472,14 @@ impl Dock {
             dodge_windows,
             screen,
             margin,
+            edge,
         } = config.clone();
         self.app_icon_size.set(size);
         self.autohide.set(autohide);
         self.margin.set(margin);
+        self.edge.set(edge);
+        // The old edge's animation target is stale until `place` measures the new one.
+        crate::minimize::set(edge, None);
         self.update(Some("configure"), move |s| {
             if s.status_placement == placement
                 && s.order == order
@@ -1465,6 +1491,7 @@ impl Dock {
                 && s.dodge_windows == dodge_windows
                 && s.screen == screen
                 && s.margin == margin
+                && s.edge == edge
             {
                 return;
             }
@@ -1489,6 +1516,7 @@ impl Dock {
             s.dodge_watch = dodge_windows.then(|| dodge::Watch::new(s.hwnd));
             s.screen = screen;
             s.margin = margin;
+            s.edge = edge;
             s.resolve_screen();
             s.away = 0;
             if !autohide && s.visible && !s.suspended && !s.revealed {
@@ -1619,9 +1647,9 @@ impl Dock {
         !self.autohide.get()
     }
 
-    /// The room a dock that stays visible keeps at the bottom of the primary
-    /// screen, in DIPs: its height and the margins above and below it.
-    pub fn reserved_height(&self) -> f32 {
+    /// The room a dock that stays visible keeps along its edge of the primary
+    /// screen, in DIPs: its thickness and the margins around it.
+    pub fn reserved_extent(&self) -> f32 {
         let scale = logic::layout_scale(self.app_icon_size.get());
         let margin = self.margin.get();
         // On the edge, the dock needs no room below it, and none above.
@@ -1690,6 +1718,22 @@ impl Drop for Dock {
 }
 
 impl State {
+    /// Where the dock rests, in physical pixels, whatever edge it sits on.
+    fn resting_rect(&self) -> RECT {
+        let (along, cross) = (self.along_px(), self.cross_px());
+        let (width, height) = if self.edge.vertical() {
+            (cross, along)
+        } else {
+            (along, cross)
+        };
+        RECT {
+            left: self.left,
+            top: self.top,
+            right: self.left + width,
+            bottom: self.top + height,
+        }
+    }
+
     /// Paint directly: UpdateWindow would reenter a wndproc whose state is borrowed.
     fn paint_now(&mut self) {
         if self.suspended {
@@ -1915,6 +1959,7 @@ impl State {
         let frame = &render::Frame {
             now,
             layout,
+            edge: self.edge,
             dpi: *dpi,
             palette,
             items,
@@ -2228,10 +2273,12 @@ impl State {
             apps: logic::AppLayout {
                 count: self.count(),
                 pinned: self.pinned.len().saturating_sub(self.scroll).min(self.count()),
+                edge: self.edge,
             },
             order: self.order,
             status: self.status_placement,
             percent_width: self.percent_width,
+            edge: self.edge,
             tray: self.tray_host.as_ref().map(|_| logic::TrayLayout {
                 inline: self.inline.len(),
                 overflow: !self.hidden.is_empty() || self.flyout_open,
@@ -2247,13 +2294,7 @@ impl State {
         if !self.dodge_windows || self.suspended || !self.visible {
             return;
         }
-        let height = (logic::height(logic::layout_scale(self.app_icon_size)) * self.dpi as f32 / 96.0).round() as i32;
-        let rect = RECT {
-            left: self.left,
-            top: self.top,
-            right: self.left + self.width,
-            bottom: self.top + height,
-        };
+        let rect = self.resting_rect();
         self.overlapped = self.dodge_watch.as_ref().is_some_and(|watch| watch.overlaps(rect));
         if !self.overlapped && !self.revealed && !fullscreen_foreground(self.hwnd) {
             self.revealed = true;
@@ -2285,8 +2326,52 @@ impl State {
         self.fullscreen = fullscreen;
     }
 
-    /// Slides the dock in when the pointer reaches a bottom edge, and out once
-    /// it has been away for a moment.
+    /// Whether the pointer has reached the dock's own edge of a monitor.
+    fn at_edge(&self, monitor: RECT, cursor: POINT) -> bool {
+        match self.edge {
+            logic::Edge::Bottom => cursor.y >= monitor.bottom - 2,
+            logic::Edge::Left => cursor.x <= monitor.left + 2,
+            logic::Edge::Right => cursor.x >= monitor.right - 2,
+        }
+    }
+
+    /// The near third of a monitor, where a hidden dock listens for movement.
+    fn near_edge(&self, monitor: RECT, cursor: POINT) -> bool {
+        match self.edge {
+            logic::Edge::Bottom => cursor.y >= monitor.bottom - (monitor.bottom - monitor.top) / 3,
+            logic::Edge::Left => cursor.x <= monitor.left + (monitor.right - monitor.left) / 3,
+            logic::Edge::Right => cursor.x >= monitor.right - (monitor.right - monitor.left) / 3,
+        }
+    }
+
+    /// The dock's span along the edge it hides behind, used to decide whether
+    /// crossing a shared monitor seam belongs to this dock.
+    fn edge_span(&self, monitor: RECT, dpi: u32) -> std::ops::Range<i32> {
+        let available = if self.edge.vertical() {
+            monitor.bottom - monitor.top
+        } else {
+            monitor.right - monitor.left
+        };
+        let (_, _, along, _) = self.dimensions(available, dpi);
+        let start = if self.edge.vertical() {
+            monitor.top + (available - along) / 2
+        } else {
+            monitor.left + (available - along) / 2
+        };
+        start..start + along
+    }
+
+    /// Whether the pointer moves toward the dock's edge, across a shared seam.
+    fn crossing_toward(&self, previous: POINT, cursor: POINT, upper: RECT, lower: RECT) -> bool {
+        match self.edge {
+            logic::Edge::Bottom => cursor.y > previous.y && upper.bottom == lower.top,
+            logic::Edge::Left => cursor.x < previous.x && upper.left == lower.right,
+            logic::Edge::Right => cursor.x > previous.x && upper.right == lower.left,
+        }
+    }
+
+    /// Slides the dock in when the pointer reaches its screen edge, and out
+    /// once it has been away for a moment.
     /// `waiting`: a menu or a launch of the dock's is waiting on the user.
     fn poll(&mut self, waiting: bool) {
         let _span = crate::util::perf::Span::new("dock_poll");
@@ -2295,7 +2380,7 @@ impl State {
             self.edge_previous = None;
             return;
         }
-        self.hold_bottom_crossing(&mut cursor);
+        self.hold_edge_crossing(&mut cursor);
         let hidden = !self.revealed && self.slide.is_none();
         let fullscreen = fullscreen_foreground(self.hwnd);
         self.set_fullscreen(fullscreen);
@@ -2323,11 +2408,11 @@ impl State {
                 unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) < 0 || GetAsyncKeyState(VK_RBUTTON.0 as i32) < 0 };
             let moved = cursor != self.last_cursor;
             self.last_cursor = cursor;
-            // On a chosen screen, other screens' bottom edges don't count.
+            // On a chosen screen, other screens' edges don't count.
             let monitor = cursor_monitor(cursor).filter(|m| self.fixed.is_none_or(|fixed| fixed == *m));
-            let at_edge = monitor.is_some_and(|m| cursor.y >= m.bottom - 2);
+            let at_edge = monitor.is_some_and(|m| self.at_edge(m, cursor));
             self.reveal_at = None;
-            let near_edge = monitor.is_some_and(|m| cursor.y >= m.bottom - (m.bottom - m.top) / 3);
+            let near_edge = monitor.is_some_and(|m| self.near_edge(m, cursor));
             if !dragging && at_edge {
                 // Query the shell only for a real edge reveal, on the screen
                 // it would reveal on (which may differ from the last dock screen).
@@ -2388,8 +2473,8 @@ impl State {
             }
         }
         let slack = (12 * self.dpi / 96) as i32;
-        // The gap below the dock counts as on it, so the pointer can rest on the edge.
-        // The dock stays while its flyout is open.
+        // The gap between the dock and its edge counts as on it, so the pointer
+        // can rest there. The dock stays while its flyout is open.
         let mut windows_rect = RECT::default();
         let windows_open = unsafe { IsWindowVisible(self.windows) }.as_bool()
             && unsafe { GetWindowRect(self.windows, &mut windows_rect) }.is_ok();
@@ -2411,10 +2496,14 @@ impl State {
             || self.flyout_open
             || over_windows
             || cursor.x >= rect.left - slack && cursor.x < rect.right + slack && cursor.y >= rect.top - slack
-            // The whole bottom edge reveals the dock, so resting anywhere on it keeps it up.
-            // Otherwise a pointer beside the dock hides it and shows it again in a loop.
+            // The whole edge reveals the dock, so resting anywhere on it keeps
+            // it up. Otherwise a pointer beside it hides and shows it in a loop.
             || cursor_monitor(cursor).is_some_and(|m| {
-                cursor.y >= m.bottom - 2 && rect.left < m.right && rect.right > m.left
+                self.at_edge(m, cursor)
+                    && match self.edge {
+                        logic::Edge::Bottom => rect.left < m.right && rect.right > m.left,
+                        logic::Edge::Left | logic::Edge::Right => rect.top < m.bottom && rect.bottom > m.top,
+                    }
             });
         if near {
             self.away = 0;
@@ -2437,8 +2526,8 @@ impl State {
         }
     }
 
-    /// Checks sampled downward motion, with no hook or clipping.
-    fn hold_bottom_crossing(&mut self, cursor: &mut POINT) {
+    /// Checks sampled motion toward the dock's edge, with no hook or clipping.
+    fn hold_edge_crossing(&mut self, cursor: &mut POINT) {
         let dragging =
             unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) < 0 || GetAsyncKeyState(VK_RBUTTON.0 as i32) < 0 };
         if !self.visible || !self.autohide || self.suspended || self.held || dragging {
@@ -2453,11 +2542,10 @@ impl State {
         if !self.revealed
             && !already_held
             && let Some((previous, sampled)) = previous
-            && cursor.y > previous.y
             && logic::glided(previous, *cursor, sampled.elapsed())
             && let Some(upper) = cursor_monitor(previous)
             && let Some(lower) = cursor_monitor(*cursor)
-            && upper.bottom == lower.top
+            && self.crossing_toward(previous, *cursor, upper, lower)
             && self.fixed.is_none_or(|fixed| fixed == upper)
             && !fullscreen_foreground(self.hwnd)
         {
@@ -2465,10 +2553,9 @@ impl State {
             let mut dpi_y = 96;
             let monitor = unsafe { MonitorFromPoint(previous, MONITOR_DEFAULTTONULL) };
             if unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) }.is_ok() {
-                let (_, _, width) = self.dimensions(upper.right - upper.left, dpi_x.max(96));
-                let left = upper.left + (upper.right - upper.left - width) / 2;
-                let span = left..left + width;
-                if let Some(held) = logic::bottom_edge_hold(&[upper, lower], previous, *cursor, span.clone(), false)
+                let dpi = if self.edge.vertical() { dpi_y } else { dpi_x }.max(96);
+                let span = self.edge_span(upper, dpi);
+                if let Some(held) = logic::edge_hold(self.edge, &[upper, lower], previous, *cursor, span.clone(), false)
                     && unsafe { SetCursorPos(held.x, held.y) }.is_ok()
                 {
                     *cursor = held;
@@ -2480,7 +2567,7 @@ impl State {
         if self
             .edge_held
             .as_ref()
-            .is_some_and(|(upper, span)| !logic::at_held_edge(*upper, *cursor, span))
+            .is_some_and(|(upper, span)| !logic::at_held_edge_on(self.edge, *upper, *cursor, span))
         {
             self.edge_held = None;
         }
@@ -2606,13 +2693,13 @@ impl State {
         self.slide_to = 0.0;
     }
 
-    fn slide_offset(&self, height: i32) -> i32 {
-        self.slide_offset_at(height, self.slide_value())
+    fn slide_offset(&self, extent: i32) -> i32 {
+        self.slide_offset_at(extent, self.slide_value())
     }
 
-    fn slide_offset_at(&self, height: i32, value: f32) -> i32 {
+    fn slide_offset_at(&self, extent: i32, value: f32) -> i32 {
         let layout_scale = logic::layout_scale(self.app_icon_size);
-        ((height + (logic::margin(self.margin, layout_scale) * self.dpi as f32 / 96.0).round() as i32) as f32 * value)
+        ((extent + (logic::margin(self.margin, layout_scale) * self.dpi as f32 / 96.0).round() as i32) as f32 * value)
             .round() as i32
     }
 
@@ -2625,21 +2712,14 @@ impl State {
         // slide is over, so the last frame is always the resting place.
         let progress = self.slide_progress();
         unsafe {
-            // `left`, `width` and the height are known from `place`.
-            let height = logic::height(logic::layout_scale(self.app_icon_size));
-            let offset = self.slide_offset_at(
-                (height * self.dpi as f32 / 96.0).round() as i32,
-                self.slide_value_at(progress),
-            );
-            let _ = SetWindowPos(
-                self.hwnd,
-                None,
-                self.left,
-                self.top + offset,
-                0,
-                0,
-                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-            );
+            // The resting position and both extents are known from `place`.
+            let offset = self.slide_offset_at(self.cross_px(), self.slide_value_at(progress));
+            let (x, y) = match self.edge {
+                logic::Edge::Bottom => (self.left, self.top + offset),
+                logic::Edge::Left => (self.left - offset, self.top),
+                logic::Edge::Right => (self.left + offset, self.top),
+            };
+            let _ = SetWindowPos(self.hwnd, None, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
             if progress.is_some_and(|t| t >= 1.0) {
                 self.slide = None;
                 if !self.revealed {
@@ -2709,26 +2789,50 @@ impl State {
         }
     }
 
+    /// The dock's extent along its own direction, in physical pixels: its
+    /// width across the bottom, its height down a side.
+    fn along_px(&self) -> i32 {
+        let scale = self.dpi as f32 / 96.0;
+        (self.row_layout().width(logic::layout_scale(self.app_icon_size)) * scale).ceil() as i32
+    }
+
+    /// The dock's extent across its own direction: the bar's height at the
+    /// bottom, the column's width down a side.
+    fn cross_px(&self) -> i32 {
+        let scale = self.dpi as f32 / 96.0;
+        (self.row_layout().cross(logic::layout_scale(self.app_icon_size)) * scale).round() as i32
+    }
+
     /// The same capacity and rounding for placement and a prospective edge hold.
-    fn dimensions(&self, monitor_width: i32, dpi: u32) -> (usize, usize, i32) {
+    fn dimensions(&self, available_px: i32, dpi: u32) -> (usize, usize, i32, i32) {
         let scale = dpi as f32 / 96.0;
         let layout_scale = logic::layout_scale(self.app_icon_size);
         let mut fixed = self.row_layout();
-        fixed.apps = logic::AppLayout { count: 1, pinned: 0 };
-        let available = monitor_width as f32 / scale - 8.0 * layout_scale - fixed.width(layout_scale)
-            + logic::slot(layout_scale)
+        fixed.apps = logic::AppLayout {
+            count: 1,
+            pinned: 0,
+            edge: self.edge,
+        };
+        // Down a side an app takes a whole 56-DIP band rather than one slot.
+        let slot_along = if self.edge.vertical() {
+            logic::height(layout_scale)
+        } else {
+            logic::slot(layout_scale)
+        };
+        let available = available_px as f32 / scale - 8.0 * layout_scale - fixed.width(layout_scale) + slot_along
             - if !self.pinned.is_empty() && self.items.len() > self.pinned.len() {
                 logic::separator_width(layout_scale)
             } else {
                 0.0
             };
-        let capacity = ((available / logic::slot(layout_scale)) as usize).max(1);
+        let capacity = ((available / slot_along) as usize).max(1);
         let scroll = self.scroll.min(self.items.len().saturating_sub(capacity));
         let mut row = self.row_layout();
         row.apps.count = self.items.len().saturating_sub(scroll).min(capacity);
         row.apps.pinned = self.pinned.len().saturating_sub(scroll).min(row.apps.count);
-        let width = (row.width(layout_scale) * scale).ceil() as i32;
-        (capacity, scroll, width)
+        let along = (row.width(layout_scale) * scale).ceil() as i32;
+        let cross = (row.cross(layout_scale) * scale).round() as i32;
+        (capacity, scroll, along, cross)
     }
 
     /// Keeps the flyout's opening bounce running until it settles.
@@ -2777,11 +2881,24 @@ impl State {
             // Move first, then query the window's new monitor DPI. Skipped on the
             // same monitor, where the jump would show.
             if MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONULL) != monitor {
+                // Move near the target edge first, so the new monitor's DPI is
+                // read from a window that already sits on it.
+                let (pre_x, pre_y) = match self.edge {
+                    logic::Edge::Bottom => (info.rcMonitor.left, info.rcMonitor.bottom - 60),
+                    logic::Edge::Left => (
+                        info.rcMonitor.left,
+                        info.rcMonitor.top + (info.rcMonitor.bottom - info.rcMonitor.top - 60) / 2,
+                    ),
+                    logic::Edge::Right => (
+                        info.rcMonitor.right - 60,
+                        info.rcMonitor.top + (info.rcMonitor.bottom - info.rcMonitor.top - 60) / 2,
+                    ),
+                };
                 let _ = SetWindowPos(
                     self.hwnd,
                     Some(HWND_TOPMOST),
-                    info.rcMonitor.left,
-                    info.rcMonitor.bottom - 60,
+                    pre_x,
+                    pre_y,
                     0,
                     0,
                     SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOREDRAW,
@@ -2819,22 +2936,45 @@ impl State {
                 }
             }
             let layout_scale = logic::layout_scale(self.app_icon_size);
-            let (capacity, scroll, width) = self.dimensions(info.rcMonitor.right - info.rcMonitor.left, self.dpi);
+            let monitor_height = info.rcMonitor.bottom - info.rcMonitor.top;
+            let monitor_width = info.rcMonitor.right - info.rcMonitor.left;
+            let available = if self.edge.vertical() {
+                monitor_height
+            } else {
+                monitor_width
+            };
+            let (capacity, scroll, along, cross) = self.dimensions(available, self.dpi);
             self.capacity = capacity;
             self.scroll = scroll;
-            let height = (logic::height(layout_scale) * scale).round() as i32;
-            let x = info.rcMonitor.left + (info.rcMonitor.right - info.rcMonitor.left - width) / 2;
-            self.top =
-                info.rcMonitor.bottom - height - (logic::margin(self.margin, layout_scale) * scale).round() as i32;
+            let margin_px = (logic::margin(self.margin, layout_scale) * scale).round() as i32;
+            // One axis carries the row, the other is the dock's thickness.
+            // The thickness is what slides off the edge when it hides.
+            let (x, y, window_width, window_height, slide_x, slide_y) = match self.edge {
+                logic::Edge::Bottom => {
+                    let x = info.rcMonitor.left + (monitor_width - along) / 2;
+                    let y = info.rcMonitor.bottom - cross - margin_px;
+                    (x, y, along, cross, x, y + self.slide_offset(cross))
+                }
+                logic::Edge::Left => {
+                    let x = info.rcMonitor.left + margin_px;
+                    let y = info.rcMonitor.top + (monitor_height - along) / 2;
+                    (x, y, cross, along, x - self.slide_offset(cross), y)
+                }
+                logic::Edge::Right => {
+                    let x = info.rcMonitor.right - cross - margin_px;
+                    let y = info.rcMonitor.top + (monitor_height - along) / 2;
+                    (x, y, cross, along, x + self.slide_offset(cross), y)
+                }
+            };
             self.left = x;
-            self.width = width;
-            let y = self.top + self.slide_offset(height);
+            self.top = y;
+            self.width = window_width;
             let mut old = RECT::default();
             let known = GetWindowRect(self.hwnd, &mut old).is_ok();
-            let resized = !known || old.right - old.left != width || old.bottom - old.top != height;
+            let resized = !known || old.right - old.left != window_width || old.bottom - old.top != window_height;
             let flags = SWP_NOACTIVATE | SWP_NOZORDER | if resized { SWP_NOCOPYBITS } else { SWP_NOSIZE };
-            if resized || old.left != x || old.top != y {
-                let _ = SetWindowPos(self.hwnd, None, x, y, width, height, flags);
+            if resized || old.left != slide_x || old.top != slide_y {
+                let _ = SetWindowPos(self.hwnd, None, slide_x, slide_y, window_width, window_height, flags);
             }
             if resized {
                 self.paint_now();
@@ -2851,6 +2991,22 @@ impl State {
             self.show_tip();
         }
         self.publish_rects();
+        self.publish_minimize_target();
+    }
+
+    /// Tells Windows where a window should shrink to. Down a side that is one
+    /// band of the column; across the bottom the native taskbar answer is left
+    /// alone.
+    fn publish_minimize_target(&self) {
+        let scale = self.dpi as f32 / 96.0;
+        let band = (logic::slot(logic::layout_scale(self.app_icon_size)) * scale).round() as i32;
+        let dock = RECT {
+            left: self.left,
+            top: self.top,
+            right: self.left + self.cross_px(),
+            bottom: self.top + self.along_px(),
+        };
+        crate::minimize::set(self.edge, crate::minimize::target_rect(self.edge, dock, band));
     }
 
     /// The status parts, with the notification area while the dock hosts it.
@@ -2872,6 +3028,7 @@ impl State {
             left,
             position,
             scale,
+            row.part_along(part, scale) / scale,
             transition,
             self.motion_sample,
         ))
@@ -2882,7 +3039,8 @@ impl State {
         let scale = logic::layout_scale(self.app_icon_size);
         let row = self.row_layout();
         let (left, _) = self.part_position(row, part, scale)?;
-        Some(self.span_rect(left, row.part_width(part, scale)))
+        let width = row.part_width(part, scale);
+        Some(self.span_rect(left, row.part_along(part, scale), row.cross_left(width, scale), width))
     }
 
     fn item_position(&self, row: logic::RowLayout, slot: usize, scale: f32) -> (f32, f32) {
@@ -2893,30 +3051,62 @@ impl State {
     /// An app's animated slot rectangle on screen, in physical pixels.
     fn item_rect(&self, slot: usize) -> RECT {
         let scale = logic::layout_scale(self.app_icon_size);
-        let (left, _) = self.item_position(self.row_layout(), slot, scale);
-        self.span_rect(left, logic::slot(scale))
+        let row = self.row_layout();
+        let (left, _) = self.item_position(row, slot, scale);
+        let cross_extent = row.apps.cross(scale);
+        self.span_rect(
+            left,
+            row.apps.step(scale),
+            row.cross_left(cross_extent, scale),
+            cross_extent,
+        )
     }
 
-    /// A span of the dock's row on screen, from its left edge and width in
-    /// DIPs, in physical pixels. Inside the launcher, the row is scaled to
-    /// the launcher's current rect.
-    fn span_rect(&self, left: f32, width: f32) -> RECT {
+    /// A span of the dock's row on screen: where it starts and how far it runs
+    /// along the row, and where it starts and how wide it is across it, in
+    /// DIPs. Inside the launcher the row scales to the launcher's rect; across
+    /// the row the dock keeps its thickness, pinned to the edge it grew from.
+    fn span_rect(&self, along: f32, along_extent: f32, cross: f32, cross_extent: f32) -> RECT {
         let scale = self.dpi as f32 / 96.0;
         let px = |dip: f32| (dip * scale).round() as i32;
         let rect = self.surface_rect;
-        let x = |dip| match rect {
-            Some(rect) => {
-                rect.left + (px(dip) as f32 * (rect.right - rect.left) as f32 / self.width.max(1) as f32).round() as i32
-            }
-            None => self.left + px(dip),
+        let (along_start, along_span) = match rect {
+            Some(rect) if self.edge.vertical() => (rect.top, rect.bottom - rect.top),
+            Some(rect) => (rect.left, rect.right - rect.left),
+            None if self.edge.vertical() => (self.top, self.along_px()),
+            None => (self.left, self.along_px()),
         };
-        let height = logic::height(logic::layout_scale(self.app_icon_size));
-        let top = rect.map_or(self.top + self.slide_offset(px(height)), |r| r.bottom - px(height));
-        RECT {
-            left: x(left),
-            top,
-            right: x(left + width),
-            bottom: top + px(height),
+        let scaled = |dip: f32| (px(dip) as f32 * along_span as f32 / self.along_px().max(1) as f32).round() as i32;
+        let cross_start = match rect {
+            Some(rect) => match self.edge {
+                logic::Edge::Bottom => rect.bottom - self.cross_px(),
+                logic::Edge::Left => rect.left,
+                logic::Edge::Right => rect.right - self.cross_px(),
+            },
+            None => match self.edge {
+                logic::Edge::Bottom => self.top + self.slide_offset(self.cross_px()),
+                logic::Edge::Left => self.left - self.slide_offset(self.cross_px()),
+                logic::Edge::Right => self.left + self.slide_offset(self.cross_px()),
+            },
+        };
+        let a = along_start + scaled(along);
+        let a_end = along_start + scaled(along + along_extent);
+        let c = cross_start + px(cross);
+        let c_end = cross_start + px(cross + cross_extent);
+        if self.edge.vertical() {
+            RECT {
+                left: c,
+                top: a,
+                right: c_end,
+                bottom: a_end,
+            }
+        } else {
+            RECT {
+                left: a,
+                top: c,
+                right: a_end,
+                bottom: c_end,
+            }
         }
     }
 
@@ -3100,6 +3290,32 @@ impl State {
     }
 
     /// Sizes the flyout to its icons and centers it above the chevron.
+    /// Where a popup sits: above the dock across the bottom, beside it down a
+    /// side. Along the row it centers on the anchor and stays on the monitor.
+    fn popup_origin(&self, anchor: RECT, width: i32, height: i32, gap: i32, monitor: RECT) -> (i32, i32) {
+        match self.edge {
+            logic::Edge::Bottom => (
+                ((anchor.left + anchor.right - width) / 2)
+                    .min(monitor.right - gap - width)
+                    .max(monitor.left + gap),
+                self.top - gap - height,
+            ),
+            logic::Edge::Left => {
+                let y = ((anchor.top + anchor.bottom - height) / 2)
+                    .min(monitor.bottom - gap - height)
+                    .max(monitor.top + gap);
+                ((self.left + self.cross_px() + gap).min(monitor.right - gap - width), y)
+            }
+            logic::Edge::Right => {
+                let y = ((anchor.top + anchor.bottom - height) / 2)
+                    .min(monitor.bottom - gap - height)
+                    .max(monitor.top + gap);
+                ((self.left - gap - width).max(monitor.left + gap), y)
+            }
+        }
+    }
+
+    /// Sizes the flyout to its icons and places it just off the dock.
     fn layout_flyout(&mut self) {
         let (width, height) = self.flyout_size();
         if width == 0.0 {
@@ -3119,11 +3335,7 @@ impl State {
             let _ = GetMonitorInfoW(MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST), &mut info);
         }
         let margin = (logic::FLYOUT_GAP * scale).round() as i32;
-        let monitor = info.rcMonitor;
-        let x = ((chevron.left + chevron.right - width) / 2)
-            .min(monitor.right - margin - width)
-            .max(monitor.left + margin);
-        let y = self.top - margin - height;
+        let (x, y) = self.popup_origin(chevron, width, height, margin, info.rcMonitor);
         unsafe {
             // Tray updates can relayout an open flyout while an app's menu
             // sits above it. Preserve that order until the flyout opens again.
@@ -3653,7 +3865,13 @@ impl State {
         }
         let anchor = self.item_rect(slot);
         let gap = (6.0 * scale).round() as i32;
-        let available = anchor.top - gap - (info.rcWork.top + gap);
+        // Across the bottom the list rises from the dock; down a side it sits
+        // beside it and uses the screen's full working height.
+        let available = if self.edge.vertical() {
+            info.rcWork.bottom - info.rcWork.top - 2 * gap
+        } else {
+            anchor.top - gap - (info.rcWork.top + gap)
+        };
         let wide = info.rcWork.right - info.rcWork.left - 2 * gap;
         if thumbnails {
             unsafe {
@@ -3700,9 +3918,7 @@ impl State {
             };
             ((width * scale).ceil() as i32, (height * scale).ceil() as i32)
         };
-        let x = ((anchor.left + anchor.right - width) / 2)
-            .min(info.rcWork.right - gap - width)
-            .max(info.rcWork.left + gap);
+        let (x, y) = self.popup_origin(anchor, width, height, gap, info.rcWork);
         self.hide_tip();
         self.windows_hover = self.windows_hover.filter(|&row| row < targets.len());
         self.windows_close_hover = None;
@@ -3711,8 +3927,13 @@ impl State {
         let base_top = anchor.top - gap - height;
         let amount = self.thumbnails.amount();
         let top = if thumbnails {
-            self.thumbnails.set_base(x, base_top);
-            base_top + thumbnails::rise(amount, self.dpi)
+            let rest_top = if self.edge.vertical() { y } else { base_top };
+            self.thumbnails.set_base(x, rest_top, self.edge);
+            if self.edge.vertical() {
+                y
+            } else {
+                base_top + thumbnails::rise(amount, self.dpi)
+            }
         } else {
             base_top
         };
@@ -3721,7 +3942,7 @@ impl State {
                 self.windows,
                 Some(HWND_TOPMOST),
                 x,
-                top,
+                if self.edge.vertical() { y } else { top },
                 width,
                 height,
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
@@ -3844,16 +4065,14 @@ impl State {
             let _ = GetMonitorInfoW(MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST), &mut info);
         }
         let gap = (6.0 * scale).round() as i32;
-        let x = ((anchor.left + anchor.right - width) / 2)
-            .min(info.rcMonitor.right - gap - width)
-            .max(info.rcMonitor.left + gap);
+        let (x, y) = self.popup_origin(anchor, width, height, gap, info.rcMonitor);
         self.tip_text = text;
         unsafe {
             let _ = SetWindowPos(
                 self.tip,
                 Some(HWND_TOPMOST),
                 x,
-                anchor.top - gap - height,
+                y,
                 width,
                 height,
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
@@ -3872,39 +4091,72 @@ impl State {
         Outside::Chevron { owner: self.owner }
     }
 
+    /// Client coordinates in the row's own axes: along the row first, then
+    /// across it. Down a side those are the window's y and x respectively.
+    fn row_point(&self, lp: LPARAM) -> (f32, f32) {
+        let scale = self.dpi as f32 / 96.0;
+        let x = (lp.0 as i16) as f32 / scale;
+        let y = ((lp.0 >> 16) as i16) as f32 / scale;
+        if self.edge.vertical() { (y, x) } else { (x, y) }
+    }
+
     fn client_dips(&self, lp: LPARAM) -> (f32, f32) {
         let scale = self.dpi as f32 / 96.0;
         ((lp.0 as i16) as f32 / scale, ((lp.0 >> 16) as i16) as f32 / scale)
     }
 
+    /// The pointer's coordinate along the row, in physical pixels.
+    fn along_coord(&self, lp: LPARAM) -> i32 {
+        if self.edge.vertical() {
+            (lp.0 >> 16) as i16
+        } else {
+            lp.0 as i16
+        }
+        .into()
+    }
+
     fn hit(&self, lp: LPARAM) -> Option<usize> {
-        let (x, y) = self.client_dips(lp);
+        let (along, cross) = self.row_point(lp);
         let row = self.row_layout();
         let scale = logic::layout_scale(self.app_icon_size);
         if self.app_motion.is_empty() {
-            return row.hit(x, y, scale);
+            return row.hit(along, cross, scale);
         }
         (usize::from(!row.launcher)..=row.apps.count).rev().find(|&index| {
             let (left, opacity) = self.item_position(row, index, scale);
-            opacity > 0.0 && motion::contains([left, 0.0, left + logic::slot(scale), logic::height(scale)], x, y)
+            let extent = row.apps.step(scale);
+            let cross_extent = row.apps.cross(scale);
+            opacity > 0.0
+                && motion::contains(
+                    [
+                        left,
+                        row.cross_left(cross_extent, scale),
+                        left + extent,
+                        row.cross_left(cross_extent, scale) + cross_extent,
+                    ],
+                    along,
+                    cross,
+                )
         })
     }
 
     fn hit_part(&self, lp: LPARAM) -> Option<logic::Part> {
-        let (x, y) = self.client_dips(lp);
+        let (along, cross) = self.row_point(lp);
         let row = self.row_layout();
         let scale = logic::layout_scale(self.app_icon_size);
         let parts = self.parts();
         if self.tray_motion.is_empty() {
-            return row.part_hit(x, y, &parts, scale);
+            return row.part_hit(along, cross, &parts, scale);
         }
         parts.into_iter().rev().find(|&part| {
             self.part_position(row, part, scale).is_some_and(|(left, opacity)| {
+                let width = row.part_width(part, scale);
+                let cross_left = row.cross_left(width, scale);
                 opacity > 0.0
                     && motion::contains(
-                        [left, 0.0, left + row.part_width(part, scale), logic::height(scale)],
-                        x,
-                        y,
+                        [left, cross_left, left + row.part_along(part, scale), cross_left + width],
+                        along,
+                        cross,
                     )
             })
         })
@@ -3927,6 +4179,7 @@ impl State {
                 }
                 return;
             }
+            // The clock opens Notifications on every edge, just like the taskbar.
             logic::Part::Clock => "ms-actioncenter:",
         };
         if let Err(error) = crate::launch::open(target) {
@@ -3972,15 +4225,22 @@ impl State {
         let (width, height) = ((width * scale).ceil() as i32, (height * scale).ceil() as i32);
         let gap = (6.0 * scale).round() as i32;
         self.desktop_pill = Some(desktops);
+        let anchor = self.resting_rect();
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        let (x, y) = unsafe {
+            let _ = GetMonitorInfoW(MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST), &mut info);
+            self.popup_origin(anchor, width, height, gap, info.rcMonitor)
+        };
         unsafe {
             let _ = KillTimer(Some(self.hwnd), TIP_TIMER);
-            let mut dock = RECT::default();
-            let _ = GetWindowRect(self.hwnd, &mut dock);
             let _ = SetWindowPos(
                 self.tip,
                 Some(HWND_TOPMOST),
-                (dock.left + dock.right - width) / 2,
-                dock.top - gap - height,
+                x,
+                y,
                 width,
                 height,
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
@@ -4256,7 +4516,7 @@ impl State {
         self.finish_press(false);
         self.suppress_click = false;
         let scale = logic::layout_scale(self.app_icon_size);
-        let x = (lp.0 as i16) as f32 * 96.0 / self.dpi as f32;
+        let x = self.along_coord(lp) as f32 * 96.0 / self.dpi as f32;
         let target = if let Some(item) = self.hit(lp).and_then(|slot| self.item_at(slot)) {
             PressTarget::App(item.app.id.clone())
         } else {
@@ -4269,7 +4529,7 @@ impl State {
         self.press = Some(Press {
             target,
             sections: self.order,
-            x: (lp.0 as i16).into(),
+            x: self.along_coord(lp),
             dragging: false,
             order: self.items.iter().map(|item| item.app.id.clone()).collect(),
             pins: self.pinned.clone(),
@@ -4279,7 +4539,7 @@ impl State {
         }
     }
 
-    /// Follows the pointer after the system's horizontal drag distance.
+    /// Follows the pointer after the system's drag distance along the row.
     fn drag_to(&mut self, lp: LPARAM, released: bool) -> bool {
         if self.press.is_none() {
             return false;
@@ -4287,10 +4547,11 @@ impl State {
         if !released && unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } >= 0 {
             return self.finish_press(true);
         }
+        let x = self.along_coord(lp);
         let press = self.press.as_mut().unwrap();
-        let x = i32::from(lp.0 as i16);
         if !press.dragging {
-            let threshold = unsafe { GetSystemMetricsForDpi(SM_CXDRAG, self.dpi) }.max(1);
+            let metric = if self.edge.vertical() { SM_CYDRAG } else { SM_CXDRAG };
+            let threshold = unsafe { GetSystemMetricsForDpi(metric, self.dpi) }.max(1);
             if (x - press.x).abs() < threshold {
                 return false;
             }

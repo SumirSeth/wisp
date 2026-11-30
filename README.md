@@ -119,7 +119,7 @@ Type `wifi` or `bluetooth` to go straight to a list.
 
 ### Dock
 
-The dock appears when the pointer touches the bottom edge of a screen, and hides when you move away. To keep it on screen, turn on **Keep the dock visible** in Settings; maximized windows then stop above it. Full-screen apps hide it; touch the bottom edge to reveal it until you move away, in either mode. This works with borderless fullscreen apps; exclusive fullscreen games may block overlays. With autohide on, turn on **Hide only when windows overlap** to keep the dock shown on an empty desktop.
+The dock appears when the pointer touches its screen edge: the bottom by default, or the left or right edge when `dock_edge` says so. It hides when you move away. Down a side the dock becomes a vertical column as thick as the bottom bar, showing just the time; clicking it opens Notifications just like the bottom dock, the launcher grows out of that edge, and windows animate to and from it. To keep it on screen, turn on **Keep the dock visible** in Settings; maximized windows then stop clear of it. Full-screen apps hide it; touch its edge to reveal it until you move away, in either mode. This works with borderless fullscreen apps; exclusive fullscreen games may block overlays. With autohide on, turn on **Hide only when windows overlap** to keep the dock shown on an empty desktop.
 
 | Do this | To |
 | --- | --- |
@@ -166,10 +166,11 @@ Open **Settings** by typing `settings` in the launcher or from Wisp's tray icon,
 | `check_for_updates` | `true` | Checks daily for new stable releases, except on metered connections |
 | `hide_taskbar` | `true` | Hides the Windows taskbar while Wisp runs |
 | `dock` | `true` | Shows the dock |
-| `dock_autohide` | `true` | Hides the dock until the pointer touches the bottom edge. `false` keeps it visible. |
+| `dock_autohide` | `true` | Hides the dock until the pointer touches its edge. `false` keeps it visible. |
 | `dock_dodge_windows` | `false` | With autohide on, stays visible until a window overlaps the dock. |
-| `dock_margin` | `9` | The gap below the dock, in DIPs, from 0 to 24. `0` puts the dock on the screen edge. |
+| `dock_margin` | `9` | The gap between the dock and its edge, in DIPs, from 0 to 24. `0` puts the dock on the screen edge. |
 | `dock_screen` | `"pointer"` | `"pointer"` shows the dock on the screen the pointer touches, or the main screen while it stays visible; `"main"`; or a screen chosen in Settings |
+| `dock_edge` | `"bottom"` | `"bottom"`, `"left"` or `"right"`. Down a side the dock's row becomes a column as thick as the bottom bar, with a time-only clock that opens Notifications when clicked; the launcher grows out of it, and windows minimize to and restore from that edge. |
 | `dock_search_button` | `true` | Shows the search button at the start of the dock |
 | `window_list` | `"multiple"` | `"multiple"` lists an app's windows on hover when it has more than one; `"always"` or `"off"` |
 | `dock_icon_size` | `32` | App icon size in the dock, 24–40 DIP |
