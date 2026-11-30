@@ -27,6 +27,7 @@ mod install;
 mod launch;
 mod messages;
 mod migration;
+mod minimize;
 mod morph;
 mod native_settings;
 mod render;

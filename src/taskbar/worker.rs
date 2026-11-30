@@ -17,6 +17,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{Error, HRESULT, Result};
 
 use super::TaskbarHider;
+use crate::dock::logic::Edge;
 pub use crate::messages::WM_TASKBAR_RESULT;
 
 /// Wakes the worker's message loop to read its jobs.
@@ -29,7 +30,7 @@ enum Job {
     Reapply,
     /// A shell broadcast or hook message the hider reacts to.
     Message(u32),
-    KeepBottom(bool),
+    KeepEdge(Edge, bool),
     Peek,
     PeekTick,
     /// Restore now and answer, for quitting.
@@ -127,8 +128,8 @@ impl TaskbarWorker {
         self.send(Job::Message(msg));
     }
 
-    pub fn keep_bottom(&self, keep: bool) {
-        self.send(Job::KeepBottom(keep));
+    pub fn keep_edge(&self, edge: Edge, keep: bool) {
+        self.send(Job::KeepEdge(edge, keep));
     }
 
     pub fn peek(&self) {
@@ -256,9 +257,9 @@ fn handle(job: Job, hider: &mut Option<TaskbarHider>, owner: HWND, report: &impl
                 result: result.map_err(Failure::from),
             });
         }
-        Job::KeepBottom(keep) => {
+        Job::KeepEdge(edge, keep) => {
             if let Some(hider) = hider {
-                hider.keep_bottom(keep);
+                hider.keep_edge(edge, keep);
             }
         }
         Job::Peek => {

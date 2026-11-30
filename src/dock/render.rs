@@ -16,6 +16,7 @@ use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, GetForegroundWindow};
 use windows::core::{PCWSTR, Result, w};
+use windows_numerics::Matrix3x2;
 
 /// Vertical layout, in DIPs, shared by the app slots and the status parts.
 /// Icons sit a little above center to leave room for the running indicator.
@@ -130,6 +131,7 @@ pub struct Renderer {
 pub struct Frame<'a> {
     pub(super) now: Instant,
     pub layout: logic::RowLayout,
+    pub edge: logic::Edge,
     pub dpi: u32,
     pub palette: &'a Palette,
     pub items: &'a [Item],
@@ -260,6 +262,17 @@ fn create_formats(dw: &IDWriteFactory, text: PCWSTR, display: PCWSTR, icons: PCW
 impl Frame<'_> {
     fn count(&self) -> usize {
         self.items.len().saturating_sub(self.scroll).min(self.capacity)
+    }
+
+    /// Down a side each part keeps its horizontal drawing, but moves to its
+    /// own band: the along coordinate becomes the band's top, and the cross
+    /// origin centers the part in the column. Across the bottom nothing moves.
+    fn band(&self, base: Matrix3x2, along: f32, cross: f32) -> Matrix3x2 {
+        if self.edge.vertical() {
+            base * Matrix3x2::translation(self.snap(cross - along), self.snap(along))
+        } else {
+            base
+        }
     }
 
     /// Rounds a DIP coordinate to the nearest physical pixel, for crisp edges.
@@ -921,23 +934,22 @@ fn draw_flyout(target: &mut Target, frame: &FlyoutFrame) -> Result<()> {
     Ok(())
 }
 
-/// A one-pixel vertical rule at `x`, between the apps and the status.
+/// A one-pixel rule across the row at `x`, turning with the dock's edge.
 fn separator(target: &Target, frame: &Frame, x: f32) {
     let x = frame.snap(x);
     unsafe {
-        target.brush.SetColor(&D2D1_COLOR_F {
-            a: if frame.palette.text.r > 0.5 { 0.14 } else { 0.12 },
-            ..frame.palette.text
-        });
-        target.rt.FillRectangle(
-            &frame.snap_rect(
+        target.brush.SetColor(&frame.palette.divider);
+        let area = if frame.edge.vertical() {
+            frame.snap_rect(0.0, x, frame.layout.cross(frame.layout_scale), x + frame.hairline())
+        } else {
+            frame.snap_rect(
                 x,
                 17.0 * frame.layout_scale,
                 x + frame.hairline(),
                 39.0 * frame.layout_scale,
-            ),
-            &target.brush,
-        );
+            )
+        };
+        target.rt.FillRectangle(&area, &target.brush);
     }
 }
 
@@ -951,6 +963,10 @@ unsafe fn draw(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
             scroll,
             ..
         } = frame;
+        // The launcher may already have transformed the target. Every band is
+        // placed relative to that transform, then the original is restored.
+        let mut base = Matrix3x2::identity();
+        target.rt.GetTransform(&mut base);
         let running = frame.count();
         if frame.layout.apps.divider() {
             separator(
@@ -963,11 +979,15 @@ unsafe fn draw(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
         let foreground = GetForegroundWindow().0 as isize;
         let now = frame.now;
         target.bitmaps.retain(|key, _| icons.contains_key(key));
+        let cross = frame
+            .layout
+            .cross_left(frame.layout.apps.cross(frame.layout_scale), frame.layout_scale);
         for index in usize::from(!frame.layout.launcher)..=running {
             let slot = logic::slot(frame.layout_scale);
             let item = index.checked_sub(1).and_then(|i| items.get(i + scroll));
             let transition = item.and_then(|item| frame.app_motion.get(&item.key));
             let (draw_x, opacity) = motion::app_slot(frame.layout, index, *scroll, frame.layout_scale, transition, now);
+            target.rt.SetTransform(&frame.band(base, draw_x, cross));
             let active = item.is_some_and(|item| item.windows.iter().any(|window| window.hwnd == foreground));
             let progress = frame.hover_levels.get(index).copied().unwrap_or(0.0);
             if progress > 0.0 {
@@ -1054,11 +1074,17 @@ unsafe fn draw(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
                 continue;
             }
             let slot = logic::slot(frame.layout_scale);
-            let x = logic::left_scaled(1, frame.layout_scale)
-                + (position - *scroll as f32) * logic::SLOT * frame.layout_scale;
+            let along = frame.layout.left(1, frame.layout_scale)
+                + (position - *scroll as f32) * frame.layout.apps.step(frame.layout_scale);
+            target.rt.SetTransform(&frame.band(base, along, cross));
             let size = *app_icon_size * motion::zoom(opacity);
             let top = ICON_CENTER_Y * frame.layout_scale - size / 2.0;
-            let rect = frame.snap_rect(x + (slot - size) / 2.0, top, x + (slot + size) / 2.0, top + size);
+            let rect = frame.snap_rect(
+                along + (slot - size) / 2.0,
+                top,
+                along + (slot + size) / 2.0,
+                top + size,
+            );
             if let Some((key, pixels)) = icons
                 .get_key_value(&exit.app.id)
                 .or_else(|| exit.exe_icon.as_ref().and_then(|key| icons.get_key_value(key)))
@@ -1076,6 +1102,7 @@ unsafe fn draw(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
                 text(&target.rt, &target.brush, &formats.letter, &initial, rect);
             }
         }
+        target.rt.SetTransform(&base);
         Ok(())
     }
 }
@@ -1131,6 +1158,8 @@ fn draw_status(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
         frame.tray.iter().any(|shown| shown.icon.key() == *key)
             || frame.tray_exits.iter().any(|exit| exit.shown.icon.key() == *key)
     });
+    let mut base_transform = Matrix3x2::identity();
+    unsafe { target.rt.GetTransform(&mut base_transform) };
     let mut previous_right = None;
     for (_, left, width) in frame.layout.sections(frame.layout_scale) {
         if previous_right.is_some_and(|right| left - right > logic::OWN_INNER_GAP * frame.layout_scale + 0.01) {
@@ -1150,14 +1179,30 @@ fn draw_status(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
                     .and_then(|motion| motion.inline);
                 (
                     shown,
-                    motion::inline_slot(left, index, frame.layout_scale, transition, frame.now),
+                    motion::inline_slot(
+                        left,
+                        index,
+                        frame.layout_scale,
+                        frame.layout.part_along(part, frame.layout_scale) / frame.layout_scale,
+                        transition,
+                        frame.now,
+                    ),
                 )
             })
         } else {
             None
         };
-        let (left, opacity) = tray_icon_at.map_or((left, 1.0), |(_, position)| position);
-        let right = left + frame.layout.part_width(part, frame.layout_scale);
+        let (along, opacity) = tray_icon_at.map_or((left, 1.0), |(_, position)| position);
+        let part_width = frame.layout.part_width(part, frame.layout_scale);
+        let left = along;
+        let right = left + part_width;
+        unsafe {
+            target.rt.SetTransform(&frame.band(
+                base_transform,
+                along,
+                frame.layout.cross_left(part_width, frame.layout_scale),
+            ));
+        }
         if *hover_part == Some(part) && *hover_part_level > 0.0 {
             let mut color = p.row_selected;
             let eased = *hover_part_level * *hover_part_level * (3.0 - 2.0 * *hover_part_level);
@@ -1169,8 +1214,7 @@ fn draw_status(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
                 right - 2.0 * frame.layout_scale,
                 &color,
             );
-        }
-        if part == Part::Chevron && frame.flyout_open {
+        } else if part == Part::Chevron && frame.flyout_open {
             tile(
                 target,
                 frame,
@@ -1342,9 +1386,16 @@ fn draw_status(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
                 }
                 Part::Clock => {
                     brush.SetColor(&p.text);
-                    text(rt, brush, &formats.time, &status.time, upper);
-                    brush.SetColor(&p.subtext);
-                    text(rt, brush, &formats.value, &status.date, lower);
+                    if frame.edge.vertical() {
+                        // The side dock keeps only the time, centered in its
+                        // thin band; clicking it opens Notifications instead.
+                        let area = rect(left, 14.0 * frame.layout_scale, right, 42.0 * frame.layout_scale);
+                        text(rt, brush, &formats.time, &status.time, area);
+                    } else {
+                        text(rt, brush, &formats.time, &status.time, upper);
+                        brush.SetColor(&p.subtext);
+                        text(rt, brush, &formats.value, &status.date, lower);
+                    }
                 }
                 Part::Chevron | Part::Tray(_) => {}
             }
@@ -1355,17 +1406,36 @@ fn draw_status(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
         for exit in frame.tray_exits {
             let Some(inline) = exit.motion.inline else { continue };
             let (position, opacity, _) = inline.value(frame.now);
+            let along = if frame.edge.vertical() {
+                base + (position + 0.5) * logic::HEIGHT * frame.layout_scale
+            } else {
+                base + (chevron + (position + 0.5) * logic::TRAY_W) * frame.layout_scale
+            };
+            if frame.edge.vertical() {
+                unsafe {
+                    target.rt.SetTransform(
+                        &frame.band(
+                            base_transform,
+                            along,
+                            frame
+                                .layout
+                                .cross_left(logic::slot(frame.layout_scale), frame.layout_scale),
+                        ),
+                    );
+                }
+            }
             tray_icon(
                 target,
                 frame.dpi,
                 &exit.shown,
-                base + (chevron + (position + 0.5) * logic::TRAY_W) * frame.layout_scale,
+                along + logic::slot(frame.layout_scale) / 2.0,
                 (TILE_TOP + TILE_BOTTOM) / 2.0 * frame.layout_scale,
                 opacity,
                 1.0,
             )?;
         }
     }
+    unsafe { target.rt.SetTransform(&base_transform) };
     Ok(())
 }
 

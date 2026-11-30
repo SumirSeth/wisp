@@ -80,6 +80,8 @@ pub struct Config {
     pub highlight_color: String,
     /// How much of the acrylic or mica backdrop shows through, 0 to 100.
     pub transparency: u32,
+    /// `"bottom"`, `"left"`, or `"right"`: the screen edge the dock sits on.
+    pub dock_edge: String,
     pub hotkey: String,
     pub win_key: bool,
     pub max_results: usize,

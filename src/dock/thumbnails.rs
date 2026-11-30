@@ -70,7 +70,7 @@ pub struct Thumbnails {
     dpi: u32,
     owner: HWND,
     /// Popup position at rest, so the rise never drifts from the layout.
-    base: Option<(i32, i32)>,
+    base: Option<(i32, i32, logic::Edge)>,
     /// Aspect-derived tile widths, in DIPs.
     pub widths: Vec<f32>,
     /// Number of sources with room in the popup.
@@ -260,20 +260,20 @@ impl Thumbnails {
     }
 
     /// Records the popup's rest position for the rise to settle back to.
-    pub fn set_base(&mut self, left: i32, top: i32) {
-        self.base = Some((left, top));
+    pub fn set_base(&mut self, left: i32, top: i32, edge: logic::Edge) {
+        self.base = Some((left, top, edge));
     }
 
     /// The entire popup, labels included, rises into place with the fade.
     fn rise(&self, popup: HWND, dpi: u32, amount: f32) {
-        let Some((left, top)) = self.base else { return };
-        let rise = rise(amount, dpi);
+        let Some((left, top, edge)) = self.base else { return };
+        let (dx, dy) = rise_offset(amount, dpi, edge);
         unsafe {
             let _ = SetWindowPos(
                 popup,
                 None,
-                left,
-                top + rise,
+                left + dx,
+                top + dy,
                 0,
                 0,
                 SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
@@ -366,9 +366,18 @@ impl Drop for Thumbnails {
     }
 }
 
-/// How far below its rest position the popup sits for the current fade amount.
+/// How far the popup sits from its rest position for the current fade amount.
 pub(super) fn rise(amount: f32, dpi: u32) -> i32 {
     ((1.0 - amount.clamp(0.0, 1.0)) * RISE * (dpi as f32 / 96.0)).round() as i32
+}
+
+pub(super) fn rise_offset(amount: f32, dpi: u32, edge: logic::Edge) -> (i32, i32) {
+    let distance = rise(amount, dpi);
+    match edge {
+        logic::Edge::Bottom => (0, distance),
+        logic::Edge::Left => (-distance, 0),
+        logic::Edge::Right => (distance, 0),
+    }
 }
 
 /// The transparent Chromium signal has no rendering or input of its own.
@@ -378,7 +387,8 @@ unsafe extern "system" fn signal_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: L
 
 #[cfg(test)]
 mod tests {
-    use super::rise;
+    use super::{rise, rise_offset};
+    use crate::dock::logic::Edge;
 
     #[test]
     fn preview_rise_settles_at_rest_and_scales_with_dpi() {
@@ -397,5 +407,14 @@ mod tests {
         // already at rest.
         assert!(rise(0.5, 96) > 4);
         assert!(rise(0.5, 96) < rise(0.0, 96));
+    }
+
+    #[test]
+    fn preview_rise_stays_on_the_icon_centerline_for_side_docks() {
+        assert_eq!(rise_offset(0.0, 96, Edge::Bottom), (0, 10));
+        assert_eq!(rise_offset(0.0, 96, Edge::Left), (-10, 0));
+        assert_eq!(rise_offset(0.0, 96, Edge::Right), (10, 0));
+        assert_eq!(rise_offset(1.0, 96, Edge::Left), (0, 0));
+        assert_eq!(rise_offset(0.0, 192, Edge::Right), (20, 0));
     }
 }

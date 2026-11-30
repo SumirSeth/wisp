@@ -23,6 +23,7 @@ mod worker;
 use state::Rect;
 pub use worker::{Outcome, TaskbarWorker, WM_TASKBAR_RESULT};
 
+use crate::dock::logic::Edge;
 pub use crate::messages::WM_RECOVERY_DONE;
 pub use crate::messages::WM_TASKBAR_SHOW;
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -529,9 +530,9 @@ pub struct TaskbarHider {
     taskbar_created: u32,
     /// When the user asked to see the taskbar; hiding waits until they are done.
     peek: Option<Instant>,
-    /// Leaves the primary screen's bottom to a dock that keeps its own space,
-    /// instead of reclaiming the taskbar's strip there.
-    keep_bottom: bool,
+    /// Leaves the dock's edge of its screen to a dock that keeps its own
+    /// space, instead of reclaiming the taskbar's strip there.
+    keep_edge: Option<Edge>,
     _thread: PhantomData<Rc<()>>,
 }
 
@@ -588,7 +589,7 @@ impl TaskbarHider {
             restored: false,
             taskbar_created: unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) },
             peek: None,
-            keep_bottom: false,
+            keep_edge: None,
             _thread: PhantomData,
         };
         if hook.is_invalid() {
@@ -658,11 +659,11 @@ impl TaskbarHider {
         Ok(())
     }
 
-    /// With `keep`, leaves the bottom of the primary screen's work area to
-    /// the dock's app bar. The taskbar is auto-hide while hidden, so Windows
-    /// keeps no space for it there anyway.
-    pub fn keep_bottom(&mut self, keep: bool) {
-        self.keep_bottom = keep;
+    /// With `keep`, leaves `edge` of the dock's screen to the dock's app bar.
+    /// The taskbar is auto-hide while hidden, so Windows keeps no space for it
+    /// there anyway.
+    pub fn keep_edge(&mut self, edge: Edge, keep: bool) {
+        self.keep_edge = keep.then_some(edge);
     }
 
     pub fn is_active(&self) -> bool {
@@ -789,11 +790,21 @@ impl TaskbarHider {
             let mut target = monitor.work;
             for bar in current.iter().filter(|bar| bar.monitor == monitor.bounds) {
                 let reclaimed = state::reclaimed_work(monitor.bounds, target, bar.rect);
-                // The dock's app bar owns the bottom; reclaiming would erase it.
-                if self.keep_bottom && monitor.bounds == dock_bounds {
-                    target = Rect {
-                        bottom: target.bottom,
-                        ..reclaimed
+                // The dock's app bar owns its strip; reclaiming would erase it.
+                if let Some(edge) = self.keep_edge.filter(|_| monitor.bounds == dock_bounds) {
+                    target = match edge {
+                        Edge::Bottom => Rect {
+                            bottom: target.bottom,
+                            ..reclaimed
+                        },
+                        Edge::Left => Rect {
+                            left: target.left,
+                            ..reclaimed
+                        },
+                        Edge::Right => Rect {
+                            right: target.right,
+                            ..reclaimed
+                        },
                     };
                 } else {
                     target = reclaimed;

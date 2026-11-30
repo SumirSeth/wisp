@@ -35,14 +35,21 @@ pub(super) fn app_slot(
     transition.map_or((left, 1.0), |transition| {
         let (position, opacity, _) = transition.value(now);
         let destination = (slot - 1 + scroll) as f32;
-        (left + (position - destination) * super::logic::SLOT * scale, opacity)
+        (left + (position - destination) * row.apps.step(scale), opacity)
     })
 }
 
-pub(super) fn inline_slot(left: f32, index: usize, scale: f32, transition: Option<Motion>, now: Instant) -> (f32, f32) {
+pub(super) fn inline_slot(
+    left: f32,
+    index: usize,
+    scale: f32,
+    step: f32,
+    transition: Option<Motion>,
+    now: Instant,
+) -> (f32, f32) {
     transition.map_or((left, 1.0), |transition| {
         let (position, opacity, _) = transition.value(now);
-        (left + (position - index as f32) * super::logic::TRAY_W * scale, opacity)
+        (left + (position - index as f32) * step * scale, opacity)
     })
 }
 
