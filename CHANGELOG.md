@@ -2,6 +2,12 @@
 
 User-facing changes in each release. Each release on GitHub lists these notes and its pull requests.
 
+## Unreleased
+
+### Fixes
+
+- Power saver stays on after you turn it on. Windows re-checked its battery threshold about a second later and turned it off again. (by @lukas0711)
+
 ## 0.9.1 - 2026-11-30
 
 ### New
