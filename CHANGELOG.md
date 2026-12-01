@@ -6,19 +6,19 @@ User-facing changes in each release. Each release on GitHub lists these notes an
 
 ### New
 
-- A new look for Search, Now and the dock: violet-grey surfaces, the Windows accent for selection and toggles, and keycaps for shortcuts. (by @lukas0711)
-- **Transparency** in Settings sets how much of Acrylic or Mica shows through. The dock and launcher blur the windows behind them, also while the dock morphs into the launcher. (by @lukas0711, fixes #147)
-- **Highlight color** in Settings, or `highlight_color` in the config, sets the selection color: the Windows accent, a named color or your own. (by @lukas0711)
-- Search results are grouped into sections with headers. Apps show where they live instead of "App", and files and folders get their own icons. (by @lukas0711)
-- Now has a brightness slider for laptop screens and DDC/CI monitors. The Wi-Fi and Bluetooth tiles show their versions, such as Wi-Fi 6E. (by @lukas0711)
+- A new look for Search, Now and the dock: violet-grey surfaces, the Windows accent for selection and toggles, and keycaps for shortcuts. (#157, by @lukas0711)
+- **Transparency** in Settings sets how much of Acrylic or Mica shows through. The dock and launcher blur the windows behind them, also while the dock morphs into the launcher. (#157, by @lukas0711, fixes #147)
+- **Highlight color** in Settings, or `highlight_color` in the config, sets the selection color: the Windows accent, a named color or your own. (#157, by @lukas0711)
+- Search results are grouped into sections with headers. Apps show where they live instead of "App", and files and folders get their own icons. (#157, by @lukas0711)
+- Now has a brightness slider for laptop screens and DDC/CI monitors. The Wi-Fi and Bluetooth tiles show their versions, such as Wi-Fi 6E. (#157, by @lukas0711)
 
 ### Changes
 
-- Now cards sit on one grid as tall as a search result, and the panel is only as tall as its grid. The Wi-Fi list shows known networks at once while it scans. (by @lukas0711)
+- Now cards sit on one grid as tall as a search result, and the panel is only as tall as its grid. The Wi-Fi list shows known networks at once while it scans. (#157, by @lukas0711)
 
 ### Fixes
 
-- Long titles in the dock's window list end in an ellipsis instead of wrapping onto a hidden second line. (by @lukas0711)
+- Long titles in the dock's window list end in an ellipsis instead of wrapping onto a hidden second line. (#157, by @lukas0711)
 
 ## 0.9.1 - 2026-11-30
 
