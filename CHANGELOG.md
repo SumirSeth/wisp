@@ -7,7 +7,7 @@ User-facing changes in each release. Each release on GitHub lists these notes an
 ### Fixes
 
 - Power saver stays on after you turn it on. Windows re-checked its battery threshold about a second later and turned it off again. (#158, by @lukas0711)
-- **Open file location** opens the folder in the file manager you chose for folders, instead of always in Explorer. (by @lukas0711)
+- **Open file location** opens the folder in the file manager you chose for folders, instead of always in Explorer. (#159, by @lukas0711)
 
 ## 0.9.1 - 2026-11-30
 
