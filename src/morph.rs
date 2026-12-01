@@ -1,6 +1,8 @@
 //! Physical-pixel geometry for the shared dock/launcher surface.
 use windows::Win32::Foundation::RECT;
 
+use crate::dock::logic::Edge;
+
 pub const OPEN_MS: f32 = 155.0;
 pub const CLOSE_MS: f32 = 135.0;
 
@@ -31,8 +33,20 @@ pub fn bounds(from: RECT, to: RECT, progress: f32) -> RECT {
 }
 
 /// Both rendering and pointer coordinates use this bottom-centered offset.
+#[cfg(test)]
 pub fn content_offset(width: f32, height: f32, content_width: f32, content_height: f32) -> (f32, f32) {
-    ((width - content_width) / 2.0, height - content_height)
+    content_offset_on(Edge::Bottom, width, height, content_width, content_height)
+}
+
+/// Pins the launcher's content to the edge it grows from. Across the bottom
+/// the content is centered and rests on the bottom; down a side it is pinned
+/// to that side and centered vertically.
+pub fn content_offset_on(edge: Edge, width: f32, height: f32, content_width: f32, content_height: f32) -> (f32, f32) {
+    match edge {
+        Edge::Bottom => ((width - content_width) / 2.0, height - content_height),
+        Edge::Left => (0.0, (height - content_height) / 2.0),
+        Edge::Right => (width - content_width, (height - content_height) / 2.0),
+    }
 }
 
 #[cfg(test)]
@@ -81,5 +95,20 @@ mod tests {
             let (x, y) = content_offset(500. * scale, 200. * scale, 680. * scale, 487. * scale);
             assert_eq!((x, y), (-90. * scale, -287. * scale));
         }
+    }
+
+    #[test]
+    fn side_content_stays_on_the_dock_edge() {
+        let (x, y) = content_offset_on(Edge::Left, 680., 500., 680., 500.);
+        assert_eq!((x, y), (0., 0.));
+        let (x, y) = content_offset_on(Edge::Right, 680., 500., 680., 500.);
+        assert_eq!((x, y), (0., 0.));
+        // Mid-morph, before the launcher has grown to its full width.
+        let (x, y) = content_offset_on(Edge::Left, 56., 500., 680., 500.);
+        assert_eq!((x, y), (0., 0.));
+        let (x, y) = content_offset_on(Edge::Right, 56., 500., 680., 500.);
+        assert_eq!((x, y), (-624., 0.));
+        let (x, y) = content_offset_on(Edge::Right, 680., 460., 680., 500.);
+        assert_eq!((x, y), (0., -20.));
     }
 }
