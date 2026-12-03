@@ -2442,10 +2442,19 @@ impl Launcher {
     /// grid needs, as far as the screen has room, whatever the result count.
     fn view_height(&self) -> f32 {
         let list = self.list_rows() as f32 * layout::ROW_H;
+        let room = self.rows_that_fit as f32 * layout::ROW_H;
         match &self.surface {
-            Some(open) if open.widgets.iter().any(|w| w.quick.is_some()) => {
-                let room = self.rows_that_fit as f32 * layout::ROW_H;
-                nav::content_height(&open.rects).min(room)
+            Some(open) if open.widgets.iter().any(|w| w.quick.is_some()) => nav::content_height(&open.rects).min(room),
+            // Now's submenus (Wi-Fi, Bluetooth, Sound) keep the Now panel's
+            // height rather than the search's row count.
+            Some(open)
+                if open
+                    .parent
+                    .and_then(|p| self.surfaces.specs.get(p))
+                    .is_some_and(|spec| spec.parts.iter().any(|p| matches!(p, surface::Part::Quick))) =>
+            {
+                let now = surface::quick::widgets(&self.command_state);
+                nav::content_height(&nav::layout(&now, crate::render::surface_width())).min(room)
             }
             _ => list,
         }
