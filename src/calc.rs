@@ -17,7 +17,7 @@ pub fn evaluate(input: &str) -> Option<f64> {
     let has_digit = s.chars().any(|c| c.is_ascii_digit());
     let allowed = s
         .chars()
-        .all(|c| c.is_ascii_alphanumeric() || c.is_whitespace() || "+-*/%^().×÷".contains(c));
+        .all(|c| c.is_ascii_alphanumeric() || c.is_whitespace() || "+-*/%^().,×÷".contains(c));
     if !has_operator || !has_digit || !allowed {
         return None;
     }
@@ -159,13 +159,13 @@ impl Parser {
             }
             return Some(value);
         }
-        if c.is_ascii_digit() || c == '.' {
+        if c.is_ascii_digit() || c == '.' || c == ',' {
             let start = self.pos;
-            while matches!(self.peek(), Some(c) if c.is_ascii_digit() || c == '.') {
+            while matches!(self.peek(), Some(c) if c.is_ascii_digit() || c == '.' || c == ',') {
                 self.pos += 1;
             }
             let text: String = self.chars[start..self.pos].iter().collect();
-            return text.parse().ok();
+            return number(&text);
         }
         if c.is_ascii_alphabetic() {
             let start = self.pos;
@@ -191,6 +191,30 @@ impl Parser {
         }
         None
     }
+}
+
+/// Reads `2.5` and `2,5` alike. When a number has both marks, as in
+/// `1.234,5` or `1,234.5`, the last one is the decimal mark and the other
+/// groups digits; one mark repeated, as in `1.000.000`, only groups digits.
+fn number(text: &str) -> Option<f64> {
+    let Some(last) = text.rfind(['.', ',']) else {
+        return text.parse().ok();
+    };
+    let mark = &text[last..=last];
+    let (whole, fraction) = if text.matches(mark).count() == 1 {
+        (&text[..last], &text[last + 1..])
+    } else {
+        (text, "")
+    };
+    let mut groups = whole.split(['.', ',']);
+    let first = groups.next()?;
+    let grouped = whole.len() > first.len();
+    let one_kind = !(whole.contains('.') && whole.contains(','));
+    if grouped && (!one_kind || first.is_empty() || first.len() > 3 || !groups.all(|g| g.len() == 3)) {
+        return None;
+    }
+    let digits: String = whole.chars().filter(char::is_ascii_digit).collect();
+    format!("{digits}.{fraction}").parse().ok()
 }
 
 fn apply(func: &str, x: f64) -> Option<f64> {
@@ -233,6 +257,18 @@ mod tests {
         assert_eq!(calc("2 ^ 3 ^ 2").as_deref(), Some("512"));
         assert_eq!(calc("-2 ^ 2").as_deref(), Some("-4"));
         assert_eq!(calc("3 × 4 ÷ 2").as_deref(), Some("6"));
+    }
+
+    #[test]
+    fn reads_comma_and_dot_as_decimal_marks() {
+        assert_eq!(calc("2,5 * 2").as_deref(), Some("5"));
+        assert_eq!(calc("2.5 * 2").as_deref(), Some("5"));
+        assert_eq!(calc("0,1 + 0.2").as_deref(), Some("0.3"));
+        assert_eq!(calc(",5 + 1").as_deref(), Some("1.5"));
+        assert_eq!(calc("1.234,5 + 1").as_deref(), Some("1235.5"));
+        assert_eq!(calc("1,234.5 + 1").as_deref(), Some("1235.5"));
+        assert_eq!(calc("1.000.000 / 4").as_deref(), Some("250000"));
+        assert_eq!(calc("1,5,2 + 1"), None);
     }
 
     #[test]
