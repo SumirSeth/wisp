@@ -1623,7 +1623,7 @@ unsafe fn draw_surface(
                         rt,
                         &widget.label,
                         &fm.title,
-                        rect(text_x, top + 12.0, text_right, top + 32.0),
+                        rect(text_x, mid - 19.0, text_right, mid + 1.0),
                         brush,
                     );
                     brush.SetColor(&p.subtext);
@@ -1631,7 +1631,7 @@ unsafe fn draw_surface(
                         rt,
                         &widget.detail,
                         &fm.subtitle,
-                        rect(text_x, top + 33.0, text_right, top + 51.0),
+                        rect(text_x, mid + 1.0, text_right, mid + 18.0),
                         brush,
                     );
                     let mid = top + ROW_H.min(r.h) / 2.0;
