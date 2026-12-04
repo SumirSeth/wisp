@@ -274,6 +274,17 @@ impl Thumbnails {
         }
     }
 
+    /// Finishes a preview fade immediately when animation effects are disabled.
+    pub fn snap_shown(&mut self, popup: HWND, dpi: u32) {
+        if self.anim.take().is_some() && !self.owner.is_invalid() {
+            unsafe {
+                let _ = KillTimer(Some(self.owner), TIMER);
+            }
+        }
+        self.rise(popup, dpi, 1.0);
+        self.place(popup, dpi, 1.0);
+    }
+
     /// Starts the fade in when the previews first appear.
     pub fn begin_show(&mut self, owner: HWND, popup: HWND, dpi: u32) {
         self.owner = owner;

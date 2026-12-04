@@ -3433,12 +3433,14 @@ impl State {
 
     /// Starts the fade in when the previews first appear.
     fn show_thumb_anim(&mut self) {
-        self.thumbnails.begin_show(self.hwnd, self.windows, self.dpi);
+        if self.animations_enabled {
+            self.thumbnails.begin_show(self.hwnd, self.windows, self.dpi);
+        }
     }
 
     /// Starts the fade out, closing at once when there is nothing to animate.
     fn hide_thumb_anim(&mut self) {
-        if !self.thumbnails.begin_hide(self.hwnd) {
+        if !self.animations_enabled || !self.thumbnails.begin_hide(self.hwnd) {
             self.hide_windows();
         }
     }
@@ -4797,6 +4799,16 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
                             s.app_exits.clear();
                             s.tray_motion.clear();
                             s.tray_exits.clear();
+                            s.flyout_settle = None;
+                            if s.flyout_open {
+                                s.layout_flyout();
+                            }
+                            if s.thumbnails.animating_out() {
+                                s.hide_windows();
+                            } else if !s.thumbnails.is_empty() {
+                                let (popup, dpi) = (s.windows, s.dpi);
+                                s.thumbnails.snap_shown(popup, dpi);
+                            }
                             s.animate_hover();
                             let height = (logic::height(logic::layout_scale(s.app_icon_size)) * s.dpi as f32 / 96.0)
                                 .round() as i32;
@@ -5010,8 +5022,8 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
                         }
                     }
                     s.hover = None;
-                    s.animate_hover();
                     s.hover_part = None;
+                    s.animate_hover();
                     s.hover_tip(None);
                     s.leave_windows();
                     let _ = InvalidateRect(Some(hwnd), None, false);
