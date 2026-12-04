@@ -3698,12 +3698,20 @@ impl State {
         self.windows_close_hover = None;
         self.windows_rows = rows;
         self.windows_targets = targets;
+        let base_top = anchor.top - gap - height;
+        let amount = self.thumbnails.amount();
+        let top = if thumbnails {
+            self.thumbnails.set_base(x, base_top);
+            base_top + thumbnails::rise(amount, self.dpi)
+        } else {
+            base_top
+        };
         unsafe {
             let _ = SetWindowPos(
                 self.windows,
                 Some(HWND_TOPMOST),
                 x,
-                anchor.top - gap - height,
+                top,
                 width,
                 height,
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
@@ -3711,7 +3719,6 @@ impl State {
             let _ = InvalidateRect(Some(self.windows), None, false);
         }
         if thumbnails {
-            self.thumbnails.set_base(x, anchor.top - gap - height);
             // A resize can move tiles beneath a stationary pointer.
             if self.windows_hover.is_some() {
                 let mut point = POINT::default();
@@ -3724,7 +3731,7 @@ impl State {
                 }
             }
             self.thumbnails.visible = self.windows_targets.len();
-            self.place_thumbnails(self.thumbnails.amount());
+            self.place_thumbnails(amount);
         }
     }
 

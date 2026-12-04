@@ -42,6 +42,17 @@ struct Anim {
     to: f32,
 }
 
+impl Anim {
+    fn sample(self, now: Instant) -> (f32, bool) {
+        let duration = if self.to == 1.0 { SHOW_MS } else { HIDE_MS };
+        let progress = now.duration_since(self.started).as_secs_f32() / (duration as f32 / 1000.0);
+        (
+            self.from + (self.to - self.from) * crate::ease::smoothstep(progress),
+            progress >= 1.0,
+        )
+    }
+}
+
 /// Popup-owned registrations and fade lifetime.
 #[derive(Default)]
 pub struct Thumbnails {
@@ -72,12 +83,7 @@ impl Thumbnails {
 
     /// How far the previews are currently faded in.
     pub fn amount(&self) -> f32 {
-        let Some(anim) = self.anim else { return 1.0 };
-        let duration = if anim.to == 1.0 { SHOW_MS } else { HIDE_MS };
-        let t = (anim.started.elapsed().as_secs_f32() / (duration as f32 / 1000.0)).clamp(0.0, 1.0);
-        // The same gentle curve both ways, so the rise reads as deliberate
-        // travel rather than a flicker at the head of the animation.
-        anim.from + (anim.to - anim.from) * crate::ease::smoothstep(t)
+        self.anim.map_or(1.0, |anim| anim.sample(Instant::now()).0)
     }
 
     /// Whether the popup is fading towards hidden.
@@ -123,7 +129,6 @@ impl Thumbnails {
             self.refresh_sizes();
             return;
         }
-        let amount = self.amount();
         let anim = self.anim;
         self.close();
         self.anim = anim;
@@ -183,7 +188,6 @@ impl Thumbnails {
             self.previews.push(preview);
         }
         self.refresh_sizes();
-        self.place(popup, dpi, amount);
     }
 
     /// Refreshes source sizes without replacing any DWM registration.
@@ -254,9 +258,9 @@ impl Thumbnails {
     }
 
     /// The entire popup, labels included, rises into place with the fade.
-    fn rise(&self, popup: HWND, dpi: u32) {
+    fn rise(&self, popup: HWND, dpi: u32, amount: f32) {
         let Some((left, top)) = self.base else { return };
-        let rise = rise(self.amount(), dpi);
+        let rise = rise(amount, dpi);
         unsafe {
             let _ = SetWindowPos(
                 popup,
@@ -282,7 +286,7 @@ impl Thumbnails {
             to: 1.0,
         });
         self.place(popup, dpi, 0.0);
-        self.rise(popup, dpi);
+        self.rise(popup, dpi, 0.0);
         unsafe {
             let _ = SetTimer(Some(owner), TIMER, 16, None);
         }
@@ -324,12 +328,10 @@ impl Thumbnails {
     /// should be closed by the caller.
     pub fn step(&mut self, owner: HWND, popup: HWND, dpi: u32) -> bool {
         let Some(anim) = self.anim else { return false };
-        let duration = if anim.to == 1.0 { SHOW_MS } else { HIDE_MS };
-        let t = anim.started.elapsed().as_secs_f32() / (duration as f32 / 1000.0);
-        let amount = self.amount();
-        self.rise(popup, dpi);
+        let (amount, done) = anim.sample(Instant::now());
+        self.rise(popup, dpi, amount);
         self.place(popup, dpi, amount);
-        if t < 1.0 {
+        if !done {
             return false;
         }
         unsafe {
@@ -347,7 +349,7 @@ impl Drop for Thumbnails {
 }
 
 /// How far below its rest position the popup sits for the current fade amount.
-fn rise(amount: f32, dpi: u32) -> i32 {
+pub(super) fn rise(amount: f32, dpi: u32) -> i32 {
     ((1.0 - amount.clamp(0.0, 1.0)) * RISE * (dpi as f32 / 96.0)).round() as i32
 }
 
