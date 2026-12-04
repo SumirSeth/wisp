@@ -569,6 +569,7 @@ struct State {
     order: [logic::Section; 9],
     press: Option<Press>,
     suppress_click: bool,
+    motion_sample: Instant,
     app_motion: HashMap<String, motion::Motion>,
     app_exits: Vec<AppExit>,
     palette: Palette,
@@ -949,6 +950,7 @@ impl Dock {
             order: logic::DEFAULT_ORDER,
             press: None,
             suppress_click: false,
+            motion_sample: Instant::now(),
             app_motion: HashMap::new(),
             app_exits: Vec::new(),
             palette: Palette::new(true, true),
@@ -1667,7 +1669,8 @@ impl State {
     }
 
     fn request_motion_tick(&mut self) {
-        self.hover_tick.get_or_insert_with(Instant::now);
+        self.motion_sample = Instant::now();
+        self.hover_tick.get_or_insert(self.motion_sample);
         unsafe { SetTimer(Some(self.hwnd), HOVER_TIMER, 10, None) };
     }
 
@@ -1920,7 +1923,7 @@ impl State {
     }
 
     fn step_collection_motion(&mut self) -> bool {
-        let now = Instant::now();
+        let now = self.motion_sample;
         self.app_motion.retain(|_, motion| motion.value(now).2);
         self.app_exits.retain(|exit| exit.motion.value(now).2);
         self.tray_motion.retain(|_, motion| motion.order.value(now).2);
@@ -1934,6 +1937,7 @@ impl State {
     fn paint(&mut self, rt: Option<&windows::Win32::Graphics::Direct2D::ID2D1HwndRenderTarget>) -> Result<()> {
         let _span = crate::util::perf::Span::new("dock_paint");
         let hwnd = self.hwnd;
+        let now = self.motion_sample;
         let parts = self.parts();
         let layout = self.row_layout();
         let State {
@@ -1960,6 +1964,7 @@ impl State {
             ..
         } = self;
         let frame = &render::Frame {
+            now,
             layout,
             dpi: *dpi,
             palette,
@@ -2746,6 +2751,7 @@ impl State {
 
     fn step_hover(&mut self) {
         let now = Instant::now();
+        self.motion_sample = now;
         let step = self.hover_tick.replace(now).map_or(1.0, |last| {
             now.duration_since(last).as_secs_f32() * 1000.0 / crate::util::perf::slowdown() / HOVER_MS
         });
@@ -2924,21 +2930,44 @@ impl State {
         self.status.parts(self.row_layout().tray, self.status_placement)
     }
 
-    /// A part's rectangle on screen where the dock rests, in physical pixels.
-    fn part_rect(&self, part: logic::Part) -> Option<RECT> {
-        let layout_scale = logic::layout_scale(self.app_icon_size);
-        let row = self.row_layout();
-        let left = row.part_left(part, layout_scale)?;
-        Some(self.span_rect(left, row.part_width(part, layout_scale)))
+    fn part_position(&self, row: logic::RowLayout, part: logic::Part, scale: f32) -> Option<(f32, f32)> {
+        let left = row.part_left(part, scale)?;
+        let logic::Part::Tray(position) = part else {
+            return Some((left, 1.0));
+        };
+        let transition = self
+            .inline
+            .get(position)
+            .and_then(|&index| self.tray_motion.get(&self.tray[index].icon.key()))
+            .and_then(|motion| motion.inline);
+        Some(motion::inline_slot(
+            left,
+            position,
+            scale,
+            transition,
+            self.motion_sample,
+        ))
     }
 
-    /// An app's animated slot rectangle on screen, in physical pixels.
-    fn item_rect(&self, slot: usize, now: Instant) -> RECT {
+    /// A part's animated rectangle on screen, in physical pixels.
+    fn part_rect(&self, part: logic::Part) -> Option<RECT> {
         let scale = logic::layout_scale(self.app_icon_size);
+        let row = self.row_layout();
+        let (left, _) = self.part_position(row, part, scale)?;
+        Some(self.span_rect(left, row.part_width(part, scale)))
+    }
+
+    fn item_position(&self, row: logic::RowLayout, slot: usize, scale: f32) -> (f32, f32) {
         let transition = self
             .item_at(slot)
             .and_then(|item| self.app_motion.get(&item.app.id.to_lowercase()));
-        let (left, _) = motion::app_slot(self.row_layout(), slot, self.scroll, scale, transition, now);
+        motion::app_slot(row, slot, self.scroll, scale, transition, self.motion_sample)
+    }
+
+    /// An app's animated slot rectangle on screen, in physical pixels.
+    fn item_rect(&self, slot: usize) -> RECT {
+        let scale = logic::layout_scale(self.app_icon_size);
+        let (left, _) = self.item_position(self.row_layout(), slot, scale);
         self.span_rect(left, logic::slot(scale))
     }
 
@@ -2965,19 +2994,40 @@ impl State {
         }
     }
 
-    /// A flyout cell's rectangle on screen, in physical pixels.
+    fn flyout_geometry(&self) -> motion::FlyoutGeometry {
+        motion::FlyoutGeometry::new(self.hidden.len(), self.flyout_settle, self.motion_sample)
+    }
+
+    fn flyout_cell(&self, geometry: &motion::FlyoutGeometry, index: usize) -> ([f32; 4], f32) {
+        let key = self.tray[self.hidden[index]].icon.key();
+        geometry.cell(index, self.tray_motion.get(&key), self.motion_sample)
+    }
+
+    /// A flyout cell's animated rectangle on screen, in physical pixels.
     fn cell_rect(&self, index: usize) -> RECT {
         let scale = self.dpi as f32 / 96.0;
         let mut flyout = RECT::default();
         let _ = unsafe { GetWindowRect(self.flyout, &mut flyout) };
-        let (left, top) = logic::flyout_cell(index);
+        let ([left, top, right, bottom], _) = self.flyout_cell(&self.flyout_geometry(), index);
         let px = |dip: f32| (dip * scale).round() as i32;
         RECT {
             left: flyout.left + px(left),
             top: flyout.top + px(top),
-            right: flyout.left + px(left + logic::FLYOUT_CELL),
-            bottom: flyout.top + px(top + logic::FLYOUT_CELL),
+            right: flyout.left + px(right),
+            bottom: flyout.top + px(bottom),
         }
+    }
+
+    fn flyout_hit(&self, lp: LPARAM) -> Option<usize> {
+        let (x, y) = self.client_dips(lp);
+        let geometry = self.flyout_geometry();
+        if geometry.zoom == 1.0 && self.tray_motion.is_empty() {
+            return logic::flyout_hit(x, y, self.hidden.len());
+        }
+        (0..self.hidden.len()).rev().find(|&index| {
+            let (rect, opacity) = self.flyout_cell(&geometry, index);
+            opacity > 0.0 && motion::contains(rect, x, y)
+        })
     }
 
     /// Tells the tray host where icons are, for apps that place their
@@ -3611,7 +3661,7 @@ impl State {
             return false;
         }
         self.windows_aim
-            .aiming_at(now, self.item_rect(slot, now), popup, self.dpi as f32 / 96.0)
+            .aiming_at(now, self.item_rect(slot), popup, self.dpi as f32 / 96.0)
     }
 
     /// Updates titles by handle, preserving the displayed order and click targets
@@ -3663,7 +3713,7 @@ impl State {
             self.hide_windows();
             return;
         }
-        let anchor = self.item_rect(slot, Instant::now());
+        let anchor = self.item_rect(slot);
         let gap = (6.0 * scale).round() as i32;
         let available = anchor.top - gap - (info.rcWork.top + gap);
         let wide = info.rcWork.right - info.rcWork.left - 2 * gap;
@@ -3877,23 +3927,42 @@ impl State {
         Outside::Chevron { owner: self.owner }
     }
 
-    fn hit(&self, lp: LPARAM) -> Option<usize> {
+    fn client_dips(&self, lp: LPARAM) -> (f32, f32) {
         let scale = self.dpi as f32 / 96.0;
-        self.row_layout().hit(
-            (lp.0 as i16) as f32 / scale,
-            ((lp.0 >> 16) as i16) as f32 / scale,
-            logic::layout_scale(self.app_icon_size),
-        )
+        ((lp.0 as i16) as f32 / scale, ((lp.0 >> 16) as i16) as f32 / scale)
+    }
+
+    fn hit(&self, lp: LPARAM) -> Option<usize> {
+        let (x, y) = self.client_dips(lp);
+        let row = self.row_layout();
+        let scale = logic::layout_scale(self.app_icon_size);
+        if self.app_motion.is_empty() {
+            return row.hit(x, y, scale);
+        }
+        (usize::from(!row.launcher)..=row.apps.count).rev().find(|&index| {
+            let (left, opacity) = self.item_position(row, index, scale);
+            opacity > 0.0 && motion::contains([left, 0.0, left + logic::slot(scale), logic::height(scale)], x, y)
+        })
     }
 
     fn hit_part(&self, lp: LPARAM) -> Option<logic::Part> {
-        let scale = self.dpi as f32 / 96.0;
-        self.row_layout().part_hit(
-            (lp.0 as i16) as f32 / scale,
-            ((lp.0 >> 16) as i16) as f32 / scale,
-            &self.parts(),
-            logic::layout_scale(self.app_icon_size),
-        )
+        let (x, y) = self.client_dips(lp);
+        let row = self.row_layout();
+        let scale = logic::layout_scale(self.app_icon_size);
+        let parts = self.parts();
+        if self.tray_motion.is_empty() {
+            return row.part_hit(x, y, &parts, scale);
+        }
+        parts.into_iter().rev().find(|&part| {
+            self.part_position(row, part, scale).is_some_and(|(left, opacity)| {
+                opacity > 0.0
+                    && motion::contains(
+                        [left, 0.0, left + row.part_width(part, scale), logic::height(scale)],
+                        x,
+                        y,
+                    )
+            })
+        })
     }
 
     /// Opens Now, the calendar, or the tray target.
@@ -5335,18 +5404,12 @@ unsafe fn popup_wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
         let Ok(mut s) = cell.try_borrow_mut() else {
             return DefWindowProcW(hwnd, msg, wp, lp);
         };
-        let scale = s.dpi as f32 / 96.0;
-        let cell_at = |s: &State, lp: LPARAM| {
-            logic::flyout_hit(
-                (lp.0 as i16) as f32 / scale,
-                ((lp.0 >> 16) as i16) as f32 / scale,
-                s.hidden.len(),
-            )
-        };
         match msg {
             WM_PAINT => {
                 let mut paint = PAINTSTRUCT::default();
                 let _ = BeginPaint(hwnd, &mut paint);
+                let geometry = s.flyout_geometry();
+                let now = s.motion_sample;
                 let State {
                     tray,
                     hidden,
@@ -5354,7 +5417,6 @@ unsafe fn popup_wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
                     tray_exits,
                     palette,
                     dpi,
-                    flyout_settle,
                     flyout_hover,
                     flyout_renderer,
                     tip_renderer,
@@ -5383,10 +5445,8 @@ unsafe fn popup_wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
                             tray_motion,
                             tray_exits,
                             hover: *flyout_hover,
-                            open: flyout_settle.map_or(1.0, |started| {
-                                (started.elapsed().as_secs_f32() * 1000.0 / motion::FLYOUT_SETTLE_MS as f32)
-                                    .clamp(0.0, 1.0)
-                            }),
+                            geometry,
+                            now,
                         },
                     )
                 };
@@ -5398,7 +5458,7 @@ unsafe fn popup_wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
             }
             _ if tip => {}
             WM_MOUSEMOVE => {
-                let hover = cell_at(&s, lp);
+                let hover = s.flyout_hit(lp);
                 if s.flyout_hover != hover {
                     s.flyout_hover = hover;
                     let _ = InvalidateRect(Some(hwnd), None, false);
@@ -5421,7 +5481,7 @@ unsafe fn popup_wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
             // A click uses an icon and closes the flyout, as on the taskbar's
             // overflow. A right-click keeps it open beside the icon's menu.
             WM_LBUTTONUP | WM_RBUTTONUP => {
-                if let Some(position) = cell_at(&s, lp)
+                if let Some(position) = s.flyout_hit(lp)
                     && let Some(&index) = s.hidden.get(position)
                 {
                     let rect = s.cell_rect(position);

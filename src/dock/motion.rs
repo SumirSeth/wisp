@@ -37,6 +37,51 @@ pub(super) fn app_slot(
     })
 }
 
+pub(super) fn inline_slot(left: f32, index: usize, scale: f32, transition: Option<Motion>, now: Instant) -> (f32, f32) {
+    transition.map_or((left, 1.0), |transition| {
+        let (position, opacity, _) = transition.value(now);
+        (left + (position - index as f32) * super::logic::TRAY_W * scale, opacity)
+    })
+}
+
+pub(super) struct FlyoutGeometry {
+    width: f32,
+    height: f32,
+    pub zoom: f32,
+}
+
+impl FlyoutGeometry {
+    pub fn new(count: usize, opening: Option<Instant>, now: Instant) -> Self {
+        let (width, height) = super::logic::flyout_size(count);
+        let zoom = opening.map_or(1.0, |started| {
+            flyout_settle(now.duration_since(started).as_secs_f32() * 1000.0 / FLYOUT_SETTLE_MS as f32)
+        });
+        Self { width, height, zoom }
+    }
+
+    /// Samples one cell's drawn and interactive bounds, in DIPs.
+    pub fn cell(&self, index: usize, transition: Option<&super::TrayMotion>, now: Instant) -> ([f32; 4], f32) {
+        let (x, y, opacity) = transition.map_or_else(
+            || {
+                let (x, y) = super::logic::flyout_cell(index);
+                (x, y, 1.0)
+            },
+            |motion| {
+                let (x, opacity, _) = motion.x.value(now);
+                (x, motion.y.value(now).0, opacity)
+            },
+        );
+        let left = self.width / 2.0 + (x - self.width / 2.0) * self.zoom;
+        let top = self.height / 2.0 + (y - self.height / 2.0) * self.zoom;
+        let size = super::logic::FLYOUT_CELL * self.zoom;
+        ([left, top, left + size, top + size], opacity)
+    }
+}
+
+pub(super) fn contains([left, top, right, bottom]: [f32; 4], x: f32, y: f32) -> bool {
+    (left..right).contains(&x) && (top..bottom).contains(&y)
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct Motion {
     pub from: f32,
@@ -90,6 +135,17 @@ impl Motion {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn flyout_hits_use_zoomed_cell_edges() {
+        let start = Instant::now();
+        let (opening, _) = FlyoutGeometry::new(5, Some(start), start).cell(0, None, start);
+        let (rest, _) = FlyoutGeometry::new(5, None, start).cell(0, None, start);
+        assert!(contains(rest, rest[0], rest[1]));
+        assert!(!contains(opening, rest[0], rest[1]));
+        assert!(contains(opening, opening[0], opening[1]));
+        assert!(!contains(opening, opening[2], opening[1]));
+    }
 
     #[test]
     fn transition_reaches_both_identity_position_and_opacity_endpoints() {

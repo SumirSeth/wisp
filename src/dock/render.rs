@@ -128,6 +128,7 @@ pub struct Renderer {
 }
 
 pub struct Frame<'a> {
+    pub(super) now: Instant,
     pub layout: logic::RowLayout,
     pub dpi: u32,
     pub palette: &'a Palette,
@@ -163,8 +164,8 @@ pub struct FlyoutFrame<'a> {
     pub(super) tray_motion: &'a HashMap<Key, TrayMotion>,
     pub(super) tray_exits: &'a [TrayExit],
     pub hover: Option<usize>,
-    /// Opening progress, for the flyout's settling bounce.
-    pub open: f32,
+    pub(super) geometry: motion::FlyoutGeometry,
+    pub(super) now: Instant,
 }
 
 fn create_formats(dw: &IDWriteFactory, text: PCWSTR, display: PCWSTR, icons: PCWSTR, scale: f32) -> Result<Formats> {
@@ -885,31 +886,12 @@ fn draw_flyout(target: &mut Target, frame: &FlyoutFrame) -> Result<()> {
     });
     let scale = frame.dpi as f32 / 96.0;
     let snap = |dip: f32| (dip * scale).round() / scale;
-    let cell = logic::FLYOUT_CELL;
-    let zoom = motion::flyout_settle(frame.open);
-    let (grid_width, grid_height) = logic::flyout_size(frame.hidden.len().max(1));
-    let center = |x: f32, y: f32| {
-        (
-            grid_width / 2.0 + (x - grid_width / 2.0) * zoom,
-            grid_height / 2.0 + (y - grid_height / 2.0) * zoom,
-        )
-    };
-    let now = Instant::now();
+    let zoom = frame.geometry.zoom;
     for (index, icon) in shown.iter().enumerate() {
-        let key = icon.icon.key();
-        let (left, top, opacity) = frame.tray_motion.get(&key).map_or_else(
-            || {
-                let (left, top) = logic::flyout_cell(index);
-                (left, top, 1.0)
-            },
-            |motion| {
-                let (left, opacity, _) = motion.x.value(now);
-                let (top, _, _) = motion.y.value(now);
-                (left, top, opacity)
-            },
-        );
-        let (hl, ht) = center(left, top);
-        let (hr, hb) = center(left + cell, top + cell);
+        let ([hl, ht, hr, hb], opacity) =
+            frame
+                .geometry
+                .cell(index, frame.tray_motion.get(&icon.icon.key()), frame.now);
         if frame.hover == Some(index) {
             unsafe {
                 target.brush.SetColor(&frame.palette.row_selected);
@@ -922,14 +904,19 @@ fn draw_flyout(target: &mut Target, frame: &FlyoutFrame) -> Result<()> {
                 );
             }
         }
-        let (ix, iy) = center(left + cell / 2.0, top + cell / 2.0);
-        tray_icon(target, frame.dpi, icon, ix, iy, opacity, zoom)?;
+        tray_icon(target, frame.dpi, icon, (hl + hr) / 2.0, (ht + hb) / 2.0, opacity, zoom)?;
     }
     for exit in frame.tray_exits {
-        let (left, opacity, _) = exit.motion.x.value(now);
-        let (top, _, _) = exit.motion.y.value(now);
-        let (ix, iy) = center(left + cell / 2.0, top + cell / 2.0);
-        tray_icon(target, frame.dpi, &exit.shown, ix, iy, opacity, zoom)?;
+        let ([left, top, right, bottom], opacity) = frame.geometry.cell(0, Some(&exit.motion), frame.now);
+        tray_icon(
+            target,
+            frame.dpi,
+            &exit.shown,
+            (left + right) / 2.0,
+            (top + bottom) / 2.0,
+            opacity,
+            zoom,
+        )?;
     }
     Ok(())
 }
@@ -974,7 +961,7 @@ unsafe fn draw(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
             );
         }
         let foreground = GetForegroundWindow().0 as isize;
-        let now = Instant::now();
+        let now = frame.now;
         target.bitmaps.retain(|key, _| icons.contains_key(key));
         for index in usize::from(!frame.layout.launcher)..=running {
             let slot = logic::slot(frame.layout_scale);
@@ -1174,11 +1161,26 @@ fn draw_status(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
         let Some(left) = frame.layout.part_left(part, frame.layout_scale) else {
             continue;
         };
+        let tray_icon_at = if let Part::Tray(index) = part {
+            frame.inline.get(index).and_then(|&i| frame.tray.get(i)).map(|shown| {
+                let transition = frame
+                    .tray_motion
+                    .get(&shown.icon.key())
+                    .and_then(|motion| motion.inline);
+                (
+                    shown,
+                    motion::inline_slot(left, index, frame.layout_scale, transition, frame.now),
+                )
+            })
+        } else {
+            None
+        };
+        let (left, opacity) = tray_icon_at.map_or((left, 1.0), |(_, position)| position);
         let right = left + frame.layout.part_width(part, frame.layout_scale);
         if *hover_part == Some(part) && *hover_part_level > 0.0 {
             let mut color = p.row_selected;
             let eased = *hover_part_level * *hover_part_level * (3.0 - 2.0 * *hover_part_level);
-            color.a *= eased;
+            color.a *= eased * opacity;
             tile(
                 target,
                 frame,
@@ -1210,27 +1212,10 @@ fn draw_status(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
                 text(&target.rt, &target.brush, &formats.chevron, glyph, area);
                 continue;
             }
-            Part::Tray(index) => {
-                if let Some(shown) = frame.inline.get(index).and_then(|&i| frame.tray.get(i)) {
+            Part::Tray(_) => {
+                if let Some((shown, _)) = tray_icon_at {
                     let middle = (TILE_TOP + TILE_BOTTOM) / 2.0 * frame.layout_scale;
-                    let motion = frame
-                        .tray_motion
-                        .get(&shown.icon.key())
-                        .and_then(|motion| motion.inline);
-                    let (position, opacity) = motion.map_or((index as f32, 1.0), |motion| {
-                        let (position, opacity, _) = motion.value(Instant::now());
-                        (position, opacity)
-                    });
-                    tray_icon(
-                        target,
-                        frame.dpi,
-                        shown,
-                        left + frame.layout.part_width(part, frame.layout_scale) / 2.0
-                            + (position - index as f32) * logic::TRAY_W * frame.layout_scale,
-                        middle,
-                        opacity,
-                        1.0,
-                    )?;
+                    tray_icon(target, frame.dpi, shown, (left + right) / 2.0, middle, opacity, 1.0)?;
                 }
                 continue;
             }
