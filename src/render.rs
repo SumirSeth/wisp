@@ -298,10 +298,105 @@ struct Target {
     quick_text: HashMap<(String, u8, u32, u32), IDWriteTextLayout>,
 }
 
+struct SearchAssets {
+    page: ID2D1PathGeometry,
+    page_lines: ID2D1PathGeometry,
+    folder: ID2D1PathGeometry,
+    stroke: ID2D1StrokeStyle,
+    enter: Keycap,
+    tab: Keycap,
+}
+
+struct Keycap {
+    layout: IDWriteTextLayout,
+    width: f32,
+}
+
+impl Keycap {
+    fn new(dw: &IDWriteFactory, format: &IDWriteTextFormat, key: &str) -> Result<Self> {
+        unsafe {
+            let layout = dw.CreateTextLayout(&wide(key), format, 200.0, 18.0)?;
+            let mut metrics = DWRITE_TEXT_METRICS::default();
+            layout.GetMetrics(&mut metrics)?;
+            let width = metrics.width.ceil() + 12.0;
+            layout.SetMaxWidth(width)?;
+            Ok(Self { layout, width })
+        }
+    }
+}
+
+impl SearchAssets {
+    fn new(d2d: &ID2D1Factory, dw: &IDWriteFactory, keys: &IDWriteTextFormat) -> Result<Self> {
+        unsafe {
+            let stroke = d2d.CreateStrokeStyle(
+                &D2D1_STROKE_STYLE_PROPERTIES {
+                    startCap: D2D1_CAP_STYLE_ROUND,
+                    endCap: D2D1_CAP_STYLE_ROUND,
+                    dashCap: D2D1_CAP_STYLE_FLAT,
+                    lineJoin: D2D1_LINE_JOIN_ROUND,
+                    miterLimit: 10.0,
+                    dashStyle: D2D1_DASH_STYLE_SOLID,
+                    dashOffset: 0.0,
+                },
+                None,
+            )?;
+            let page = outline(
+                d2d,
+                &[
+                    (
+                        &[
+                            at(-7.5, -10.0),
+                            at(2.5, -10.0),
+                            at(7.5, -5.0),
+                            at(7.5, 10.0),
+                            at(-7.5, 10.0),
+                        ],
+                        true,
+                    ),
+                    (&[at(2.5, -10.0), at(2.5, -5.0), at(7.5, -5.0)], false),
+                ],
+            )?;
+            let page_lines = outline(
+                d2d,
+                &[
+                    (&[at(-4.0, 1.0), at(4.0, 1.0)], false),
+                    (&[at(-4.0, 4.5), at(2.0, 4.5)], false),
+                ],
+            )?;
+            let folder = outline(
+                d2d,
+                &[
+                    (
+                        &[
+                            at(-10.0, -7.5),
+                            at(-3.0, -7.5),
+                            at(-0.5, -4.5),
+                            at(10.0, -4.5),
+                            at(10.0, 7.5),
+                            at(-10.0, 7.5),
+                        ],
+                        true,
+                    ),
+                    (&[at(-10.0, -1.5), at(10.0, -1.5)], false),
+                ],
+            )?;
+            Ok(Self {
+                page,
+                page_lines,
+                folder,
+                stroke,
+                enter: Keycap::new(dw, keys, "Enter")?,
+                tab: Keycap::new(dw, keys, "Tab")?,
+            })
+        }
+    }
+}
+
 pub struct Renderer {
     d2d: ID2D1Factory,
     dwrite: IDWriteFactory,
     formats: Formats,
+    search: SearchAssets,
     target: Option<Target>,
     dpi: f32,
     input_scroll: f32,
@@ -345,9 +440,11 @@ impl Renderer {
             ] {
                 format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
             }
+            let search = SearchAssets::new(&d2d, &dwrite, &formats.keys)?;
             Ok(Self {
                 d2d,
                 dwrite,
+                search,
                 formats,
                 target: None,
                 dpi: 96.0,
@@ -468,13 +565,17 @@ impl Renderer {
             }
             rt.SetTransform(&Matrix3x2::translation(x, y));
             let drawn = if frame.opacity > 0.0 {
-                draw_frame(&self.dwrite, &self.formats, target, &mut self.input_scroll, frame).and_then(|()| {
-                    match &frame.surface {
-                        Some(surface) => {
-                            draw_surface(&self.dwrite, &self.formats, target, frame, surface, &mut self.stops)
-                        }
-                        None => Ok(()),
-                    }
+                draw_frame(
+                    &self.dwrite,
+                    &self.formats,
+                    &self.search,
+                    target,
+                    &mut self.input_scroll,
+                    frame,
+                )
+                .and_then(|()| match &frame.surface {
+                    Some(surface) => draw_surface(&self.dwrite, &self.formats, target, frame, surface, &mut self.stops),
+                    None => Ok(()),
                 })
             } else {
                 Ok(())
@@ -626,11 +727,9 @@ impl Fonts {
     }
 }
 
-/// Lines of a 1.25 DIP outline, as Segoe Fluent's glyphs draw them: round
-/// caps and joins. Each figure is its points and whether it closes.
-unsafe fn outline(rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, figures: &[(&[Vector2], bool)]) -> Result<()> {
+/// Builds a reusable outline centered at the origin.
+unsafe fn outline(factory: &ID2D1Factory, figures: &[(&[Vector2], bool)]) -> Result<ID2D1PathGeometry> {
     unsafe {
-        let factory = rt.GetFactory()?;
         let path = factory.CreatePathGeometry()?;
         let sink = path.Open()?;
         for (points, closed) in figures {
@@ -643,91 +742,12 @@ unsafe fn outline(rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, figures:
             });
         }
         sink.Close()?;
-        let style = factory.CreateStrokeStyle(
-            &D2D1_STROKE_STYLE_PROPERTIES {
-                startCap: D2D1_CAP_STYLE_ROUND,
-                endCap: D2D1_CAP_STYLE_ROUND,
-                dashCap: D2D1_CAP_STYLE_FLAT,
-                lineJoin: D2D1_LINE_JOIN_ROUND,
-                miterLimit: 10.0,
-                dashStyle: D2D1_DASH_STYLE_SOLID,
-                dashOffset: 0.0,
-            },
-            None,
-        )?;
-        rt.DrawGeometry(&path, brush, 1.25, &style);
-        Ok(())
+        Ok(path)
     }
 }
 
 fn at(x: f32, y: f32) -> Vector2 {
     Vector2 { X: x, Y: y }
-}
-
-/// A page with a folded corner and the file's extension on it, centered on
-/// `c`, in the size of the other result glyphs.
-unsafe fn file_icon(
-    rt: &ID2D1RenderTarget,
-    brush: &ID2D1SolidColorBrush,
-    format: &IDWriteTextFormat,
-    c: Vector2,
-    name: &str,
-) -> Result<()> {
-    let (l, t, r, b, fold) = (c.X - 7.5, c.Y - 10.0, c.X + 7.5, c.Y + 10.0, 5.0);
-    unsafe {
-        outline(
-            rt,
-            brush,
-            &[
-                (&[at(l, t), at(r - fold, t), at(r, t + fold), at(r, b), at(l, b)], true),
-                (&[at(r - fold, t), at(r - fold, t + fold), at(r, t + fold)], false),
-            ],
-        )?;
-        let extension = std::path::Path::new(name)
-            .extension()
-            .and_then(|e| e.to_str())
-            .filter(|e| !e.is_empty() && e.chars().count() <= 4)
-            .map(str::to_uppercase);
-        match extension {
-            Some(extension) => draw_text(rt, &extension, format, rect(l - 3.0, c.Y, r + 3.0, c.Y + 8.0), brush),
-            // Without one, two lines of text.
-            None => outline(
-                rt,
-                brush,
-                &[
-                    (&[at(l + 3.5, c.Y + 1.0), at(r - 3.5, c.Y + 1.0)], false),
-                    (&[at(l + 3.5, c.Y + 4.5), at(r - 5.5, c.Y + 4.5)], false),
-                ],
-            )?,
-        }
-        Ok(())
-    }
-}
-
-/// A folder with a tab, centered on `c`, in the size of the other result glyphs.
-unsafe fn folder_icon(rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, c: Vector2) -> Result<()> {
-    let (l, t, r, b) = (c.X - 10.0, c.Y - 7.5, c.X + 10.0, c.Y + 7.5);
-    unsafe {
-        outline(
-            rt,
-            brush,
-            &[
-                (
-                    &[
-                        at(l, t),
-                        at(l + 7.0, t),
-                        at(l + 9.5, t + 3.0),
-                        at(r, t + 3.0),
-                        at(r, b),
-                        at(l, b),
-                    ],
-                    true,
-                ),
-                // The front's top edge, below the tab.
-                (&[at(l, t + 6.0), at(r, t + 6.0)], false),
-            ],
-        )
-    }
 }
 
 /// The vertical middle of a surface row or card at `top`, `h` tall: a quiet
@@ -803,6 +823,7 @@ unsafe fn caret_x(layout: &IDWriteTextLayout, pos: u32) -> f32 {
 unsafe fn draw_frame(
     dw: &IDWriteFactory,
     fm: &Formats,
+    search: &SearchAssets,
     t: &mut Target,
     input_scroll: &mut f32,
     f: &Frame,
@@ -980,15 +1001,28 @@ unsafe fn draw_frame(
                     match item.kind {
                         Kind::File | Kind::Folder if item.glyph.is_none() => {
                             brush.SetColor(&p.icon);
-                            let center = Vector2 {
-                                X: ICON_X + ICON / 2.0,
-                                Y: mid,
-                            };
+                            rt.SetTransform(&Matrix3x2::translation(ox + ICON_X + ICON / 2.0, oy + mid));
                             if item.kind == Kind::Folder {
-                                folder_icon(rt, brush, center)?;
+                                rt.DrawGeometry(&search.folder, brush, 1.25, &search.stroke);
                             } else {
-                                file_icon(rt, brush, &fm.extension, center, &item.title)?;
+                                rt.DrawGeometry(&search.page, brush, 1.25, &search.stroke);
+                                let extension = std::path::Path::new(&item.title)
+                                    .extension()
+                                    .and_then(|e| e.to_str())
+                                    .filter(|e| !e.is_empty() && e.chars().count() <= 4);
+                                if let Some(extension) = extension {
+                                    draw_text(
+                                        rt,
+                                        &extension.to_uppercase(),
+                                        &fm.extension,
+                                        rect(-10.5, 0.0, 10.5, 8.0),
+                                        brush,
+                                    );
+                                } else {
+                                    rt.DrawGeometry(&search.page_lines, brush, 1.25, &search.stroke);
+                                }
                             }
+                            rt.SetTransform(&Matrix3x2::translation(ox, oy));
                         }
                         Kind::App if item.glyph.is_none() => {
                             let letter = item
@@ -1077,13 +1111,12 @@ unsafe fn draw_frame(
                 if selected && !item.enter_label().is_empty() {
                     // "Open [Enter]", then "[Tab]" when the item has more to show.
                     let mut right = width - PAD - 14.0;
-                    let caps: &[&str] = if more { &["Enter", "Tab"] } else { &["Enter"] };
-                    for (i, cap) in caps.iter().rev().enumerate() {
-                        if i > 0 {
-                            right -= 10.0;
-                        }
-                        right -= keycap(dw, fm, rt, brush, p, cap, right, mid)? + 6.0;
+                    if more {
+                        keycap(&search.tab, rt, brush, p, right, mid);
+                        right -= search.tab.width + 16.0;
                     }
+                    keycap(&search.enter, rt, brush, p, right, mid);
+                    right -= search.enter.width + 6.0;
                     brush.SetColor(&p.icon);
                     draw_text(
                         rt,
@@ -1127,24 +1160,17 @@ unsafe fn draw_frame(
     }
 }
 
-/// A keycap ending at `right`, centered on `mid`; returns its width.
-#[allow(clippy::too_many_arguments)]
+/// A keycap ending at `right`, centered on `mid`.
 unsafe fn keycap(
-    dw: &IDWriteFactory,
-    fm: &Formats,
+    key: &Keycap,
     rt: &ID2D1RenderTarget,
     brush: &ID2D1SolidColorBrush,
     p: &Palette,
-    key: &str,
     right: f32,
     mid: f32,
-) -> Result<f32> {
+) {
     unsafe {
-        let layout = dw.CreateTextLayout(&wide(key), &fm.keys, 200.0, 18.0)?;
-        let mut metrics = DWRITE_TEXT_METRICS::default();
-        layout.GetMetrics(&mut metrics)?;
-        let w = metrics.width.ceil() + 12.0;
-        let cap = rect(right - w, mid - 9.0, right, mid + 9.0);
+        let cap = rect(right - key.width, mid - 9.0, right, mid + 9.0);
         brush.SetColor(&p.background_solid);
         rt.FillRoundedRectangle(&rounded(cap, 4.0), brush);
         brush.SetColor(&D2D1_COLOR_F { a: 0.14, ..p.text });
@@ -1158,8 +1184,7 @@ unsafe fn keycap(
             None,
         );
         brush.SetColor(&p.icon);
-        draw_text(rt, key, &fm.keys, cap, brush);
-        Ok(w)
+        rt.DrawTextLayout(at(cap.left, cap.top), &key.layout, brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
     }
 }
 
