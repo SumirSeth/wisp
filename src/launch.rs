@@ -126,9 +126,16 @@ pub fn update_settings() -> Result<()> {
 /// Ask the shell for the effective default verb, including machine-wide
 /// registrations and Directory overrides. No explicit "open" verb is forced.
 fn other_file_manager() -> bool {
+    folder_handler_is_custom(association_command)
+}
+
+fn folder_handler_is_custom(mut resolve: impl FnMut(&str) -> Option<String>) -> bool {
+    // Directory is the more specific association. Its Explorer command must
+    // also override a custom command inherited from Folder.
     ["Directory", "Folder"]
         .into_iter()
-        .any(|class| association_command(class).is_some_and(|command| is_other_file_manager(&command)))
+        .find_map(&mut resolve)
+        .is_some_and(|command| is_other_file_manager(&command))
 }
 
 fn association_command(class: &str) -> Option<String> {
@@ -204,6 +211,26 @@ pub fn is_cancelled(error: &windows::core::Error) -> bool {
 
 #[cfg(test)]
 mod file_manager_tests {
+    #[test]
+    fn directory_handler_takes_precedence_over_folder_fallback() {
+        use super::folder_handler_is_custom;
+        assert!(!folder_handler_is_custom(|class| Some(
+            if class == "Directory" {
+                "explorer.exe %1"
+            } else {
+                "files.exe %1"
+            }
+            .into()
+        )));
+        assert!(folder_handler_is_custom(
+            |class| (class == "Directory").then(|| "files.exe %1".into())
+        ));
+        assert!(folder_handler_is_custom(
+            |class| (class == "Folder").then(|| "files.exe %1".into())
+        ));
+        assert!(!folder_handler_is_custom(|_| None));
+    }
+
     #[test]
     fn failed_custom_handler_falls_back_to_selecting_the_original_file() {
         let path = r"C:\work\report.txt";
