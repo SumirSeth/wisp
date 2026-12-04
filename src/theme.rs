@@ -71,6 +71,21 @@ fn rgba(hex: u32, a: f32) -> D2D1_COLOR_F {
     }
 }
 
+fn luminance(color: D2D1_COLOR_F) -> f32 {
+    let linear = |c: f32| {
+        if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * linear(color.r) + 0.7152 * linear(color.g) + 0.0722 * linear(color.b)
+}
+
+fn contrast(a: f32, b: f32) -> f32 {
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
 /// A user-chosen surface color from `dock_color`: `#RRGGBB`, or `#RRGGBBAA`
 /// where `AA` sets how strongly the color covers the theme's acrylic.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -121,17 +136,7 @@ impl Tint {
 
     /// Whether light text reads better on this color, by WCAG relative luminance.
     pub fn is_dark(self) -> bool {
-        let channel = |shift: u32| {
-            let c = ((self.rgb >> shift) & 0xFF) as f32 / 255.0;
-            if c <= 0.04045 {
-                c / 12.92
-            } else {
-                ((c + 0.055) / 1.055).powf(2.4)
-            }
-        };
-        let luminance = 0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0);
-        // Above ~0.18, black text has more contrast than white.
-        luminance < 0.18
+        luminance(rgba(self.rgb, 1.0)) < 0.18
     }
 }
 
@@ -181,6 +186,7 @@ pub struct Palette {
     pub row_selected: D2D1_COLOR_F,
     pub divider: D2D1_COLOR_F,
     pub accent: D2D1_COLOR_F,
+    pub match_text: D2D1_COLOR_F,
     pub text_selection: D2D1_COLOR_F,
     pub tile: D2D1_COLOR_F,
     pub scrollbar: D2D1_COLOR_F,
@@ -213,6 +219,7 @@ impl Palette {
         p.row_selected = rgba(ink, if dark { 0.08 } else { 0.055 });
         p.scrollbar = rgba(ink, if dark { 0.22 } else { 0.25 });
         p.text_selection = rgba(0x0891B2, if dark { 0.6 } else { 0.3 });
+        p.update_match_text();
         p
     }
 
@@ -241,6 +248,7 @@ impl Palette {
         } else {
             palette.background = over(theme.background, tint.rgb, alpha);
         }
+        palette.update_match_text();
         palette
     }
 
@@ -255,7 +263,7 @@ impl Palette {
     fn new_on(dark: bool, translucent: bool, mica: bool) -> Self {
         let fill = fill_alpha(usual_fill(dark, mica), transparency());
         let accent = accent_for(dark);
-        if dark {
+        let mut palette = if dark {
             Self {
                 background: if translucent {
                     rgba(0x1C1B21, fill)
@@ -268,6 +276,7 @@ impl Palette {
                 row_selected: rgba(0xD9D0F2, 0.09),
                 divider: rgba(0xFFFFFF, 0.08),
                 accent: rgba(accent, 1.0),
+                match_text: rgba(accent, 1.0),
                 text_selection: rgba(accent, 0.45),
                 tile: rgba(0xD9D0F2, 0.065),
                 scrollbar: rgba(0xD9D0F2, 0.2),
@@ -291,6 +300,7 @@ impl Palette {
                 row_selected: rgba(0x4D396E, 0.1),
                 divider: rgba(0x000000, 0.08),
                 accent: rgba(accent, 1.0),
+                match_text: rgba(accent, 1.0),
                 text_selection: rgba(accent, 0.3),
                 tile: rgba(0x4D396E, 0.065),
                 scrollbar: rgba(0x4D396E, 0.17),
@@ -300,7 +310,49 @@ impl Palette {
                 background_solid: rgba(0xFFFFFF, 1.0),
                 acrylic_tint: rgba(0xFFFFFF, ACCENT_ALPHA),
             }
+        };
+        palette.update_match_text();
+        palette
+    }
+
+    fn update_match_text(&mut self) {
+        // Use the surface fill and its selected row as the nominal backgrounds.
+        let fill = self.background;
+        let row = self.row_selected;
+        let selected = D2D1_COLOR_F {
+            r: fill.r + (row.r - fill.r) * row.a,
+            g: fill.g + (row.g - fill.g) * row.a,
+            b: fill.b + (row.b - fill.b) * row.a,
+            a: 1.0,
+        };
+        let (fill, selected) = (luminance(fill), luminance(selected));
+        let against_rows = |ink: f32| contrast(ink, fill).min(contrast(ink, selected));
+        let accent = self.accent;
+        self.match_text = accent;
+        if against_rows(luminance(accent)) >= 4.5 {
+            return;
         }
+        let endpoint = if against_rows(0.0) >= against_rows(1.0) {
+            0.0
+        } else {
+            1.0
+        };
+        let blend = |amount: f32| D2D1_COLOR_F {
+            r: accent.r + (endpoint - accent.r) * amount,
+            g: accent.g + (endpoint - accent.g) * amount,
+            b: accent.b + (endpoint - accent.b) * amount,
+            a: 1.0,
+        };
+        let (mut low, mut high) = (0.0, 1.0);
+        for _ in 0..12 {
+            let amount = (low + high) / 2.0;
+            if against_rows(luminance(blend(amount))) >= 4.5 {
+                high = amount;
+            } else {
+                low = amount;
+            }
+        }
+        self.match_text = blend(high);
     }
 }
 
@@ -531,6 +583,26 @@ pub fn paint_background(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extreme_accents_stay_readable_as_match_text() {
+        for (dark, rgb) in [(false, 0xFFFFFF), (true, 0x000000)] {
+            let mut palette = Palette::new(dark, false);
+            palette.accent = rgba(rgb, 1.0);
+            palette.update_match_text();
+            let base = palette.background;
+            let row = palette.row_selected;
+            let selected = D2D1_COLOR_F {
+                r: base.r + (row.r - base.r) * row.a,
+                g: base.g + (row.g - base.g) * row.a,
+                b: base.b + (row.b - base.b) * row.a,
+                a: 1.0,
+            };
+            for background in [base, selected] {
+                assert!(contrast(luminance(palette.match_text), luminance(background)) >= 4.5);
+            }
+        }
+    }
 
     #[test]
     fn transparency_runs_from_opaque_through_the_themes_fill_to_clear() {
