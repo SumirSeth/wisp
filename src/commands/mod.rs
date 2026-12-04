@@ -22,8 +22,8 @@ pub mod time;
 pub mod wifi;
 
 use std::collections::{HashSet, VecDeque};
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
@@ -177,13 +177,6 @@ impl Commands {
         let (requests, rx) = channel();
         let (events, events_rx) = channel();
         let hwnd = hwnd.0 as isize;
-        // A new brightness reading arrives on its own thread; read the state again then.
-        let again = Mutex::new(requests.clone());
-        brightness::start(move || {
-            if let Ok(requests) = again.lock() {
-                let _ = requests.send(Request::Refresh);
-            }
-        });
         std::thread::Builder::new()
             .name("commands".into())
             .spawn(move || {
@@ -207,6 +200,16 @@ impl Commands {
     /// Reads the state again. The launcher calls this each time it opens.
     pub fn refresh(&self) {
         let _ = self.requests.send(Request::Refresh);
+    }
+
+    /// Starts display discovery only when a surface needs brightness.
+    pub fn request_brightness(&self) {
+        if !crate::util::perf::hook_on("WISP_CAPTURE") {
+            let requests = self.requests.clone();
+            brightness::start(move || {
+                let _ = requests.send(Request::Refresh);
+            });
+        }
     }
 
     pub fn list(&self, drill: Drill) {

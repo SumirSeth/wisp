@@ -9,7 +9,7 @@
 //!
 //! DDC/CI is slow (tens to hundreds of milliseconds a transfer) and some
 //! monitors misbehave when asked too often. So all of it runs on one thread
-//! of its own: it reads when Wisp starts and again when the state is read, at
+//! of its own: it reads when first requested and again when the state is read, at
 //! most every [`READ_EVERY`], and writes only the newest value of a drag, no
 //! faster than one transfer per [`WRITE_GAP`]. The slider sets every display
 //! that answers to the same level and shows the first one: the laptop panel,

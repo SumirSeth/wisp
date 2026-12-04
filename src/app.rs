@@ -2298,8 +2298,15 @@ impl Launcher {
     }
 
     fn open_surface(&mut self, index: usize) {
-        if self.surfaces.specs.get(index).is_none() {
+        let Some(spec) = self.surfaces.specs.get(index) else {
             return;
+        };
+        if spec
+            .parts
+            .iter()
+            .any(|part| matches!(part, surface::Part::Quick | surface::Part::Brightness))
+        {
+            self.commands.request_brightness();
         }
         self.leave_scope();
         let radio = self.surfaces.specs.get(index).and_then(|s| {
