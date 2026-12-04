@@ -1133,8 +1133,14 @@ impl Launcher {
     fn window_h(&self) -> f32 {
         if self.surface.is_some() {
             layout::LIST_TOP + self.view_height() + layout::LIST_PAD
-        } else if self.unified() {
-            layout::list_height(&self.sections(self.scroll, self.visible_rows()))
+        } else {
+            self.search_height(&self.visible_sections())
+        }
+    }
+
+    fn search_height(&self, sections: &[u8]) -> f32 {
+        if self.unified() {
+            layout::list_height(sections)
         } else if self.results.is_empty() {
             layout::height(0)
         } else {
@@ -1174,6 +1180,10 @@ impl Launcher {
 
     fn visible_rows(&self) -> usize {
         self.rows_from(self.scroll)
+    }
+
+    fn visible_sections(&self) -> Vec<u8> {
+        self.sections(self.scroll, self.visible_rows())
     }
 
     fn apply_size(&mut self) {
@@ -1578,6 +1588,8 @@ impl Launcher {
         if len == 0 {
             return;
         }
+        let old_scroll = self.scroll;
+        let old_height = self.window_h();
         let target = self.selected as isize + delta;
         self.selected = if wrap {
             target.rem_euclid(len)
@@ -1588,8 +1600,11 @@ impl Launcher {
             self.scroll = self.selected;
         }
         // Headers take room too, so how many rows fit depends on the scroll.
-        while self.selected >= self.scroll + self.visible_rows() {
+        while self.scroll < self.selected && self.selected >= self.scroll + self.visible_rows() {
             self.scroll += 1;
+        }
+        if self.scroll != old_scroll && self.window_h() != old_height {
+            self.apply_size();
         }
         self.invalidate();
     }
@@ -2078,8 +2093,8 @@ impl Launcher {
 
     fn row_at(&self, y: i32) -> Option<usize> {
         let y = y as f32 * 96.0 / self.dpi as f32;
-        let sections = self.sections(self.scroll, self.visible_rows());
-        layout::row_at(y, &sections, self.window_h(), self.bottom()).map(|row| self.scroll + row)
+        let sections = self.visible_sections();
+        layout::row_at(y, &sections, self.search_height(&sections), self.bottom()).map(|row| self.scroll + row)
     }
 
     /// Moves the selection by `delta` rows on screen. At the bottom of the
@@ -2155,7 +2170,15 @@ impl Launcher {
     fn paint(&mut self) {
         let _span = util::perf::Span::new("paint");
         let opacity = self.morph_opacity();
-        let content_size = self.morph.as_ref().map(|_| (layout::WIDTH, self.window_h()));
+        let sections = self.visible_sections();
+        let content_size = self.morph.as_ref().map(|_| {
+            let height = if self.surface.is_some() {
+                self.window_h()
+            } else {
+                self.search_height(&sections)
+            };
+            (layout::WIDTH, height)
+        });
         let text = self.editor.text();
         let frame = Frame {
             palette: &self.palette,
@@ -2176,8 +2199,8 @@ impl Launcher {
             results: &self.results,
             selected: self.selected,
             scroll: self.scroll,
-            rows: self.visible_rows(),
-            sections: self.sections(self.scroll, self.visible_rows()),
+            rows: sections.len(),
+            sections,
             icons: &self.icons,
             surface: self.surface.as_ref().map(|open| SurfaceFrame {
                 widgets: &open.widgets,
