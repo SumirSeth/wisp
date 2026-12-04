@@ -57,7 +57,7 @@ const VCP_LUMINANCE: u8 = 0x10;
 
 enum Msg {
     Read,
-    Set(u32),
+    Set(u32, Sender<Result<(), String>>),
 }
 
 struct Worker {
@@ -100,21 +100,18 @@ pub fn state() -> Option<Option<u32>> {
     worker.shown.lock().ok().and_then(|s| *s)
 }
 
-/// Sets every display that answers to `percent`. Returns at once.
+/// Sets every display that answers to `percent`. The commands worker waits
+/// for the hardware result while the launcher stays responsive.
 pub fn set(percent: u32) -> Result<(), String> {
     let worker = WORKER.get().ok_or("Brightness is not available.")?;
-    let percent = percent.min(100);
-    if let Ok(mut shown) = worker.shown.lock()
-        && let Some(Some(level)) = shown.as_mut()
-    {
-        *level = percent;
-    }
+    let (reply, result) = channel();
     worker
         .tx
         .lock()
-        .ok()
-        .and_then(|tx| tx.send(Msg::Set(percent)).ok())
-        .ok_or_else(|| "Brightness is not available.".into())
+        .map_err(|_| "Brightness is not available.")?
+        .send(Msg::Set(percent.min(100), reply))
+        .map_err(|_| "Brightness is not available.")?;
+    result.recv().map_err(|_| "Brightness is not available.")?
 }
 
 fn set_shown(level: Option<Option<u32>>) -> bool {
@@ -142,34 +139,51 @@ fn work(rx: Receiver<Msg>, changed: impl Fn()) {
     let mut read_at = Instant::now();
     let mut written_at: Option<Instant> = None;
     while let Ok(msg) = rx.recv() {
-        // Only the newest value of a drag is written.
-        let mut set = None;
-        let mut read_asked = false;
-        for msg in std::iter::once(msg).chain(rx.try_iter()) {
-            match msg {
-                Msg::Read => read_asked = true,
-                Msg::Set(percent) => set = Some(percent),
-            }
-        }
-        if let Some(percent) = set {
-            if let Some(wait) = written_at.and_then(|t| WRITE_GAP.checked_sub(t.elapsed())) {
-                std::thread::sleep(wait);
-                if let Some(Msg::Set(newer)) = rx.try_iter().filter(|m| matches!(m, Msg::Set(_))).last() {
-                    set = Some(newer);
+        match msg {
+            Msg::Set(percent, reply) => {
+                if let Some(wait) = written_at.and_then(|t| WRITE_GAP.checked_sub(t.elapsed())) {
+                    std::thread::sleep(wait);
                 }
+                let result = match displays.is_empty() {
+                    true => Err("Brightness is not available.".to_owned()),
+                    false => {
+                        let writes = displays
+                            .iter_mut()
+                            .map(|display| display.write(value_of(display.range, percent)));
+                        write_result(writes)
+                    }
+                };
+                written_at = Some(Instant::now());
+                if result.is_err() {
+                    // Handles can go stale after a display or power change.
+                    // Reopen and publish the actual level before acknowledging.
+                    read(&mut displays, false);
+                } else {
+                    set_shown(Some(displays.first().map(|d| percent_of(d.range, d.value))));
+                }
+                read_at = Instant::now();
+                let _ = reply.send(result);
             }
-            let percent = set.unwrap_or(percent);
-            for display in &mut displays {
-                display.write(value_of(display.range, percent));
+            Msg::Read if read_at.elapsed() >= READ_EVERY => {
+                read(&mut displays, false);
+                read_at = Instant::now();
             }
-            written_at = Some(Instant::now());
-            // A monitor can still report the old level for a moment.
-            read_at = Instant::now();
-        } else if read_asked && read_at.elapsed() >= READ_EVERY {
-            read(&mut displays, false);
-            read_at = Instant::now();
+            Msg::Read => {}
         }
     }
+}
+
+fn write_result(writes: impl Iterator<Item = windows::core::Result<()>>) -> Result<(), String> {
+    // Attempt every display, even if an earlier one failed.
+    let mut first_error = None;
+    for result in writes {
+        if let Err(error) = result {
+            first_error.get_or_insert(error);
+        }
+    }
+    first_error.map_or(Ok(()), |error| {
+        Err(format!("Could not set display brightness: {error}"))
+    })
 }
 
 /// A level as a percent of the display's range.
@@ -313,7 +327,7 @@ impl Display {
         }
     }
 
-    fn write(&mut self, value: u32) {
+    fn write(&mut self, value: u32) -> windows::core::Result<()> {
         let value = value.clamp(self.range.0, self.range.1);
         unsafe {
             match &self.way {
@@ -326,7 +340,7 @@ impl Display {
                         ucDCBrightness: level,
                     };
                     let mut got = 0u32;
-                    let _ = DeviceIoControl(
+                    DeviceIoControl(
                         *handle,
                         IOCTL_VIDEO_SET_DISPLAY_BRIGHTNESS,
                         Some((&levels as *const DISPLAY_BRIGHTNESS).cast()),
@@ -335,19 +349,21 @@ impl Display {
                         0,
                         Some(&mut got),
                         None,
-                    );
+                    )?;
                 }
                 Way::Ddc(all, index, direct) => {
                     let handle = all[*index].hPhysicalMonitor;
-                    if *direct {
-                        let _ = SetVCPFeature(handle, VCP_LUMINANCE, value);
+                    let written = if *direct {
+                        SetVCPFeature(handle, VCP_LUMINANCE, value)
                     } else {
-                        let _ = SetMonitorBrightness(handle, value);
-                    }
+                        SetMonitorBrightness(handle, value)
+                    };
+                    BOOL(written).ok()?;
                 }
             }
         }
         self.value = value;
+        Ok(())
     }
 }
 
@@ -391,6 +407,20 @@ fn monitors() -> Vec<HMONITOR> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn write_failure_is_surfaced_and_remaining_displays_are_attempted() {
+        let mut attempted = 0;
+        let writes = [
+            Err(windows::core::Error::from_hresult(windows::Win32::Foundation::E_FAIL)),
+            Ok(()),
+        ]
+        .into_iter()
+        .inspect(|_| attempted += 1);
+        assert!(write_result(writes).is_err());
+        assert_eq!(attempted, 2);
+        assert!(write_result([Ok(())].into_iter()).is_ok());
+    }
 
     #[test]
     fn percents_and_display_levels_map_both_ways() {
