@@ -623,6 +623,8 @@ struct State {
     windows_targets: Vec<isize>,
     /// Live previews and their fade, owned for the popup's lifetime.
     thumbnails: thumbnails::Thumbnails,
+    /// Pointer trajectory for keeping open previews while moving diagonally to them.
+    windows_aim: logic::PointerTrail,
     /// Each window's program and app ID, read once and checked again after
     /// [`WINDOW_ID_TTL`]: reading an app ID asks the shell.
     window_ids: HashMap<isize, WindowId>,
@@ -955,6 +957,7 @@ impl Dock {
             windows_rows: Vec::new(),
             windows_targets: Vec::new(),
             thumbnails: thumbnails::Thumbnails::new(),
+            windows_aim: logic::PointerTrail::default(),
             window_ids: HashMap::new(),
             app_matches: HashMap::new(),
             matched_pins: 0,
@@ -2078,11 +2081,16 @@ impl State {
         let mut windows_rect = RECT::default();
         let windows_open = unsafe { IsWindowVisible(self.windows) }.as_bool()
             && unsafe { GetWindowRect(self.windows, &mut windows_rect) }.is_ok();
+        let now = Instant::now();
+        if windows_open {
+            self.record_windows_aim(cursor, now);
+        }
         let over_windows = windows_open
-            && cursor.x >= windows_rect.left
-            && cursor.x < windows_rect.right
-            && cursor.y >= windows_rect.top
-            && cursor.y < windows_rect.bottom;
+            && (cursor.x >= windows_rect.left
+                && cursor.x < windows_rect.right
+                && cursor.y >= windows_rect.top
+                && cursor.y < windows_rect.bottom
+                || self.aiming_at_windows(now));
         // The dock stays under its own menu, wherever the pointer goes in it.
         let near = (!self.autohide || self.dodge_windows && !self.overlapped) && !fullscreen
             || waiting
@@ -3022,6 +3030,7 @@ impl State {
         self.windows_close_hover = None;
         self.windows_rows.clear();
         self.windows_targets.clear();
+        self.windows_aim.clear();
         unsafe {
             let _ = KillTimer(Some(self.hwnd), WINDOWS_TIMER);
             let _ = KillTimer(Some(self.hwnd), WINDOWS_HIDE_TIMER);
@@ -3093,7 +3102,58 @@ impl State {
             };
         }
         self.layout_windows(slot, rows, targets);
+        self.windows_aim.clear();
+        let mut cursor = POINT::default();
+        if unsafe { GetCursorPos(&mut cursor) }.is_ok() {
+            self.record_windows_aim(cursor, Instant::now());
+        }
+        if !self.autohide && !self.fullscreen {
+            self.set_poll(POLL_MS);
+        }
         self.show_thumb_anim();
+    }
+
+    fn record_windows_aim(&mut self, point: POINT, now: Instant) {
+        self.windows_aim.record(point, now, self.dpi as f32 / 96.0);
+    }
+
+    fn part_tip(part: Option<logic::Part>) -> Option<tray::Tip> {
+        match part {
+            Some(part @ (logic::Part::Status | logic::Part::Icon(_))) => Some(tray::Tip::Status(part)),
+            Some(logic::Part::Chevron) => Some(tray::Tip::Chevron),
+            Some(logic::Part::Tray(i)) => Some(tray::Tip::Inline(i)),
+            _ => None,
+        }
+    }
+
+    fn sync_hover_popups(&mut self, now: Instant) {
+        let slot = if self.hover_part.is_none() { self.hover } else { None };
+        if slot != self.windows_slot && self.aiming_at_windows(now) {
+            self.hover_tip(None);
+            unsafe {
+                let _ = SetTimer(Some(self.hwnd), WINDOWS_HIDE_TIMER, logic::AIM_HOLD_MS, None);
+            }
+        } else {
+            self.hover_tip(Self::part_tip(self.hover_part));
+            self.hover_windows(slot);
+        }
+    }
+
+    /// Whether the pointer is actively heading toward the open window popup, so
+    /// crossing neighboring dock items on a diagonal does not replace or close it.
+    fn aiming_at_windows(&self, now: Instant) -> bool {
+        let Some(slot) = self.windows_slot else {
+            return false;
+        };
+        if self.thumbnails.animating_out() || !unsafe { IsWindowVisible(self.windows) }.as_bool() {
+            return false;
+        }
+        let mut popup = RECT::default();
+        if unsafe { GetWindowRect(self.windows, &mut popup) }.is_err() {
+            return false;
+        }
+        self.windows_aim
+            .aiming_at(now, self.item_rect(slot), popup, self.dpi as f32 / 96.0)
     }
 
     /// Updates titles by handle, preserving the displayed order and click targets
@@ -4274,14 +4334,29 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
                 WM_TIMER if wp.0 == WINDOWS_HIDE_TIMER => {
                     let _ = KillTimer(Some(hwnd), WINDOWS_HIDE_TIMER);
                     let mut cursor = POINT::default();
-                    let _ = GetCursorPos(&mut cursor);
+                    if GetCursorPos(&mut cursor).is_err() {
+                        s.hide_thumb_anim();
+                        return LRESULT(0);
+                    }
+                    let now = Instant::now();
+                    s.record_windows_aim(cursor, now);
                     let over = |window: HWND| {
                         let mut rect = RECT::default();
-                        GetWindowRect(window, &mut rect).is_ok()
+                        IsWindowVisible(window).as_bool()
+                            && GetWindowRect(window, &mut rect).is_ok()
                             && (rect.left..rect.right).contains(&cursor.x)
                             && (rect.top..rect.bottom).contains(&cursor.y)
                     };
-                    if !over(s.hwnd) && !over(s.windows) {
+                    if over(s.windows) {
+                        return LRESULT(0);
+                    }
+                    if over(s.hwnd) && (s.hover.is_some() || s.hover_part.is_some()) && !s.dragging() {
+                        s.sync_hover_popups(now);
+                        return LRESULT(0);
+                    }
+                    if s.aiming_at_windows(now) {
+                        let _ = SetTimer(Some(hwnd), WINDOWS_HIDE_TIMER, logic::AIM_GLIDE_MS, None);
+                    } else {
                         s.hide_thumb_anim();
                     }
                     return LRESULT(0);
@@ -4346,6 +4421,15 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
                     if s.drag_to(lp, false) {
                         return LRESULT(0);
                     }
+                    let now = Instant::now();
+                    if s.windows_slot.is_some() && IsWindowVisible(s.windows).as_bool() {
+                        let mut screen = POINT {
+                            x: i32::from(lp.0 as i16),
+                            y: i32::from((lp.0 >> 16) as i16),
+                        };
+                        let _ = ClientToScreen(hwnd, &mut screen);
+                        s.record_windows_aim(screen, now);
+                    }
                     let hover = s.hit(lp);
                     let hover_part = s.hit_part(lp);
                     if s.hover != hover || s.hover_part != hover_part {
@@ -4354,13 +4438,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
                         s.hover_part = hover_part;
                         let _ = InvalidateRect(Some(hwnd), None, false);
                     }
-                    s.hover_tip(match hover_part {
-                        Some(part @ (logic::Part::Status | logic::Part::Icon(_))) => Some(tray::Tip::Status(part)),
-                        Some(logic::Part::Chevron) => Some(tray::Tip::Chevron),
-                        Some(logic::Part::Tray(i)) => Some(tray::Tip::Inline(i)),
-                        _ => None,
-                    });
-                    s.hover_windows(if hover_part.is_none() { hover } else { None });
+                    s.sync_hover_popups(now);
                     let _ = TrackMouseEvent(&mut TRACKMOUSEEVENT {
                         cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
                         dwFlags: TME_LEAVE,
@@ -4370,6 +4448,12 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
                     return LRESULT(0);
                 }
                 WM_MOUSELEAVE => {
+                    if s.windows_slot.is_some() && IsWindowVisible(s.windows).as_bool() {
+                        let mut cursor = POINT::default();
+                        if GetCursorPos(&mut cursor).is_ok() {
+                            s.record_windows_aim(cursor, Instant::now());
+                        }
+                    }
                     s.hover = None;
                     s.animate_hover();
                     s.hover_part = None;
@@ -4564,6 +4648,12 @@ unsafe fn popup_wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
                     let Ok(mut s) = cell.try_borrow_mut() else {
                         return DefWindowProcW(hwnd, msg, wp, lp);
                     };
+                    let mut screen = POINT {
+                        x: i32::from(lp.0 as i16),
+                        y: i32::from((lp.0 >> 16) as i16),
+                    };
+                    let _ = ClientToScreen(hwnd, &mut screen);
+                    s.record_windows_aim(screen, Instant::now());
                     s.away = 0;
                     let _ = KillTimer(Some(s.hwnd), WINDOWS_HIDE_TIMER);
                     s.cancel_thumb_hide();
@@ -4586,6 +4676,10 @@ unsafe fn popup_wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
                     let Ok(mut s) = cell.try_borrow_mut() else {
                         return DefWindowProcW(hwnd, msg, wp, lp);
                     };
+                    let mut cursor = POINT::default();
+                    if GetCursorPos(&mut cursor).is_ok() {
+                        s.record_windows_aim(cursor, Instant::now());
+                    }
                     s.windows_hover = None;
                     s.windows_close_hover = None;
                     let _ = InvalidateRect(Some(hwnd), None, false);

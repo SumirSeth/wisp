@@ -72,6 +72,386 @@ pub fn at_held_edge(
     dock_span.contains(&cursor.x) && cursor.y >= monitor.bottom - 2 && cursor.y < monitor.bottom + 2
 }
 
+/// How long a paused pointer keeps an open window popup before switching to
+/// whatever dock item sits beneath it.
+pub const AIM_HOLD_MS: u32 = 160;
+/// Follow-up check interval while the pointer glides through open space toward
+/// an overhanging preview.
+pub const AIM_GLIDE_MS: u32 = 80;
+/// Stillness threshold slightly shorter than [`AIM_HOLD_MS`] so an early Win32
+/// timer tick resolves on the first wakeup instead of re-arming.
+const AIM_STILL: std::time::Duration = std::time::Duration::from_millis(135);
+/// Samples older than this belong to an earlier stroke or pause.
+const AIM_WINDOW: std::time::Duration = std::time::Duration::from_millis(120);
+/// Spacing in DIPs between retained trail anchors so 16 slots cover ~48 DIPs
+/// regardless of mouse polling rate or display scale.
+const AIM_DECIMATE_DIP: f64 = 3.0;
+/// Short lookback in DIPs used to catch downward or outward direction reversals.
+const AIM_REVERSE_DIP: f64 = 6.0;
+/// Travel in DIPs required before judging shallow upward slope, ensuring even a
+/// shallow diagonal has stepped at least one physical pixel vertically.
+const AIM_MIN_TRAVEL_DIP: f64 = 10.0;
+/// Target chord in DIPs for measuring stroke angle without staircase noise.
+const AIM_CHORD_DIP: f64 = 20.0;
+/// Maximum step in DIPs that still links a resting origin to a new stroke.
+const AIM_ORIGIN_GAP_DIP: f64 = 64.0;
+/// Forgiving padding around the popup's outer and top edges, in DIPs.
+const AIM_PAD_X_DIP: f64 = 12.0;
+const AIM_PAD_TOP_DIP: f64 = 8.0;
+/// Bottom inset in DIPs so horizontal dock movement near the gap does not
+/// graze the target rectangle.
+const AIM_INSET_BOTTOM_DIP: f64 = 8.0;
+/// Shallowest upward slope `|dy / dx|` below the popup that counts as heading
+/// into a wide preview strip rather than sliding along the dock.
+const AIM_MIN_SLOPE: f64 = 0.11;
+
+fn point_in_rect(point: windows::Win32::Foundation::POINT, rect: windows::Win32::Foundation::RECT) -> bool {
+    (rect.left..rect.right).contains(&point.x) && (rect.top..rect.bottom).contains(&point.y)
+}
+
+fn box_distance_sq(point: windows::Win32::Foundation::POINT, [left, top, right, bottom]: [f64; 4]) -> f64 {
+    let (x, y) = (f64::from(point.x), f64::from(point.y));
+    let dx = (left - x).max(0.0).max(x - right);
+    let dy = (top - y).max(0.0).max(y - bottom);
+    dx * dx + dy * dy
+}
+
+fn ray_hits_box(ax: f64, ay: f64, dx: f64, dy: f64, [left, top, right, bottom]: [f64; 4]) -> bool {
+    let (mut t_min, mut t_max) = (0.0_f64, f64::INFINITY);
+    for (origin, dir, min_edge, max_edge) in [(ax, dx, left, right), (ay, dy, top, bottom)] {
+        if dir.abs() < 1e-9 {
+            if origin < min_edge || origin > max_edge {
+                return false;
+            }
+        } else {
+            let inv = 1.0 / dir;
+            let (t1, t2) = ((min_edge - origin) * inv, (max_edge - origin) * inv);
+            t_min = t_min.max(t1.min(t2));
+            t_max = t_max.min(t1.max(t2));
+            if t_min > t_max {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Recent screen-space pointer samples for deciding whether diagonal motion is
+/// heading toward an open window preview popup.
+#[derive(Clone, Default)]
+pub struct PointerTrail {
+    anchors: [Option<(windows::Win32::Foundation::POINT, std::time::Instant)>; 16],
+    len: usize,
+    latest: Option<(windows::Win32::Foundation::POINT, std::time::Instant)>,
+}
+
+impl PointerTrail {
+    pub fn clear(&mut self) {
+        self.len = 0;
+        self.latest = None;
+    }
+
+    pub fn record(&mut self, point: windows::Win32::Foundation::POINT, now: std::time::Instant, scale: f32) {
+        let scale = f64::from(scale.max(0.5));
+        let decimate = (AIM_DECIMATE_DIP * scale).max(2.0);
+        if let Some((last_pt, last_at)) = self.latest {
+            if point == last_pt {
+                return;
+            }
+            let elapsed = now.saturating_duration_since(last_at);
+            if elapsed > AIM_WINDOW {
+                let dist = f64::from(point.x - last_pt.x).hypot(f64::from(point.y - last_pt.y));
+                if dist <= AIM_ORIGIN_GAP_DIP * scale || glided(last_pt, point, elapsed) {
+                    self.anchors[0] = Some((last_pt, now));
+                    self.len = 1;
+                    if dist >= decimate {
+                        self.anchors[1] = Some((point, now));
+                        self.len = 2;
+                    }
+                } else {
+                    self.anchors[0] = Some((point, now));
+                    self.len = 1;
+                }
+                self.latest = Some((point, now));
+                return;
+            }
+            let mut keep = 0;
+            while keep + 1 < self.len {
+                let (_, at) = self.anchors[keep].unwrap();
+                if now.saturating_duration_since(at) <= AIM_WINDOW {
+                    break;
+                }
+                keep += 1;
+            }
+            if keep > 0 {
+                self.anchors.copy_within(keep..self.len, 0);
+                self.len -= keep;
+            }
+            self.latest = Some((point, now));
+            let prev_anchor = self.anchors[self.len - 1].unwrap().0;
+            if f64::from(point.x - prev_anchor.x).hypot(f64::from(point.y - prev_anchor.y)) < decimate {
+                return;
+            }
+            if self.len == self.anchors.len() {
+                self.anchors.copy_within(1.., 0);
+                self.len -= 1;
+            }
+            self.anchors[self.len] = Some((point, now));
+            self.len += 1;
+            return;
+        }
+        self.anchors[0] = Some((point, now));
+        self.len = 1;
+        self.latest = Some((point, now));
+    }
+
+    /// Whether the pointer is actively moving toward `popup` (or just stepped
+    /// across `anchor`'s edge at the start of an upward stroke).
+    pub fn aiming_at(
+        &self,
+        now: std::time::Instant,
+        anchor: windows::Win32::Foundation::RECT,
+        popup: windows::Win32::Foundation::RECT,
+        scale: f32,
+    ) -> bool {
+        let Some((curr, last_at)) = self.latest else {
+            return false;
+        };
+        if self.len == 0 || popup.right <= popup.left || popup.bottom <= popup.top {
+            return false;
+        }
+        if now.saturating_duration_since(last_at) >= AIM_STILL {
+            return false;
+        }
+        if point_in_rect(curr, popup) {
+            return true;
+        }
+        let scale = f64::from(scale.max(0.5));
+        let raw_popup = [
+            f64::from(popup.left),
+            f64::from(popup.top),
+            f64::from(popup.right),
+            f64::from(popup.bottom),
+        ];
+        // Catch sharp downward or outward reversals over a short recent step.
+        let reverse_dist = (AIM_REVERSE_DIP * scale).max(3.0);
+        for index in (0..self.len).rev() {
+            let (pt, _) = self.anchors[index].unwrap();
+            if f64::from(curr.x - pt.x).hypot(f64::from(curr.y - pt.y)) >= reverse_dist {
+                if f64::from(curr.y - pt.y) >= (2.0 * scale).round()
+                    || box_distance_sq(curr, raw_popup) > box_distance_sq(pt, raw_popup)
+                {
+                    return false;
+                }
+                break;
+            }
+        }
+        let min_travel = (AIM_MIN_TRAVEL_DIP * scale).max(4.0);
+        let chord_dist = (AIM_CHORD_DIP * scale).max(min_travel);
+        let mut origin = self.anchors[0].unwrap().0;
+        for index in (0..self.len).rev() {
+            let (pt, _) = self.anchors[index].unwrap();
+            if f64::from(curr.x - pt.x).hypot(f64::from(curr.y - pt.y)) >= chord_dist {
+                origin = pt;
+                break;
+            }
+        }
+        let dx = f64::from(curr.x - origin.x);
+        let dy = f64::from(curr.y - origin.y);
+        let dist = dx.hypot(dy);
+        if dist < min_travel {
+            // Hold briefly across the first few DIPs leaving the hovered slot
+            // unless the stroke is already heading downward away from the popup.
+            return dist > 0.0 && dy <= 0.0 && point_in_rect(origin, anchor);
+        }
+        if curr.y >= popup.bottom && (dy >= 0.0 || (-dy + 0.5 * scale) < dx.abs() * AIM_MIN_SLOPE) {
+            return false;
+        }
+        let target = [
+            f64::from(popup.left) - AIM_PAD_X_DIP * scale,
+            f64::from(popup.top) - AIM_PAD_TOP_DIP * scale,
+            f64::from(popup.right) + AIM_PAD_X_DIP * scale,
+            (f64::from(popup.bottom) - AIM_INSET_BOTTOM_DIP * scale).max(f64::from(popup.top) + 1.0),
+        ];
+        if box_distance_sq(curr, raw_popup) >= box_distance_sq(origin, raw_popup) {
+            return false;
+        }
+        let (ax, ay) = (f64::from(origin.x), f64::from(origin.y));
+        ray_hits_box(ax, ay, dx, dy, target) || (dy < 0.0 && ray_hits_box(ax, ay, dx, dy - 0.5 * scale, target))
+    }
+}
+
+#[cfg(test)]
+mod preview_aim_tests {
+    use super::{AIM_HOLD_MS, PointerTrail};
+    use std::time::{Duration, Instant};
+    use windows::Win32::Foundation::{POINT, RECT};
+
+    const ANCHOR: RECT = RECT {
+        left: 936,
+        top: 1015,
+        right: 984,
+        bottom: 1071,
+    };
+    // Three 212-DIP previews centered above ANCHOR: 660 px wide, 6 px above the dock.
+    const POPUP: RECT = RECT {
+        left: 630,
+        top: 850,
+        right: 1290,
+        bottom: 1009,
+    };
+
+    fn pt(x: i32, y: i32) -> POINT {
+        POINT { x, y }
+    }
+
+    #[test]
+    fn per_pixel_rasterized_diagonals_hold_aim_at_every_dpi_and_start_edge() {
+        let base = Instant::now();
+        for scale in [1.0_f32, 1.25, 1.5, 2.0, 3.0] {
+            let s = |v: i32| (v as f32 * scale).round() as i32;
+            let anchor = RECT {
+                left: s(ANCHOR.left),
+                top: s(ANCHOR.top),
+                right: s(ANCHOR.right),
+                bottom: s(ANCHOR.bottom),
+            };
+            let popup = RECT {
+                left: s(POPUP.left),
+                top: s(POPUP.top),
+                right: s(POPUP.right),
+                bottom: s(POPUP.bottom),
+            };
+            // Start from center as well as 1 px inside each side edge of the hovered slot.
+            for start in [
+                pt(s(960), s(1043)),
+                pt(anchor.left, s(1043)),
+                pt(anchor.right - 1, s(1043)),
+            ] {
+                for target in [
+                    pt(s(730), s(930)),
+                    pt(s(960), s(930)),
+                    pt(s(1190), s(930)),
+                    pt(s(635), s(995)),
+                    pt(s(1285), s(995)),
+                ] {
+                    let mut trail = PointerTrail::default();
+                    trail.record(start, base, scale);
+                    let steps = (target.x - start.x).abs().max((target.y - start.y).abs());
+                    let mut prev = start;
+                    for step in 1..=steps {
+                        let t = step as f64 / steps as f64;
+                        let cur = pt(
+                            (start.x as f64 + (target.x - start.x) as f64 * t).round() as i32,
+                            (start.y as f64 + (target.y - start.y) as f64 * t).round() as i32,
+                        );
+                        if cur == prev {
+                            continue;
+                        }
+                        prev = cur;
+                        // Keep the whole 1 px stroke inside AIM_WINDOW as a 1000 Hz mouse does.
+                        let now = base + Duration::from_millis(500) + Duration::from_micros(step as u64 * 150);
+                        trail.record(cur, now, scale);
+                        assert!(
+                            trail.aiming_at(now, anchor, popup, scale),
+                            "scale={scale} start={start:?} target={target:?} step={step}/{steps} cur={cur:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn horizontal_dock_motion_and_downward_motion_release_immediately() {
+        let base = Instant::now();
+        for delta in [(24, 0), (-24, 0), (30, -2), (-30, -2), (10, 8), (0, 10)] {
+            let mut trail = PointerTrail::default();
+            trail.record(pt(960, 1020), base, 1.0);
+            let now = base + Duration::from_millis(16);
+            trail.record(pt(960 + delta.0, 1020 + delta.1), now, 1.0);
+            assert!(!trail.aiming_at(now, ANCHOR, POPUP, 1.0), "delta {delta:?}");
+        }
+        // Moving diagonally away past the popup's outer edge also releases immediately.
+        let mut away = PointerTrail::default();
+        away.record(pt(600, 1030), base, 1.0);
+        let now = base + Duration::from_millis(16);
+        away.record(pt(560, 1000), now, 1.0);
+        assert!(!away.aiming_at(now, ANCHOR, POPUP, 1.0));
+        // Leaving out the top of the popup after entering it never counts as aiming back in.
+        let mut exit_top = PointerTrail::default();
+        exit_top.record(pt(740, 1000), base, 1.0);
+        exit_top.record(pt(700, 900), base + Duration::from_millis(20), 1.0);
+        let exited = base + Duration::from_millis(40);
+        exit_top.record(pt(690, 820), exited, 1.0);
+        assert!(!exit_top.aiming_at(exited, ANCHOR, POPUP, 1.0));
+        // A diagonal stroke that reverses downward releases within a short step.
+        let mut reversed = PointerTrail::default();
+        reversed.record(pt(960, 1043), base, 1.0);
+        reversed.record(pt(995, 1020), base + Duration::from_millis(20), 1.0);
+        let down = base + Duration::from_millis(35);
+        reversed.record(pt(1002, 1026), down, 1.0);
+        assert!(!reversed.aiming_at(down, ANCHOR, POPUP, 1.0));
+    }
+
+    #[test]
+    fn pausing_on_neighboring_slot_or_open_space_expires_within_hold_window() {
+        let base = Instant::now();
+        let mut trail = PointerTrail::default();
+        trail.record(pt(960, 1043), base, 1.0);
+        let moved = base + Duration::from_millis(20);
+        trail.record(pt(1010, 1025), moved, 1.0);
+        assert!(trail.aiming_at(moved, ANCHOR, POPUP, 1.0));
+        // Spurious WM_MOUSEMOVE at the exact same pixel does not extend the hold.
+        let same_pixel = moved + Duration::from_millis(80);
+        trail.record(pt(1010, 1025), same_pixel, 1.0);
+        let wakeup = moved + Duration::from_millis(u64::from(AIM_HOLD_MS));
+        assert!(!trail.aiming_at(wakeup, ANCHOR, POPUP, 1.0));
+        // Even an early Win32 timer tick 15 ms before AIM_HOLD_MS resolves cleanly.
+        let early_wakeup = moved + Duration::from_millis(u64::from(AIM_HOLD_MS) - 15);
+        assert!(!trail.aiming_at(early_wakeup, ANCHOR, POPUP, 1.0));
+        // A stale point inside the popup also expires once AIM_STILL elapses.
+        let mut inside = PointerTrail::default();
+        inside.record(pt(960, 1020), base, 1.0);
+        let entered = base + Duration::from_millis(20);
+        inside.record(pt(960, 950), entered, 1.0);
+        assert!(!inside.aiming_at(
+            entered + Duration::from_millis(u64::from(AIM_HOLD_MS)),
+            ANCHOR,
+            POPUP,
+            1.0
+        ));
+    }
+
+    #[test]
+    fn negative_monitor_coordinates_and_hidpi_scales_preserve_cone_geometry() {
+        let base = Instant::now();
+        for scale in [1.0_f32, 1.25, 1.5, 2.0] {
+            let s = |v: i32| (v as f32 * scale).round() as i32;
+            let anchor = RECT {
+                left: s(-1200),
+                top: s(-80),
+                right: s(-1152),
+                bottom: s(-24),
+            };
+            let popup = RECT {
+                left: s(-1500),
+                top: s(-245),
+                right: s(-840),
+                bottom: s(-86),
+            };
+            let mut trail = PointerTrail::default();
+            trail.record(pt(s(-1176), s(-50)), base, scale);
+            let now = base + Duration::from_millis(20);
+            trail.record(pt(s(-1230), s(-72)), now, scale);
+            assert!(trail.aiming_at(now, anchor, popup, scale), "scale {scale}");
+            let side = base + Duration::from_millis(35);
+            trail.record(pt(s(-1090), s(-72)), side, scale);
+            assert!(!trail.aiming_at(side, anchor, popup, scale), "scale {scale}");
+        }
+    }
+}
+
 #[cfg(test)]
 mod edge_tests {
     use super::{at_held_edge, bottom_edge_hold, glided};
