@@ -90,6 +90,7 @@ const TIP_MS: u32 = 450;
 /// App menu commands. Pin and Unpin share one, as they did before.
 const MENU_PIN: usize = 1;
 const MENU_CLOSE: usize = 2;
+const MENU_MINIMIZE: usize = 3;
 /// The app's name, which starts a new window, and its second menu.
 const MENU_NEW_WINDOW: usize = 10;
 const MENU_ADMIN: usize = 12;
@@ -157,11 +158,61 @@ thread_local! {
     /// The flyout while an icon's menu opened from it is shown. Window events
     /// and the mouse hook report to it only then.
     static FLYOUT_MENU_TARGET: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
+    /// Monotonic focus sequence per window, so minimizing a focused window
+    /// remembers it as the one to restore next even after Windows drops it in z-order.
+    static RECENT_FOREGROUND: RefCell<RecentFocus> = RefCell::new(RecentFocus::default());
+}
+
+const MAX_RECENT_FOCUS: usize = 256;
+
+#[derive(Default)]
+struct RecentFocus {
+    seq: u64,
+    windows: HashMap<isize, u64>,
+}
+
+impl RecentFocus {
+    fn record(&mut self, hwnd: isize) {
+        if hwnd == 0 {
+            return;
+        }
+        if !self.windows.contains_key(&hwnd)
+            && self.windows.len() >= MAX_RECENT_FOCUS
+            && let Some((&oldest, _)) = self.windows.iter().min_by_key(|&(_, &seq)| seq)
+        {
+            self.windows.remove(&oldest);
+        }
+        self.seq = self.seq.wrapping_add(1);
+        self.windows.insert(hwnd, self.seq);
+    }
+
+    fn get(&self, hwnd: isize) -> u64 {
+        self.windows.get(&hwnd).copied().unwrap_or(0)
+    }
+
+    fn retain_live(&mut self, mut is_live: impl FnMut(isize) -> bool) {
+        self.windows.retain(|&hwnd, _| is_live(hwnd));
+    }
+
+    fn clear(&mut self) {
+        self.seq = 0;
+        self.windows.clear();
+    }
+}
+
+fn record_window_focus(hwnd: isize) {
+    RECENT_FOREGROUND.with(|recent| recent.borrow_mut().record(hwnd));
+}
+
+fn window_focus_seq(hwnd: isize) -> u64 {
+    RECENT_FOREGROUND.with(|recent| recent.borrow().get(hwnd))
 }
 
 struct Item {
     app: AppEntry,
     windows: Vec<Window>,
+    /// Live z-order (frontmost first), kept separate from preview column order.
+    z_order: Vec<isize>,
 }
 
 /// Work that waits on the user or another program: menus and launches,
@@ -244,6 +295,7 @@ struct AppMenu {
     id: String,
     app: AppEntry,
     windows: Vec<isize>,
+    minimize_windows: Vec<isize>,
     location: Option<String>,
     ending: Option<open_windows::EndTask>,
     jump_items: Vec<jump_lists::Item>,
@@ -260,6 +312,7 @@ impl AppMenu {
             id,
             app,
             windows,
+            minimize_windows,
             location,
             ending,
             jump_items,
@@ -279,6 +332,18 @@ impl AppMenu {
         };
         match command {
             MENU_PIN => return Some(AfterMenu::TogglePin(id)),
+            MENU_MINIMIZE => {
+                if let Some(&preferred) = minimize_windows.last() {
+                    record_window_focus(preferred);
+                }
+                for hwnd in minimize_windows {
+                    if !open_windows::is_minimized(hwnd)
+                        && let Err(error) = open_windows::minimize(hwnd)
+                    {
+                        eprintln!("Dock minimize: {error}");
+                    }
+                }
+            }
             MENU_CLOSE => {
                 for hwnd in windows {
                     let _ = open_windows::close(hwnd);
@@ -793,6 +858,7 @@ impl Dock {
         if EVENT_TARGET.with(|target| !target.get().is_invalid()) {
             return Err(Error::new(E_FAIL, "A dock already exists on this thread"));
         }
+        RECENT_FOREGROUND.with(|recent| recent.borrow_mut().clear());
         let mut state = Box::new(StateCell::new(State {
             hwnd: HWND::default(),
             owner,
@@ -1448,6 +1514,7 @@ impl Dock {
 impl Drop for Dock {
     fn drop(&mut self) {
         EVENT_TARGET.with(|target| target.set(HWND::default()));
+        RECENT_FOREGROUND.with(|recent| recent.borrow_mut().clear());
         if let Ok(mut s) = self.state.try_borrow_mut() {
             s.finish_press(false);
             s.listen(false);
@@ -1595,6 +1662,11 @@ impl State {
         }
         let before = self.layout_unchanged_ok.then(|| items_key(&self.items));
         let windows = open_windows::list();
+        RECENT_FOREGROUND.with(|recent| {
+            recent
+                .borrow_mut()
+                .retain_live(|hwnd| unsafe { IsWindow(Some(HWND(hwnd as _))) }.as_bool());
+        });
         let pins = pins_key(&self.pinned);
         if pins != self.matched_pins {
             self.matched_pins = pins;
@@ -1647,11 +1719,14 @@ impl State {
                 continue;
             }
             if let Some(item) = items.iter_mut().find(|item| item.app.id.eq_ignore_ascii_case(&app.id)) {
+                item.z_order.push(window.hwnd);
                 item.windows.push(window);
             } else {
+                let hwnd = window.hwnd;
                 items.push(Item {
                     app,
                     windows: vec![window],
+                    z_order: vec![hwnd],
                 });
             }
         }
@@ -1814,6 +1889,7 @@ impl State {
                     path: pin.path.clone(),
                 },
                 windows: Vec::new(),
+                z_order: Vec::new(),
             }),
             running,
             |a, b| a.app.id.eq_ignore_ascii_case(&b.app.id),
@@ -3445,17 +3521,19 @@ impl State {
                 let _ = PostMessageW(Some(self.owner), WM_SHOW_LAUNCHER, WPARAM(0), LPARAM(0));
             }
         } else if let Some(item) = self.items.get(index - 1 + self.scroll) {
-            if !new_instance && let Some(window) = item.windows.first() {
-                // Clicking the app already in front minimizes it, as its
-                // taskbar button does; any other click brings it forward.
-                if item.windows.iter().any(|w| open_windows::is_foreground(w.hwnd)) {
-                    for window in &item.windows {
-                        if let Err(error) = open_windows::minimize(window.hwnd) {
-                            eprintln!("Dock minimize: {error}");
-                        }
+            if !new_instance && !item.windows.is_empty() {
+                // Minimize only the focused window when one is in front; otherwise
+                // bring back the app's most recently active window.
+                if let Some(focused) = item.windows.iter().find(|w| open_windows::is_foreground(w.hwnd)) {
+                    record_window_focus(focused.hwnd);
+                    if let Err(error) = open_windows::minimize(focused.hwnd) {
+                        eprintln!("Dock minimize: {error}");
                     }
-                } else if let Err(error) = open_windows::focus(window.hwnd) {
-                    eprintln!("Dock activation: {error}");
+                } else if let Some(hwnd) = logic::preferred_window(&item.z_order, window_focus_seq) {
+                    record_window_focus(hwnd);
+                    if let Err(error) = open_windows::focus(hwnd) {
+                        eprintln!("Dock activation: {error}");
+                    }
                 }
             } else {
                 return Some(Outside::Launch(self.launch(&item.app, false)));
@@ -3499,6 +3577,8 @@ impl State {
     fn menu_plan(&mut self, index: usize) -> Option<AppMenu> {
         let item = index.checked_sub(1).and_then(|i| self.items.get(i + self.scroll))?;
         let (id, path, windows) = self.app_at(index)?;
+        let minimize_windows = logic::minimize_all_order(&item.z_order, window_focus_seq);
+        let can_minimize = minimize_windows.iter().any(|&hwnd| !open_windows::is_minimized(hwnd));
         let app = item.app.clone();
         let pinned = self.pinned.iter().any(|pin| pin.id.eq_ignore_ascii_case(&id));
         // A Store app starts by its ID and runs from its package: it has no file
@@ -3572,7 +3652,7 @@ impl State {
                     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
                 }
                 // The taskbar's order, with items that do not apply left out:
-                // the app's name, pinning, then closing.
+                // the app's name, pinning, minimizing, then closing.
                 let name = HSTRING::from(app.name.as_str());
                 // The parent owns the submenu only after a successful attach.
                 if AppendMenuW(menu, MF_POPUP, submenu.0 as usize, &name).is_err() {
@@ -3586,6 +3666,14 @@ impl State {
                     w!("Pin to dock")
                 };
                 let _ = AppendMenuW(menu, MF_STRING, MENU_PIN, pin);
+                if can_minimize {
+                    let minimize = if windows.len() > 1 {
+                        w!("Minimize all windows")
+                    } else {
+                        w!("Minimize window")
+                    };
+                    let _ = AppendMenuW(menu, MF_STRING, MENU_MINIMIZE, minimize);
+                }
                 if !windows.is_empty() {
                     let close = if windows.len() > 1 {
                         w!("Close all windows")
@@ -3614,6 +3702,7 @@ impl State {
                     id,
                     app,
                     windows,
+                    minimize_windows,
                     location,
                     ending,
                     jump_items,
@@ -3970,9 +4059,23 @@ unsafe extern "system" fn window_event(
 /// Every other app's moves stay unhooked.
 fn track_foreground() {
     unsafe {
+        let foreground = GetForegroundWindow();
         let mut pid = 0;
-        GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut pid));
+        GetWindowThreadProcessId(foreground, Some(&mut pid));
         let pid = if pid == std::process::id() { 0 } else { pid };
+        if pid != 0 && !foreground.is_invalid() {
+            let mut root = foreground;
+            for _ in 0..32 {
+                let Ok(owner) = GetWindow(root, GW_OWNER) else {
+                    break;
+                };
+                if owner.is_invalid() || owner == root {
+                    break;
+                }
+                root = owner;
+            }
+            record_window_focus(root.0 as isize);
+        }
         let (hook, hooked) = FOREGROUND_HOOK.with(Cell::get);
         if pid != hooked || hook.is_invalid() != (pid == 0) {
             if !hook.is_invalid() {
@@ -4503,6 +4606,7 @@ unsafe fn popup_wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
                         let result = if close {
                             open_windows::close(target)
                         } else {
+                            record_window_focus(target);
                             open_windows::focus(target)
                         };
                         if let Err(error) = result {
@@ -4947,6 +5051,33 @@ mod tests {
         let first = process_identity(pid).unwrap();
         assert_eq!(process_identity(pid), Some(first));
         assert_eq!(process_identity(0), None);
+    }
+
+    #[test]
+    fn recent_focus_caps_entries_keeps_cloaked_desktops_and_prunes_closed_windows() {
+        let mut recent = RecentFocus::default();
+        recent.record(0);
+        assert_eq!(recent.get(0), 0);
+        for hwnd in 1..=(MAX_RECENT_FOCUS as isize + 4) {
+            recent.record(hwnd);
+        }
+        assert_eq!(recent.windows.len(), MAX_RECENT_FOCUS);
+        assert_eq!(recent.get(1), 0);
+        assert!(recent.get(MAX_RECENT_FOCUS as isize + 4) > recent.get(10));
+        recent.record(10);
+        assert!(recent.get(10) > recent.get(MAX_RECENT_FOCUS as isize + 4));
+        // Cloaked windows on other virtual desktops stay live (`IsWindow`) even
+        // while absent from the current desktop's `open_windows::list()`.
+        recent.retain_live(|hwnd| matches!(hwnd, 10 | 20));
+        assert_eq!(recent.windows.len(), 2);
+        assert!(recent.get(10) > recent.get(20));
+        // Recording `minimize_all_order`'s final target preserves the frontmost
+        // window even after `SW_MINIMIZE` reverses initial z-order `[30, 20, 10]`.
+        let mut fresh = RecentFocus::default();
+        let order = logic::minimize_all_order(&[30, 20, 10], |hwnd| fresh.get(hwnd));
+        assert_eq!(order, [10, 20, 30]);
+        fresh.record(*order.last().unwrap());
+        assert_eq!(logic::preferred_window(&[10, 20, 30], |hwnd| fresh.get(hwnd)), Some(30));
     }
 
     #[test]

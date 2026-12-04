@@ -197,6 +197,11 @@ pub fn is_foreground(hwnd: isize) -> bool {
     unsafe { GetForegroundWindow() == HWND(hwnd as _) }
 }
 
+/// True when the window is minimized.
+pub fn is_minimized(hwnd: isize) -> bool {
+    unsafe { IsIconic(HWND(hwnd as _)).as_bool() }
+}
+
 /// Hides the window the way its minimize button does.
 pub fn minimize(hwnd: isize) -> Result<(), String> {
     unsafe {

@@ -1119,6 +1119,34 @@ pub fn stable_order<T>(previous: Vec<T>, current: Vec<T>, same: impl Fn(&T, &T) 
     ordered
 }
 
+/// Picks the window a dock click should bring forward: the one focused most
+/// recently, or the frontmost one in `z_order` before Wisp saw any focus change.
+pub fn preferred_window(z_order: &[isize], mut focus_seq: impl FnMut(isize) -> u64) -> Option<isize> {
+    z_order
+        .iter()
+        .copied()
+        .enumerate()
+        .max_by(|&(ai, a), &(bi, b)| focus_seq(a).cmp(&focus_seq(b)).then_with(|| bi.cmp(&ai)))
+        .map(|(_, hwnd)| hwnd)
+}
+
+/// Orders an app's windows back to front with its preferred window last, so
+/// minimizing them all leaves the preferred one as the last focused window
+/// without briefly activating a window behind it.
+pub fn minimize_all_order(z_order: &[isize], mut focus_seq: impl FnMut(isize) -> u64) -> Vec<isize> {
+    let preferred = preferred_window(z_order, &mut focus_seq);
+    let mut order: Vec<isize> = z_order
+        .iter()
+        .rev()
+        .copied()
+        .filter(|&hwnd| Some(hwnd) != preferred)
+        .collect();
+    if let Some(hwnd) = preferred {
+        order.push(hwnd);
+    }
+    order
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1733,6 +1761,29 @@ mod tests {
         let closed = stable_order(initial, vec![30, 10], |a, b| a == b);
         assert_eq!(closed, [10, 30]);
         assert_eq!(stable_order(closed, vec![20, 30, 10], |a, b| a == b), [10, 30, 20]);
+    }
+
+    #[test]
+    fn preferred_window_follows_recent_focus_and_falls_back_to_z_order() {
+        assert_eq!(preferred_window(&[], |_| 0), None);
+        // Before any focus change, the frontmost window in z-order wins, even
+        // when preview columns keep first-seen order [10, 20, 30].
+        assert_eq!(preferred_window(&[30, 20, 10], |_| 0), Some(30));
+        // Minimizing window 20 sends it behind 30 and 10 in z-order; its
+        // recent focus still restores 20 on the next click.
+        let seq = |hwnd| match hwnd {
+            10 => 2,
+            20 => 9,
+            30 => 5,
+            _ => 0,
+        };
+        assert_eq!(preferred_window(&[30, 10, 20], seq), Some(20));
+        // Once 20 closes, the next most recently focused window comes forward.
+        assert_eq!(preferred_window(&[10, 30], seq), Some(30));
+        // Minimize-all runs back-to-front and finishes with the preferred window.
+        assert_eq!(minimize_all_order(&[30, 10, 20], seq), [10, 30, 20]);
+        assert_eq!(minimize_all_order(&[30, 20, 10], |_| 0), [10, 20, 30]);
+        assert!(minimize_all_order(&[], |_| 0).is_empty());
     }
 
     #[test]
