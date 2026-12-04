@@ -30,6 +30,9 @@ User-facing changes in each release. Each release on GitHub lists these notes an
 - Clicking a focused app in the dock minimizes only its active window instead of all of its windows, and clicking an unfocused app brings back its most recently active window. Right-click an app in the dock for **Minimize window** or **Minimize all windows**. (#162, by @waylaidwanderer, fixes #160)
 - Moving the pointer diagonally from a dock icon toward side window previews keeps the previews open instead of closing them or switching to neighboring icons along the way. (#163, by @waylaidwanderer, fixes #161)
 - Long titles in the dock's window list end in an ellipsis instead of wrapping onto a hidden second line. (#157, by @lukas0711)
+### Fixes
+
+- Clear the search after opening a launcher result. (fixes #144)
 
 ## 0.9.1 - 2026-11-30
 

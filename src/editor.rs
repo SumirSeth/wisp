@@ -12,6 +12,10 @@ pub struct Editor {
 }
 
 impl Editor {
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+
     pub fn text(&self) -> &str {
         &self.text
     }
@@ -202,6 +206,21 @@ mod tests {
             e.push_utf16(unit);
         }
         e
+    }
+
+    #[test]
+    fn clear_discards_text_selection_and_pending_surrogate() {
+        let mut e = Editor::default();
+        e.insert("search");
+        e.select_all();
+        e.push_utf16(0xD83D);
+        e.clear();
+        assert_eq!(e.text(), "");
+        assert_eq!(e.selection(), 0..0);
+        assert!(!e.push_utf16(0xDE00));
+        assert_eq!(e.text(), "");
+        e.insert("next");
+        assert_eq!(e.text(), "next");
     }
 
     #[test]

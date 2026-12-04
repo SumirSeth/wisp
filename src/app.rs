@@ -1667,7 +1667,7 @@ impl Launcher {
             }
         };
         match outcome {
-            Ok(()) => self.hide(),
+            Ok(()) => self.hide_after_launch(),
             Err(e) if launch::is_cancelled(&e) => {}
             Err(e) => tray::notify(
                 self.hwnd,
@@ -1675,6 +1675,18 @@ impl Launcher {
                 &e.message(),
                 true,
             ),
+        }
+    }
+
+    /// Discard the completed search, including the query behind an open list.
+    fn hide_after_launch(&mut self) {
+        self.hide();
+        self.editor.clear();
+        if let Some(scope) = &mut self.scope {
+            scope.query.clear();
+        }
+        if let Some(open) = &mut self.surface {
+            open.query.clear();
         }
     }
 
@@ -1718,18 +1730,18 @@ impl Launcher {
                 return;
             },
             Command::WispSettings => {
-                if let Err(error) = launch::settings(false) {
-                    tray::notify(self.hwnd, "Could not open Settings", &error.message(), true);
+                match launch::settings(false) {
+                    Ok(()) => self.hide_after_launch(),
+                    Err(error) => tray::notify(self.hwnd, "Could not open Settings", &error.message(), true),
                 }
-                self.hide();
                 return;
             }
             // These need the launcher's foreground rights, so they run here.
             Command::FocusWindow(hwnd) => {
-                if let Err(error) = commands::open_windows::focus(hwnd) {
-                    tray::notify(self.hwnd, "Wisp", &error, true);
+                match commands::open_windows::focus(hwnd) {
+                    Ok(()) => self.hide_after_launch(),
+                    Err(error) => tray::notify(self.hwnd, "Wisp", &error, true),
                 }
-                self.hide();
                 return;
             }
             Command::WindowControl(ref target, control) => {
@@ -1919,7 +1931,7 @@ impl Launcher {
         if let Some(path) = self.results.get(self.selected).and_then(ResultItem::path)
             && launch::reveal(path).is_ok()
         {
-            self.hide();
+            self.hide_after_launch();
         }
     }
 
