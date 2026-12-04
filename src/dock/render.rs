@@ -906,7 +906,7 @@ fn draw_flyout(target: &mut Target, frame: &FlyoutFrame) -> Result<()> {
         }
         tray_icon(target, frame.dpi, icon, (hl + hr) / 2.0, (ht + hb) / 2.0, opacity, zoom)?;
     }
-    for exit in frame.tray_exits {
+    for exit in frame.tray_exits.iter().filter(|exit| exit.motion.cell.is_some()) {
         let ([left, top, right, bottom], opacity) = frame.geometry.cell(0, Some(&exit.motion), frame.now);
         tray_icon(
             target,
@@ -1364,21 +1364,16 @@ fn draw_status(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
             }
         }
     }
-    let inline_base = frame
-        .layout
-        .part_left(logic::Part::Tray(0), frame.layout_scale)
-        .unwrap_or_default();
-    {
-        let base = inline_base;
-        for exit in frame.tray_exits.iter().filter(|exit| exit.inline_position.is_some()) {
-            let from = exit.inline_position.unwrap_or_default();
-            let (position, opacity, _) = exit.motion.inline.unwrap_or(exit.motion.order).value(Instant::now());
+    if let Some(base) = frame.layout.section_left(logic::Section::Tray, frame.layout_scale) {
+        let chevron = frame.layout.tray.map_or(0.0, |tray| tray.chevron_width());
+        for exit in frame.tray_exits {
+            let Some(inline) = exit.motion.inline else { continue };
+            let (position, opacity, _) = inline.value(frame.now);
             tray_icon(
                 target,
                 frame.dpi,
                 &exit.shown,
-                base + (position - from) * logic::TRAY_W * frame.layout_scale
-                    + logic::TRAY_W * frame.layout_scale / 2.0,
+                base + (chevron + (position + 0.5) * logic::TRAY_W) * frame.layout_scale,
                 (TILE_TOP + TILE_BOTTOM) / 2.0 * frame.layout_scale,
                 opacity,
                 1.0,

@@ -1329,7 +1329,7 @@ pub struct TrayLayout {
 }
 
 impl TrayLayout {
-    fn chevron_width(self) -> f32 {
+    pub(super) fn chevron_width(self) -> f32 {
         if self.overflow { CHEVRON_W } else { 0.0 }
     }
 }

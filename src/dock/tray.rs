@@ -37,10 +37,10 @@ fn wanted(icon: &Icon) -> bool {
 
 /// Picks the shown icons, the promoted ones for the dock, and the rest for
 /// the flyout, reusing pixels for icons that didn't change.
-pub fn update(old: Vec<Shown>, icons: Vec<Icon>, size: i32) -> (Vec<Shown>, Vec<usize>, Vec<usize>) {
+pub fn update(old: &[Shown], icons: Vec<Icon>, size: i32) -> (Vec<Shown>, Vec<usize>, Vec<usize>) {
     let mut cache: HashMap<Key, (u64, Arc<IconPixels>)> = old
-        .into_iter()
-        .filter_map(|shown| Some((shown.icon.key(), (shown.icon.revision, shown.pixels?))))
+        .iter()
+        .filter_map(|shown| Some((shown.icon.key(), (shown.icon.revision, shown.pixels.clone()?))))
         .collect();
     let shown: Vec<Shown> = icons
         .into_iter()

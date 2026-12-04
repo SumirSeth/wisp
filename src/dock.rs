@@ -525,9 +525,8 @@ pub(super) struct AppExit {
 
 #[derive(Clone, Copy)]
 pub(super) struct TrayMotion {
-    pub(super) order: motion::Motion,
-    pub(super) x: motion::Motion,
-    pub(super) y: motion::Motion,
+    pub(super) fade: motion::Motion,
+    pub(super) cell: Option<(motion::Motion, motion::Motion)>,
     pub(super) inline: Option<motion::Motion>,
 }
 
@@ -535,27 +534,52 @@ pub(super) struct TrayMotion {
 pub(super) struct TrayExit {
     pub(super) shown: tray::Shown,
     pub(super) motion: TrayMotion,
-    pub(super) inline_position: Option<f32>,
 }
 
-/// Where a tray icon stood before the tray changed: its flyout order, the
-/// inline row it sat in, and the position it had animated to.
-#[derive(Clone, Copy)]
-struct TrayPrior {
-    order: f32,
-    opacity: f32,
-    inline: Option<f32>,
-    x: f32,
-    y: f32,
+#[derive(Clone, Copy, PartialEq)]
+enum TrayPosition {
+    Inline(f32),
+    Hidden(f32, f32),
 }
 
-/// The inline row each tray icon sits in, by icon key.
-fn inline_ranks(shown: &[tray::Shown], inline: &[usize]) -> HashMap<tray_host::Key, f32> {
+fn tray_positions(shown: &[tray::Shown], inline: &[usize], hidden: &[usize]) -> HashMap<tray_host::Key, TrayPosition> {
     inline
         .iter()
         .enumerate()
-        .filter_map(|(rank, &index)| shown.get(index).map(|shown| (shown.icon.key(), rank as f32)))
+        .map(|(rank, &index)| (shown[index].icon.key(), TrayPosition::Inline(rank as f32)))
+        .chain(hidden.iter().enumerate().map(|(rank, &index)| {
+            let (x, y) = logic::flyout_cell(rank);
+            (shown[index].icon.key(), TrayPosition::Hidden(x, y))
+        }))
         .collect()
+}
+
+impl TrayMotion {
+    fn position(self, now: Instant) -> Option<TrayPosition> {
+        if let Some(inline) = self.inline {
+            Some(TrayPosition::Inline(inline.value(now).0))
+        } else {
+            self.cell
+                .map(|(x, y)| TrayPosition::Hidden(x.value(now).0, y.value(now).0))
+        }
+    }
+
+    fn between(from: TrayPosition, to: TrayPosition, fade: motion::Motion) -> Self {
+        let axis = |from, to| motion::Motion { from, to, ..fade };
+        let mut transition = Self {
+            fade,
+            cell: None,
+            inline: None,
+        };
+        match (from, to) {
+            (TrayPosition::Inline(from), TrayPosition::Inline(to)) => transition.inline = Some(axis(from, to)),
+            (TrayPosition::Hidden(x, y), TrayPosition::Hidden(tx, ty)) => {
+                transition.cell = Some((axis(x, tx), axis(y, ty)));
+            }
+            _ => unreachable!("tray positions must share a layout"),
+        }
+        transition
+    }
 }
 
 struct State {
@@ -1742,183 +1766,67 @@ impl State {
     fn update_tray_motion(
         &mut self,
         old: &[tray::Shown],
-        old_inline: &[usize],
-        new: &[tray::Shown],
-        new_inline: &[usize],
+        old_positions: HashMap<tray_host::Key, TrayPosition>,
+        new_positions: &HashMap<tray_host::Key, TrayPosition>,
     ) {
-        if old
-            .iter()
-            .map(|shown| shown.icon.key())
-            .eq(new.iter().map(|shown| shown.icon.key()))
-            && old_inline == new_inline
-        {
+        if !self.animations_enabled || &old_positions == new_positions {
             return;
         }
         let now = Instant::now();
-        let prior = self.tray_prior(old, old_inline, new, now);
-        let new_inline_rank = inline_ranks(new, new_inline);
-        self.tray_exits
-            .retain(|exit| !new.iter().any(|shown| shown.icon.key() == exit.shown.icon.key()));
-        self.tray_exits.retain(|exit| exit.motion.order.value(now).2);
-        self.tray_motion.clear();
-        for (index, shown) in new.iter().enumerate() {
-            let key = shown.icon.key();
-            let target = index as f32;
-            let (target_x, target_y) = logic::flyout_cell(index);
-            let prior = prior.get(&key).copied().unwrap_or_else(|| TrayPrior {
-                order: target,
-                opacity: 0.0,
-                inline: new_inline_rank.get(&key).copied(),
-                x: target_x,
-                y: target_y,
-            });
-            let entering = prior.opacity < 0.999;
-            let order = motion::Motion::arriving(
-                prior.order,
-                target,
-                prior.opacity,
-                Duration::from_millis(if entering { motion::ENTER_MS } else { motion::MOVE_MS }),
-                now,
-            );
-            let inline = new_inline_rank.get(&key).copied().map(|to| {
-                let from = prior.inline.unwrap_or(to);
-                motion::Motion::arriving(from, to, prior.opacity, order.duration, now)
-            });
-            let x = motion::Motion {
-                from: prior.x,
-                to: target_x,
-                ..order
-            };
-            let y = motion::Motion {
-                from: prior.y,
-                to: target_y,
-                ..order
-            };
-            if self.animations_enabled
-                && (prior.opacity < 0.999
-                    || (prior.order - target).abs() > 0.001
-                    || (prior.x - target_x).abs() > 0.001
-                    || (prior.y - target_y).abs() > 0.001
-                    || inline.is_some_and(|m| (m.from - m.to).abs() > 0.001))
-            {
-                self.tray_motion.insert(key, TrayMotion { order, x, y, inline });
-            }
-        }
-        self.queue_tray_exits(old, new, &prior, now);
-        if !self.tray_motion.is_empty() || !self.tray_exits.is_empty() {
-            self.request_motion_tick();
-        }
-    }
-
-    /// Where each tray icon stood before the tray changed, carrying whatever
-    /// part of a running transition it has already animated through.
-    fn tray_prior(
-        &self,
-        old: &[tray::Shown],
-        old_inline: &[usize],
-        new: &[tray::Shown],
-        now: Instant,
-    ) -> HashMap<tray_host::Key, TrayPrior> {
-        let old_inline_rank = inline_ranks(old, old_inline);
-        let mut prior: HashMap<_, _> = old
-            .iter()
-            .enumerate()
-            .map(|(index, shown)| {
-                let key = shown.icon.key();
-                let old_motion = self.tray_motion.get(&key);
-                let (target_x, target_y) = logic::flyout_cell(index);
-                let (order, opacity) = old_motion.map_or((index as f32, 1.0), |m| {
-                    let (position, opacity, _) = m.order.value(now);
-                    (position, opacity)
+        let mut prior: HashMap<_, _> = old_positions
+            .into_iter()
+            .map(|(key, position)| {
+                let (position, opacity) = self.tray_motion.get(&key).map_or((position, 1.0), |transition| {
+                    (
+                        transition.position(now).unwrap_or(position),
+                        transition.fade.value(now).1,
+                    )
                 });
-                let (x, y) = old_motion.map_or((target_x, target_y), |m| (m.x.value(now).0, m.y.value(now).0));
-                let inline = old_motion
-                    .and_then(|m| m.inline)
-                    .map(|m| m.value(now).0)
-                    .or_else(|| old_inline_rank.get(&key).copied());
-                (
-                    key,
-                    TrayPrior {
-                        order,
-                        opacity,
-                        inline,
-                        x,
-                        y,
-                    },
-                )
+                (key, (position, opacity))
             })
             .collect();
-        // An icon that is leaving and coming back starts from where its exit
-        // got to, rather than jumping to its flyout position.
-        for exit in &self.tray_exits {
+        self.tray_exits.retain(|exit| {
+            let active = exit.motion.fade.value(now).2;
             let key = exit.shown.icon.key();
-            if new.iter().any(|shown| shown.icon.key() == key) {
-                let (order, opacity, _) = exit.motion.order.value(now);
-                prior.insert(
-                    key,
-                    TrayPrior {
-                        order,
-                        opacity,
-                        inline: exit.motion.inline.map(|motion| motion.value(now).0),
-                        x: exit.motion.x.value(now).0,
-                        y: exit.motion.y.value(now).0,
-                    },
-                );
+            if active
+                && new_positions.contains_key(&key)
+                && let Some(position) = exit.motion.position(now)
+            {
+                prior.insert(key, (position, exit.motion.fade.value(now).1));
+            }
+            active && !new_positions.contains_key(&key)
+        });
+        self.tray_motion.clear();
+        for (&key, &to) in new_positions {
+            let (from, opacity) = prior
+                .get(&key)
+                .copied()
+                .filter(|(from, _)| std::mem::discriminant(from) == std::mem::discriminant(&to))
+                .unwrap_or((to, 0.0));
+            if from != to || opacity < 1.0 {
+                let duration = Duration::from_millis(if opacity < 1.0 {
+                    motion::ENTER_MS
+                } else {
+                    motion::MOVE_MS
+                });
+                let fade = motion::Motion::arriving(0.0, 0.0, opacity, duration, now);
+                self.tray_motion.insert(key, TrayMotion::between(from, to, fade));
             }
         }
-        prior
-    }
-
-    /// Fades out the icons the tray no longer shows, where they already stood.
-    fn queue_tray_exits(
-        &mut self,
-        old: &[tray::Shown],
-        new: &[tray::Shown],
-        prior: &HashMap<tray_host::Key, TrayPrior>,
-        now: Instant,
-    ) {
-        if !self.animations_enabled {
-            return;
-        }
-        for (index, shown) in old.iter().enumerate() {
+        for shown in old {
             let key = shown.icon.key();
-            if new.iter().any(|current| current.icon.key() == key) {
-                continue;
+            if !new_positions.contains_key(&key)
+                && let Some(&(position, opacity)) = prior.get(&key)
+            {
+                let fade = motion::Motion::departing(0.0, opacity, Duration::from_millis(motion::EXIT_MS), now);
+                self.tray_exits.push(TrayExit {
+                    shown: shown.clone(),
+                    motion: TrayMotion::between(position, position, fade),
+                });
             }
-            let prior = prior.get(&key).copied().unwrap_or_else(|| {
-                let (x, y) = logic::flyout_cell(index);
-                TrayPrior {
-                    order: index as f32,
-                    opacity: 1.0,
-                    inline: None,
-                    x,
-                    y,
-                }
-            });
-            let exiting =
-                motion::Motion::departing(prior.order, prior.opacity, Duration::from_millis(motion::EXIT_MS), now);
-            self.tray_exits.push(TrayExit {
-                shown: shown.clone(),
-                motion: TrayMotion {
-                    order: exiting,
-                    x: motion::Motion {
-                        from: prior.x,
-                        to: prior.x,
-                        ..exiting
-                    },
-                    y: motion::Motion {
-                        from: prior.y,
-                        to: prior.y,
-                        ..exiting
-                    },
-                    inline: prior.inline.map(|position| motion::Motion {
-                        from: position,
-                        to: position,
-                        ..exiting
-                    }),
-                },
-                inline_position: prior.inline,
-            });
+        }
+        if !self.tray_motion.is_empty() || !self.tray_exits.is_empty() {
+            self.request_motion_tick();
         }
     }
 
@@ -1926,8 +1834,18 @@ impl State {
         let now = self.motion_sample;
         self.app_motion.retain(|_, motion| motion.value(now).2);
         self.app_exits.retain(|exit| exit.motion.value(now).2);
-        self.tray_motion.retain(|_, motion| motion.order.value(now).2);
-        self.tray_exits.retain(|exit| exit.motion.order.value(now).2);
+        let flyout_size = self.flyout_open.then(|| self.flyout_size());
+        self.tray_motion.retain(|_, motion| motion.fade.value(now).2);
+        self.tray_exits.retain(|exit| exit.motion.fade.value(now).2);
+        if flyout_size.is_some_and(|size| size != self.flyout_size()) {
+            if self.hidden.is_empty() && self.flyout_size() == (0.0, 0.0) {
+                self.close_flyout();
+                self.place();
+            } else {
+                self.layout_flyout();
+                self.publish_rects();
+            }
+        }
         !self.app_motion.is_empty()
             || !self.app_exits.is_empty()
             || !self.tray_motion.is_empty()
@@ -2302,7 +2220,7 @@ impl State {
             percent_width: self.percent_width,
             tray: self.tray_host.as_ref().map(|_| logic::TrayLayout {
                 inline: self.inline.len(),
-                overflow: !self.hidden.is_empty(),
+                overflow: !self.hidden.is_empty() || self.flyout_open,
             }),
         }
     }
@@ -2872,7 +2790,7 @@ impl State {
                     .into_iter()
                     .map(|shown| shown.icon)
                     .collect();
-                (self.tray, self.inline, self.hidden) = tray::update(Vec::new(), icons, size);
+                (self.tray, self.inline, self.hidden) = tray::update(&[], icons, size);
                 self.tray_motion.clear();
                 self.tray_exits.clear();
             }
@@ -2995,7 +2913,7 @@ impl State {
     }
 
     fn flyout_geometry(&self) -> motion::FlyoutGeometry {
-        motion::FlyoutGeometry::new(self.hidden.len(), self.flyout_settle, self.motion_sample)
+        motion::FlyoutGeometry::new(self.flyout_size(), self.flyout_settle, self.motion_sample)
     }
 
     fn flyout_cell(&self, geometry: &motion::FlyoutGeometry, index: usize) -> ([f32; 4], f32) {
@@ -3058,9 +2976,10 @@ impl State {
         let icons = self.tray_host.as_ref().map(TrayHost::icons).unwrap_or_default();
         let size = tray::icon_size(self.dpi);
         let old_tray = std::mem::take(&mut self.tray);
-        let old_inline = std::mem::take(&mut self.inline);
-        let (next_tray, next_inline, next_hidden) = tray::update(old_tray.clone(), icons, size);
-        self.update_tray_motion(&old_tray, &old_inline, &next_tray, &next_inline);
+        let old_positions = tray_positions(&old_tray, &self.inline, &self.hidden);
+        let (next_tray, next_inline, next_hidden) = tray::update(&old_tray, icons, size);
+        let next_positions = tray_positions(&next_tray, &next_inline, &next_hidden);
+        self.update_tray_motion(&old_tray, old_positions, &next_positions);
         self.tray = next_tray;
         self.inline = next_inline;
         self.hidden = next_hidden;
@@ -3078,7 +2997,7 @@ impl State {
         if stale {
             self.hide_tip();
         }
-        if self.tray_host.is_none() || self.hidden.is_empty() {
+        if self.tray_host.is_none() || self.flyout_size() == (0.0, 0.0) {
             self.close_flyout();
         }
         self.place();
@@ -3157,20 +3076,29 @@ impl State {
         self.publish_rects();
     }
 
+    fn flyout_size(&self) -> (f32, f32) {
+        let mut size = logic::flyout_size(self.hidden.len());
+        for (x, y) in self
+            .tray_motion
+            .values()
+            .chain(self.tray_exits.iter().map(|exit| &exit.motion))
+            .filter_map(|transition| transition.cell)
+        {
+            let edge = logic::FLYOUT_CELL + logic::FLYOUT_PAD;
+            size.0 = size.0.max(x.from.max(x.to) + edge);
+            size.1 = size.1.max(y.from.max(y.to) + edge);
+        }
+        size
+    }
+
     /// Sizes the flyout to its icons and centers it above the chevron.
     fn layout_flyout(&mut self) {
-        if self.hidden.is_empty() {
+        let (width, height) = self.flyout_size();
+        if width == 0.0 {
             self.close_flyout();
             return;
         }
         let scale = self.dpi as f32 / 96.0;
-        let exit_count = self
-            .tray_exits
-            .iter()
-            .map(|exit| exit.motion.order.to.max(0.0).ceil() as usize + 1)
-            .max()
-            .unwrap_or(0);
-        let (width, height) = logic::flyout_size(self.hidden.len().max(exit_count));
         let (width, height) = ((width * scale).round() as i32, (height * scale).round() as i32);
         let Some(chevron) = self.part_rect(logic::Part::Chevron) else {
             return;
