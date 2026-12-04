@@ -63,6 +63,7 @@ pub struct Config {
     pub hide_taskbar: bool,
     pub dock: bool,
     pub dock_autohide: bool,
+    pub dock_over_fullscreen: bool,
     pub dock_margin: u32,
     pub dock_dodge_windows: bool,
     pub dock_search_button: bool,
@@ -235,6 +236,16 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fullscreen_reveal_is_opt_in() {
+        assert!(!Config::parse("").unwrap().dock_over_fullscreen);
+        assert!(
+            Config::parse("dock_over_fullscreen = true")
+                .unwrap()
+                .dock_over_fullscreen
+        );
+    }
 
     #[test]
     fn window_dodging_is_opt_in_and_keeps_autohide_compatible() {

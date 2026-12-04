@@ -30,6 +30,7 @@ pub struct Config {
     pub position: String,
     pub dock: bool,
     pub dock_autohide: bool,
+    pub dock_over_fullscreen: bool,
     /// The gap below the dock, 0 to 24 DIPs.
     pub dock_margin: i64,
     pub dock_dodge_windows: bool,
@@ -146,6 +147,7 @@ impl Config {
             position,
             dock: boolean("dock")?,
             dock_autohide: boolean("dock_autohide")?,
+            dock_over_fullscreen: boolean("dock_over_fullscreen")?,
             dock_margin,
             dock_dodge_windows: boolean("dock_dodge_windows")?,
             dock_search_button: boolean("dock_search_button")?,
@@ -332,6 +334,7 @@ fn validate_edit(key: &str, value: &Value) -> Result<(), String> {
         | "position"
         | "dock"
         | "dock_dodge_windows"
+        | "dock_over_fullscreen"
         | "dock_autohide"
         | "dock_search_button"
         | "dock_margin"

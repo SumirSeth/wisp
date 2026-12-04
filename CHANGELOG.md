@@ -33,6 +33,9 @@ User-facing changes in each release. Each release on GitHub lists these notes an
 ### Fixes
 
 - Clear the search after opening a launcher result. (fixes #144)
+### Fixes
+
+- Keep the dock hidden over fullscreen apps unless Show over fullscreen apps is on. (fixes #155)
 
 ## 0.9.1 - 2026-11-30
 

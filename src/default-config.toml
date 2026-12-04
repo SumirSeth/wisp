@@ -51,6 +51,8 @@ dock = true
 # false, the dock stays on the main screen and windows stop above it while the
 # taskbar is hidden.
 dock_autohide = true
+# Let the bottom edge show the dock over fullscreen apps.
+dock_over_fullscreen = false
 # With autohide on, stay visible until a window overlaps the dock.
 dock_dodge_windows = false
 

@@ -627,6 +627,7 @@ struct State {
     /// Whether the dock hides until the pointer touches a bottom edge. When
     /// false it stays on the primary screen.
     autohide: bool,
+    over_fullscreen: bool,
     /// The gap below the dock, in DIPs at the default icon size.
     margin: f32,
     dodge_windows: bool,
@@ -875,6 +876,7 @@ pub struct DockConfig {
     mode: WindowListMode,
     search: bool,
     autohide: bool,
+    over_fullscreen: bool,
     dodge_windows: bool,
     screen: ScreenChoice,
     margin: f32,
@@ -897,6 +899,7 @@ impl From<&crate::config::Config> for DockConfig {
             mode,
             search,
             autohide,
+            over_fullscreen: config.dock_over_fullscreen,
             dodge_windows,
             screen,
             margin,
@@ -992,6 +995,7 @@ impl Dock {
             listening: false,
             held: false,
             autohide: true,
+            over_fullscreen: false,
             margin: logic::MARGIN,
             dodge_windows: false,
             search_button: true,
@@ -1396,6 +1400,7 @@ impl Dock {
             mode,
             search,
             autohide,
+            over_fullscreen,
             dodge_windows,
             screen,
             margin,
@@ -1409,6 +1414,7 @@ impl Dock {
                 && s.app_icon_size == size
                 && s.window_list_mode == mode
                 && s.search_button == search
+                && s.over_fullscreen == over_fullscreen
                 && s.autohide == autohide
                 && s.dodge_windows == dodge_windows
                 && s.screen == screen
@@ -1431,6 +1437,7 @@ impl Dock {
             s.window_list_mode = mode;
             s.search_button = search;
             s.autohide = autohide;
+            s.over_fullscreen = over_fullscreen;
             s.dodge_windows = dodge_windows;
             s.dodge_watch = None;
             s.dodge_watch = dodge_windows.then(|| dodge::Watch::new(s.hwnd));
@@ -2146,6 +2153,8 @@ impl State {
         if self.suspended {
             return;
         }
+        // Placement can move a pointer-following dock to another monitor.
+        FOREGROUND_FULLSCREEN.with(|cell| cell.set(sample_fullscreen_foreground(self.hwnd)));
         self.update_dodge();
         let fullscreen = fullscreen_foreground(self.hwnd);
         self.set_fullscreen(fullscreen);
@@ -2382,7 +2391,14 @@ impl State {
             self.reveal_at = None;
             let near_edge = monitor.is_some_and(|m| cursor.y >= m.bottom - (m.bottom - m.top) / 3);
             if !dragging && at_edge {
-                self.fullscreen_reveal = fullscreen.then(|| unsafe { GetForegroundWindow() });
+                // Query the shell only for a real edge reveal, on the screen
+                // it would reveal on (which may differ from the last dock screen).
+                if !self.over_fullscreen && monitor.is_some_and(edge_blocked_by_fullscreen) {
+                    self.listen(false);
+                    self.set_poll(POLL_MS);
+                    return;
+                }
+                self.fullscreen_reveal = Some(unsafe { GetForegroundWindow() });
                 self.listen(false);
                 self.reveal_at = Some(cursor);
                 self.reveal();
@@ -4471,7 +4487,11 @@ fn dock_monitor(dock: HWND) -> HMONITOR {
     }
 }
 
-fn fullscreen_foreground(dock: HWND) -> bool {
+fn fullscreen_foreground(_: HWND) -> bool {
+    FOREGROUND_FULLSCREEN.with(Cell::get)
+}
+
+fn sample_fullscreen_foreground(dock: HWND) -> bool {
     thread_local! {
         static LAST_FULLSCREEN: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
     }
@@ -4482,6 +4502,39 @@ fn fullscreen_foreground(dock: HWND) -> bool {
     fullscreen
 }
 
+/// Called only when the pointer requests an edge reveal.
+fn edge_blocked_by_fullscreen(screen: RECT) -> bool {
+    use windows::Win32::UI::Shell::{
+        QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState,
+    };
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        let mut pid = 0;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if hwnd.is_invalid() || pid == std::process::id() || IsIconic(hwnd).as_bool() {
+            return false;
+        }
+        let mut class = [0u16; 128];
+        let len = GetClassNameW(hwnd, &mut class);
+        if matches!(
+            String::from_utf16_lossy(&class[..len as usize]).as_str(),
+            "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+        ) {
+            return false;
+        }
+        let mut rect = RECT::default();
+        if GetWindowRect(hwnd, &mut rect).is_err() {
+            return false;
+        }
+        let on_screen =
+            MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) == MonitorFromRect(&screen, MONITOR_DEFAULTTONEAREST);
+        let busy = on_screen
+            && SHQueryUserNotificationState()
+                .is_ok_and(|state| matches!(state, QUNS_RUNNING_D3D_FULL_SCREEN | QUNS_BUSY | QUNS_PRESENTATION_MODE));
+        logic::blocks_edge_reveal(rect, screen, busy)
+    }
+}
+
 fn fullscreen_window(dock: HWND, hwnd: HWND, was_fullscreen: bool) -> bool {
     unsafe {
         if hwnd.is_invalid()
@@ -4489,6 +4542,11 @@ fn fullscreen_window(dock: HWND, hwnd: HWND, was_fullscreen: bool) -> bool {
             || IsIconic(hwnd).as_bool()
             || MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) != dock_monitor(dock)
         {
+            return false;
+        }
+        let mut pid = 0;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == std::process::id() {
             return false;
         }
         let mut class = [0u16; 128];
@@ -4608,7 +4666,7 @@ fn track_foreground() {
         }
         let target = EVENT_TARGET.with(Cell::get);
         if !target.is_invalid() {
-            FOREGROUND_FULLSCREEN.with(|cell| cell.set(fullscreen_foreground(target)));
+            FOREGROUND_FULLSCREEN.with(|cell| cell.set(sample_fullscreen_foreground(target)));
         }
     }
 }
@@ -4640,7 +4698,7 @@ unsafe extern "system" fn foreground_moved(
     if target.is_invalid() {
         return;
     }
-    let fullscreen = fullscreen_foreground(target);
+    let fullscreen = sample_fullscreen_foreground(target);
     if FOREGROUND_FULLSCREEN.with(|cell| cell.replace(fullscreen)) != fullscreen {
         unsafe {
             let _ = PostMessageW(Some(target), WM_REFRESH, WPARAM(REFRESH_WINDOWS), LPARAM(0));

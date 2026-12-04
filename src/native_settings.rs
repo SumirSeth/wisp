@@ -419,6 +419,13 @@ impl Settings {
                 Kind::Toggle(c.dock_dodge_windows),
                 c.dock && c.dock_autohide,
             );
+            add(
+                "dock_over_fullscreen",
+                "Show over fullscreen apps",
+                "",
+                Kind::Toggle(c.dock_over_fullscreen),
+                c.dock,
+            );
             let mut screens = vec![
                 ("pointer".into(), "Follow the pointer".into()),
                 ("main".into(), "Main screen".into()),
@@ -2199,6 +2206,9 @@ mod tests {
         );
         activate(&mut s, "dock_autohide", 1);
         activate(&mut s, "dock_dodge_windows", 1);
+        assert!(!s.store.load().unwrap().dock_over_fullscreen);
+        activate(&mut s, "dock_over_fullscreen", 1);
+        assert!(s.store.load().unwrap().dock_over_fullscreen);
         activate(&mut s, "dock_search_button", 1);
         activate(&mut s, "dock_icon_size", 99);
         activate(&mut s, "window_list", 1);

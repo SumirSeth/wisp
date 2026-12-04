@@ -2581,6 +2581,19 @@ mod tests {
     }
 }
 
+/// The foreground window covers this monitor, or Windows reports a busy
+/// fullscreen session on it. Work-area bounds must not stand in for the screen.
+pub fn blocks_edge_reveal(
+    rect: windows::Win32::Foundation::RECT,
+    screen: windows::Win32::Foundation::RECT,
+    busy: bool,
+) -> bool {
+    busy || rect.left <= screen.left
+        && rect.top <= screen.top
+        && rect.right >= screen.right
+        && rect.bottom >= screen.bottom
+}
+
 /// Maximized custom-frame windows may fill the monitor when no space is reserved.
 /// Keep a detected fullscreen window fullscreen after its reserved space is released.
 pub fn covers_screen(
@@ -2606,6 +2619,32 @@ mod fullscreen_tests {
         right: 0,
         bottom: 1080,
     };
+    #[test]
+    fn edge_reveal_checks_full_monitor_and_busy_signal() {
+        assert!(blocks_edge_reveal(SCREEN, SCREEN, false));
+        assert!(blocks_edge_reveal(
+            RECT {
+                left: -1930,
+                top: -10,
+                right: 10,
+                bottom: 1090
+            },
+            SCREEN,
+            false
+        ));
+        let work = RECT { bottom: 1040, ..SCREEN };
+        assert!(!blocks_edge_reveal(work, SCREEN, false));
+        assert!(blocks_edge_reveal(work, SCREEN, true));
+        assert!(!blocks_edge_reveal(
+            RECT {
+                left: 0,
+                right: 1920,
+                ..SCREEN
+            },
+            SCREEN,
+            false
+        ));
+    }
     #[test]
     fn maximized_custom_frame_in_autohide_is_not_fullscreen() {
         assert!(!covers_screen(SCREEN, SCREEN, SCREEN, true, false));
