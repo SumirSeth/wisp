@@ -165,6 +165,7 @@ enum Request {
     Refresh,
     List(Drill),
     Run(Command),
+    Shutdown(Sender<Result<(), String>>),
 }
 
 pub struct Commands {
@@ -194,6 +195,15 @@ impl Commands {
         (Commands { requests }, events_rx)
     }
 
+    /// Drain commands and restore Power saver before the process exits.
+    pub fn shutdown(&self) -> Result<(), String> {
+        let (reply, done) = channel();
+        self.requests
+            .send(Request::Shutdown(reply))
+            .map_err(|e| e.to_string())?;
+        done.recv().map_err(|e| e.to_string())?
+    }
+
     /// Reads the state again. The launcher calls this each time it opens.
     pub fn refresh(&self) {
         let _ = self.requests.send(Request::Refresh);
@@ -213,6 +223,9 @@ impl Commands {
 fn worker(requests: Receiver<Request>, events: Sender<Event>, icon_size: i32, notify: impl Fn()) {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+    }
+    if let Err(error) = power_saver::restore_pending() {
+        eprintln!("Power saver recovery: {error}");
     }
     settings::preload();
     let send = |event| {
@@ -247,6 +260,10 @@ fn worker(requests: Receiver<Request>, events: Sender<Event>, icon_size: i32, no
         while let Some(request) = next.take() {
             handled += 1;
             match request {
+                Request::Shutdown(reply) => {
+                    let _ = reply.send(power_saver::restore_pending());
+                    return;
+                }
                 Request::Refresh => stale = true,
                 Request::List(drill) => send(Event::List(drill, list_items(drill))),
                 Request::Run(command) => {
@@ -300,6 +317,9 @@ fn worker(requests: Receiver<Request>, events: Sender<Event>, icon_size: i32, no
         if stale {
             refresh(ran);
         }
+    }
+    if let Err(error) = power_saver::restore_pending() {
+        eprintln!("Power saver recovery: {error}");
     }
 }
 

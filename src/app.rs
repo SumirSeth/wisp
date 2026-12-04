@@ -2781,6 +2781,9 @@ impl Launcher {
     /// Each step can wait on Explorer or another thread, so a trace times
     /// them apart.
     fn shutdown(&mut self) {
+        if let Err(error) = self.commands.shutdown() {
+            eprintln!("Could not restore Power saver: {error}");
+        }
         {
             let _span = util::perf::Span::new("quit_win_key");
             self.win_key_hook = None;

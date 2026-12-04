@@ -9,6 +9,8 @@
 //! stored threshold without reapplying it. Failed requests reapply the original
 //! threshold. We never change brightness, switch plans, elevate, or invent
 //! settings missing on newer Windows builds.
+use std::cell::Cell;
+use std::path::Path;
 use std::sync::{
     OnceLock,
     atomic::{AtomicU32, Ordering},
@@ -116,12 +118,46 @@ pub fn plugged_in() -> Option<bool> {
 fn held_path() -> std::path::PathBuf {
     crate::util::data_dir().join("power-saver-threshold")
 }
-fn held() -> Option<u32> {
-    std::fs::read_to_string(held_path()).ok()?.trim().parse().ok()
+// Only the commands worker changes saver. A file inherited from an earlier
+// process is recovery work, never evidence that this process requested a hold.
+thread_local! { static HOLDING: Cell<bool> = const { Cell::new(false) }; }
+
+#[derive(Debug, PartialEq, Eq)]
+struct Held {
+    scheme: Option<GUID>,
+    value: u32,
+}
+impl Held {
+    fn parse(text: &str) -> Option<Self> {
+        let fields: Vec<_> = text.split_whitespace().collect();
+        let (scheme, value) = match fields.as_slice() {
+            [value] => (None, value.parse().ok()?),
+            [scheme, value] => (
+                Some(GUID::from_u128(u128::from_str_radix(scheme, 16).ok()?)),
+                value.parse().ok()?,
+            ),
+            _ => return None,
+        };
+        (value <= 100).then_some(Self { scheme, value })
+    }
+    fn encode(&self) -> String {
+        match self.scheme {
+            Some(scheme) => format!("{:032x} {}", scheme.to_u128(), self.value),
+            None => self.value.to_string(),
+        }
+    }
+}
+fn held(path: &Path) -> Result<Option<Held>, String> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Held::parse(&text)
+            .map(Some)
+            .ok_or_else(|| "Invalid saved Power saver threshold".into()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("Could not read the saved Power saver threshold: {e}")),
+    }
 }
 
-/// The active scheme and its battery threshold.
-unsafe fn threshold() -> Result<(GUID, u32), String> {
+unsafe fn active_scheme() -> Result<GUID, String> {
     unsafe {
         let mut allocated = std::ptr::null_mut();
         PowerGetActiveScheme(None, &mut allocated)
@@ -129,6 +165,14 @@ unsafe fn threshold() -> Result<(GUID, u32), String> {
             .map_err(|e| e.message())?;
         let scheme = *allocated;
         let _ = LocalFree(Some(HLOCAL(allocated.cast())));
+        Ok(scheme)
+    }
+}
+
+/// The active scheme and its battery threshold.
+unsafe fn threshold() -> Result<(GUID, u32), String> {
+    unsafe {
+        let scheme = active_scheme()?;
         let mut value = 0;
         WIN32_ERROR(PowerReadDCValueIndex(
             None,
@@ -173,24 +217,59 @@ fn reaches(on: bool) -> bool {
     false
 }
 
-/// Ends Wisp's hold once the PC is plugged in, as Windows ends a manual
-/// saver on AC, so the user's threshold is back for the next unplug.
+/// Restore the saved scheme directly. Reapply only if it is already active:
+/// recovery must never switch the user's current power plan.
+fn restore_file(
+    path: &Path,
+    active: Option<GUID>,
+    mut write_value: impl FnMut(&GUID, u32) -> Result<(), String>,
+    mut reapply: impl FnMut(&GUID) -> Result<(), String>,
+) -> Result<(), String> {
+    let Some(saved) = held(path)? else { return Ok(()) };
+    // Old files did not store the plan. The current plan is the only identity
+    // available for those files; all new holds include the original GUID.
+    let scheme = saved.scheme.or(active).ok_or("Could not find the saved power plan")?;
+    write_value(&scheme, saved.value)?;
+    if Some(scheme) == active {
+        reapply(&scheme)?;
+    }
+    std::fs::remove_file(path).map_err(|e| format!("Could not remove the saved Power saver threshold: {e}"))
+}
+
+pub fn restore_pending() -> Result<(), String> {
+    if crate::util::perf::hook_on("WISP_CAPTURE") {
+        return Ok(());
+    }
+    let result = unsafe { restore_file(&held_path(), active_scheme().ok(), |s, v| write(s, v), |s| apply(s)) };
+    if result.is_ok() {
+        HOLDING.with(|holding| holding.set(false));
+    }
+    result
+}
+
+/// Recover after a crash even on battery, but leave this process's active
+/// request alone until AC returns or the user changes plans.
 pub fn release_on_ac() {
-    if plugged_in() == Some(true)
-        && let Some(original) = held()
+    if crate::util::perf::hook_on("WISP_CAPTURE") {
+        return;
+    }
+    let active = unsafe { active_scheme().ok() };
+    let changed_plan = held(&held_path())
+        .ok()
+        .flatten()
+        .is_some_and(|saved| saved.scheme.is_some() && saved.scheme != active);
+    if (!HOLDING.with(Cell::get) || plugged_in() == Some(true) || changed_plan)
+        && let Err(error) = restore_pending()
     {
-        unsafe {
-            if let Ok((scheme, _)) = threshold()
-                && write(&scheme, original).is_ok()
-            {
-                let _ = apply(&scheme);
-                let _ = std::fs::remove_file(held_path());
-            }
-        }
+        eprintln!("Power saver recovery: {error}");
     }
 }
 
 pub fn set(on: bool) -> Result<(), String> {
+    release_on_ac();
+    if !on && held(&held_path())?.is_some() {
+        restore_pending()?;
+    }
     let Some(current) = read() else {
         return Ok(());
     };
@@ -209,33 +288,31 @@ pub fn set(on: bool) -> Result<(), String> {
     if status.ACLineStatus != 0 {
         return Err(unsupported.into());
     }
+    if on {
+        restore_pending()?;
+    }
     unsafe {
         let (scheme, stored) = threshold().map_err(|_| unsupported.to_string())?;
         if on {
             // Live testing on build 26300: restoring the threshold right after
             // saver came on turned it off again one second later. Hold 100%.
-            let original = held().unwrap_or(stored);
-            std::fs::write(held_path(), original.to_string())
+            let original = stored;
+            let saved = Held {
+                scheme: Some(scheme),
+                value: original,
+            };
+            std::fs::write(held_path(), saved.encode())
                 .map_err(|e| format!("Could not save the Power saver threshold: {e}"))?;
+            HOLDING.with(|holding| holding.set(true));
             write(&scheme, 100)?;
             if apply(&scheme).is_ok() && reaches(true) {
                 return Ok(());
             }
             // Roll back unsupported/ignored writes, including the applied runtime policy.
-            write(&scheme, original)?;
-            apply(&scheme)?;
-            let _ = std::fs::remove_file(held_path());
+            restore_pending()?;
             return Err(unsupported.into());
         }
-        let original = held().unwrap_or(stored);
-        if held().is_some() {
-            write(&scheme, original)?;
-            apply(&scheme)?;
-            let _ = std::fs::remove_file(held_path());
-            if reaches(false) {
-                return Ok(());
-            }
-        }
+        let original = stored;
         // Saver Windows started at its own threshold: request off with 0%,
         // then keep the stored threshold for Windows' next decision.
         write(&scheme, 0)?;
@@ -252,6 +329,88 @@ pub fn set(on: bool) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn saved_threshold_round_trips_scheme_and_reads_old_files() {
+        let saved = Held {
+            scheme: Some(SUBGROUP),
+            value: 23,
+        };
+        assert_eq!(Held::parse(&saved.encode()), Some(saved));
+        assert_eq!(
+            Held::parse("20\n"),
+            Some(Held {
+                scheme: None,
+                value: 20
+            })
+        );
+        for text in ["", "101", "invalid 20", "1 20 extra"] {
+            assert_eq!(Held::parse(text), None);
+        }
+    }
+
+    #[test]
+    fn recovery_restores_original_plan_without_activating_it_and_retries_failures() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hold");
+        let saved = Held {
+            scheme: Some(SUBGROUP),
+            value: 27,
+        };
+        std::fs::write(&path, saved.encode()).unwrap();
+        assert!(
+            restore_file(
+                &path,
+                Some(THRESHOLD),
+                |_, _| Err("write failed".into()),
+                |_| panic!("changed plans")
+            )
+            .is_err()
+        );
+        assert!(path.exists());
+        restore_file(
+            &path,
+            Some(THRESHOLD),
+            |scheme, value| {
+                assert_eq!(*scheme, SUBGROUP);
+                assert_eq!(value, 27);
+                Ok(())
+            },
+            |_| panic!("changed plans"),
+        )
+        .unwrap();
+        assert!(!path.exists());
+        // Startup and orderly shutdown both use the same restoration on battery.
+        // An active saved plan must have its original policy reapplied.
+        std::fs::write(&path, saved.encode()).unwrap();
+        let mut applied = false;
+        restore_file(
+            &path,
+            Some(SUBGROUP),
+            |_, value| {
+                assert_eq!(value, 27);
+                Ok(())
+            },
+            |_| {
+                applied = true;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(applied);
+        std::fs::write(&path, "15").unwrap();
+        restore_file(
+            &path,
+            Some(THRESHOLD),
+            |scheme, value| {
+                assert_eq!(*scheme, THRESHOLD);
+                assert_eq!(value, 15);
+                Ok(())
+            },
+            |_| Ok(()),
+        )
+        .unwrap();
+    }
+
     #[test]
     #[ignore = "changes the real machine's saver state; run explicitly"]
     fn live_round_trip() {

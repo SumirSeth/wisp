@@ -19,6 +19,8 @@ User-facing changes in each release. Each release on GitHub lists these notes an
 
 ### Fixes
 
+- Restore the saved Power saver threshold after a restart, on exit and on its original power plan. (#158)
+
 - Power saver stays on after you turn it on. Windows re-checked its battery threshold about a second later and turned it off again. (#158, by @lukas0711)
 - **Open file location** opens the folder in the file manager you chose for folders, instead of always in Explorer. (#159, by @lukas0711)
 - Clicking a focused app in the dock minimizes only its active window instead of all of its windows, and clicking an unfocused app brings back its most recently active window. Right-click an app in the dock for **Minimize window** or **Minimize all windows**. (#162, by @waylaidwanderer, fixes #160)
