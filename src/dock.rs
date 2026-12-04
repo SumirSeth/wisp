@@ -1158,6 +1158,7 @@ impl Dock {
         EVENT_TARGET.with(|target| target.set(hwnd));
         crate::commands::audio::notify_level_changes(hwnd, WM_DOCK_STATUS);
         arm_clock(hwnd);
+        remember_foreground(unsafe { GetForegroundWindow() });
         track_foreground();
         for (first, last) in [
             (EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE),
@@ -4596,6 +4597,7 @@ unsafe extern "system" fn window_event(
             .forget_destroyed(hwnd.0 as isize, event, object, child)
     });
     if event == EVENT_SYSTEM_FOREGROUND {
+        remember_foreground(hwnd);
         track_foreground();
     } else {
         if !matches!(
@@ -4624,6 +4626,26 @@ unsafe extern "system" fn window_event(
     });
 }
 
+/// Records the window that generated the event, even if focus moved again.
+fn remember_foreground(hwnd: HWND) {
+    unsafe {
+        let mut pid = 0;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 || pid == std::process::id() {
+            return;
+        }
+        let mut root = hwnd;
+        for _ in 0..32 {
+            let Ok(owner) = GetWindow(root, GW_OWNER) else { break };
+            if owner.is_invalid() || owner == root {
+                break;
+            }
+            root = owner;
+        }
+        record_window_focus(root.0 as isize);
+    }
+}
+
 /// Follows the foreground app's window moves, and only that app's: a video
 /// that goes fullscreen (F11) moves its window without a foreground change.
 /// Every other app's moves stay unhooked.
@@ -4633,19 +4655,6 @@ fn track_foreground() {
         let mut pid = 0;
         GetWindowThreadProcessId(foreground, Some(&mut pid));
         let pid = if pid == std::process::id() { 0 } else { pid };
-        if pid != 0 && !foreground.is_invalid() {
-            let mut root = foreground;
-            for _ in 0..32 {
-                let Ok(owner) = GetWindow(root, GW_OWNER) else {
-                    break;
-                };
-                if owner.is_invalid() || owner == root {
-                    break;
-                }
-                root = owner;
-            }
-            record_window_focus(root.0 as isize);
-        }
         let (hook, hooked) = FOREGROUND_HOOK.with(Cell::get);
         if pid != hooked || hook.is_invalid() != (pid == 0) {
             if !hook.is_invalid() {
