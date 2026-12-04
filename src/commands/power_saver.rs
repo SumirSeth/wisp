@@ -10,6 +10,7 @@
 //! threshold. We never change brightness, switch plans, elevate, or invent
 //! settings missing on newer Windows builds.
 use std::cell::Cell;
+use std::io::Write;
 use std::path::Path;
 use std::sync::{
     OnceLock,
@@ -157,6 +158,17 @@ fn held(path: &Path) -> Result<Option<Held>, String> {
     }
 }
 
+fn journal(path: &Path, saved: &Held) -> Result<(), String> {
+    let persist = || -> std::io::Result<()> {
+        let mut pending = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))?;
+        pending.write_all(saved.encode().as_bytes())?;
+        pending.as_file().sync_all()?;
+        pending.persist_noclobber(path)?;
+        Ok(())
+    };
+    persist().map_err(|e| format!("Could not save the Power saver threshold: {e}"))
+}
+
 unsafe fn active_scheme() -> Result<GUID, String> {
     unsafe {
         let mut allocated = std::ptr::null_mut();
@@ -288,40 +300,31 @@ pub fn set(on: bool) -> Result<(), String> {
     if status.ACLineStatus != 0 {
         return Err(unsupported.into());
     }
-    if on {
-        restore_pending()?;
-    }
+    restore_pending()?;
     unsafe {
         let (scheme, stored) = threshold().map_err(|_| unsupported.to_string())?;
-        if on {
-            // Live testing on build 26300: restoring the threshold right after
-            // saver came on turned it off again one second later. Hold 100%.
-            let original = stored;
-            let saved = Held {
+        let path = held_path();
+        journal(
+            &path,
+            &Held {
                 scheme: Some(scheme),
-                value: original,
-            };
-            std::fs::write(held_path(), saved.encode())
-                .map_err(|e| format!("Could not save the Power saver threshold: {e}"))?;
-            HOLDING.with(|holding| holding.set(true));
-            write(&scheme, 100)?;
-            if apply(&scheme).is_ok() && reaches(true) {
-                return Ok(());
+                value: stored,
+            },
+        )?;
+        let result = write(&scheme, if on { 100 } else { 0 }).and_then(|()| apply(&scheme));
+        if result.is_ok() && reaches(on) {
+            if on {
+                // Reapplying the original threshold would immediately undo the hold.
+                HOLDING.with(|holding| holding.set(true));
+            } else {
+                // Restore storage after the off request without immediately
+                // reapplying the original trigger. Crash recovery still reapplies it.
+                restore_file(&path, active_scheme().ok(), |s, v| write(s, v), |_| Ok(()))?;
             }
-            // Roll back unsupported/ignored writes, including the applied runtime policy.
-            restore_pending()?;
-            return Err(unsupported.into());
-        }
-        let original = stored;
-        // Saver Windows started at its own threshold: request off with 0%,
-        // then keep the stored threshold for Windows' next decision.
-        write(&scheme, 0)?;
-        if apply(&scheme).is_ok() && reaches(false) {
-            write(&scheme, original)?;
             return Ok(());
         }
-        write(&scheme, original)?;
-        apply(&scheme)?;
+        restore_pending()?;
+        result?;
     }
     Err(unsupported.into())
 }
@@ -409,6 +412,28 @@ mod tests {
             |_| Ok(()),
         )
         .unwrap();
+    }
+
+    #[test]
+    fn temporary_override_cannot_replace_an_unrecovered_journal() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hold");
+        let original = Held {
+            scheme: Some(SUBGROUP),
+            value: 27,
+        };
+        journal(&path, &original).unwrap();
+        assert!(
+            journal(
+                &path,
+                &Held {
+                    scheme: Some(SUBGROUP),
+                    value: 0
+                }
+            )
+            .is_err()
+        );
+        assert_eq!(held(&path).unwrap(), Some(original));
     }
 
     #[test]
