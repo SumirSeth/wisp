@@ -207,6 +207,12 @@ impl RecentFocus {
         self.windows.get(&hwnd).copied().unwrap_or(0)
     }
 
+    fn forget_destroyed(&mut self, hwnd: isize, event: u32, object: i32, child: i32) {
+        if event == EVENT_OBJECT_DESTROY && object == OBJID_WINDOW.0 && child == 0 {
+            self.windows.remove(&hwnd);
+        }
+    }
+
     fn retain_live(&mut self, mut is_live: impl FnMut(isize) -> bool) {
         self.windows.retain(|&hwnd, _| is_live(hwnd));
     }
@@ -4523,6 +4529,12 @@ unsafe extern "system" fn window_event(
     _: u32,
 ) {
     forward_flyout_menu_event(event, hwnd, object, child);
+    // IsWindow cannot distinguish a new window that reused a destroyed HWND.
+    RECENT_FOREGROUND.with(|recent| {
+        recent
+            .borrow_mut()
+            .forget_destroyed(hwnd.0 as isize, event, object, child)
+    });
     if event == EVENT_SYSTEM_FOREGROUND {
         track_foreground();
     } else {
@@ -5573,6 +5585,26 @@ impl Drop for State {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn destroyed_windows_cannot_lend_focus_history_to_reused_handles() {
+        let mut recent = RecentFocus::default();
+        recent.record(10);
+        recent.record(20);
+        for (event, object, child) in [
+            (EVENT_OBJECT_HIDE, OBJID_WINDOW.0, 0),
+            (EVENT_OBJECT_DESTROY, OBJID_CLIENT.0, 0),
+            (EVENT_OBJECT_DESTROY, OBJID_WINDOW.0, 1),
+        ] {
+            recent.forget_destroyed(20, event, object, child);
+            assert!(recent.get(20) > recent.get(10));
+        }
+        recent.forget_destroyed(20, EVENT_OBJECT_DESTROY, OBJID_WINDOW.0, 0);
+        assert_eq!(recent.get(20), 0);
+        assert_eq!(logic::preferred_window(&[20, 10], |hwnd| recent.get(hwnd)), Some(10));
+        recent.record(20);
+        assert!(recent.get(20) > recent.get(10));
+    }
 
     #[test]
     fn shared_surface_routes_radio_results_to_the_dock() {

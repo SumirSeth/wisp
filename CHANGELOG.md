@@ -19,6 +19,8 @@ User-facing changes in each release. Each release on GitHub lists these notes an
 
 ### Fixes
 
+- Forget closed windows before Windows reuses their handles. (#162)
+
 - Use the default folder action and fall back to Explorer if the chosen file manager fails. (#159)
 
 - Restore the saved Power saver threshold after a restart, on exit and on its original power plan. (#158)
