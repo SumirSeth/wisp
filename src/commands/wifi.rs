@@ -143,34 +143,43 @@ pub struct Networks {
 
 /// `None` if the PC has no Wi-Fi adapter.
 pub fn state() -> Option<State> {
-    let on = radio::is_on(RadioKind::WiFi)?;
-    let connection = || {
-        let client = Client::open().ok()?;
-        let interface = client.interface()?;
-        Some(match client.current_connection(&interface) {
-            Some((name, signal)) => (Some(name), Some(signal)),
-            None => (nlm_name(&interface), None),
-        })
-    };
-    let (network, signal) = if on {
-        connection().unwrap_or_default()
-    } else {
-        (None, None)
-    };
-    Some(State { on, network, signal })
+    read_state(false).0
 }
 
-/// The Wi-Fi version, short, as its name says it ("6E", "7"): the standard of
-/// the connection in use, else the highest the adapter supports. `None` when
-/// Windows does not tell, or for the older kinds that have no number.
-pub fn version() -> Option<String> {
-    let client = Client::open().ok()?;
-    let interface = client.interface()?;
-    client.standard(&interface).map(Standard::short).or_else(|| {
-        static CARD: std::sync::OnceLock<Option<u8>> = std::sync::OnceLock::new();
-        CARD.get_or_init(|| client.card_generation(&interface))
-            .map(|generation| generation.to_string())
-    })
+/// The radio state and the connection's standard, using one WLAN client.
+pub fn state_with_version() -> (Option<State>, Option<String>) {
+    read_state(true)
+}
+
+fn read_state(with_version: bool) -> (Option<State>, Option<String>) {
+    let on = radio::is_on(RadioKind::WiFi);
+    let client = (with_version || on == Some(true))
+        .then(Client::open)
+        .and_then(Result::ok);
+    let adapter = client.as_ref().and_then(|client| Some((client, client.interface()?)));
+    let association = adapter.and_then(|(client, guid)| client.association(&guid));
+    let state = on.map(|on| {
+        let (network, signal) = if !on {
+            (None, None)
+        } else if let Some(association) = association {
+            (
+                Some(ssid(&association.dot11Ssid)),
+                Some(association.wlanSignalQuality.min(100) as u8),
+            )
+        } else {
+            (adapter.and_then(|(_, guid)| nlm_name(&guid)), None)
+        };
+        State { on, network, signal }
+    });
+    let version = if with_version && let Some((client, guid)) = adapter {
+        association
+            .and_then(|association| client.standard(&guid, &association))
+            .map(Standard::short)
+            .or_else(|| client.card_generation(&guid).map(|generation| generation.to_string()))
+    } else {
+        None
+    };
+    (state, version)
 }
 
 /// The standard of a connection: its Wi-Fi generation (4 to 7), and whether
@@ -355,6 +364,13 @@ unsafe extern "system" fn scan_notification(data: *mut L2_NOTIFICATION_DATA, con
     }
 }
 
+fn frequency_for_bssid(entries: &[WLAN_BSS_ENTRY], bssid: &[u8; 6]) -> Option<u32> {
+    entries
+        .iter()
+        .find(|entry| &entry.dot11Bssid == bssid)
+        .map(|entry| entry.ulChCenterFrequency)
+}
+
 /// A WLAN client handle, closed on drop.
 struct Client(HANDLE);
 
@@ -419,65 +435,30 @@ impl Client {
         }
         code
     }
-    /// The standard of the connection in use: its radio type and, from the
-    /// access point's channel, the band.
-    fn standard(&self, interface: &GUID) -> Option<Standard> {
-        unsafe {
-            let (mut size, mut data) = (0, std::ptr::null_mut());
-            let code = WlanQueryInterface(
-                self.0,
-                interface,
-                wlan_intf_opcode_current_connection,
-                None,
-                &mut size,
-                &mut data,
-                None,
-            );
-            if code != 0 || data.is_null() {
-                return None;
-            }
-            let attributes = &*(data as *const WLAN_CONNECTION_ATTRIBUTES);
-            let association = &attributes.wlanAssociationAttributes;
-            let connected = attributes.isState == wlan_interface_state_connected;
-            let (phy, bssid, name) = (
-                association.dot11PhyType.0,
-                association.dot11Bssid,
-                association.dot11Ssid,
-            );
-            WlanFreeMemory(data);
-            if !connected {
-                return None;
-            }
-            let generation = generation_of_phy(phy)?;
-            Some(Standard {
-                generation,
-                six_ghz: self.frequency(interface, &name, &bssid).is_some_and(is_six_ghz),
-            })
-        }
+    /// The standard of the current connection, using its access point's band.
+    fn standard(&self, interface: &GUID, association: &WLAN_ASSOCIATION_ATTRIBUTES) -> Option<Standard> {
+        let generation = generation_of_phy(association.dot11PhyType.0)?;
+        Some(Standard {
+            generation,
+            six_ghz: generation == 6
+                && self
+                    .frequency(interface, &association.dot11Bssid)
+                    .is_some_and(is_six_ghz),
+        })
     }
 
-    /// The centre frequency, in kHz, of access point `bssid` of network `name`.
-    fn frequency(&self, interface: &GUID, name: &DOT11_SSID, bssid: &[u8; 6]) -> Option<u32> {
+    /// The centre frequency in kHz. An unfiltered BSS list includes both
+    /// secured and open networks, including access points sharing an SSID.
+    fn frequency(&self, interface: &GUID, bssid: &[u8; 6]) -> Option<u32> {
         unsafe {
             let mut list: *mut WLAN_BSS_LIST = std::ptr::null_mut();
-            if WlanGetNetworkBssList(
-                self.0,
-                interface,
-                Some(name),
-                dot11_BSS_type_infrastructure,
-                false,
-                None,
-                &mut list,
-            ) != 0
+            if WlanGetNetworkBssList(self.0, interface, None, dot11_BSS_type_any, false, None, &mut list) != 0
                 || list.is_null()
             {
                 return None;
             }
             let items = std::slice::from_raw_parts((*list).wlanBssEntries.as_ptr(), (*list).dwNumberOfItems as usize);
-            let found = items
-                .iter()
-                .find(|entry| entry.dot11Bssid == *bssid)
-                .map(|entry| entry.ulChCenterFrequency);
+            let found = frequency_for_bssid(items, bssid);
             WlanFreeMemory(list.cast());
             found
         }
@@ -502,6 +483,14 @@ impl Client {
     }
 
     fn current_connection(&self, interface: &GUID) -> Option<(String, u8)> {
+        let association = self.association(interface)?;
+        Some((
+            ssid(&association.dot11Ssid),
+            association.wlanSignalQuality.min(100) as u8,
+        ))
+    }
+
+    fn association(&self, interface: &GUID) -> Option<WLAN_ASSOCIATION_ATTRIBUTES> {
         unsafe {
             let (mut size, mut data) = (0, std::ptr::null_mut());
             let code = WlanQueryInterface(
@@ -517,14 +506,10 @@ impl Client {
                 return None;
             }
             let attributes = &*(data as *const WLAN_CONNECTION_ATTRIBUTES);
-            let name = (attributes.isState == wlan_interface_state_connected).then(|| {
-                (
-                    ssid(&attributes.wlanAssociationAttributes.dot11Ssid),
-                    attributes.wlanAssociationAttributes.wlanSignalQuality.min(100) as u8,
-                )
-            });
+            let association =
+                (attributes.isState == wlan_interface_state_connected).then_some(attributes.wlanAssociationAttributes);
             WlanFreeMemory(data);
-            name
+            association
         }
     }
 
@@ -695,6 +680,24 @@ fn forget(created: Option<(Client, GUID)>, name: &str) {
 mod profile_tests {
     use super::*;
     #[test]
+    fn band_comes_from_the_connected_access_point() {
+        let entries = [
+            WLAN_BSS_ENTRY {
+                dot11Bssid: [1; 6],
+                ulChCenterFrequency: 5_180_000,
+                ..Default::default()
+            },
+            WLAN_BSS_ENTRY {
+                dot11Bssid: [2; 6],
+                ulChCenterFrequency: 5_975_000,
+                ..Default::default()
+            },
+        ];
+        assert!(frequency_for_bssid(&entries, &[2; 6]).is_some_and(is_six_ghz));
+        assert_eq!(frequency_for_bssid(&entries, &[3; 6]), None);
+    }
+
+    #[test]
     fn escapes_secrets_and_encodes_ssids() {
         let xml = profile_xml("A&B", Some("<&password>"), "WPA2PSK");
         assert!(xml.contains("<name>A&amp;B</name>"));
@@ -795,7 +798,7 @@ mod version_tests {
     fn what_this_pcs_adapters_say() {
         println!(
             "wifi {:?} bluetooth {:?}",
-            version(),
+            state_with_version().1,
             crate::commands::bluetooth::version()
         );
     }

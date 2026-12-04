@@ -400,6 +400,7 @@ fn read_state() -> State {
             ..State::default()
         };
     }
+    let (wifi, wifi_version) = wifi::state_with_version();
     State {
         power_saver: {
             power_saver::release_on_ac();
@@ -408,11 +409,11 @@ fn read_state() -> State {
         plugged_in: power_saver::plugged_in(),
         night_light: night_light::read(),
         color_modes: appearance::read(),
-        wifi: Some(wifi::state()),
+        wifi: Some(wifi),
         bluetooth: Some(bluetooth::state()),
         audio: Some(audio::state()),
         brightness: brightness::state(),
-        wifi_version: wifi::version(),
+        wifi_version,
         bluetooth_version: bluetooth::version(),
         media: Some(media::state()),
         battery: Some(battery::state()),
