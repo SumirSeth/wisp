@@ -966,7 +966,7 @@ unsafe fn draw(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
         for index in usize::from(!frame.layout.launcher)..=running {
             let slot = logic::slot(frame.layout_scale);
             let item = index.checked_sub(1).and_then(|i| items.get(i + scroll));
-            let transition = item.and_then(|item| frame.app_motion.get(&item.app.id.to_lowercase()));
+            let transition = item.and_then(|item| frame.app_motion.get(&item.key));
             let (draw_x, opacity) = motion::app_slot(frame.layout, index, *scroll, frame.layout_scale, transition, now);
             let active = item.is_some_and(|item| item.windows.iter().any(|window| window.hwnd == foreground));
             let progress = frame.hover_levels.get(index).copied().unwrap_or(0.0);
@@ -1000,14 +1000,9 @@ unsafe fn draw(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
                 text(&target.rt, &target.brush, &formats.search, "\u{E721}", icon_rect);
                 continue;
             };
-            let fallback = item
-                .app
-                .path
-                .as_ref()
-                .map(|path| format!("exe:{}", path.to_lowercase()));
             let icon = icons
                 .get_key_value(&item.app.id)
-                .or_else(|| fallback.as_ref().and_then(|key| icons.get_key_value(key)));
+                .or_else(|| item.exe_icon.as_ref().and_then(|key| icons.get_key_value(key)));
             if let Some((key, pixels)) = icon {
                 draw_app_bitmap(target, key, pixels, icon_rect, opacity)?;
             } else {
@@ -1064,15 +1059,9 @@ unsafe fn draw(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
             let size = *app_icon_size * motion::zoom(opacity);
             let top = ICON_CENTER_Y * frame.layout_scale - size / 2.0;
             let rect = frame.snap_rect(x + (slot - size) / 2.0, top, x + (slot + size) / 2.0, top + size);
-            let fallback = exit
-                .item
-                .app
-                .path
-                .as_ref()
-                .map(|path| format!("exe:{}", path.to_lowercase()));
             if let Some((key, pixels)) = icons
-                .get_key_value(&exit.item.app.id)
-                .or_else(|| fallback.as_ref().and_then(|key| icons.get_key_value(key)))
+                .get_key_value(&exit.app.id)
+                .or_else(|| exit.exe_icon.as_ref().and_then(|key| icons.get_key_value(key)))
             {
                 draw_app_bitmap(target, key, pixels, rect, opacity)?;
             } else {
@@ -1083,15 +1072,7 @@ unsafe fn draw(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
                 let mut text_color = p.text;
                 text_color.a *= opacity;
                 target.brush.SetColor(&text_color);
-                let initial = exit
-                    .item
-                    .app
-                    .name
-                    .chars()
-                    .next()
-                    .unwrap_or('?')
-                    .to_uppercase()
-                    .to_string();
+                let initial = exit.app.name.chars().next().unwrap_or('?').to_uppercase().to_string();
                 text(&target.rt, &target.brush, &formats.letter, &initial, rect);
             }
         }

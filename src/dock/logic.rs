@@ -1501,11 +1501,11 @@ pub fn package_family(exe: &str) -> Option<String> {
 /// Keeps items in the order they first appeared. The window list arrives in
 /// z-order, which changes whenever an app is focused; following it directly
 /// made a clicked icon jump to another place in the dock.
-pub fn stable_order<T>(previous: Vec<T>, current: Vec<T>, same: impl Fn(&T, &T) -> bool) -> Vec<T> {
+pub fn stable_order<T>(previous: &[T], current: Vec<T>, same: impl Fn(&T, &T) -> bool) -> Vec<T> {
     let mut current = current;
     let mut ordered = Vec::with_capacity(current.len());
     for old in previous {
-        if let Some(at) = current.iter().position(|new| same(&old, new)) {
+        if let Some(at) = current.iter().position(|new| same(old, new)) {
             ordered.push(current.remove(at));
         }
     }
@@ -1984,7 +1984,7 @@ mod tests {
         );
         assert_eq!((apps.clone(), pins), (vec!["d", "b", "a", "c"], 2));
         // A z-order refresh retains the dragged running order and saved pins.
-        let refreshed = stable_order(apps, vec!["c", "b", "a"], |a, b| a == b);
+        let refreshed = stable_order(&apps, vec!["c", "b", "a"], |a, b| a == b);
         assert_eq!(pinned_first(["d", "b"], refreshed, |a, b| a == b), ["d", "b", "a", "c"]);
         let mut closed = vec!["closed", "running"];
         let pins = move_app(
@@ -2150,11 +2150,11 @@ mod tests {
 
     #[test]
     fn window_order_survives_focus_close_and_new_instances() {
-        let initial = stable_order(vec![10, 20], vec![20, 10, 30], |a, b| a == b);
+        let initial = stable_order(&[10, 20], vec![20, 10, 30], |a, b| a == b);
         assert_eq!(initial, [10, 20, 30]);
-        let closed = stable_order(initial, vec![30, 10], |a, b| a == b);
+        let closed = stable_order(&initial, vec![30, 10], |a, b| a == b);
         assert_eq!(closed, [10, 30]);
-        assert_eq!(stable_order(closed, vec![20, 30, 10], |a, b| a == b), [10, 30, 20]);
+        assert_eq!(stable_order(&closed, vec![20, 30, 10], |a, b| a == b), [10, 30, 20]);
     }
 
     #[test]
@@ -2312,9 +2312,9 @@ mod tests {
         let previous = vec!["a", "b", "c"];
         // Focusing c makes it first in z-order; it must stay third.
         let current = vec!["c", "a", "d", "b"];
-        assert_eq!(stable_order(previous, current, |a, b| a == b), ["a", "b", "c", "d"]);
+        assert_eq!(stable_order(&previous, current, |a, b| a == b), ["a", "b", "c", "d"]);
         // Closed apps drop out and leaving ones keep their relative order.
-        assert_eq!(stable_order(vec!["a", "b"], vec!["b", "c"], |a, b| a == b), ["b", "c"]);
+        assert_eq!(stable_order(&["a", "b"], vec!["b", "c"], |a, b| a == b), ["b", "c"]);
     }
     #[test]
     fn matches_full_paths_and_store_ids() {

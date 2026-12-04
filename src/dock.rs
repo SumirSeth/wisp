@@ -234,9 +234,25 @@ fn window_focus_seq(hwnd: isize) -> u64 {
 #[derive(Clone)]
 pub(super) struct Item {
     app: AppEntry,
+    key: String,
+    exe_icon: Option<String>,
     windows: Vec<Window>,
     /// Live z-order (frontmost first), kept separate from preview column order.
     z_order: Vec<isize>,
+}
+
+impl Item {
+    fn new(app: AppEntry) -> Self {
+        let key = app.id.to_ascii_lowercase();
+        let exe_icon = app.path.as_ref().map(|path| format!("exe:{}", path.to_lowercase()));
+        Self {
+            app,
+            key,
+            exe_icon,
+            windows: Vec::new(),
+            z_order: Vec::new(),
+        }
+    }
 }
 
 /// Work that waits on the user or another program: menus and launches,
@@ -518,8 +534,9 @@ struct Press {
 
 #[derive(Clone)]
 pub(super) struct AppExit {
-    pub(super) item: Item,
-    pub(super) identity: String,
+    pub(super) app: AppEntry,
+    pub(super) key: String,
+    pub(super) exe_icon: Option<String>,
     pub(super) motion: motion::Motion,
 }
 
@@ -594,6 +611,7 @@ struct State {
     press: Option<Press>,
     suppress_click: bool,
     motion_sample: Instant,
+    motion_timer: bool,
     app_motion: HashMap<String, motion::Motion>,
     app_exits: Vec<AppExit>,
     palette: Palette,
@@ -975,6 +993,7 @@ impl Dock {
             press: None,
             suppress_click: false,
             motion_sample: Instant::now(),
+            motion_timer: false,
             app_motion: HashMap::new(),
             app_exits: Vec::new(),
             palette: Palette::new(true, true),
@@ -1651,6 +1670,7 @@ impl Drop for Dock {
             let _ = KillTimer(Some(self.hwnd), WINDOWS_HIDE_TIMER);
             let _ = KillTimer(Some(self.hwnd), CLOCK_TIMER);
             let _ = KillTimer(Some(self.hwnd), DODGE_TIMER);
+            let _ = KillTimer(Some(self.hwnd), HOVER_TIMER);
             // Remove the pointer before synchronous destruction can reenter the wndproc.
             for hwnd in self.popups.iter().copied().chain(std::iter::once(self.hwnd)) {
                 if !hwnd.is_invalid() {
@@ -1695,65 +1715,76 @@ impl State {
     fn request_motion_tick(&mut self) {
         self.motion_sample = Instant::now();
         self.hover_tick.get_or_insert(self.motion_sample);
-        unsafe { SetTimer(Some(self.hwnd), HOVER_TIMER, 10, None) };
+        if !self.motion_timer {
+            self.motion_timer = unsafe { SetTimer(Some(self.hwnd), HOVER_TIMER, 10, None) } != 0;
+            if !self.motion_timer {
+                self.request_frame();
+            }
+        }
     }
 
-    fn update_app_motion(&mut self, old: &[Item], new: &[Item]) {
-        if old.len() == new.len()
-            && old
+    fn stop_hover_tick(&mut self) {
+        self.hover_tick = None;
+        if std::mem::take(&mut self.motion_timer) {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), HOVER_TIMER);
+            }
+        }
+    }
+
+    fn update_app_motion(&mut self, old: &[Item]) {
+        if !self.animations_enabled
+            || old
                 .iter()
-                .zip(new)
-                .all(|(a, b)| a.app.id.eq_ignore_ascii_case(&b.app.id))
+                .map(|item| &item.key)
+                .eq(self.items.iter().map(|item| &item.key))
         {
             return;
         }
         let now = Instant::now();
-        let mut prior: HashMap<String, (f32, f32)> = old
+        let mut prior: HashMap<_, _> = old
             .iter()
             .enumerate()
             .map(|(index, item)| {
-                let identity = item.app.id.to_lowercase();
-                let (position, opacity) = self.app_motion.get(&identity).map_or((index as f32, 1.0), |motion| {
-                    let (position, opacity, _) = motion.value(now);
-                    (position, opacity)
-                });
-                (identity, (position, opacity))
+                let (position, opacity, _) = self
+                    .app_motion
+                    .get(&item.key)
+                    .map_or((index as f32, 1.0, false), |transition| transition.value(now));
+                (item.key.as_str(), (position, opacity))
             })
             .collect();
-        for exit in &self.app_exits {
-            let (position, opacity, _) = exit.motion.value(now);
-            if new.iter().any(|item| item.app.id.eq_ignore_ascii_case(&exit.identity)) {
-                prior.insert(exit.identity.clone(), (position, opacity));
-            }
-        }
-        let new_ids: Vec<_> = new.iter().map(|item| item.app.id.to_lowercase()).collect();
-        self.app_exits
-            .retain(|exit| !new_ids.iter().any(|id| id == &exit.identity));
-        self.app_exits.retain(|exit| exit.motion.value(now).2);
-        self.app_motion.clear();
-        for (index, item) in new.iter().enumerate() {
-            let identity = item.app.id.to_lowercase();
-            let target = index as f32;
-            let (from, opacity_from, duration) = if let Some((position, opacity)) = prior.remove(&identity) {
-                (position, opacity, motion::MOVE_MS)
+        self.app_exits.retain(|exit| {
+            let (position, opacity, active) = exit.motion.value(now);
+            if let Some(item) = self.items.iter().find(|item| item.key == exit.key) {
+                if active {
+                    prior.insert(item.key.as_str(), (position, opacity));
+                }
+                false
             } else {
-                (target, 0.0, motion::ENTER_MS)
-            };
-            if self.animations_enabled && ((from - target).abs() > 0.001 || opacity_from < 0.999) {
+                active
+            }
+        });
+        self.app_motion.clear();
+        for (index, item) in self.items.iter().enumerate() {
+            let target = index as f32;
+            let (from, opacity, duration) = prior
+                .remove(item.key.as_str())
+                .map_or((target, 0.0, motion::ENTER_MS), |(from, opacity)| {
+                    (from, opacity, motion::MOVE_MS)
+                });
+            if from != target || opacity < 1.0 {
                 self.app_motion.insert(
-                    identity,
-                    motion::Motion::arriving(from, target, opacity_from, Duration::from_millis(duration), now),
+                    item.key.clone(),
+                    motion::Motion::arriving(from, target, opacity, Duration::from_millis(duration), now),
                 );
             }
         }
         for item in old {
-            let identity = item.app.id.to_lowercase();
-            if let Some((position, opacity)) = prior.remove(&identity)
-                && self.animations_enabled
-            {
+            if let Some((position, opacity)) = prior.remove(item.key.as_str()) {
                 self.app_exits.push(AppExit {
-                    item: item.clone(),
-                    identity,
+                    app: item.app.clone(),
+                    key: item.key.clone(),
+                    exe_icon: item.exe_icon.clone(),
                     motion: motion::Motion::departing(position, opacity, Duration::from_millis(motion::EXIT_MS), now),
                 });
             }
@@ -2007,60 +2038,45 @@ impl State {
             if app.id.is_empty() {
                 continue;
             }
-            if let Some(item) = items.iter_mut().find(|item| item.app.id.eq_ignore_ascii_case(&app.id)) {
-                item.z_order.push(window.hwnd);
-                item.windows.push(window);
+            let item = if let Some(index) = items.iter().position(|item| item.app.id.eq_ignore_ascii_case(&app.id)) {
+                &mut items[index]
             } else {
-                let hwnd = window.hwnd;
-                items.push(Item {
-                    app,
-                    windows: vec![window],
-                    z_order: vec![hwnd],
-                });
-            }
+                items.push(Item::new(app));
+                items.last_mut().unwrap()
+            };
+            item.z_order.push(window.hwnd);
+            item.windows.push(window);
         }
         // A slot may now belong to another app, or contain different windows.
+        let old_items = std::mem::take(&mut self.items);
         let previous = self
             .windows_slot
-            .and_then(|slot| self.item_at(slot))
-            .map(|item| (item.app.id.clone(), item.app.name.clone(), item.windows.clone()));
-        let old_items = std::mem::take(&mut self.items);
-        let previous_windows: Vec<_> = if self.window_list_mode == WindowListMode::Thumbnails {
-            old_items
-                .iter()
-                .map(|item| (item.app.id.clone(), item.windows.clone()))
-                .collect()
-        } else {
-            Vec::new()
-        };
-        self.items = logic::stable_order(old_items.clone(), items, |old, new| {
-            old.app.id.eq_ignore_ascii_case(&new.app.id)
-        });
-        // Preserve first-seen window order only for preview mode.
+            .and_then(|slot| slot.checked_sub(1))
+            .and_then(|index| old_items.get(index + self.scroll));
+        self.items = logic::stable_order(&old_items, items, |old, new| old.key == new.key);
+        // Preserve first-seen window order only for preview mode. The live
+        // z-order was collected separately, before rearranging the columns.
         if self.window_list_mode == WindowListMode::Thumbnails {
             for item in &mut self.items {
-                if let Some((_, old)) = previous_windows
-                    .iter()
-                    .find(|(id, _)| id.eq_ignore_ascii_case(&item.app.id))
-                {
-                    item.windows = logic::stable_order(old.clone(), std::mem::take(&mut item.windows), |old, new| {
+                if let Some(old) = old_items.iter().find(|old| old.key == item.key) {
+                    item.windows = logic::stable_order(&old.windows, std::mem::take(&mut item.windows), |old, new| {
                         old.hwnd == new.hwnd
                     });
                 }
             }
         }
         self.order_pins();
-        let ordered = self.items.clone();
-        self.update_app_motion(&old_items, &ordered);
+        self.update_app_motion(&old_items);
         if let Some(slot) = self.windows_slot
             && self.item_at(slot).is_none_or(|item| {
                 !logic::show_window_list(self.window_list_mode, item.windows.len())
-                    || previous.as_ref().is_none_or(|(id, name, windows)| {
-                        !id.eq_ignore_ascii_case(&item.app.id)
-                            || *name != item.app.name
+                    || previous.is_none_or(|old| {
+                        old.key != item.key
+                            || old.app.name != item.app.name
                             || (self.window_list_mode != WindowListMode::Thumbnails
-                                && (windows.len() != item.windows.len()
-                                    || windows
+                                && (old.windows.len() != item.windows.len()
+                                    || old
+                                        .windows
                                         .iter()
                                         .any(|old| !item.windows.iter().any(|new| old.hwnd == new.hwnd))))
                     })
@@ -2174,16 +2190,14 @@ impl State {
             .filter(|item| !item.windows.is_empty())
             .collect();
         self.items = logic::pinned_first(
-            self.pinned.iter().map(|pin| Item {
-                app: AppEntry {
+            self.pinned.iter().map(|pin| {
+                Item::new(AppEntry {
                     location: None,
                     aliases: Vec::new(),
                     id: pin.id.clone(),
                     name: pin.name.clone(),
                     path: pin.path.clone(),
-                },
-                windows: Vec::new(),
-                z_order: Vec::new(),
+                })
             }),
             running,
             |a, b| a.app.id.eq_ignore_ascii_case(&b.app.id),
@@ -2654,9 +2668,8 @@ impl State {
                 *level = 1.0;
             }
             self.hover_part_level = if self.hover_part.is_some() { 1.0 } else { 0.0 };
-            self.hover_tick = None;
+            self.stop_hover_tick();
             unsafe {
-                let _ = KillTimer(Some(self.hwnd), HOVER_TIMER);
                 let _ = InvalidateRect(Some(self.hwnd), None, false);
             }
             return;
@@ -2692,10 +2705,7 @@ impl State {
             }
         }
         if !moving {
-            self.hover_tick = None;
-            unsafe {
-                let _ = KillTimer(Some(self.hwnd), HOVER_TIMER);
-            }
+            self.stop_hover_tick();
         }
     }
 
@@ -2876,9 +2886,7 @@ impl State {
     }
 
     fn item_position(&self, row: logic::RowLayout, slot: usize, scale: f32) -> (f32, f32) {
-        let transition = self
-            .item_at(slot)
-            .and_then(|item| self.app_motion.get(&item.app.id.to_lowercase()));
+        let transition = self.item_at(slot).and_then(|item| self.app_motion.get(&item.key));
         motion::app_slot(row, slot, self.scroll, scale, transition, self.motion_sample)
     }
 
@@ -4793,8 +4801,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
                         s.animations_enabled = animations_enabled();
                         if !s.animations_enabled {
                             s.stop_slide();
-                            s.hover_tick = None;
-                            let _ = KillTimer(Some(hwnd), HOVER_TIMER);
+                            s.stop_hover_tick();
                             s.app_motion.clear();
                             s.app_exits.clear();
                             s.tray_motion.clear();
