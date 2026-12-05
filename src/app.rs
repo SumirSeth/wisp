@@ -104,7 +104,7 @@ const BOTTOM_MARGIN: f32 = 4.0;
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 
 /// Messages that arrived while the launcher was borrowed, posted again once it's free.
-type PendingMessages = crate::deferred::Queue<(u32, usize), (HWND, u32, WPARAM, LPARAM)>;
+type PendingMessages = crate::deferred::Queue<(u32, usize, isize), (HWND, u32, WPARAM, LPARAM)>;
 
 thread_local! {
     static LAUNCHER: RefCell<Option<Launcher>> = const { RefCell::new(None) };
@@ -165,7 +165,11 @@ fn with_launcher<R>(f: impl FnOnce(&mut Launcher) -> R) -> Option<R> {
 /// Runs `f`, or posts the message again once the launcher is free.
 fn with_launcher_or_requeue(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM, f: impl FnOnce(&mut Launcher)) {
     if with_launcher(f).is_none() {
-        PENDING_MESSAGES.with(|q| q.borrow_mut().push((msg, wparam.0), (hwnd, msg, wparam, lparam)));
+        let lp_key = dock::message_queue_lparam_key(msg, wparam, lparam);
+        PENDING_MESSAGES.with(|q| {
+            q.borrow_mut()
+                .push((msg, wparam.0, lp_key), (hwnd, msg, wparam, lparam))
+        });
     }
 }
 
@@ -3264,7 +3268,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         let deferred_msg = if msg == WM_INPUT { dock::WM_DOCK_WAKE } else { msg };
         PENDING_MESSAGES.with(|q| {
             let mut q = q.borrow_mut();
-            let key = (deferred_msg, wparam.0);
+            let lp_key = dock::message_queue_lparam_key(deferred_msg, wparam, lp);
+            let key = (deferred_msg, wparam.0, lp_key);
             let value = (hwnd, deferred_msg, wparam, lp);
             if msg == WM_HOTKEY {
                 q.append(key, value);

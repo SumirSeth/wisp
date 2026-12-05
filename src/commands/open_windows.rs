@@ -42,26 +42,15 @@ pub fn list() -> Vec<Window> {
 unsafe extern "system" fn collect(hwnd: HWND, lparam: LPARAM) -> BOOL {
     unsafe {
         let windows = &mut *(lparam.0 as *mut Vec<Window>);
-        if !IsWindowVisible(hwnd).as_bool() || GetWindow(hwnd, GW_OWNER).is_ok_and(|owner| !owner.is_invalid()) {
+        let Some(pid) = taskbar_window_pid(hwnd, false) else {
             return true.into();
-        }
-        let style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
-        if style & WS_EX_TOOLWINDOW.0 != 0 {
-            return true.into();
-        }
-        let mut cloaked = 0u32;
-        let _ = DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, (&raw mut cloaked).cast(), 4);
-        if cloaked != 0 {
+        };
+        if is_cloaked(hwnd) {
             return true.into();
         }
         let mut title = [0u16; 512];
         let len = GetWindowTextW(hwnd, &mut title);
         if len <= 0 {
-            return true.into();
-        }
-        let mut pid = 0;
-        GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        if pid == std::process::id() {
             return true.into();
         }
         windows.push(Window {
@@ -91,7 +80,7 @@ pub fn process_path(pid: u32) -> String {
 }
 
 /// Brings the window to the front, restoring it if minimized. Works while the
-/// launcher is the foreground window.
+/// launcher is the foreground window or in response to a dock click.
 pub fn focus(hwnd: isize) -> Result<(), String> {
     cancel_focus();
     let target = HWND(hwnd as _);
@@ -101,14 +90,28 @@ pub fn focus(hwnd: isize) -> Result<(), String> {
         }
         let mut pid = 0;
         GetWindowThreadProcessId(target, Some(&mut pid));
-        if IsIconic(target).as_bool() {
-            ShowWindowAsync(target, SW_RESTORE).ok().map_err(|e| e.message())?;
+        let mut denied_restore = false;
+        if IsIconic(target).as_bool()
+            && let Err(error) = ShowWindowAsync(target, SW_RESTORE).ok()
+        {
+            if error.code() == E_ACCESSDENIED {
+                denied_restore = true;
+            } else {
+                return Err(error.message());
+            }
         }
-        let _ = SetForegroundWindow(target);
-        if GetForegroundWindow() == target {
+        let activate = active_popup(target);
+        let force_switch =
+            denied_restore || is_uac_hwnd(hwnd) || (activate != target && is_uac_hwnd(activate.0 as isize));
+        if force_switch {
+            SwitchToThisWindow(activate, true);
+        }
+        let _ = SetForegroundWindow(activate);
+        let foreground = GetForegroundWindow();
+        if foreground == activate || foreground == target {
             return Ok(());
         }
-        dismiss_shell_flyout(GetForegroundWindow());
+        dismiss_shell_flyout(foreground);
         new_press();
         let timer = SetTimer(None, 0, 20, Some(focus_tick));
         if timer == 0 {
@@ -119,6 +122,7 @@ pub fn focus(hwnd: isize) -> Result<(), String> {
                 hwnd,
                 pid,
                 timer,
+                force_switch,
                 started: std::time::Instant::now(),
                 generation: FOCUS_GENERATION.with(|g| g.get()),
             })
@@ -127,10 +131,22 @@ pub fn focus(hwnd: isize) -> Result<(), String> {
     Ok(())
 }
 
+unsafe fn active_popup(target: HWND) -> HWND {
+    unsafe {
+        let popup = GetLastActivePopup(target);
+        if !popup.is_invalid() && popup != target && IsWindowVisible(popup).as_bool() {
+            popup
+        } else {
+            target
+        }
+    }
+}
+
 struct FocusRequest {
     hwnd: isize,
     pid: u32,
     timer: usize,
+    force_switch: bool,
     started: std::time::Instant,
     generation: u64,
 }
@@ -172,15 +188,21 @@ unsafe extern "system" fn focus_tick(_: HWND, _: u32, timer: usize, _: u32) {
     unsafe {
         GetWindowThreadProcessId(target, Some(&mut pid));
     }
+    let activate = unsafe { active_popup(target) };
+    let foreground = unsafe { GetForegroundWindow() };
     let done = pid != request.pid
         || !unsafe { IsWindow(Some(target)) }.as_bool()
-        || unsafe { GetForegroundWindow() } == target
+        || foreground == activate
+        || foreground == target
         || request.started.elapsed() >= std::time::Duration::from_millis(600)
         // The user moved on, maybe to another window: don't take it back.
         || new_press();
     if !done {
         unsafe {
-            let _ = SetForegroundWindow(target);
+            if request.force_switch {
+                SwitchToThisWindow(activate, true);
+            }
+            let _ = SetForegroundWindow(activate);
         }
     }
     if done || FOCUS_GENERATION.with(|g| g.get()) != request.generation {
@@ -194,7 +216,197 @@ unsafe extern "system" fn focus_tick(_: HWND, _: u32, timer: usize, _: u32) {
 
 /// True when the window is the foreground one, so the dock can toggle it.
 pub fn is_foreground(hwnd: isize) -> bool {
-    unsafe { GetForegroundWindow() == HWND(hwnd as _) }
+    if hwnd == 0 {
+        return false;
+    }
+    let foreground = unsafe { GetForegroundWindow() }.0 as isize;
+    foreground == hwnd || root_owner(foreground) == hwnd
+}
+
+/// Walks `GW_OWNER` to the unowned top-level window represented in the dock.
+pub fn root_owner(hwnd: isize) -> isize {
+    if hwnd == 0 {
+        return 0;
+    }
+    let mut current = HWND(hwnd as _);
+    for _ in 0..32 {
+        let Ok(owner) = (unsafe { GetWindow(current, GW_OWNER) }) else {
+            break;
+        };
+        if owner.is_invalid() || owner == current {
+            break;
+        }
+        current = owner;
+    }
+    current.0 as isize
+}
+
+/// Current window title, or empty when absent.
+pub fn window_title(hwnd: isize) -> String {
+    if hwnd == 0 {
+        return String::new();
+    }
+    let mut title = [0u16; 512];
+    let len = unsafe { GetWindowTextW(HWND(hwnd as _), &mut title) };
+    if len > 0 {
+        String::from_utf16_lossy(&title[..len as usize])
+    } else {
+        String::new()
+    }
+}
+
+unsafe fn taskbar_window_pid(hwnd: HWND, allow_owned: bool) -> Option<u32> {
+    unsafe {
+        if hwnd.is_invalid()
+            || !IsWindow(Some(hwnd)).as_bool()
+            || !IsWindowVisible(hwnd).as_bool()
+            || (!allow_owned && GetWindow(hwnd, GW_OWNER).is_ok_and(|owner| !owner.is_invalid()))
+            || GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW.0 != 0
+        {
+            return None;
+        }
+        let pid = window_pid(hwnd);
+        (pid != 0 && pid != std::process::id()).then_some(pid)
+    }
+}
+
+unsafe fn is_cloaked(hwnd: HWND) -> bool {
+    let mut cloaked = 0u32;
+    let _ = unsafe { DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, (&raw mut cloaked).cast(), 4) };
+    cloaked != 0
+}
+
+/// True when `hwnd` is a visible, uncloaked top-level window that Alt+Tab and
+/// the dock show on the active desktop.
+pub fn is_alt_tab_window(hwnd: isize) -> bool {
+    let hwnd = HWND(hwnd as _);
+    unsafe { taskbar_window_pid(hwnd, false).is_some() && !is_cloaked(hwnd) && GetWindowTextLengthW(hwnd) > 0 }
+}
+
+/// True when `hwnd` (owned or unowned) is visible, non-toolwindow, and uncloaked.
+pub fn is_visible_uncloaked_window(hwnd: isize) -> bool {
+    let hwnd = HWND(hwnd as _);
+    unsafe { taskbar_window_pid(hwnd, true).is_some() && !is_cloaked(hwnd) }
+}
+
+/// True while a previously-flashed unowned window remains alive and visible
+/// (including when cloaked on another virtual desktop).
+pub fn is_live_attention_window(hwnd: isize) -> bool {
+    unsafe { taskbar_window_pid(HWND(hwnd as _), false).is_some() }
+}
+
+/// True while an attention-originating window or owned security popup stays live and visible.
+pub fn is_live_popup_window(hwnd: isize) -> bool {
+    unsafe { taskbar_window_pid(HWND(hwnd as _), true).is_some() }
+}
+
+fn is_uac_class_candidate(class: &str) -> bool {
+    class.starts_with("$$$Secure UAP") || class == "Credential Dialog Xaml Host" || class == "#32770"
+}
+
+fn is_uac_exe_candidate(exe: &str) -> bool {
+    if exe.is_empty() {
+        return true;
+    }
+    let name = program_name(exe);
+    name.eq_ignore_ascii_case("consent")
+        || name.eq_ignore_ascii_case("CredentialUIBroker")
+        || name.eq_ignore_ascii_case("svchost")
+}
+
+/// Fast `GetClassNameW`-only prefilter without opening processes or allocating strings.
+pub fn is_uac_window_class(hwnd: isize) -> bool {
+    if hwnd == 0 {
+        return false;
+    }
+    let mut class = [0u16; 128];
+    let len = unsafe { GetClassNameW(HWND(hwnd as _), &mut class) }.max(0) as usize;
+    if len == 0 {
+        return false;
+    }
+    const SECURE_UAP: [u16; 13] = [
+        b'$' as u16,
+        b'$' as u16,
+        b'$' as u16,
+        b'S' as u16,
+        b'e' as u16,
+        b'c' as u16,
+        b'u' as u16,
+        b'r' as u16,
+        b'e' as u16,
+        b' ' as u16,
+        b'U' as u16,
+        b'A' as u16,
+        b'P' as u16,
+    ];
+    const DIALOG: [u16; 6] = [
+        b'#' as u16,
+        b'3' as u16,
+        b'2' as u16,
+        b'7' as u16,
+        b'7' as u16,
+        b'0' as u16,
+    ];
+    let slice = &class[..len];
+    if slice.starts_with(&SECURE_UAP) || slice == DIALOG {
+        return true;
+    }
+    len == "Credential Dialog Xaml Host".len() && slice.iter().copied().eq("Credential Dialog Xaml Host".encode_utf16())
+}
+
+/// Pure classifier for UAC elevation placeholders and Windows Security prompts.
+pub fn is_uac_window_parts(class: &str, exe: &str, title: &str) -> bool {
+    let name = program_name(exe);
+    if name.eq_ignore_ascii_case("consent") {
+        return true;
+    }
+    if class.starts_with("$$$Secure UAP") && (exe.is_empty() || name.eq_ignore_ascii_case("svchost")) {
+        return true;
+    }
+    if class == "Credential Dialog Xaml Host" && (exe.is_empty() || name.eq_ignore_ascii_case("CredentialUIBroker")) {
+        return true;
+    }
+    exe.is_empty() && class == "#32770" && title == "User Account Control"
+}
+
+/// True when `hwnd` is a UAC elevation placeholder or security credential prompt.
+/// Skips querying the window class for ordinary executables.
+pub fn is_uac_window(hwnd: isize, exe: &str, title: &str) -> bool {
+    if hwnd == 0 || !is_uac_exe_candidate(exe) {
+        return false;
+    }
+    let mut class = [0u16; 128];
+    let len = unsafe { GetClassNameW(HWND(hwnd as _), &mut class) }.max(0) as usize;
+    let class = String::from_utf16_lossy(&class[..len]);
+    is_uac_window_parts(&class, exe, title)
+}
+
+/// True when `hwnd` belongs to a UAC or Windows Security prompt.
+pub fn is_uac_hwnd(hwnd: isize) -> bool {
+    if hwnd == 0 {
+        return false;
+    }
+    let raw = HWND(hwnd as _);
+    let pid = window_pid(raw);
+    if pid == 0 || pid == std::process::id() {
+        return false;
+    }
+    let mut class_buf = [0u16; 128];
+    let len = unsafe { GetClassNameW(raw, &mut class_buf) }.max(0) as usize;
+    let class = String::from_utf16_lossy(&class_buf[..len]);
+    let exe = process_path(pid);
+    if !is_uac_exe_candidate(&exe) {
+        return false;
+    }
+    if !is_uac_class_candidate(&class) && !program_name(&exe).eq_ignore_ascii_case("consent") {
+        return false;
+    }
+    let title = if exe.is_empty() && class == "#32770" {
+        window_title(hwnd)
+    } else {
+        String::new()
+    };
+    is_uac_window_parts(&class, &exe, &title)
 }
 
 /// True when the window is minimized.
@@ -732,5 +944,94 @@ mod tests {
         assert!(!EndTask::open(&[child.id()]).has_target());
         // Wisp never ends itself.
         assert!(!EndTask::open(&[0, std::process::id()]).has_target());
+    }
+
+    #[test]
+    fn uac_classifier_matches_secure_desktop_placeholders_and_rejects_unprivileged_spoofs() {
+        assert!(is_uac_window_parts(
+            "$$$Secure UAP Dummy Window Class For Interim Dialog",
+            "",
+            "Benutzerkontensteuerung",
+        ));
+        assert!(is_uac_window_parts(
+            "$$$Secure UAP Dummy Window Class For Interim Dialog",
+            r"C:\Windows\System32\svchost.exe",
+            "User Account Control",
+        ));
+        assert!(is_uac_window_parts(
+            "Credential Dialog Xaml Host",
+            "",
+            "Windows Security",
+        ));
+        assert!(is_uac_window_parts(
+            "Credential Dialog Xaml Host",
+            r"C:\Windows\System32\CredentialUIBroker.exe",
+            "Windows Security",
+        ));
+        assert!(is_uac_window_parts(
+            "#32770",
+            r"C:\Windows\System32\consent.exe",
+            "User Account Control",
+        ));
+        assert!(is_uac_window_parts("#32770", "", "User Account Control"));
+        // Normal user executables cannot claim the UAC shield via class or title alone.
+        assert!(!is_uac_window_parts(
+            "$$$Secure UAP Dummy Window Class For Interim Dialog",
+            r"C:\Users\alice\app.exe",
+            "User Account Control",
+        ));
+        assert!(!is_uac_window_parts(
+            "Credential Dialog Xaml Host",
+            r"C:\Users\alice\app.exe",
+            "Windows Security",
+        ));
+        assert!(!is_uac_window_parts(
+            "#32770",
+            r"C:\Apps\installer.exe",
+            "User Account Control"
+        ));
+        assert!(!is_uac_window_parts("#32770", "", "Setup"));
+    }
+
+    #[test]
+    fn root_owner_walks_owned_dialog_chains_to_the_top_window() {
+        use windows::core::w;
+        unsafe {
+            let root = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!("Root"),
+                WS_POPUP,
+                0,
+                0,
+                10,
+                10,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let dialog = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!("Dialog"),
+                WS_POPUP,
+                0,
+                0,
+                10,
+                10,
+                Some(root),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            assert_eq!(root_owner(0), 0);
+            assert_eq!(root_owner(root.0 as isize), root.0 as isize);
+            assert_eq!(root_owner(dialog.0 as isize), root.0 as isize);
+            DestroyWindow(dialog).unwrap();
+            DestroyWindow(root).unwrap();
+        }
     }
 }

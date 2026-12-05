@@ -9,7 +9,15 @@ use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 type Key = (String, i32);
 type Reply = (Key, Option<Arc<IconPixels>>);
-type Worker = (mpsc::Sender<(Key, String)>, mpsc::Receiver<Reply>);
+type Worker = (mpsc::Sender<(Key, Source)>, mpsc::Receiver<Reply>);
+
+#[derive(Clone)]
+pub enum Source {
+    ShellPath(String),
+    Shield,
+    Window(isize),
+}
+
 #[derive(Default)]
 pub struct Artwork {
     cache: HashMap<Key, Option<Arc<IconPixels>>>,
@@ -19,7 +27,7 @@ pub struct Artwork {
     posted: Arc<AtomicBool>,
 }
 impl Artwork {
-    pub fn request(&mut self, hwnd: HWND, id: &str, path: &str, size: i32) -> Option<Arc<IconPixels>> {
+    pub fn request(&mut self, hwnd: HWND, id: &str, source: Source, size: i32) -> Option<Arc<IconPixels>> {
         let key = (id.to_owned(), size);
         if let Some(pixels) = self.cache.get(&key) {
             return pixels.clone();
@@ -28,7 +36,7 @@ impl Artwork {
             return None;
         }
         if self.worker.is_none() {
-            let (send, requests) = mpsc::channel::<(Key, String)>();
+            let (send, requests) = mpsc::channel::<(Key, Source)>();
             let (replies, receive) = mpsc::channel();
             let window = hwnd.0 as usize;
             let posted = self.posted.clone();
@@ -36,11 +44,15 @@ impl Artwork {
                 .name("dock icons".into())
                 .spawn(move || {
                     let initialized = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
-                    for (key, path) in requests {
-                        let pixels = initialized
-                            .then(|| super::tray::app_pixels(&path, key.1))
-                            .flatten()
-                            .map(Arc::new);
+                    for (key, source) in requests {
+                        let pixels = match source {
+                            Source::ShellPath(path) => {
+                                initialized.then(|| super::tray::app_pixels(&path, key.1)).flatten()
+                            }
+                            Source::Shield => super::tray::shield_pixels(key.1),
+                            Source::Window(target) => super::tray::window_icon_pixels(target, key.1),
+                        }
+                        .map(Arc::new);
                         if replies.send((key, pixels)).is_err() {
                             break;
                         }
@@ -64,12 +76,18 @@ impl Artwork {
             self.worker = Some((send, receive));
         }
         let send = &self.worker.as_ref().unwrap().0;
-        if send.send((key.clone(), path.to_owned())).is_ok() {
+        if send.send((key.clone(), source)).is_ok() {
             self.pending.insert(key);
         } else {
             self.cache.insert(key, None);
         }
         None
+    }
+
+    /// Drops cached entries matching `predicate` so transient window-handle IDs
+    /// cannot outlive their windows or collide with recycled handles.
+    pub fn remove_matching(&mut self, mut predicate: impl FnMut(&str) -> bool) {
+        self.cache.retain(|(id, _), _| !predicate(id));
     }
     pub fn drain(&mut self) {
         if let Some((_, replies)) = &self.worker {

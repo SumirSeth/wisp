@@ -40,6 +40,7 @@ use crate::deferred::{Deferred, Queue};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::*;
@@ -94,6 +95,7 @@ const TIP_MS: u32 = 450;
 const MENU_PIN: usize = 1;
 const MENU_CLOSE: usize = 2;
 const MENU_MINIMIZE: usize = 3;
+const MENU_ACTIVATE: usize = 4;
 /// The app's name, which starts a new window, and its second menu.
 const MENU_NEW_WINDOW: usize = 10;
 const MENU_ADMIN: usize = 12;
@@ -107,11 +109,58 @@ const TIP_MAX: f32 = 320.0;
 const WINDOWS_TIMER: usize = 107;
 const WINDOWS_HIDE_TIMER: usize = 108;
 const WINDOWS_HIDE_MS: u32 = 220;
+const ATTENTION_TIMER: usize = 112;
 /// The last timer ID handled by the dock's wndproc.
-const LAST_TIMER: usize = thumbnails::TIMER;
+const LAST_TIMER: usize = ATTENTION_TIMER;
 const REFRESH_TIMER: usize = 101;
 /// WM_REFRESH's wParam when only other apps' windows changed.
 const REFRESH_WINDOWS: usize = 1;
+/// WM_REFRESH's wParam when a newly shown UAC prompt needs attention.
+const REFRESH_ATTENTION: usize = 2;
+/// Shell hook notifications delivered via `RegisterWindowMessageW("SHELLHOOK")`.
+const HSHELL_WINDOWCREATED: usize = 1;
+const HSHELL_WINDOWDESTROYED: usize = 2;
+const HSHELL_WINDOWACTIVATED: usize = 4;
+const HSHELL_REDRAW: usize = 6;
+const HSHELL_RUDEAPPACTIVATED: usize = 0x8004;
+const HSHELL_FLASH: usize = 0x8006;
+
+static SHELL_HOOK_MSG: AtomicU32 = AtomicU32::new(0);
+
+pub(crate) fn is_shell_hook_message(msg: u32) -> bool {
+    let hook = SHELL_HOOK_MSG.load(Ordering::Relaxed);
+    hook != 0 && msg == hook
+}
+
+pub(crate) fn message_queue_lparam_key(msg: u32, wp: WPARAM, lp: LPARAM) -> isize {
+    if is_shell_hook_message(msg) || (msg == WM_REFRESH && wp.0 == REFRESH_ATTENTION) {
+        lp.0
+    } else {
+        0
+    }
+}
+
+fn init_shell_hook_message() -> u32 {
+    let cached = SHELL_HOOK_MSG.load(Ordering::Relaxed);
+    if cached != 0 {
+        return cached;
+    }
+    let msg = unsafe { RegisterWindowMessageW(w!("SHELLHOOK")) };
+    if msg != 0 {
+        SHELL_HOOK_MSG.store(msg, Ordering::Relaxed);
+    }
+    msg
+}
+
+fn attention_stop_grace() -> Duration {
+    let blink = unsafe { GetCaretBlinkTime() };
+    let base = if blink == 0 || blink == u32::MAX {
+        530
+    } else {
+        blink.clamp(200, 2500)
+    };
+    Duration::from_millis(u64::from(base) * 2 + 400)
+}
 /// Watches the pointer for the bottom edge while the dock is hidden, and
 /// for leaving while it shows.
 const POLL_TIMER: usize = 102;
@@ -232,9 +281,17 @@ fn window_focus_seq(hwnd: isize) -> u64 {
     RECENT_FOREGROUND.with(|recent| recent.borrow().get(hwnd))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ItemKind {
+    App,
+    Uac,
+    UnidentifiedWindow,
+}
+
 #[derive(Clone)]
 pub(super) struct Item {
     app: AppEntry,
+    kind: ItemKind,
     key: String,
     exe_icon: Option<String>,
     windows: Vec<Window>,
@@ -243,11 +300,12 @@ pub(super) struct Item {
 }
 
 impl Item {
-    fn new(app: AppEntry) -> Self {
+    fn new(app: AppEntry, kind: ItemKind) -> Self {
         let key = app.id.to_ascii_lowercase();
         let exe_icon = app.path.as_ref().map(|path| format!("exe:{}", path.to_lowercase()));
         Self {
             app,
+            kind,
             key,
             exe_icon,
             windows: Vec::new(),
@@ -268,6 +326,7 @@ enum Outside {
 /// What a menu choice asks of the dock's state afterwards.
 enum AfterMenu {
     TogglePin(String),
+    ClearAttention(isize),
 }
 
 impl Outside {
@@ -337,11 +396,12 @@ struct AppMenu {
     app: AppEntry,
     windows: Vec<isize>,
     minimize_windows: Vec<isize>,
+    activate_target: Option<isize>,
     location: Option<String>,
     ending: Option<open_windows::EndTask>,
     jump_items: Vec<jump_lists::Item>,
-    new_window: Launch,
-    admin: Launch,
+    new_window: Option<Launch>,
+    admin: Option<Launch>,
     owner: HWND,
 }
 
@@ -354,6 +414,7 @@ impl AppMenu {
             app,
             windows,
             minimize_windows,
+            activate_target,
             location,
             ending,
             jump_items,
@@ -385,13 +446,30 @@ impl AppMenu {
                     }
                 }
             }
+            MENU_ACTIVATE => {
+                if let Some(target) = activate_target {
+                    record_window_focus(target);
+                    if let Err(error) = open_windows::focus(target) {
+                        eprintln!("Dock activation: {error}");
+                    }
+                    return Some(AfterMenu::ClearAttention(target));
+                }
+            }
             MENU_CLOSE => {
                 for hwnd in windows {
                     let _ = open_windows::close(hwnd);
                 }
             }
-            MENU_NEW_WINDOW => new_window.run(),
-            MENU_ADMIN => admin.run(),
+            MENU_NEW_WINDOW => {
+                if let Some(new_window) = new_window {
+                    new_window.run();
+                }
+            }
+            MENU_ADMIN => {
+                if let Some(admin) = admin {
+                    admin.run();
+                }
+            }
             MENU_LOCATION => {
                 if let Some(path) = &location
                     && let Err(error) = crate::launch::reveal(path)
@@ -759,6 +837,9 @@ struct State {
     thumbnails: thumbnails::Thumbnails,
     /// Pointer trajectory for keeping open previews while moving diagonally to them.
     windows_aim: logic::PointerTrail,
+    /// Windows currently requesting user attention (`HSHELL_FLASH` or UAC).
+    attention: logic::AttentionTracker,
+    attention_pulse: bool,
     /// Each window's program and app ID, read once and checked again after
     /// [`WINDOW_ID_TTL`]: reading an app ID asks the shell.
     window_ids: HashMap<isize, WindowId>,
@@ -781,7 +862,7 @@ struct State {
 }
 
 type DockMessage = (HWND, u32, WPARAM, LPARAM);
-type PendingMessages = Queue<(isize, u32, usize), DockMessage>;
+type PendingMessages = Queue<(isize, u32, usize, isize), DockMessage>;
 
 struct StateCell {
     state: Deferred<State>,
@@ -814,8 +895,10 @@ impl StateCell {
         let after = outside.run(hwnd);
         self.modal.set(self.modal.get() - 1);
         self.run(None, move |s| {
-            if let Some(AfterMenu::TogglePin(id)) = &after {
-                s.toggle_pin(id);
+            match &after {
+                Some(AfterMenu::TogglePin(id)) => s.toggle_pin(id),
+                Some(AfterMenu::ClearAttention(target)) => s.clear_attention(*target),
+                None => {}
             }
             // The menu's choice may have closed, started or ended apps.
             s.refresh();
@@ -836,9 +919,10 @@ impl StateCell {
             } else {
                 lp
             };
+            let lp_key = message_queue_lparam_key(msg, wp, lp);
             self.messages
                 .borrow_mut()
-                .push((hwnd.0 as isize, msg, wp.0), (hwnd, msg, wp, lp));
+                .push((hwnd.0 as isize, msg, wp.0, lp_key), (hwnd, msg, wp, lp));
             unsafe {
                 let _ = PostMessageW(Some(hwnd), WM_DOCK_DRAIN, WPARAM(0), LPARAM(0));
             }
@@ -864,29 +948,30 @@ impl StateCell {
 /// Only retain scalar payloads: DPI/setting pointers expire with SendMessage.
 /// Dock handlers recompute placement and material without using those pointers.
 pub(crate) fn retain_message(msg: u32) -> bool {
-    matches!(
-        msg,
-        WM_TIMER
-            | WM_CLOSE
-            | WM_MOUSELEAVE
-            | WM_REFRESH
-            | WM_ARTWORK
-            | WM_DOCK_STATUS
-            | WM_TRAY_CHANGED
-            | WM_RADIOS
-            | WM_CLOSE_FLYOUT
-            | WM_FLYOUT_MENU
-            | WM_DOCK_WAKE
-            | WM_PAINT
-            | WM_DISPLAYCHANGE
-            | WM_SHOWWINDOW
-            | WM_DPICHANGED
-            | WM_SETTINGCHANGE
-            | WM_THEMECHANGED
-            | WM_POWERBROADCAST
-            | WM_CAPTURECHANGED
-            | WM_ACTIVATE
-    )
+    is_shell_hook_message(msg)
+        || matches!(
+            msg,
+            WM_TIMER
+                | WM_CLOSE
+                | WM_MOUSELEAVE
+                | WM_REFRESH
+                | WM_ARTWORK
+                | WM_DOCK_STATUS
+                | WM_TRAY_CHANGED
+                | WM_RADIOS
+                | WM_CLOSE_FLYOUT
+                | WM_FLYOUT_MENU
+                | WM_DOCK_WAKE
+                | WM_PAINT
+                | WM_DISPLAYCHANGE
+                | WM_SHOWWINDOW
+                | WM_DPICHANGED
+                | WM_SETTINGCHANGE
+                | WM_THEMECHANGED
+                | WM_POWERBROADCAST
+                | WM_CAPTURECHANGED
+                | WM_ACTIVATE
+        )
 }
 
 /// Where the dock shows: `dock_screen` in the config.
@@ -973,6 +1058,7 @@ impl From<&crate::config::Config> for DockConfig {
 pub struct Dock {
     hwnd: HWND,
     shared: bool,
+    shell_hook: bool,
     popups: Vec<HWND>,
     state: Box<StateCell>,
     hooks: Vec<HWINEVENTHOOK>,
@@ -1114,6 +1200,8 @@ impl Dock {
             windows_list: logic::ListGrid::default(),
             thumbnails: thumbnails::Thumbnails::new(),
             windows_aim: logic::PointerTrail::default(),
+            attention: logic::AttentionTracker::default(),
+            attention_pulse: false,
             window_ids: HashMap::new(),
             app_matches: HashMap::new(),
             matched_pins: 0,
@@ -1159,10 +1247,13 @@ impl Dock {
                 )?
             }
         };
+        init_shell_hook_message();
+        let shell_hook = unsafe { RegisterShellHookWindow(hwnd) }.as_bool();
         state.borrow_mut().hwnd = hwnd;
         let mut dock = Self {
             hwnd,
             shared,
+            shell_hook,
             popups: Vec::new(),
             state,
             hooks: Vec::new(),
@@ -1322,7 +1413,8 @@ impl Dock {
     }
 
     pub fn owns_message(msg: u32, wp: WPARAM) -> bool {
-        msg == WM_TIMER && (REFRESH_TIMER..=LAST_TIMER).contains(&wp.0)
+        is_shell_hook_message(msg)
+            || msg == WM_TIMER && (REFRESH_TIMER..=LAST_TIMER).contains(&wp.0)
             || matches!(
                 msg,
                 WM_DOCK_DODGE
@@ -1372,7 +1464,7 @@ impl Dock {
         // While a handler holds the state, assume so: the frame is applied once it lets go.
         self.state
             .try_borrow()
-            .map(|s| s.slide.is_some() || s.hover_tick.is_some())
+            .map(|s| s.slide.is_some() || s.hover_tick.is_some() || s.attention_pulse)
             .unwrap_or(true)
     }
 
@@ -1383,6 +1475,9 @@ impl Dock {
             }
             if s.hover_tick.is_some() {
                 s.step_hover();
+            }
+            if s.attention_pulse {
+                s.step_attention();
             }
         });
     }
@@ -1437,6 +1532,7 @@ impl Dock {
             s.revealed = true;
             s.visible = true;
             s.away = 0;
+            s.anchor_reveal_screen();
             s.stop_slide();
             // The icons are back at rest, whether or not `refresh` lays out again.
             s.publish_rects();
@@ -1633,9 +1729,12 @@ impl Dock {
             let restore_bounds = s.suspended && s.autohide;
             s.suspended = false;
             s.visible = true;
-            // A dock that stays visible comes back in place, without sliding.
-            s.revealed = !s.autohide;
-            if !s.revealed {
+            let active_attention = s.prune_and_check_active_attention();
+            // A dock that stays visible, or has an active-desktop prompt waiting, comes back in place.
+            s.revealed = !s.autohide || active_attention;
+            if s.revealed {
+                s.anchor_reveal_screen();
+            } else {
                 s.radio_worker.hide();
             }
             s.surface_rect = None;
@@ -1726,6 +1825,9 @@ impl Drop for Dock {
             s.hide_windows();
         }
         unsafe {
+            if self.shell_hook {
+                let _ = DeregisterShellHookWindow(self.hwnd);
+            }
             for hook in self.hooks.drain(..) {
                 let _ = UnhookWinEvent(hook);
             }
@@ -1739,6 +1841,7 @@ impl Drop for Dock {
             let _ = KillTimer(Some(self.hwnd), CLOCK_TIMER);
             let _ = KillTimer(Some(self.hwnd), DODGE_TIMER);
             let _ = KillTimer(Some(self.hwnd), HOVER_TIMER);
+            let _ = KillTimer(Some(self.hwnd), ATTENTION_TIMER);
             // Remove the pointer before synchronous destruction can reenter the wndproc.
             for hwnd in self.popups.iter().copied().chain(std::iter::once(self.hwnd)) {
                 if !hwnd.is_invalid() {
@@ -1979,6 +2082,8 @@ impl State {
             app_motion,
             app_exits,
             icons,
+            attention,
+            animations_enabled,
             palette,
             dpi,
             hover_levels,
@@ -2006,6 +2111,8 @@ impl State {
             app_motion,
             app_exits,
             icons,
+            attention,
+            animations_enabled: *animations_enabled,
             hover_levels,
             app_icon_size: *app_icon_size,
             layout_scale: logic::layout_scale(*app_icon_size),
@@ -2071,6 +2178,17 @@ impl State {
                 .borrow_mut()
                 .retain_live(|hwnd| unsafe { IsWindow(Some(HWND(hwnd as _))) }.as_bool());
         });
+        let now = Instant::now();
+        let mut attention_changed = false;
+        let foreground = unsafe { GetForegroundWindow() }.0 as isize;
+        if foreground != 0 {
+            attention_changed |= self.attention.clear(foreground);
+            attention_changed |= self.attention.clear(open_windows::root_owner(foreground));
+        }
+        attention_changed |= self.attention.retain_live(
+            open_windows::is_live_attention_window,
+            open_windows::is_live_popup_window,
+        );
         let pins = pins_key(&self.pinned);
         if pins != self.matched_pins {
             self.matched_pins = pins;
@@ -2078,55 +2196,101 @@ impl State {
         }
         self.window_ids
             .retain(|hwnd, _| windows.iter().any(|w| w.hwnd == *hwnd));
-        let now = Instant::now();
         let mut items: Vec<Item> = Vec::new();
+        let mut new_uac_pulse = false;
         for window in windows {
-            let aumid = match self.window_ids.get(&window.hwnd) {
-                Some(id) if id.exe == window.exe && now.duration_since(id.read) < WINDOW_ID_TTL => id.aumid.clone(),
-                _ => {
-                    // A window that names no app may still belong to a packaged one,
-                    // whose process does.
-                    let aumid = window_aumid(HWND(window.hwnd as _)).or_else(|| {
-                        logic::package_family(&window.exe).and_then(|_| open_windows::window_process_aumid(window.hwnd))
-                    });
-                    self.window_ids.insert(
-                        window.hwnd,
-                        WindowId {
-                            exe: window.exe.clone(),
-                            aumid: aumid.clone(),
-                            read: now,
-                        },
-                    );
-                    aumid
+            let (app, kind) = if open_windows::is_uac_window(window.hwnd, &window.exe, &window.title) {
+                if !open_windows::is_foreground(window.hwnd)
+                    && self
+                        .attention
+                        .flash(window.hwnd, window.title.clone(), Some(window.hwnd), now)
+                {
+                    attention_changed = true;
+                    new_uac_pulse = true;
                 }
-            };
-            let (pinned, apps) = (&self.pinned, &self.apps);
-            let app = self
-                .app_matches
-                .entry((window.exe.clone(), aumid.clone()))
-                .or_insert_with(|| {
-                    logic::match_app(pinned, &window.exe, aumid.as_deref())
-                        .or_else(|| logic::match_app(apps, &window.exe, aumid.as_deref()))
-                        .cloned()
-                })
-                .clone()
-                .unwrap_or_else(|| {
-                    let id = aumid.filter(|s| !s.is_empty()).unwrap_or_else(|| window.exe.clone());
+                let name = if window.title.trim().is_empty() {
+                    "User Account Control".into()
+                } else {
+                    window.title.clone()
+                };
+                (
                     AppEntry {
                         location: None,
                         aliases: Vec::new(),
-                        name: open_windows::program_name(&window.exe).into(),
-                        id,
-                        path: (!window.exe.is_empty()).then(|| window.exe.clone()),
+                        name,
+                        id: logic::UAC_APP_ID.into(),
+                        path: None,
+                    },
+                    ItemKind::Uac,
+                )
+            } else {
+                let aumid = match self.window_ids.get(&window.hwnd) {
+                    Some(id) if id.exe == window.exe && now.duration_since(id.read) < WINDOW_ID_TTL => id.aumid.clone(),
+                    _ => {
+                        // A window that names no app may still belong to a packaged one,
+                        // whose process does.
+                        let aumid = window_aumid(HWND(window.hwnd as _)).or_else(|| {
+                            logic::package_family(&window.exe)
+                                .and_then(|_| open_windows::window_process_aumid(window.hwnd))
+                        });
+                        self.window_ids.insert(
+                            window.hwnd,
+                            WindowId {
+                                exe: window.exe.clone(),
+                                aumid: aumid.clone(),
+                                read: now,
+                            },
+                        );
+                        aumid
                     }
-                });
-            if app.id.is_empty() {
-                continue;
-            }
+                };
+                let (pinned, apps) = (&self.pinned, &self.apps);
+                let matched = self
+                    .app_matches
+                    .entry((window.exe.clone(), aumid.clone()))
+                    .or_insert_with(|| {
+                        logic::match_app(pinned, &window.exe, aumid.as_deref())
+                            .or_else(|| logic::match_app(apps, &window.exe, aumid.as_deref()))
+                            .cloned()
+                    })
+                    .clone();
+                match matched {
+                    Some(app) => (app, ItemKind::App),
+                    None => {
+                        let id = aumid.filter(|s| !s.is_empty()).unwrap_or_else(|| window.exe.clone());
+                        if id.is_empty() {
+                            (
+                                AppEntry {
+                                    location: None,
+                                    aliases: Vec::new(),
+                                    name: window.title.clone(),
+                                    id: logic::unidentified_window_id(window.hwnd),
+                                    path: None,
+                                },
+                                ItemKind::UnidentifiedWindow,
+                            )
+                        } else {
+                            (
+                                AppEntry {
+                                    location: None,
+                                    aliases: Vec::new(),
+                                    name: open_windows::program_name(&window.exe).into(),
+                                    id,
+                                    path: (!window.exe.is_empty()).then(|| window.exe.clone()),
+                                },
+                                ItemKind::App,
+                            )
+                        }
+                    }
+                }
+            };
             let item = if let Some(index) = items.iter().position(|item| item.app.id.eq_ignore_ascii_case(&app.id)) {
+                if kind == ItemKind::Uac && !window.title.trim().is_empty() {
+                    items[index].app.name = window.title.clone();
+                }
                 &mut items[index]
             } else {
-                items.push(Item::new(app));
+                items.push(Item::new(app, kind));
                 items.last_mut().unwrap()
             };
             item.z_order.push(window.hwnd);
@@ -2152,6 +2316,14 @@ impl State {
         }
         self.order_pins();
         self.update_app_motion(&old_items);
+        self.sync_attention_timer();
+        if attention_changed {
+            unsafe {
+                if IsWindowVisible(self.windows).as_bool() {
+                    let _ = InvalidateRect(Some(self.windows), None, false);
+                }
+            }
+        }
         if let Some(slot) = self.windows_slot
             && self.item_at(slot).is_none_or(|item| {
                 !logic::show_window_list(self.window_list_mode, item.windows.len())
@@ -2195,8 +2367,17 @@ impl State {
             let shown = self.visible
                 && (self.revealed || self.slide.is_some())
                 && (!self.fullscreen || self.revealed_over_fullscreen());
+            if shown && (attention_changed || new_uac_pulse) {
+                self.attention_pulse =
+                    self.animations_enabled && self.attention.animating(now, crate::util::perf::slowdown());
+                if self.attention_pulse {
+                    self.request_frame();
+                }
+            } else if !shown {
+                self.attention_pulse = false;
+            }
             let _ = ShowWindow(self.hwnd, if shown { SW_SHOWNOACTIVATE } else { SW_HIDE });
-            if unchanged && shown && was_shown {
+            if unchanged && !attention_changed && shown && was_shown {
                 // Nothing to draw: the same apps, windows and status.
             } else if shown && !was_shown {
                 // Layout no longer reorders the dock; come back above other
@@ -2241,6 +2422,7 @@ impl State {
         self.hide_tip();
         self.hide_windows();
         self.stop_slide();
+        self.attention_pulse = false;
         self.radio_worker.hide();
         self.edge_previous = None;
         self.edge_held = None;
@@ -2276,13 +2458,16 @@ impl State {
             .collect();
         self.items = logic::pinned_first(
             self.pinned.iter().map(|pin| {
-                Item::new(AppEntry {
-                    location: None,
-                    aliases: Vec::new(),
-                    id: pin.id.clone(),
-                    name: pin.name.clone(),
-                    path: pin.path.clone(),
-                })
+                Item::new(
+                    AppEntry {
+                        location: None,
+                        aliases: Vec::new(),
+                        id: pin.id.clone(),
+                        name: pin.name.clone(),
+                        path: pin.path.clone(),
+                    },
+                    ItemKind::App,
+                )
             }),
             running,
             |a, b| a.app.id.eq_ignore_ascii_case(&b.app.id),
@@ -2304,6 +2489,225 @@ impl State {
         self.place();
         unsafe {
             let _ = InvalidateRect(Some(self.hwnd), None, false);
+        }
+    }
+
+    fn anchor_reveal_screen(&mut self) {
+        if self.autohide && self.fixed.is_none() && self.reveal_at.is_none() {
+            let mut cursor = POINT::default();
+            if unsafe { GetCursorPos(&mut cursor) }.is_ok() {
+                self.reveal_at = Some(cursor);
+            }
+        }
+    }
+
+    fn prune_and_check_active_attention(&mut self) -> bool {
+        let foreground = unsafe { GetForegroundWindow() }.0 as isize;
+        if foreground != 0 {
+            self.attention.clear(foreground);
+            self.attention.clear(open_windows::root_owner(foreground));
+        }
+        self.attention.retain_live(
+            open_windows::is_live_attention_window,
+            open_windows::is_live_popup_window,
+        );
+        self.sync_attention_timer();
+        let root_fg = open_windows::root_owner(foreground);
+        !self.attention.is_empty()
+            && !fullscreen_foreground(self.hwnd)
+            && self
+                .attention
+                .any(|hwnd| hwnd != root_fg && open_windows::is_alt_tab_window(hwnd))
+    }
+
+    fn has_visible_attention(&self) -> bool {
+        let foreground = open_windows::root_owner(unsafe { GetForegroundWindow() }.0 as isize);
+        self.items.iter().any(|item| {
+            item.windows
+                .iter()
+                .any(|window| window.hwnd != foreground && self.attention.contains(window.hwnd))
+        })
+    }
+
+    fn can_paint_dock(&self) -> bool {
+        self.visible
+            && !self.suspended
+            && (self.revealed || self.slide.is_some())
+            && (!self.fullscreen || self.revealed_over_fullscreen())
+    }
+
+    fn invalidate_attention(&self) {
+        unsafe {
+            if self.can_paint_dock() {
+                let _ = InvalidateRect(Some(self.hwnd), None, false);
+            }
+            if IsWindowVisible(self.windows).as_bool() {
+                let _ = InvalidateRect(Some(self.windows), None, false);
+            }
+        }
+    }
+
+    fn sync_attention_timer(&self) {
+        unsafe {
+            if let Some(deadline) = self.attention.next_deadline() {
+                let ms = deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_millis()
+                    .clamp(1, u32::MAX as u128) as u32;
+                let _ = SetTimer(Some(self.hwnd), ATTENTION_TIMER, ms, None);
+            } else {
+                let _ = KillTimer(Some(self.hwnd), ATTENTION_TIMER);
+            }
+        }
+    }
+
+    fn clear_attention(&mut self, hwnd: isize) {
+        let mut changed = self.attention.clear(hwnd);
+        changed |= self.attention.clear(open_windows::root_owner(hwnd));
+        if changed {
+            self.attention_pulse = self.animations_enabled
+                && self.can_paint_dock()
+                && self.attention.animating(Instant::now(), crate::util::perf::slowdown());
+            self.sync_attention_timer();
+            self.invalidate_attention();
+        }
+    }
+
+    fn expire_attention(&mut self) {
+        let now = Instant::now();
+        if self.attention.expire(now) {
+            self.attention_pulse = self.animations_enabled
+                && self.can_paint_dock()
+                && self.attention.animating(now, crate::util::perf::slowdown());
+            self.invalidate_attention();
+        }
+        self.sync_attention_timer();
+    }
+
+    fn step_attention(&mut self) {
+        if !self.animations_enabled || !self.can_paint_dock() {
+            self.attention_pulse = false;
+            return;
+        }
+        self.attention_pulse = self.attention.animating(Instant::now(), crate::util::perf::slowdown());
+        unsafe {
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
+        }
+    }
+
+    fn reveal_for_attention(&mut self, target: isize) {
+        if !self.visible || self.suspended || fullscreen_foreground(self.hwnd) {
+            self.attention_pulse = false;
+            return;
+        }
+        self.attention_pulse = self.animations_enabled;
+        if !self.revealed {
+            self.listen(false);
+            self.anchor_reveal_screen();
+            self.reveal();
+            self.start_poll(POLL_MS);
+            if self.attention_pulse {
+                self.request_frame();
+            }
+            return;
+        }
+        let known = self
+            .items
+            .iter()
+            .any(|item| item.windows.iter().any(|window| window.hwnd == target));
+        if !known {
+            self.refresh();
+        }
+        if self.attention_pulse {
+            self.request_frame();
+        }
+        self.invalidate_attention();
+    }
+
+    fn on_uac_shown(&mut self, raw_hwnd: isize) {
+        if raw_hwnd == 0
+            || open_windows::is_foreground(raw_hwnd)
+            || !open_windows::is_visible_uncloaked_window(raw_hwnd)
+            || !open_windows::is_uac_hwnd(raw_hwnd)
+        {
+            return;
+        }
+        let target = open_windows::root_owner(raw_hwnd);
+        if target == 0
+            || target == self.hwnd.0 as isize
+            || target == self.owner.0 as isize
+            || open_windows::is_foreground(target)
+            || !open_windows::is_alt_tab_window(target)
+        {
+            return;
+        }
+        let title = open_windows::window_title(target);
+        if self.attention.flash(target, title, Some(raw_hwnd), Instant::now()) {
+            self.sync_attention_timer();
+            self.reveal_for_attention(target);
+        }
+    }
+
+    fn on_shell_hook(&mut self, wp: WPARAM, lp: LPARAM) {
+        let raw_hwnd = lp.0;
+        match wp.0 {
+            HSHELL_WINDOWDESTROYED => {
+                if raw_hwnd != 0 {
+                    self.clear_attention(raw_hwnd);
+                }
+            }
+            HSHELL_WINDOWACTIVATED | HSHELL_RUDEAPPACTIVATED => {
+                if raw_hwnd != 0 {
+                    self.clear_attention(raw_hwnd);
+                }
+                let foreground = unsafe { GetForegroundWindow() }.0 as isize;
+                if foreground != 0 {
+                    self.clear_attention(foreground);
+                }
+            }
+            HSHELL_WINDOWCREATED => {
+                self.on_uac_shown(raw_hwnd);
+            }
+            HSHELL_FLASH => {
+                let target = open_windows::root_owner(raw_hwnd);
+                if target == 0
+                    || target == self.hwnd.0 as isize
+                    || target == self.owner.0 as isize
+                    || open_windows::is_foreground(raw_hwnd)
+                    || open_windows::is_foreground(target)
+                    || !open_windows::is_alt_tab_window(target)
+                {
+                    return;
+                }
+                let permanent_source = open_windows::is_uac_hwnd(raw_hwnd)
+                    .then_some(raw_hwnd)
+                    .or_else(|| (target != raw_hwnd && open_windows::is_uac_hwnd(target)).then_some(target));
+                let title = open_windows::window_title(target);
+                let added = self.attention.flash(target, title, permanent_source, Instant::now());
+                self.sync_attention_timer();
+                if added {
+                    self.reveal_for_attention(target);
+                }
+            }
+            HSHELL_REDRAW => {
+                let target = open_windows::root_owner(raw_hwnd);
+                if target == 0 {
+                    return;
+                }
+                if self.attention.contains(target) {
+                    if !open_windows::is_live_attention_window(target) || open_windows::is_foreground(target) {
+                        self.clear_attention(target);
+                    } else {
+                        let title = open_windows::window_title(target);
+                        self.attention
+                            .redraw(target, &title, attention_stop_grace(), Instant::now());
+                        self.sync_attention_timer();
+                    }
+                } else {
+                    self.on_uac_shown(raw_hwnd);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -2450,10 +2854,28 @@ impl State {
             self.finish_press(true);
         }
         if !self.revealed {
-            if (!self.autohide || self.dodge_windows && !self.overlapped) && !fullscreen {
-                // Back after a fullscreen app, or after the launcher closed.
-                if !fullscreen_foreground(self.hwnd) {
-                    self.reveal();
+            if !fullscreen
+                && !self.attention.is_empty()
+                && self.attention.retain_live(
+                    open_windows::is_live_attention_window,
+                    open_windows::is_live_popup_window,
+                )
+            {
+                self.sync_attention_timer();
+            }
+            let pending_attention = !fullscreen && !self.attention.is_empty() && {
+                let fg = open_windows::root_owner(unsafe { GetForegroundWindow() }.0 as isize);
+                self.attention
+                    .any(|hwnd| hwnd != fg && open_windows::is_alt_tab_window(hwnd))
+            };
+            if ((!self.autohide || self.dodge_windows && !self.overlapped) && !fullscreen) || pending_attention {
+                // Back after a fullscreen app, after the launcher closed, or for a waiting prompt.
+                if pending_attention && self.autohide && self.fixed.is_none() && self.reveal_at.is_none() {
+                    self.reveal_at = Some(cursor);
+                }
+                self.reveal();
+                if pending_attention {
+                    self.start_poll(POLL_MS);
                 }
                 return;
             }
@@ -2543,7 +2965,8 @@ impl State {
                 && cursor.y < windows_rect.bottom
                 || self.aiming_at_windows(now));
         // The dock stays under its own menu, wherever the pointer goes in it.
-        let near = (!self.autohide || self.dodge_windows && !self.overlapped) && !fullscreen
+        let near = (!self.autohide || self.dodge_windows && !self.overlapped || self.has_visible_attention())
+            && !fullscreen
             || waiting
             || self.held
             || self.press.is_some()
@@ -3072,16 +3495,34 @@ impl State {
             }
             let size = logic::icon_pixels(self.dpi, self.app_icon_size);
             self.artwork.drain();
+            self.icons.retain(|key, _| {
+                !logic::is_unidentified_window_id(key)
+                    || self.items.iter().any(|item| item.app.id == *key)
+                    || self.app_exits.iter().any(|exit| exit.app.id == *key)
+            });
+            self.artwork.remove_matching(|id| {
+                logic::is_unidentified_window_id(id)
+                    && !self.items.iter().any(|item| item.app.id == id)
+                    && !self.app_exits.iter().any(|exit| exit.app.id == id)
+            });
             for item in &self.items {
-                {
-                    let path = item
-                        .app
-                        .path
-                        .clone()
-                        .unwrap_or_else(|| format!("shell:AppsFolder\\{}", item.app.id));
-                    if let Some(pixels) = self.artwork.request(self.hwnd, &item.app.id, &path, size) {
-                        self.icons.insert(item.app.id.clone(), pixels);
+                let source = match item.kind {
+                    ItemKind::App => artwork::Source::ShellPath(
+                        item.app
+                            .path
+                            .clone()
+                            .unwrap_or_else(|| format!("shell:AppsFolder\\{}", item.app.id)),
+                    ),
+                    ItemKind::Uac => artwork::Source::Shield,
+                    ItemKind::UnidentifiedWindow => {
+                        let Some(window) = item.windows.first() else {
+                            continue;
+                        };
+                        artwork::Source::Window(window.hwnd)
                     }
+                };
+                if let Some(pixels) = self.artwork.request(self.hwnd, &item.app.id, source, size) {
+                    self.icons.insert(item.app.id.clone(), pixels);
                 }
             }
             let layout_scale = logic::layout_scale(self.app_icon_size);
@@ -4233,9 +4674,15 @@ impl State {
             .filter(|&index| index < self.windows_targets.len())
     }
 
-    /// The close button beneath the pointer, excluding text and overflow rows.
+    fn windows_popup_closable(&self) -> bool {
+        self.windows_slot
+            .and_then(|slot| self.item_at(slot))
+            .is_none_or(|item| item.kind != ItemKind::Uac)
+    }
+
+    /// The close button beneath the pointer, excluding text, overflow, and UAC rows.
     fn windows_close_hit(&self, lp: LPARAM) -> Option<usize> {
-        if self.window_list_mode != WindowListMode::Thumbnails {
+        if self.window_list_mode != WindowListMode::Thumbnails || !self.windows_popup_closable() {
             return None;
         }
         let scale = self.dpi as f32 / 96.0;
@@ -4609,20 +5056,32 @@ impl State {
             }
         } else if let Some(item) = self.items.get(index - 1 + self.scroll) {
             if !new_instance && !item.windows.is_empty() {
-                // Minimize only the focused window when one is in front; otherwise
-                // bring back the app's most recently active window.
-                if let Some(focused) = item.windows.iter().find(|w| open_windows::is_foreground(w.hwnd)) {
+                // Focus an awaiting attention window first; otherwise minimize only
+                // the focused window when one is in front, or restore the app's most
+                // recently active window.
+                if let Some(target) =
+                    logic::first_attention_window(&item.z_order, open_windows::is_foreground, |hwnd| {
+                        self.attention.contains(hwnd)
+                    })
+                {
+                    record_window_focus(target);
+                    self.clear_attention(target);
+                    if let Err(error) = open_windows::focus(target) {
+                        eprintln!("Dock activation: {error}");
+                    }
+                } else if let Some(focused) = item.windows.iter().find(|w| open_windows::is_foreground(w.hwnd)) {
                     record_window_focus(focused.hwnd);
                     if let Err(error) = open_windows::minimize(focused.hwnd) {
                         eprintln!("Dock minimize: {error}");
                     }
                 } else if let Some(hwnd) = logic::preferred_window(&item.z_order, window_focus_seq) {
                     record_window_focus(hwnd);
+                    self.clear_attention(hwnd);
                     if let Err(error) = open_windows::focus(hwnd) {
                         eprintln!("Dock activation: {error}");
                     }
                 }
-            } else {
+            } else if item.kind == ItemKind::App {
                 return Some(Outside::Launch(self.launch(&item.app, false)));
             }
         }
@@ -4663,10 +5122,78 @@ impl State {
     /// Builds an app's menu from the state. It opens outside, see [`AppMenu::track`].
     fn menu_plan(&mut self, index: usize) -> Option<AppMenu> {
         let item = index.checked_sub(1).and_then(|i| self.items.get(i + self.scroll))?;
+        let kind = item.kind;
         let (id, path, windows) = self.app_at(index)?;
         let minimize_windows = logic::minimize_all_order(&item.z_order, window_focus_seq);
         let can_minimize = minimize_windows.iter().any(|&hwnd| !open_windows::is_minimized(hwnd));
         let app = item.app.clone();
+        if kind != ItemKind::App {
+            let owners: Vec<_> = item
+                .windows
+                .iter()
+                .map(|w| open_windows::owner(w.hwnd, window_aumid(HWND(w.hwnd as _)).as_deref()))
+                .collect();
+            let shell = owners.contains(&open_windows::Owner::Shell);
+            let mut pids: Vec<u32> = owners
+                .iter()
+                .filter_map(|owner| match owner {
+                    open_windows::Owner::Process(pid) => Some(*pid),
+                    _ => None,
+                })
+                .collect();
+            pids.sort_unstable();
+            pids.dedup();
+            let ending = (kind != ItemKind::Uac && !shell && end_task_enabled())
+                .then(|| open_windows::EndTask::open(&pids))
+                .filter(open_windows::EndTask::has_target);
+            let activate_target = logic::preferred_attention_window(
+                &item.z_order,
+                open_windows::is_foreground,
+                |hwnd| self.attention.contains(hwnd),
+                window_focus_seq,
+            );
+            return unsafe {
+                let menu = CreatePopupMenu().ok()?;
+                let name = HSTRING::from(app.name.as_str());
+                let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, &name);
+                if activate_target.is_some() {
+                    let _ = AppendMenuW(menu, MF_STRING, MENU_ACTIVATE, w!("Switch to window"));
+                    if kind != ItemKind::Uac {
+                        if can_minimize {
+                            let minimize = if windows.len() > 1 {
+                                w!("Minimize all windows")
+                            } else {
+                                w!("Minimize window")
+                            };
+                            let _ = AppendMenuW(menu, MF_STRING, MENU_MINIMIZE, minimize);
+                        }
+                        let close = if windows.len() > 1 {
+                            w!("Close all windows")
+                        } else {
+                            w!("Close window")
+                        };
+                        let _ = AppendMenuW(menu, MF_STRING, MENU_CLOSE, close);
+                    }
+                }
+                if ending.is_some() {
+                    let _ = AppendMenuW(menu, MF_STRING, MENU_END_TASK, w!("End task"));
+                }
+                Some(AppMenu {
+                    menu,
+                    id,
+                    app,
+                    windows,
+                    minimize_windows,
+                    activate_target,
+                    location: None,
+                    ending,
+                    jump_items: Vec::new(),
+                    new_window: None,
+                    admin: None,
+                    owner: self.owner,
+                })
+            };
+        }
         let pinned = self.pinned.iter().any(|pin| pin.id.eq_ignore_ascii_case(&id));
         // A Store app starts by its ID and runs from its package: it has no file
         // to show, and its windows belong to hosts such as ApplicationFrameHost.
@@ -4782,14 +5309,15 @@ impl State {
                 if location.is_some() {
                     let _ = AppendMenuW(submenu, MF_STRING, MENU_PROPERTIES, w!("Properties"));
                 }
-                let new_window = self.launch(&app, false);
-                let admin = self.launch(&app, true);
+                let new_window = Some(self.launch(&app, false));
+                let admin = Some(self.launch(&app, true));
                 Some(AppMenu {
                     menu,
                     id,
                     app,
                     windows,
                     minimize_windows,
+                    activate_target: None,
                     location,
                     ending,
                     jump_items,
@@ -4880,7 +5408,10 @@ impl State {
             self.finish_press(false);
             return true;
         };
-        if let Some(target) = self.row_layout().drop_target(x, scale, self.scroll, self.pinned.len()) {
+        if let Some(mut target) = self.row_layout().drop_target(x, scale, self.scroll, self.pinned.len()) {
+            if self.items[from].kind != ItemKind::App {
+                target.pinned = false;
+            }
             let old_pins = self.pinned.len();
             if target.index == from && target.pinned == (from < old_pins) {
                 return true;
@@ -4955,7 +5486,11 @@ impl State {
     fn toggle_pin(&mut self, id: &str) {
         if let Some(at) = self.pinned.iter().position(|pin| pin.id.eq_ignore_ascii_case(id)) {
             self.pinned.remove(at);
-        } else if let Some(item) = self.items.iter().find(|item| item.app.id.eq_ignore_ascii_case(id)) {
+        } else if let Some(item) = self
+            .items
+            .iter()
+            .find(|item| item.kind == ItemKind::App && item.app.id.eq_ignore_ascii_case(id))
+        {
             self.pinned.push(AppEntry {
                 location: None,
                 aliases: Vec::new(),
@@ -4963,6 +5498,8 @@ impl State {
                 name: item.app.name.clone(),
                 path: item.app.path.clone(),
             });
+        } else {
+            return;
         }
         self.save_pins();
     }
@@ -5205,6 +5742,22 @@ unsafe extern "system" fn window_event(
         if event != EVENT_OBJECT_DESTROY && unsafe { GetAncestor(hwnd, GA_ROOT) } != hwnd {
             return;
         }
+        if matches!(event, EVENT_OBJECT_SHOW | EVENT_OBJECT_UNCLOAKED)
+            && open_windows::is_uac_window_class(hwnd.0 as isize)
+            && open_windows::is_uac_hwnd(hwnd.0 as isize)
+        {
+            EVENT_TARGET.with(|target| unsafe {
+                let target = target.get();
+                if !target.is_invalid() {
+                    let _ = PostMessageW(
+                        Some(target),
+                        WM_REFRESH,
+                        WPARAM(REFRESH_ATTENTION),
+                        LPARAM(hwnd.0 as isize),
+                    );
+                }
+            });
+        }
     }
     EVENT_TARGET.with(|target| unsafe {
         let hwnd = target.get();
@@ -5222,15 +5775,7 @@ fn remember_foreground(hwnd: HWND) {
         if pid == 0 || pid == std::process::id() {
             return;
         }
-        let mut root = hwnd;
-        for _ in 0..32 {
-            let Ok(owner) = GetWindow(root, GW_OWNER) else { break };
-            if owner.is_invalid() || owner == root {
-                break;
-            }
-            root = owner;
-        }
-        record_window_focus(root.0 as isize);
+        record_window_focus(open_windows::root_owner(hwnd.0 as isize));
     }
 }
 
@@ -5362,7 +5907,15 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
         if !pointer.is_null()
             && let Ok(mut s) = (*pointer).try_borrow_mut()
         {
+            if is_shell_hook_message(msg) {
+                s.on_shell_hook(wp, lp);
+                return LRESULT(0);
+            }
             match msg {
+                WM_TIMER if wp.0 == ATTENTION_TIMER => {
+                    s.expire_attention();
+                    return LRESULT(0);
+                }
                 WM_SETTINGCHANGE | WM_POWERBROADCAST | WM_THEMECHANGED => {
                     let dark = s.dark;
                     let (backdrop, tint) = (s.backdrop, s.tint);
@@ -5376,6 +5929,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
                         if !s.animations_enabled {
                             s.stop_slide();
                             s.stop_hover_tick();
+                            s.attention_pulse = false;
                             s.app_motion.clear();
                             s.app_exits.clear();
                             s.tray_motion.clear();
@@ -5437,6 +5991,10 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
                     return LRESULT(0);
                 }
                 WM_REFRESH => {
+                    if wp.0 == REFRESH_ATTENTION {
+                        s.on_uac_shown(lp.0);
+                        return LRESULT(0);
+                    }
                     // Anything but another app's windows changing lays the dock out again.
                     if wp.0 != REFRESH_WINDOWS {
                         s.relayout = true;
@@ -5847,18 +6405,23 @@ unsafe fn popup_wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
                     if let Some(row) = s.windows_hit(lp)
                         && let Some(&target) = s.windows_targets.get(row)
                     {
-                        let close = msg == WM_MBUTTONUP || s.windows_close_hit(lp) == Some(row);
-                        if !close || s.window_list_mode != WindowListMode::Thumbnails {
+                        let can_close = s.windows_popup_closable();
+                        let close = can_close && (msg == WM_MBUTTONUP || s.windows_close_hit(lp) == Some(row));
+                        if close && s.window_list_mode == WindowListMode::Thumbnails {
+                            // Keep preview strip open while closing one tile.
+                        } else {
                             s.hide_windows();
                         }
-                        let result = if close {
-                            open_windows::close(target)
-                        } else {
+                        if close {
+                            if let Err(error) = open_windows::close(target) {
+                                eprintln!("Dock window: {error}");
+                            }
+                        } else if msg == WM_LBUTTONUP {
                             record_window_focus(target);
-                            open_windows::focus(target)
-                        };
-                        if let Err(error) = result {
-                            eprintln!("Dock window: {error}");
+                            s.clear_attention(target);
+                            if let Err(error) = open_windows::focus(target) {
+                                eprintln!("Dock window: {error}");
+                            }
                         }
                     }
                     return LRESULT(0);
@@ -5899,6 +6462,7 @@ unsafe fn popup_wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
                             s.refresh_window_titles();
                         }
                     }
+                    let closable = s.windows_popup_closable();
                     let State {
                         windows_renderer,
                         palette,
@@ -5910,10 +6474,11 @@ unsafe fn popup_wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
                         windows_list,
                         window_list_mode,
                         thumbnails,
+                        attention,
                         ..
                     } = &mut *s;
                     let style = if *window_list_mode == WindowListMode::Thumbnails {
-                        render::WindowRows::Previews(thumbnails)
+                        render::WindowRows::Previews { thumbnails, closable }
                     } else {
                         render::WindowRows::Titles(*windows_list)
                     };
@@ -5927,6 +6492,7 @@ unsafe fn popup_wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
                         style,
                         windows_targets,
                         icon.as_ref(),
+                        attention,
                     ) {
                         eprintln!("Dock window list: {error}");
                     }
@@ -6272,9 +6838,75 @@ mod tests {
     }
 
     #[test]
-    fn shared_surface_routes_radio_results_to_the_dock() {
+    fn shared_surface_routes_radio_and_shell_hook_messages_to_the_dock() {
         assert!(Dock::owns_message(WM_RADIOS, WPARAM(0)));
+        assert!(Dock::owns_message(WM_TIMER, WPARAM(ATTENTION_TIMER)));
         assert!(!Dock::owns_message(WM_SHOW_NOW, WPARAM(0)));
+
+        let hook_msg = init_shell_hook_message();
+        assert_ne!(hook_msg, 0);
+        assert!(Dock::owns_message(hook_msg, WPARAM(HSHELL_FLASH)));
+        assert!(retain_message(hook_msg));
+
+        // Concurrent SHELLHOOK and REFRESH_ATTENTION events for distinct windows must stay distinct,
+        // while ordinary WM_REFRESH(REFRESH_WINDOWS) events coalesce under key 0.
+        let mut queue = Queue::new();
+        let first = LPARAM(0x1010);
+        let second = LPARAM(0x2020);
+        queue.push(
+            (
+                hook_msg,
+                HSHELL_FLASH,
+                message_queue_lparam_key(hook_msg, WPARAM(HSHELL_FLASH), first),
+            ),
+            first.0,
+        );
+        queue.push(
+            (
+                hook_msg,
+                HSHELL_FLASH,
+                message_queue_lparam_key(hook_msg, WPARAM(HSHELL_FLASH), second),
+            ),
+            second.0,
+        );
+        queue.push(
+            (
+                WM_REFRESH,
+                REFRESH_ATTENTION,
+                message_queue_lparam_key(WM_REFRESH, WPARAM(REFRESH_ATTENTION), first),
+            ),
+            0x3030,
+        );
+        queue.push(
+            (
+                WM_REFRESH,
+                REFRESH_ATTENTION,
+                message_queue_lparam_key(WM_REFRESH, WPARAM(REFRESH_ATTENTION), second),
+            ),
+            0x4040,
+        );
+        queue.push(
+            (
+                WM_REFRESH,
+                REFRESH_WINDOWS,
+                message_queue_lparam_key(WM_REFRESH, WPARAM(REFRESH_WINDOWS), first),
+            ),
+            0x5050,
+        );
+        queue.push(
+            (
+                WM_REFRESH,
+                REFRESH_WINDOWS,
+                message_queue_lparam_key(WM_REFRESH, WPARAM(REFRESH_WINDOWS), second),
+            ),
+            0x6060,
+        );
+        assert_eq!(queue.pop(), Some(0x1010));
+        assert_eq!(queue.pop(), Some(0x2020));
+        assert_eq!(queue.pop(), Some(0x3030));
+        assert_eq!(queue.pop(), Some(0x4040));
+        assert_eq!(queue.pop(), Some(0x6060));
+        assert_eq!(queue.pop(), None);
     }
 
     #[test]

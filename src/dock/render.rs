@@ -28,7 +28,10 @@ const LOWER: (f32, f32) = (28.0, 48.0);
 pub enum WindowRows<'a> {
     /// Titles in columns.
     Titles(logic::ListGrid),
-    Previews(&'a super::thumbnails::Thumbnails),
+    Previews {
+        thumbnails: &'a super::thumbnails::Thumbnails,
+        closable: bool,
+    },
 }
 
 struct Target {
@@ -157,6 +160,8 @@ pub struct Frame<'a> {
     pub(super) app_motion: &'a HashMap<String, motion::Motion>,
     pub(super) app_exits: &'a [AppExit],
     pub icons: &'a HashMap<String, Arc<IconPixels>>,
+    pub attention: &'a logic::AttentionTracker,
+    pub animations_enabled: bool,
     pub hover_levels: &'a [f32],
     pub app_icon_size: f32,
     pub layout_scale: f32,
@@ -458,25 +463,34 @@ impl Renderer {
         style: WindowRows<'_>,
         targets: &[isize],
         icon: Option<&Arc<IconPixels>>,
+        attention: &logic::AttentionTracker,
     ) -> Result<()> {
         self.paint(hwnd, dpi, palette, |target, formats| {
             background(target, palette, 1.0);
             let size = unsafe { target.rt.GetSize() };
-            let (previews, list) = match style {
-                WindowRows::Previews(p) => (Some(p), logic::ListGrid::default()),
-                WindowRows::Titles(list) => (None, list),
+            let (previews, list, closable) = match style {
+                WindowRows::Previews { thumbnails, closable } => {
+                    (Some(thumbnails), logic::ListGrid::default(), closable)
+                }
+                WindowRows::Titles(list) => (None, list, false),
             };
             // Columns share the width; one column fills it, as before.
             let column = (size.width - 2.0 * logic::LIST_PAD.0) / list.columns.max(1) as f32;
-            let foreground = unsafe { GetForegroundWindow() }.0 as isize;
+            let foreground = crate::commands::open_windows::root_owner(unsafe { GetForegroundWindow() }.0 as isize);
             for (index, row) in rows.iter().enumerate() {
                 let (mut line, highlight) = if let Some(p) = previews {
-                    let [left, top, right, bottom] = logic::thumbnail_rect(&p.grid, index, dpi as f32 / 96.0);
+                    let [left, top, right, bottom] =
+                        logic::thumbnail_rect(&p.grid, index, dpi as f32 / 96.0);
+                    let trailing = if closable {
+                        logic::THUMB_TITLE_H
+                    } else {
+                        logic::THUMB_INSET
+                    };
                     (
                         rect(
                             left + logic::THUMB_TEXT_OFFSET,
                             top,
-                            right - logic::THUMB_TITLE_H,
+                            right - trailing,
                             top + logic::THUMB_TITLE_H,
                         ),
                         rect(left, top, right, bottom),
@@ -488,18 +502,30 @@ impl Renderer {
                     let line = rect(left, top, left + column, top + logic::LIST_ROW);
                     (line, line)
                 };
-                if hover == Some(index) || (previews.is_some() && targets.get(index) == Some(&foreground)) {
+                let row_hwnd = targets.get(index).copied();
+                let is_active = row_hwnd == Some(foreground) && foreground != 0;
+                let needs_attention = !is_active && row_hwnd.is_some_and(|h| attention.contains(h));
+                let radius = if previews.is_some() {
+                    TILE_RADIUS
+                } else {
+                    logic::LIST_RADIUS
+                };
+                if needs_attention {
+                    let fill = attention_tile_color(palette, 0.0, 1.0);
+                    unsafe {
+                        target.brush.SetColor(&fill);
+                        target
+                            .rt
+                            .FillRoundedRectangle(&rounded(highlight, radius), &target.brush);
+                    }
+                }
+                if hover == Some(index) || (previews.is_some() && is_active) {
                     let mut color = palette.row_selected;
                     if hover != Some(index) {
                         color.a *= logic::THUMB_ACTIVE_ALPHA;
                     }
                     unsafe {
                         target.brush.SetColor(&color);
-                        let radius = if previews.is_some() {
-                            TILE_RADIUS
-                        } else {
-                            logic::LIST_RADIUS
-                        };
                         target
                             .rt
                             .FillRoundedRectangle(&rounded(highlight, radius), &target.brush);
@@ -541,7 +567,7 @@ impl Renderer {
                                 }
                             }
                         }
-                        if hover == Some(index) {
+                        if closable && hover == Some(index) {
                             let [left, top, right, bottom] =
                                 logic::thumbnail_close_rect(&p.grid, index, dpi as f32 / 96.0);
                             if close_hover == Some(index) {
@@ -599,8 +625,7 @@ impl Renderer {
                     }
                 }
                 unsafe {
-                    let color = if previews.is_some() && hover != Some(index) && targets.get(index) != Some(&foreground)
-                    {
+                    let color = if previews.is_some() && hover != Some(index) && !is_active && !needs_attention {
                         D2D1_COLOR_F {
                             a: palette.text.a * logic::THUMB_MUTED_ALPHA,
                             ..palette.text
@@ -1043,8 +1068,10 @@ unsafe fn draw(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
                     - logic::separator_width(frame.layout_scale) / 2.0,
             );
         }
-        let foreground = GetForegroundWindow().0 as isize;
+        let foreground = crate::commands::open_windows::root_owner(GetForegroundWindow().0 as isize);
         let now = frame.now;
+        let pulse_now = Instant::now();
+        let slowdown = crate::util::perf::slowdown();
         target.bitmaps.retain(|key, _| icons.contains_key(key));
         let cross = frame
             .layout
@@ -1057,7 +1084,29 @@ unsafe fn draw(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
             if frame.edge.vertical() {
                 target.rt.SetTransform(&frame.band(base, draw_x, cross));
             }
-            let active = item.is_some_and(|item| item.windows.iter().any(|window| window.hwnd == foreground));
+            let active =
+                foreground != 0 && item.is_some_and(|item| item.windows.iter().any(|window| window.hwnd == foreground));
+            let attention = item.and_then(|item| {
+                frame.attention.pulse_at(
+                    item.windows
+                        .iter()
+                        .map(|window| window.hwnd)
+                        .filter(|&hwnd| hwnd != foreground),
+                    pulse_now,
+                    slowdown,
+                )
+            });
+            if let Some(pulse) = attention {
+                let pulse = if frame.animations_enabled { pulse } else { 0.0 };
+                let fill = attention_tile_color(p, pulse, opacity);
+                tile(
+                    target,
+                    frame,
+                    draw_x + 2.0 * frame.layout_scale,
+                    draw_x + slot - 2.0 * frame.layout_scale,
+                    &fill,
+                );
+            }
             let progress = frame.hover_levels.get(index).copied().unwrap_or(0.0);
             if progress > 0.0 {
                 let mut color = p.row_selected;
@@ -1106,19 +1155,43 @@ unsafe fn draw(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
                 text(&target.rt, &target.brush, &formats.letter, &initial, icon_rect);
             }
             if !item.windows.is_empty() {
-                // A dot for running apps, a longer accent dash for the foreground one, and
-                // a second dot when the app has more than one window.
+                // A dot for running apps, an amber pill when waiting on the user, a longer
+                // accent dash for the foreground one, and a second mark for extra windows.
                 const GAP: f32 = 2.0;
-                let marks: &[f32] = match (active, item.windows.len() > 1) {
-                    (false, false) => &[3.0],
-                    (false, true) => &[3.0, 3.0],
-                    (true, false) => &[11.0],
-                    (true, true) => &[11.0, 3.0],
+                let mut marks_buf = [(0.0f32, p.indicator); 2];
+                let marks: &[(f32, D2D1_COLOR_F)] = match (active, attention.is_some(), item.windows.len() > 1) {
+                    (true, true, _) => {
+                        marks_buf = [(11.0, p.accent), (8.0, p.warning)];
+                        &marks_buf
+                    }
+                    (true, false, false) => {
+                        marks_buf[0] = (11.0, p.accent);
+                        &marks_buf[..1]
+                    }
+                    (true, false, true) => {
+                        marks_buf = [(11.0, p.accent), (3.0, p.indicator)];
+                        &marks_buf
+                    }
+                    (false, true, false) => {
+                        marks_buf[0] = (8.0, p.warning);
+                        &marks_buf[..1]
+                    }
+                    (false, true, true) => {
+                        marks_buf = [(8.0, p.warning), (3.0, p.indicator)];
+                        &marks_buf
+                    }
+                    (false, false, false) => {
+                        marks_buf[0] = (3.0, p.indicator);
+                        &marks_buf[..1]
+                    }
+                    (false, false, true) => {
+                        marks_buf = [(3.0, p.indicator), (3.0, p.indicator)];
+                        &marks_buf
+                    }
                 };
-                let total = marks.iter().sum::<f32>() + GAP * (marks.len() - 1) as f32;
+                let total = marks.iter().map(|&(w, _)| w).sum::<f32>() + GAP * (marks.len() - 1) as f32;
                 let mut left = draw_x + slot / 2.0 - total / 2.0 * frame.layout_scale;
-                for (mark, &width) in marks.iter().enumerate() {
-                    let mut indicator = if active && mark == 0 { p.accent } else { p.indicator };
+                for &(width, mut indicator) in marks {
                     indicator.a *= opacity;
                     target.brush.SetColor(&indicator);
                     target.rt.FillRoundedRectangle(
@@ -1512,6 +1585,14 @@ fn draw_status(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
         unsafe { target.rt.SetTransform(&base_transform) };
     }
     Ok(())
+}
+
+fn attention_tile_color(palette: &Palette, pulse: f32, opacity: f32) -> D2D1_COLOR_F {
+    let dark = palette.text.r > 0.5;
+    D2D1_COLOR_F {
+        a: ((if dark { 0.18 } else { 0.14 }) + 0.14 * pulse) * opacity,
+        ..palette.warning
+    }
 }
 
 #[cfg(test)]
