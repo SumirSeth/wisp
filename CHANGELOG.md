@@ -6,7 +6,6 @@ User-facing changes in each release. Each release on GitHub lists these notes an
 
 ### New
 
-- Dock items animate as they appear, move and leave, and the notification flyout settles with a bounce when it opens. Window previews rise gently into place as they fade in. (#154, by @JulienMaille)
 - Right-click an app in the dock for **Minimize window** or **Minimize all windows**. (#162, by @waylaidwanderer)
 - **Clear search after opening** in Settings starts the launcher with an empty search box after you open a result. It's off by default. (#144)
 - **Show over fullscreen apps** in Settings. It's off by default, so the dock no longer comes up over fullscreen games and videos. (#155)
@@ -17,36 +16,15 @@ User-facing changes in each release. Each release on GitHub lists these notes an
 - **Highlight color** in Settings, or `highlight_color` in the config, sets the selection color: the Windows accent, a named color or your own. (#157, by @lukas0711)
 - Search results are grouped into sections with headers. Apps show where they live instead of "App", and files and folders get their own icons. (#157, by @lukas0711)
 - Now has a brightness slider for laptop screens and DDC/CI monitors. The Wi-Fi and Bluetooth tiles show their versions, such as Wi-Fi 6E. (#157, by @lukas0711)
-
-### Changes
-
 - Now cards sit on one grid as tall as a search result, and the panel is only as tall as its grid. The Wi-Fi list shows known networks at once while it scans. (#157, by @lukas0711)
 
 ### Fixes
 
-- Forget closed windows before Windows reuses their handles. (#162)
-
-- Right-click an app in the dock for **Minimize window** or **Minimize all windows**. (#162, by @waylaidwanderer)
-- **Clear search after opening** in Settings starts the launcher with an empty search box after you open a result. It's off by default. (#144)
-- **Show over fullscreen apps** in Settings. It's off by default, so the dock no longer comes up over fullscreen games and videos. (#155)
-
-### Fixes
-
-- Power saver stays on after you turn it on. Windows re-checked its battery threshold about a second later and turned it off again. (#158, by @lukas0711)
-- **Open file location** opens the folder in the file manager you chose for folders, instead of always in Explorer. (#159, by @lukas0711)
-- Clicking a focused app in the dock minimizes only its active window instead of all of its windows, and clicking an unfocused app brings back its most recently active window. Right-click an app in the dock for **Minimize window** or **Minimize all windows**. (#162, by @waylaidwanderer, fixes #160)
-- Moving the pointer diagonally from a dock icon toward side window previews keeps the previews open instead of closing them or switching to neighboring icons along the way. (#163, by @waylaidwanderer, fixes #161)
-- Long titles in the dock's window list end in an ellipsis instead of wrapping onto a hidden second line. (#157, by @lukas0711)
-### Fixes
-
-- Clear the search after opening a launcher result. (fixes #144)
-### Fixes
-
-- Keep the dock hidden over fullscreen apps unless Show over fullscreen apps is on. (fixes #155)
 - Clicking a focused app in the dock minimizes only its active window, not all of them, and clicking it again brings back the window you used last. (#162, by @waylaidwanderer, fixes #160)
 - Moving the pointer diagonally toward a window preview keeps the previews open. (#163, by @waylaidwanderer, fixes #161)
 - Power saver stays on after you turn it on. Windows checked its battery threshold again a second later and turned it off. Your threshold comes back when Power saver stops, also after a restart. (#158, by @lukas0711)
 - **Open file location** opens the folder in the file manager you chose, instead of always in Explorer. (#159, by @lukas0711)
+- Long titles in the dock's window list end in an ellipsis instead of wrapping onto a hidden second line. (#157, by @lukas0711)
 
 ## 0.9.1 - 2026-11-30
 
