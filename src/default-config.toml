@@ -23,6 +23,9 @@ position = "bottom"
 # Show recently launched apps when the search box is empty.
 show_recent = true
 
+# Start with an empty search box after opening a result.
+clear_search = false
+
 # Web search URL. Wisp replaces {query} with the encoded search text.
 search_url = "https://www.google.com/search?q={query}"
 

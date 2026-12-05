@@ -21,9 +21,11 @@ User-facing changes in each release. Each release on GitHub lists these notes an
 
 - Forget closed windows before Windows reuses their handles. (#162)
 
-- Use the default folder action and fall back to Explorer if the chosen file manager fails. (#159)
+- Right-click an app in the dock for **Minimize window** or **Minimize all windows**. (#162, by @waylaidwanderer)
+- **Clear search after opening** in Settings starts the launcher with an empty search box after you open a result. It's off by default. (#144)
+- **Show over fullscreen apps** in Settings. It's off by default, so the dock no longer comes up over fullscreen games and videos. (#155)
 
-- Restore the saved Power saver threshold after a restart, on exit and on its original power plan. (#158)
+### Fixes
 
 - Power saver stays on after you turn it on. Windows re-checked its battery threshold about a second later and turned it off again. (#158, by @lukas0711)
 - **Open file location** opens the folder in the file manager you chose for folders, instead of always in Explorer. (#159, by @lukas0711)
@@ -36,6 +38,10 @@ User-facing changes in each release. Each release on GitHub lists these notes an
 ### Fixes
 
 - Keep the dock hidden over fullscreen apps unless Show over fullscreen apps is on. (fixes #155)
+- Clicking a focused app in the dock minimizes only its active window, not all of them, and clicking it again brings back the window you used last. (#162, by @waylaidwanderer, fixes #160)
+- Moving the pointer diagonally toward a window preview keeps the previews open. (#163, by @waylaidwanderer, fixes #161)
+- Power saver stays on after you turn it on. Windows checked its battery threshold again a second later and turned it off. Your threshold comes back when Power saver stops, also after a restart. (#158, by @lukas0711)
+- **Open file location** opens the folder in the file manager you chose, instead of always in Explorer. (#159, by @lukas0711)
 
 ## 0.9.1 - 2026-11-30
 

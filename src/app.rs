@@ -1678,9 +1678,13 @@ impl Launcher {
         }
     }
 
-    /// Discard the completed search, including the query behind an open list.
+    /// Hides after a result opened. With `clear_search`, also discards the
+    /// search, including the query behind an open list.
     fn hide_after_launch(&mut self) {
         self.hide();
+        if !self.config.clear_search {
+            return;
+        }
         self.editor.clear();
         if let Some(scope) = &mut self.scope {
             scope.query.clear();
@@ -1730,18 +1734,18 @@ impl Launcher {
                 return;
             },
             Command::WispSettings => {
-                match launch::settings(false) {
-                    Ok(()) => self.hide_after_launch(),
-                    Err(error) => tray::notify(self.hwnd, "Could not open Settings", &error.message(), true),
+                if let Err(error) = launch::settings(false) {
+                    tray::notify(self.hwnd, "Could not open Settings", &error.message(), true);
                 }
+                self.hide_after_launch();
                 return;
             }
             // These need the launcher's foreground rights, so they run here.
             Command::FocusWindow(hwnd) => {
-                match commands::open_windows::focus(hwnd) {
-                    Ok(()) => self.hide_after_launch(),
-                    Err(error) => tray::notify(self.hwnd, "Wisp", &error, true),
+                if let Err(error) = commands::open_windows::focus(hwnd) {
+                    tray::notify(self.hwnd, "Wisp", &error, true);
                 }
+                self.hide_after_launch();
                 return;
             }
             Command::WindowControl(ref target, control) => {

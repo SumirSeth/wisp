@@ -4505,7 +4505,7 @@ fn sample_fullscreen_foreground(dock: HWND) -> bool {
 /// Called only when the pointer requests an edge reveal.
 fn edge_blocked_by_fullscreen(screen: RECT) -> bool {
     use windows::Win32::UI::Shell::{
-        QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState,
+        QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState,
     };
     unsafe {
         let hwnd = GetForegroundWindow();
@@ -4528,10 +4528,12 @@ fn edge_blocked_by_fullscreen(screen: RECT) -> bool {
         }
         let on_screen =
             MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) == MonitorFromRect(&screen, MONITOR_DEFAULTTONEAREST);
-        let busy = on_screen
+        // QUNS_BUSY also fires for windows that merely cover the screen, so
+        // only the exclusive states count.
+        let exclusive = on_screen
             && SHQueryUserNotificationState()
-                .is_ok_and(|state| matches!(state, QUNS_RUNNING_D3D_FULL_SCREEN | QUNS_BUSY | QUNS_PRESENTATION_MODE));
-        logic::blocks_edge_reveal(rect, screen, busy)
+                .is_ok_and(|state| matches!(state, QUNS_RUNNING_D3D_FULL_SCREEN | QUNS_PRESENTATION_MODE));
+        logic::blocks_edge_reveal(rect, screen, IsZoomed(hwnd).as_bool(), exclusive)
     }
 }
 

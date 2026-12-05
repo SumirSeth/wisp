@@ -2581,17 +2581,22 @@ mod tests {
     }
 }
 
-/// The foreground window covers this monitor, or Windows reports a busy
-/// fullscreen session on it. Work-area bounds must not stand in for the screen.
+/// The foreground window is fullscreen on this monitor: it covers the whole
+/// screen without being maximized, or Windows reports an exclusive D3D or
+/// presentation session there. A maximized window can cover the screen when
+/// no space is reserved, so it never counts on its own.
 pub fn blocks_edge_reveal(
     rect: windows::Win32::Foundation::RECT,
     screen: windows::Win32::Foundation::RECT,
-    busy: bool,
+    maximized: bool,
+    exclusive: bool,
 ) -> bool {
-    busy || rect.left <= screen.left
-        && rect.top <= screen.top
-        && rect.right >= screen.right
-        && rect.bottom >= screen.bottom
+    exclusive
+        || !maximized
+            && rect.left <= screen.left
+            && rect.top <= screen.top
+            && rect.right >= screen.right
+            && rect.bottom >= screen.bottom
 }
 
 /// Maximized custom-frame windows may fill the monitor when no space is reserved.
@@ -2620,30 +2625,23 @@ mod fullscreen_tests {
         bottom: 1080,
     };
     #[test]
-    fn edge_reveal_checks_full_monitor_and_busy_signal() {
-        assert!(blocks_edge_reveal(SCREEN, SCREEN, false));
-        assert!(blocks_edge_reveal(
-            RECT {
-                left: -1930,
-                top: -10,
-                right: 10,
-                bottom: 1090
-            },
-            SCREEN,
-            false
-        ));
+    fn edge_reveal_blocks_fullscreen_but_not_maximized_windows() {
+        assert!(blocks_edge_reveal(SCREEN, SCREEN, false, false));
+        let overhang = RECT {
+            left: -1930,
+            top: -10,
+            right: 10,
+            bottom: 1090,
+        };
+        assert!(blocks_edge_reveal(overhang, SCREEN, false, false));
+        // With the taskbar hidden and nothing reserved, a maximized window
+        // overhangs the whole screen and must still let the dock up.
+        assert!(!blocks_edge_reveal(overhang, SCREEN, true, false));
         let work = RECT { bottom: 1040, ..SCREEN };
-        assert!(!blocks_edge_reveal(work, SCREEN, false));
-        assert!(blocks_edge_reveal(work, SCREEN, true));
-        assert!(!blocks_edge_reveal(
-            RECT {
-                left: 0,
-                right: 1920,
-                ..SCREEN
-            },
-            SCREEN,
-            false
-        ));
+        assert!(!blocks_edge_reveal(work, SCREEN, false, false));
+        assert!(blocks_edge_reveal(work, SCREEN, true, true));
+        let half = RECT { left: -960, ..SCREEN };
+        assert!(!blocks_edge_reveal(half, SCREEN, false, false));
     }
     #[test]
     fn maximized_custom_frame_in_autohide_is_not_fullscreen() {

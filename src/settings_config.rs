@@ -23,6 +23,7 @@ pub struct Config {
     pub backdrop: String,
     pub check_for_updates: bool,
     pub show_recent: bool,
+    pub clear_search: bool,
     pub search_url: String,
     pub file_search: bool,
     pub file_search_exclude: Vec<String>,
@@ -140,6 +141,7 @@ impl Config {
             backdrop,
             check_for_updates: boolean("check_for_updates")?,
             show_recent: boolean("show_recent")?,
+            clear_search: boolean("clear_search")?,
             search_url: string("search_url")?,
             file_search: boolean("file_search")?,
             file_search_exclude,
@@ -328,6 +330,7 @@ fn validate_edit(key: &str, value: &Value) -> Result<(), String> {
         | "backdrop"
         | "max_results"
         | "show_recent"
+        | "clear_search"
         | "file_search"
         | "file_search_exclude"
         | "file_search_everything"

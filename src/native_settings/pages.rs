@@ -211,6 +211,12 @@ impl Settings {
                     Kind::Toggle(c.show_recent),
                 );
                 add(
+                    "clear_search",
+                    "Clear search after opening",
+                    "",
+                    Kind::Toggle(c.clear_search),
+                );
+                add(
                     "search_url",
                     "Web search URL",
                     "Wisp replaces {query} with your search text.",

@@ -2095,6 +2095,9 @@ mod tests {
         s.page = 2;
         s.rebuild();
         activate(&mut s, "show_recent", 1);
+        assert!(!s.store.load().unwrap().clear_search);
+        activate(&mut s, "clear_search", 1);
+        assert!(s.store.load().unwrap().clear_search);
         activate(&mut s, "file_search", 1);
         activate(&mut s, "file_search_everything", 1);
         s.add_folder(" sample ");

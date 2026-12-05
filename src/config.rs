@@ -86,6 +86,7 @@ pub struct Config {
     pub backdrop: Backdrop,
     pub position: Position,
     pub show_recent: bool,
+    pub clear_search: bool,
     pub search_url: String,
     pub file_search: bool,
     pub file_search_exclude: Vec<String>,
@@ -236,6 +237,12 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clearing_the_search_is_opt_in() {
+        assert!(!Config::parse("").unwrap().clear_search);
+        assert!(Config::parse("clear_search = true").unwrap().clear_search);
+    }
 
     #[test]
     fn fullscreen_reveal_is_opt_in() {
