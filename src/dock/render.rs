@@ -1283,25 +1283,30 @@ fn draw_status(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
                         } else if !present {
                             color.a *= 0.3;
                         }
-                        brush.SetColor(&color);
-                        text(
-                            rt,
-                            brush,
-                            if own {
-                                &formats.glyph
-                            } else if full {
-                                &formats.status_icon
-                            } else {
-                                &formats.matrix
-                            },
-                            glyph,
-                            rect(
-                                left + x * scale,
-                                y * scale,
-                                left + (x + size) * scale,
-                                (y + size) * scale,
-                            ),
+                        let format = if own {
+                            &formats.glyph
+                        } else if full {
+                            &formats.status_icon
+                        } else {
+                            &formats.matrix
+                        };
+                        let cell = rect(
+                            left + x * scale,
+                            y * scale,
+                            left + (x + size) * scale,
+                            (y + size) * scale,
                         );
+                        if i == 2 && super::status::is_partial_wifi(glyph) {
+                            // The full fan, faint, behind the bars the signal fills, as
+                            // Windows draws it, so a weak signal keeps the icon's size.
+                            brush.SetColor(&D2D1_COLOR_F {
+                                a: color.a * 0.3,
+                                ..color
+                            });
+                            text(rt, brush, format, "\u{E701}", cell);
+                        }
+                        brush.SetColor(&color);
+                        text(rt, brush, format, glyph, cell);
                         {
                             if off {
                                 use windows_numerics::Vector2;

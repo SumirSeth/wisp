@@ -211,38 +211,35 @@ pub(super) unsafe fn draw(
                 }
             }
             Slot::Media => {
+                // The art, title and artist sit where the Wi-Fi tile beside it has
+                // its icon, title and network, so the two rows read as one.
+                let art = rect(l + 10.0, top + 10.0, l + 46.0, top + 46.0);
                 if let Some(icon) = widget
                     .icon
                     .as_ref()
                     .and_then(|key| f.icons.get(key).and_then(|px| bitmap(bitmaps, rt, key, px)))
                 {
-                    rt.DrawBitmap(
-                        &icon,
-                        Some(&rect(l + 12.0, top + 10.0, l + 58.0, top + 56.0)),
-                        1.0,
-                        D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-                        None,
-                    );
+                    rt.DrawBitmap(&icon, Some(&art), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
                 } else {
                     brush.SetColor(&p.scrollbar);
-                    rt.FillRoundedRectangle(&rounded(rect(l + 12.0, top + 10.0, l + 58.0, top + 56.0), 8.0), brush);
+                    rt.FillRoundedRectangle(&rounded(art, 8.0), brush);
                     text(
                         "\u{E8D6}",
                         2,
-                        rect(l + 23.0, top + 21.0, l + 47.0, top + 45.0),
+                        rect(l + 16.0, top + 16.0, l + 40.0, top + 40.0),
                         &p.subtext,
                     )?;
                 }
                 text(
                     &widget.label,
                     0,
-                    rect(l + 68.0, top + 10.0, right - 12.0, top + 32.0),
+                    rect(l + 54.0, top + 6.0, right - 12.0, top + 26.0),
                     &p.text,
                 )?;
                 text(
                     &widget.detail,
                     1,
-                    rect(l + 68.0, top + 32.0, right - 12.0, top + 52.0),
+                    rect(l + 54.0, top + 26.0, right - 12.0, top + 43.0),
                     &p.subtext,
                 )?;
                 if let Input::Buttons { buttons } = &widget.input {

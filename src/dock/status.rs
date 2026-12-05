@@ -90,6 +90,11 @@ pub struct RadioIcon {
     pub badge: bool,
 }
 
+/// One of the Wi-Fi glyphs that fill only part of the fan.
+pub fn is_partial_wifi(glyph: &str) -> bool {
+    matches!(glyph, "\u{E872}" | "\u{E873}" | "\u{E874}")
+}
+
 pub fn wifi_icon(read: bool, wired: bool, state: Option<&crate::commands::wifi::State>) -> RadioIcon {
     // Wifi1, Wifi2, Wifi3, Wifi (full), shared by Fluent Icons and MDL2 Assets.
     const LEVELS: [&str; 4] = ["\u{E872}", "\u{E873}", "\u{E874}", "\u{E701}"];
