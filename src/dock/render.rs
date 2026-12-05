@@ -977,37 +977,29 @@ unsafe fn draw(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
         let now = Instant::now();
         target.bitmaps.retain(|key, _| icons.contains_key(key));
         for index in usize::from(!frame.layout.launcher)..=running {
-            let x = frame.layout.left(index, frame.layout_scale);
             let slot = logic::slot(frame.layout_scale);
             let item = index.checked_sub(1).and_then(|i| items.get(i + scroll));
-            let (draw_x, opacity) = item.map_or((x, 1.0), |item| {
-                let identity = item.app.id.to_lowercase();
-                frame.app_motion.get(&identity).map_or((x, 1.0), |motion| {
-                    let (position, opacity, _) = motion.value(now);
-                    let absolute_index = (index - 1 + scroll) as f32;
-                    (
-                        x + (position - absolute_index) * logic::SLOT * frame.layout_scale,
-                        opacity,
-                    )
-                })
-            });
+            let transition = item.and_then(|item| frame.app_motion.get(&item.app.id.to_lowercase()));
+            let (draw_x, opacity) = motion::app_slot(frame.layout, index, *scroll, frame.layout_scale, transition, now);
             let active = item.is_some_and(|item| item.windows.iter().any(|window| window.hwnd == foreground));
-            if *hover == Some(index) {
+            let progress = frame.hover_levels.get(index).copied().unwrap_or(0.0);
+            if progress > 0.0 {
+                let mut color = p.row_selected;
+                color.a *= crate::ease::smoothstep(progress) * opacity;
                 tile(
                     target,
                     frame,
-                    x + 2.0 * frame.layout_scale,
-                    x + slot - 2.0 * frame.layout_scale,
-                    &p.row_selected,
+                    draw_x + 2.0 * frame.layout_scale,
+                    draw_x + slot - 2.0 * frame.layout_scale,
+                    &color,
                 );
             }
-            let progress = frame.hover_levels.get(index).copied().unwrap_or(0.0);
             let lift = if item.is_some() {
                 2.0 * crate::ease::smoothstep(progress)
             } else {
                 0.0
             };
-            let icon_size = *app_icon_size;
+            let icon_size = *app_icon_size * motion::zoom(opacity);
             let icon_top = ICON_CENTER_Y * frame.layout_scale - icon_size / 2.0 - lift * frame.layout_scale;
             let icon_rect = frame.snap_rect(
                 draw_x + (slot - icon_size) / 2.0,
@@ -1053,11 +1045,11 @@ unsafe fn draw(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
                     (true, true) => &[11.0, 3.0],
                 };
                 let total = marks.iter().sum::<f32>() + GAP * (marks.len() - 1) as f32;
-                let mut left = x + slot / 2.0 - total / 2.0 * frame.layout_scale;
+                let mut left = draw_x + slot / 2.0 - total / 2.0 * frame.layout_scale;
                 for (mark, &width) in marks.iter().enumerate() {
-                    target
-                        .brush
-                        .SetColor(if active && mark == 0 { &p.accent } else { &p.indicator });
+                    let mut indicator = if active && mark == 0 { p.accent } else { p.indicator };
+                    indicator.a *= opacity;
+                    target.brush.SetColor(&indicator);
                     target.rt.FillRoundedRectangle(
                         &rounded(
                             frame.snap_rect(

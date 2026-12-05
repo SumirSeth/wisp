@@ -6,6 +6,7 @@ User-facing changes in each release. Each release on GitHub lists these notes an
 
 ### New
 
+- Dock items animate as they appear, move and leave, and the notification flyout settles with a bounce when it opens. Window previews rise gently into place as they fade in. (#154, by @JulienMaille)
 - A new look for Search, Now and the dock: violet-grey surfaces, the Windows accent for selection and toggles, and keycaps for shortcuts. (#157, by @lukas0711)
 - **Transparency** in Settings sets how much of Acrylic or Mica shows through. The dock and launcher blur the windows behind them, also while the dock morphs into the launcher. (#157, by @lukas0711, fixes #147)
 - **Highlight color** in Settings, or `highlight_color` in the config, sets the selection color: the Windows accent, a named color or your own. (#157, by @lukas0711)
@@ -18,6 +19,10 @@ User-facing changes in each release. Each release on GitHub lists these notes an
 
 ### Fixes
 
+- Power saver stays on after you turn it on. Windows re-checked its battery threshold about a second later and turned it off again. (#158, by @lukas0711)
+- **Open file location** opens the folder in the file manager you chose for folders, instead of always in Explorer. (#159, by @lukas0711)
+- Clicking a focused app in the dock minimizes only its active window instead of all of its windows, and clicking an unfocused app brings back its most recently active window. Right-click an app in the dock for **Minimize window** or **Minimize all windows**. (#162, by @waylaidwanderer, fixes #160)
+- Moving the pointer diagonally from a dock icon toward side window previews keeps the previews open instead of closing them or switching to neighboring icons along the way. (#163, by @waylaidwanderer, fixes #161)
 - Long titles in the dock's window list end in an ellipsis instead of wrapping onto a hidden second line. (#157, by @lukas0711)
 
 ## 0.9.1 - 2026-11-30

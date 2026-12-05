@@ -20,6 +20,23 @@ pub fn zoom(opacity: f32) -> f32 {
     ENTER_SCALE + (1.0 - ENTER_SCALE) * opacity.clamp(0.0, 1.0)
 }
 
+/// Samples an app's horizontal position and opacity in the dock row.
+pub(super) fn app_slot(
+    row: super::logic::RowLayout,
+    slot: usize,
+    scroll: usize,
+    scale: f32,
+    transition: Option<&Motion>,
+    now: Instant,
+) -> (f32, f32) {
+    let left = row.left(slot, scale);
+    transition.map_or((left, 1.0), |transition| {
+        let (position, opacity, _) = transition.value(now);
+        let destination = (slot - 1 + scroll) as f32;
+        (left + (position - destination) * super::logic::SLOT * scale, opacity)
+    })
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct Motion {
     pub from: f32,

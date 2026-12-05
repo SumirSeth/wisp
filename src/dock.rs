@@ -2909,10 +2909,14 @@ impl State {
         Some(self.span_rect(left, row.part_width(part, layout_scale)))
     }
 
-    /// An app slot's rectangle on screen where the dock rests, in physical pixels.
-    fn item_rect(&self, slot: usize) -> RECT {
-        let layout_scale = logic::layout_scale(self.app_icon_size);
-        self.span_rect(self.row_layout().left(slot, layout_scale), logic::slot(layout_scale))
+    /// An app's animated slot rectangle on screen, in physical pixels.
+    fn item_rect(&self, slot: usize, now: Instant) -> RECT {
+        let scale = logic::layout_scale(self.app_icon_size);
+        let transition = self
+            .item_at(slot)
+            .and_then(|item| self.app_motion.get(&item.app.id.to_lowercase()));
+        let (left, _) = motion::app_slot(self.row_layout(), slot, self.scroll, scale, transition, now);
+        self.span_rect(left, logic::slot(scale))
     }
 
     /// A span of the dock's row on screen, from its left edge and width in
@@ -3584,7 +3588,7 @@ impl State {
             return false;
         }
         self.windows_aim
-            .aiming_at(now, self.item_rect(slot), popup, self.dpi as f32 / 96.0)
+            .aiming_at(now, self.item_rect(slot, now), popup, self.dpi as f32 / 96.0)
     }
 
     /// Updates titles by handle, preserving the displayed order and click targets
@@ -3636,7 +3640,7 @@ impl State {
             self.hide_windows();
             return;
         }
-        let anchor = self.item_rect(slot);
+        let anchor = self.item_rect(slot, Instant::now());
         let gap = (6.0 * scale).round() as i32;
         let available = anchor.top - gap - (info.rcWork.top + gap);
         let wide = info.rcWork.right - info.rcWork.left - 2 * gap;
@@ -4900,8 +4904,8 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
                     let hover_part = s.hit_part(lp);
                     if s.hover != hover || s.hover_part != hover_part {
                         s.hover = hover;
-                        s.animate_hover();
                         s.hover_part = hover_part;
+                        s.animate_hover();
                         let _ = InvalidateRect(Some(hwnd), None, false);
                     }
                     s.sync_hover_popups(now);
