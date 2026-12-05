@@ -18,6 +18,10 @@ User-facing changes in each release. Each release on GitHub lists these notes an
 - Now has a brightness slider for laptop screens and DDC/CI monitors. The Wi-Fi and Bluetooth tiles show their versions, such as Wi-Fi 6E. (#157, by @lukas0711)
 - Now cards sit on one grid as tall as a search result, and the panel is only as tall as its grid. The Wi-Fi list shows known networks at once while it scans. (#157, by @lukas0711)
 
+### Changes
+
+- **Transparency** starts at 70 for new configs, so more of the backdrop shows through.
+
 ### Fixes
 
 - Clicking a focused app in the dock minimizes only its active window, not all of them, and clicking it again brings back the window you used last. (#162, by @waylaidwanderer, fixes #160)

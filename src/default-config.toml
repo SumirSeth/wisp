@@ -97,4 +97,4 @@ highlight_color = ""
 
 # How much of the Acrylic or Mica backdrop shows through the launcher, Now and
 # the dock, from 0 (opaque) to 100 (only the blur). Solid ignores it.
-transparency = 60
+transparency = 70

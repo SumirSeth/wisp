@@ -15,8 +15,9 @@ pub fn set_highlight(rgb: Option<u32>) {
 
 /// How much of the acrylic or mica backdrop shows through, 0 to 100.
 static TRANSPARENCY: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(DEFAULT_TRANSPARENCY);
+pub const DEFAULT_TRANSPARENCY: u32 = 70;
 /// Gives each theme its usual fill: 40% light, 30% dark.
-pub const DEFAULT_TRANSPARENCY: u32 = 60;
+const USUAL_TRANSPARENCY: u32 = 60;
 
 /// Sets the transparency every palette made after this uses, 0 to 100.
 pub fn set_transparency(percent: u32) {
@@ -30,7 +31,7 @@ fn transparency() -> u32 {
 /// The fill's opacity over the backdrop: opaque at 0, the theme's own `usual`
 /// opacity at the default, and the bare backdrop at 100.
 fn fill_alpha(usual: f32, percent: u32) -> f32 {
-    let (t, default) = (percent.min(100) as f32, DEFAULT_TRANSPARENCY as f32);
+    let (t, default) = (percent.min(100) as f32, USUAL_TRANSPARENCY as f32);
     if t <= default {
         1.0 + (usual - 1.0) * t / default
     } else {
@@ -610,7 +611,7 @@ mod tests {
     fn transparency_runs_from_opaque_through_the_themes_fill_to_clear() {
         for usual in [usual_fill(false, false), usual_fill(true, true)] {
             assert_eq!(fill_alpha(usual, 0), 1.0);
-            assert!((fill_alpha(usual, DEFAULT_TRANSPARENCY) - usual).abs() < 1e-6);
+            assert!((fill_alpha(usual, USUAL_TRANSPARENCY) - usual).abs() < 1e-6);
             assert_eq!(fill_alpha(usual, 100), 0.0);
             assert!(fill_alpha(usual, 30) > fill_alpha(usual, 50));
             assert!(fill_alpha(usual, 70) > fill_alpha(usual, 90));
@@ -664,8 +665,8 @@ mod tests {
         // Light text on a dark tint, whatever the theme says.
         let palette = Palette::with_tint(false, true, Tint::parse("#101010"));
         assert!(palette.text.r > 0.5);
-        // The default strength over the light theme's own fill.
-        let fill = usual_fill(false, false);
+        // The default strength over the light theme's fill at the default transparency.
+        let fill = fill_alpha(usual_fill(false, false), DEFAULT_TRANSPARENCY);
         assert!((palette.background.a - (Tint::DEFAULT_ALPHA + fill * (1.0 - Tint::DEFAULT_ALPHA))).abs() < 1e-6);
         // A solid surface is always opaque.
         assert_eq!(
