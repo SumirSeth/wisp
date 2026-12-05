@@ -20,7 +20,7 @@ User-facing changes in each release. Each release on GitHub lists these notes an
 
 ### Changes
 
-- **Transparency** starts at 70 for new configs, so more of the backdrop shows through.
+- **Transparency** starts at 70, so more of the backdrop shows through. Configs still on the old default of 60 move to 70 once.
 
 ### Fixes
 

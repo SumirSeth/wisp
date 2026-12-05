@@ -12,6 +12,7 @@ use crate::config_write as write;
 /// Created once `window_list` moved from "multiple" to previews, so a later
 /// choice of "multiple" stays.
 const PREVIEWS_MARKER: &str = "window-list-previews";
+const TRANSPARENCY_MARKER: &str = "transparency-70";
 
 /// Native Settings uses the same defaults.
 const DEFAULT_CONFIG: &str = include_str!("default-config.toml");
@@ -189,13 +190,38 @@ impl Config {
         Ok(config)
     }
 
-    /// Moves a config still on the old default window list, "multiple", to
-    /// previews. Runs once per install; comments are kept.
-    pub fn adopt_previews() -> Result<(), String> {
-        Self::adopt_previews_at(&Self::path(), &util::data_dir().join(PREVIEWS_MARKER))
+    /// Moves a config still on an old default to the new one: the window
+    /// list from "multiple" to previews, and transparency from 60 to 70. Each
+    /// runs once per install, so choosing the old value again sticks.
+    pub fn adopt_defaults() -> Result<(), String> {
+        let (path, data) = (Self::path(), util::data_dir());
+        Self::adopt_previews_at(&path, &data.join(PREVIEWS_MARKER))?;
+        Self::adopt_transparency_at(&path, &data.join(TRANSPARENCY_MARKER))
     }
 
     fn adopt_previews_at(path: &std::path::Path, marker: &std::path::Path) -> Result<(), String> {
+        Self::adopt_at(
+            path,
+            marker,
+            "window_list",
+            |v| v.as_str() == Some("multiple"),
+            "thumbnails".into(),
+        )
+    }
+
+    fn adopt_transparency_at(path: &std::path::Path, marker: &std::path::Path) -> Result<(), String> {
+        Self::adopt_at(path, marker, "transparency", |v| v.as_integer() == Some(60), 70.into())
+    }
+
+    /// Replaces `key` when `is_old` holds, keeping comments, then leaves
+    /// `marker` so it never runs again.
+    fn adopt_at(
+        path: &std::path::Path,
+        marker: &std::path::Path,
+        key: &str,
+        is_old: impl Fn(&toml_edit::Item) -> bool,
+        new: toml_edit::Value,
+    ) -> Result<(), String> {
         if marker.exists() {
             return Ok(());
         }
@@ -203,8 +229,8 @@ impl Config {
             Ok(text) => {
                 let mut doc: toml_edit::DocumentMut =
                     text.parse().map_err(|error: toml_edit::TomlError| error.to_string())?;
-                if doc.get("window_list").and_then(|value| value.as_str()) == Some("multiple") {
-                    write::replace(&mut doc, "window_list", "thumbnails".into());
+                if doc.get(key).is_some_and(&is_old) {
+                    write::replace(&mut doc, key, new);
                     write::save(path, &doc)?;
                 }
             }
@@ -339,6 +365,50 @@ mod tests {
             let config = Config::parse(&format!("window_list = '{value}'")).unwrap();
             assert_eq!(config.window_list, expected);
         }
+    }
+
+    #[test]
+    fn the_old_default_transparency_moves_to_70_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, marker) = (dir.path().join("config.toml"), dir.path().join("marker"));
+        std::fs::write(
+            &path,
+            "# mine
+transparency = 60 # glass
+",
+        )
+        .unwrap();
+        Config::adopt_transparency_at(&path, &marker).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("# mine") && text.contains("transparency = 70"), "{text}");
+        assert_eq!(Config::parse(&text).unwrap().transparency, 70);
+        // Choosing 60 again afterwards sticks, and other values are left alone.
+        std::fs::write(
+            &path,
+            "transparency = 60
+",
+        )
+        .unwrap();
+        Config::adopt_transparency_at(&path, &marker).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "transparency = 60
+"
+        );
+        let other = dir.path().join("other.toml");
+        std::fs::write(
+            &other,
+            "transparency = 40
+",
+        )
+        .unwrap();
+        Config::adopt_transparency_at(&other, &dir.path().join("marker2")).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&other).unwrap(),
+            "transparency = 40
+"
+        );
+        assert_eq!(Config::parse("").unwrap().transparency, 70);
     }
 
     #[test]
