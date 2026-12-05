@@ -504,9 +504,36 @@ struct Morph {
     start: Instant,
     opening: bool,
     from_opacity: f32,
-    /// As of the last frame, so its bounds and its fades come from one
-    /// reading of the clock.
+    /// The cross-fade as of the last frame, so its bounds and its fades come
+    /// from one reading of the clock.
     progress: f32,
+}
+
+impl Morph {
+    fn new(from: RECT, to: RECT, opening: bool, from_opacity: f32) -> Self {
+        Self {
+            from,
+            to,
+            start: Instant::now(),
+            opening,
+            from_opacity,
+            progress: 0.0,
+        }
+    }
+
+    /// 0 is the dock, 1 the launcher.
+    fn opacity(&self) -> f32 {
+        let target = if self.opening { 1.0 } else { 0.0 };
+        self.from_opacity + (target - self.from_opacity) * self.progress
+    }
+
+    fn clock(&self) -> crate::morph::Clock {
+        let elapsed = capture::fixed_morph().map_or_else(
+            || self.start.elapsed().as_secs_f32() * 1000.0 / crate::util::perf::slowdown(),
+            |value| value * crate::morph::duration(self.opening),
+        );
+        crate::morph::clock(elapsed, self.opening)
+    }
 }
 
 /// A surface shown instead of the results. The query filters its widgets.
@@ -961,14 +988,8 @@ impl Launcher {
         if self.morph.is_none() {
             self.outline = None;
         }
-        self.morph = from.map(|rect| Morph {
-            from: rect,
-            to: rect,
-            start: Instant::now(),
-            opening: true,
-            from_opacity: opacity,
-            progress: 0.0,
-        });
+        // Holds the target while the results settle; `begin_morph` starts it.
+        self.morph = from.map(|rect| Morph::new(rect, rect, true, opacity));
         if !self.visible {
             self.previous_foreground = unsafe { GetForegroundWindow() };
             self.previous_target = commands::open_windows::Target::capture(self.previous_foreground);
@@ -1250,7 +1271,9 @@ impl Launcher {
                 if raise {
                     SWP_NOACTIVATE
                 } else {
-                    SWP_NOACTIVATE | SWP_NOZORDER
+                    // A morph frame draws the whole window next, so Windows
+                    // needn't keep, erase or repaint the old pixels.
+                    SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOCOPYBITS | SWP_NOREDRAW | SWP_DEFERERASE
                 },
             );
         }
@@ -1282,23 +1305,9 @@ impl Launcher {
     }
 
     fn morph_opacity(&self) -> f32 {
-        self.morph.as_ref().map_or(if self.visible { 1.0 } else { 0.0 }, |m| {
-            m.from_opacity + ((if m.opening { 1.0 } else { 0.0 }) - m.from_opacity) * m.progress
-        })
-    }
-
-    fn morph_progress(&self, morph: &Morph) -> f32 {
-        if let Some(value) = capture::fixed_morph() {
-            return value;
-        }
-        (morph.start.elapsed().as_secs_f32() * 1000.0
-            / crate::util::perf::slowdown()
-            / if morph.opening {
-                crate::morph::OPEN_MS
-            } else {
-                crate::morph::CLOSE_MS
-            })
-        .min(1.0)
+        self.morph
+            .as_ref()
+            .map_or(if self.visible { 1.0 } else { 0.0 }, Morph::opacity)
     }
 
     fn begin_morph(&mut self, from: RECT, to: RECT, opening: bool, from_opacity: f32) {
@@ -1307,14 +1316,7 @@ impl Launcher {
         // composition blur keeps up with the resize, so the surface looks the
         // same in motion as at rest.
         // The clock starts once the backdrop is set, which can take a moment.
-        self.morph = Some(Morph {
-            from,
-            to,
-            start: Instant::now(),
-            opening,
-            from_opacity,
-            progress: 0.0,
-        });
+        self.morph = Some(Morph::new(from, to, opening, from_opacity));
         request_frames();
         self.outline = Some(from);
         self.set_bounds(from);
@@ -1352,27 +1354,32 @@ impl Launcher {
         util::perf::event("morph_frame");
         let tick = Instant::now();
         let elapsed = morph.start.elapsed().as_secs_f64() * 1000.0;
-        let t = self.morph_progress(morph);
-        let opening = morph.opening;
-        let from = morph.from;
-        let to = morph.to;
-        if opening {
+        let clock = morph.clock();
+        if morph.opening {
             capture::type_during_morph(self);
         }
         // Typing can change the target.
-        let to = self.morph.as_mut().map_or(to, |m| {
-            m.progress = t;
-            m.to
-        });
-        let rect = crate::morph::bounds(from, to, t);
-        self.outline = Some(rect);
-        self.place_bounds(rect, false);
-        self.paint();
-        // The frame is drawn: a WM_PAINT for the resize would draw it again.
-        unsafe {
-            let _ = ValidateRect(Some(self.hwnd), None);
+        let Some(morph) = &mut self.morph else {
+            return;
+        };
+        let faded = morph.progress != clock.fade;
+        morph.progress = clock.fade;
+        let rect = crate::morph::bounds(morph.from, morph.to, clock.travel);
+        // Near the end the size moves less than a pixel a frame: such a frame
+        // needs no resize, and once the fade is done no drawing either.
+        let moved = self.outline != Some(rect);
+        if moved {
+            self.outline = Some(rect);
+            self.place_bounds(rect, false);
         }
-        if t >= 1.0 {
+        if moved || faded {
+            self.paint();
+            // The frame is drawn: a WM_PAINT for the resize would draw it again.
+            unsafe {
+                let _ = ValidateRect(Some(self.hwnd), None);
+            }
+        }
+        if clock.done {
             self.finish_morph();
         }
         if crate::util::perf::hook_on("WISP_FRAME_TIMING") {

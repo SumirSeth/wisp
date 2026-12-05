@@ -1,8 +1,40 @@
-//! Physical-pixel geometry for the shared dock/launcher surface.
+//! Physical-pixel geometry and timing for the shared dock/launcher surface.
 use windows::Win32::Foundation::RECT;
 
+/// How long the dock and launcher contents take to cross-fade.
 pub const OPEN_MS: f32 = 155.0;
 pub const CLOSE_MS: f32 = 135.0;
+/// The window's size runs a little longer than the fade on a steep
+/// ease-out: most of the way at once, then a soft landing. Its last frames
+/// move less than a pixel, so they cost no resize and, once the fade is
+/// done, no drawing either.
+const OPEN_TRAVEL_MS: f32 = 200.0;
+const CLOSE_TRAVEL_MS: f32 = 170.0;
+
+/// Where a morph is, `elapsed_ms` after it began.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Clock {
+    /// Linear progress of the cross-fade, 0 to 1.
+    pub fade: f32,
+    /// How far the window is from its start to its target size, 0 to 1.
+    pub travel: f32,
+    pub done: bool,
+}
+
+/// How long a morph takes to come to rest.
+pub fn duration(opening: bool) -> f32 {
+    if opening { OPEN_TRAVEL_MS } else { CLOSE_TRAVEL_MS }
+}
+
+pub fn clock(elapsed_ms: f32, opening: bool) -> Clock {
+    let fade = (elapsed_ms / if opening { OPEN_MS } else { CLOSE_MS }).clamp(0.0, 1.0);
+    let t = (elapsed_ms / duration(opening)).clamp(0.0, 1.0);
+    Clock {
+        fade,
+        travel: crate::ease::out_quint(t),
+        done: t >= 1.0,
+    }
+}
 
 pub fn fades(expanded: f32) -> (f32, f32) {
     (
@@ -19,14 +51,20 @@ pub fn radius(expanded: f32) -> f32 {
     8.0 + 4.0 * expanded.clamp(0.0, 1.0)
 }
 
-pub fn bounds(from: RECT, to: RECT, progress: f32) -> RECT {
-    let t = crate::ease::out_cubic(progress);
-    let mix = |a: i32, b: i32| (a as f32 + (b - a) as f32 * t).round() as i32;
+/// The window `travel` of the way from `from` to `to`, kept centred and on
+/// the same bottom edge.
+pub fn bounds(from: RECT, to: RECT, travel: f32) -> RECT {
+    let mix = |a: i32, b: i32| a as f32 + (b - a) as f32 * travel.clamp(0.0, 1.0);
+    let width = mix(from.right - from.left, to.right - to.left).round() as i32;
+    let height = mix(from.bottom - from.top, to.bottom - to.top).round() as i32;
+    let centre = mix(from.left + from.right, to.left + to.right) / 2.0;
+    let left = (centre - width as f32 / 2.0).round() as i32;
+    let bottom = mix(from.bottom, to.bottom).round() as i32;
     RECT {
-        left: mix(from.left, to.left),
-        top: mix(from.top, to.top),
-        right: mix(from.right, to.right),
-        bottom: mix(from.bottom, to.bottom),
+        left,
+        top: bottom - height,
+        right: left + width,
+        bottom,
     }
 }
 
@@ -57,6 +95,25 @@ mod tests {
                 assert!((r.left + r.right - a.left - a.right).abs() <= 1);
                 assert_eq!(r.bottom, a.bottom);
             }
+        }
+    }
+    #[test]
+    fn the_size_lands_softly_after_the_fade() {
+        for opening in [true, false] {
+            let fade_ms = if opening { OPEN_MS } else { CLOSE_MS };
+            // The contents are in place when the fade ends, and the window
+            // is within a pixel of its size on a 1000 px morph.
+            let at_fade = clock(fade_ms, opening);
+            assert_eq!(at_fade.fade, 1.0);
+            assert!(!at_fade.done);
+            assert!((1.0 - at_fade.travel) * 1000.0 < 1.0);
+            let mut last = 0.0;
+            for ms in 0..=250 {
+                let c = clock(ms as f32, opening);
+                assert!(c.travel >= last && c.travel <= 1.0);
+                last = c.travel;
+            }
+            assert!(clock(duration(opening), opening).done);
         }
     }
     #[test]

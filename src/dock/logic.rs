@@ -680,9 +680,7 @@ pub fn slide_value(from: f32, to: f32, progress: f32) -> f32 {
     let ease = if to < from {
         // A restrained ease-out-back makes the dock settle just past its
         // visible position. Hiding remains a monotone smoothstep.
-        const OVERSHOOT: f32 = 1.1;
-        let remaining = t - 1.0;
-        1.0 + (OVERSHOOT + 1.0) * remaining.powi(3) + OVERSHOOT * remaining.powi(2)
+        crate::ease::out_back(t, 1.1)
     } else {
         crate::ease::smoothstep(t)
     };

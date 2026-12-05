@@ -1,15 +1,27 @@
 //! The curves Wisp's animations follow. Each takes progress from 0 to 1 and
-//! stays within 0 and 1: nothing overshoots.
+//! stays within 0 and 1, except `out_back`, which passes 1 and settles back.
 
-/// Fast at first, then settling: the launcher's morph.
+/// Fast at first, then settling.
 pub fn out_cubic(t: f32) -> f32 {
     1.0 - (1.0 - t.clamp(0.0, 1.0)).powi(3)
+}
+
+/// Most of the way at once, then a long soft landing: the launcher's morph.
+pub fn out_quint(t: f32) -> f32 {
+    1.0 - (1.0 - t.clamp(0.0, 1.0)).powi(5)
 }
 
 /// Slow at first, then quick: things leaving.
 pub fn in_quad(t: f32) -> f32 {
     let t = t.clamp(0.0, 1.0);
     t * t
+}
+
+/// Quick, a little past the end, then back: things springing into place.
+/// `overshoot` 1 goes about 4% past; 1.7 about 10%.
+pub fn out_back(t: f32, overshoot: f32) -> f32 {
+    let u = t.clamp(0.0, 1.0) - 1.0;
+    1.0 + (overshoot + 1.0) * u * u * u + overshoot * u * u
 }
 
 /// Gentle at both ends: the dock's slide and the lift of a hovered icon.
@@ -24,7 +36,7 @@ mod tests {
 
     #[test]
     fn curves_start_at_zero_end_at_one_and_never_overshoot() {
-        for curve in [out_cubic, in_quad, smoothstep] {
+        for curve in [out_cubic, out_quint, in_quad, smoothstep] {
             assert_eq!(curve(0.0), 0.0);
             assert_eq!(curve(1.0), 1.0);
             assert_eq!(curve(-0.5), 0.0);
@@ -45,5 +57,14 @@ mod tests {
         assert_eq!(out_cubic(0.5), 0.875);
         assert_eq!(smoothstep(0.5), 0.5);
         assert_eq!(smoothstep(0.25), 0.15625);
+    }
+
+    #[test]
+    fn out_back_springs_past_the_end_and_settles() {
+        assert_eq!(out_back(0.0, 1.0), 0.0);
+        assert_eq!(out_back(1.0, 1.0), 1.0);
+        assert_eq!(out_back(1.5, 1.0), 1.0);
+        let peak = (0..=100).map(|i| out_back(i as f32 / 100.0, 1.0)).fold(0.0, f32::max);
+        assert!(peak > 1.03 && peak < 1.04, "{peak}");
     }
 }

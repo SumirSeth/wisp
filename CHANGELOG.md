@@ -7,6 +7,11 @@ User-facing changes in each release. Each release on GitHub lists these notes an
 ### New
 
 - Dock items animate as they appear, move and leave, and the notification flyout settles with a bounce when it opens. Window previews rise gently into place as they fade in. (#154, by @JulienMaille)
+- Right-click an app in the dock for **Minimize window** or **Minimize all windows**. (#162, by @waylaidwanderer)
+- **Clear search after opening** in Settings starts the launcher with an empty search box after you open a result. It's off by default. (#144)
+- **Show over fullscreen apps** in Settings. It's off by default, so the dock no longer comes up over fullscreen games and videos. (#155)
+- Dock items animate as they appear, move and leave. The notification flyout bounces, and window previews rise and fade in. (#154, by @JulienMaille)
+- The dock morphs into the launcher and Now with a quicker start and a softer landing, and does less work for each frame.
 - A new look for Search, Now and the dock: violet-grey surfaces, the Windows accent for selection and toggles, and keycaps for shortcuts. (#157, by @lukas0711)
 - **Transparency** in Settings sets how much of Acrylic or Mica shows through. The dock and launcher blur the windows behind them, also while the dock morphs into the launcher. (#157, by @lukas0711, fixes #147)
 - **Highlight color** in Settings, or `highlight_color` in the config, sets the selection color: the Windows accent, a named color or your own. (#157, by @lukas0711)
