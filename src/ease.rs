@@ -6,6 +6,12 @@ pub fn out_cubic(t: f32) -> f32 {
     1.0 - (1.0 - t.clamp(0.0, 1.0)).powi(3)
 }
 
+/// Slow at first, then quick: things leaving.
+pub fn in_quad(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    t * t
+}
+
 /// Gentle at both ends: the dock's slide and the lift of a hovered icon.
 pub fn smoothstep(t: f32) -> f32 {
     let t = t.clamp(0.0, 1.0);
@@ -18,7 +24,7 @@ mod tests {
 
     #[test]
     fn curves_start_at_zero_end_at_one_and_never_overshoot() {
-        for curve in [out_cubic, smoothstep] {
+        for curve in [out_cubic, in_quad, smoothstep] {
             assert_eq!(curve(0.0), 0.0);
             assert_eq!(curve(1.0), 1.0);
             assert_eq!(curve(-0.5), 0.0);

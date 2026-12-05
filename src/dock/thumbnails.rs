@@ -47,7 +47,14 @@ impl Anim {
         let duration = if self.to == 1.0 { SHOW_MS } else { HIDE_MS };
         let progress = now.duration_since(self.started).as_secs_f32() / (duration as f32 / 1000.0);
         (
-            self.from + (self.to - self.from) * crate::ease::smoothstep(progress),
+            // Showing settles into place; hiding stays even at both ends.
+            self.from
+                + (self.to - self.from)
+                    * if self.to == 1.0 {
+                        crate::ease::out_cubic(progress)
+                    } else {
+                        crate::ease::smoothstep(progress)
+                    },
             progress >= 1.0,
         )
     }

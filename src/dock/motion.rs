@@ -4,10 +4,12 @@ use std::time::{Duration, Instant};
 
 pub const ENTER_MS: u64 = 220;
 pub const MOVE_MS: u64 = 240;
-pub const EXIT_MS: u64 = 190;
+/// Shorter than an entry: a leaving item should get out of the way.
+pub const EXIT_MS: u64 = 160;
 /// How long the notification flyout takes to settle when it opens.
 pub const FLYOUT_SETTLE_MS: u64 = 240;
-const ENTER_SCALE: f32 = 0.45;
+/// How small a new item starts. Enough to read as growing in, not popping.
+const ENTER_SCALE: f32 = 0.6;
 
 /// The flyout's zoom as it opens: it starts small, settles just past full
 /// size, then rests at 1.
@@ -88,6 +90,8 @@ pub struct Motion {
     pub opacity_to: f32,
     pub started: Instant,
     pub duration: Duration,
+    /// Leaving items speed up as they go; everything else settles.
+    pub accelerate: bool,
 }
 
 impl Motion {
@@ -100,6 +104,7 @@ impl Motion {
             opacity_to: 1.0,
             started: now,
             duration,
+            accelerate: false,
         }
     }
 
@@ -112,12 +117,18 @@ impl Motion {
             opacity_to: 0.0,
             started: now,
             duration,
+            accelerate: true,
         }
     }
 
     pub fn progress(self, now: Instant) -> (f32, bool) {
         let t = (now.duration_since(self.started).as_secs_f32() / self.duration.as_secs_f32()).clamp(0.0, 1.0);
-        (crate::ease::out_cubic(t), t < 1.0)
+        let eased = if self.accelerate {
+            crate::ease::in_quad(t)
+        } else {
+            crate::ease::out_cubic(t)
+        };
+        (eased, t < 1.0)
     }
 
     pub fn value(self, now: Instant) -> (f32, f32, bool) {
@@ -156,6 +167,7 @@ mod tests {
             opacity_to: 1.0,
             started: start,
             duration: Duration::from_millis(MOVE_MS),
+            accelerate: false,
         };
         assert_eq!(motion.value(start), (3.0, 0.0, true));
         assert_eq!(motion.value(start + Duration::from_millis(MOVE_MS)), (1.0, 1.0, false));
@@ -171,6 +183,7 @@ mod tests {
             opacity_to: 0.0,
             started: start,
             duration: Duration::from_millis(MOVE_MS),
+            accelerate: false,
         };
         let (position, opacity, active) = motion.value(start + Duration::from_millis(MOVE_MS / 2));
         assert!(position > 1.0 && position < 2.0);
