@@ -59,7 +59,7 @@ pub(super) unsafe fn draw(
         let segment = matches!(slot, Slot::RadioList(_) | Slot::Output);
         let shared = match slot {
             Slot::Radio(_) => rect(l, top, right + 36.0, bottom),
-            Slot::Volume => rect(l, top, right + 178.0, bottom),
+            Slot::Volume | Slot::Brightness => rect(l, top, right + 178.0, bottom),
             _ => tile,
         };
         if !header && !segment {
@@ -86,7 +86,7 @@ pub(super) unsafe fn draw(
             // A filled tile and an accent bar beside the text, as for a selected result.
             let mid = (top + bottom) / 2.0;
             rt.FillRoundedRectangle(
-                &rounded(rect(shared.left, mid - 10.0, shared.left + 3.0, mid + 10.0), 1.5),
+                &rounded(rect(shared.left + 3.0, mid - 8.0, shared.left + 6.0, mid + 8.0), 1.5),
                 accent,
             );
         }
@@ -172,10 +172,11 @@ pub(super) unsafe fn draw(
                     text(
                         widget.glyph,
                         2,
-                        rect(right - battery_width - 28.0, top, right - battery_width - 6.0, bottom),
+                        rect(right - battery_width - 32.0, top, right - battery_width - 10.0, bottom),
                         &p.subtext,
                     )?;
-                    text(value, 5, tile, &p.subtext)?;
+                    // Inset as far as the time, so the header lines up on both sides.
+                    text(value, 5, rect(l, top, right - 4.0, bottom), &p.subtext)?;
                 }
             }
             Slot::RadioList(_) | Slot::Footer(_) => {

@@ -459,11 +459,11 @@ fn app_result(app: &AppEntry, highlights: Vec<(u32, u32)>) -> ResultItem {
     let mut item = ResultItem::new(
         Kind::App,
         app.name.clone(),
-        // Where the app lives, as for files; "App" only when Windows has no place.
+        // Where the app comes from, in a word or two; "App" when Windows has no place.
         app.path
-            .clone()
-            .or_else(|| app.location.clone())
-            .unwrap_or_else(|| "App".into()),
+            .as_deref()
+            .or(app.location.as_deref())
+            .map_or_else(|| "App".into(), app_place),
         Action::Launch {
             id: app.id.clone(),
             path: app.path.clone(),
@@ -473,6 +473,40 @@ fn app_result(app: &AppEntry, highlights: Vec<(u32, u32)>) -> ResultItem {
     item.highlights = highlights;
     item.icon = Some(app.id.clone());
     item
+}
+
+/// A short name for where an app lives: its folder under Program Files or the
+/// user's Programs ("Epic Games"), "Windows" for system apps, "Microsoft
+/// Store" for packaged ones, else the folder that holds it.
+fn app_place(path: &str) -> String {
+    if path.starts_with("::") || path.starts_with("shell:") {
+        return "Windows".into();
+    }
+    let parts: Vec<&str> = path.split(['\\', '/']).filter(|p| !p.is_empty()).collect();
+    let is = |i: usize, name: &str| parts.get(i).is_some_and(|p| p.eq_ignore_ascii_case(name));
+    if let Some(i) = (0..parts.len()).find(|&i| is(i, "WindowsApps")) {
+        return if i + 1 < parts.len() {
+            "Microsoft Store"
+        } else {
+            "Windows"
+        }
+        .into();
+    }
+    for root in ["Program Files", "Program Files (x86)", "Programs"] {
+        // The vendor's folder, when the app sits inside one.
+        if let Some(i) = (0..parts.len()).find(|&i| is(i, root))
+            && i + 2 < parts.len()
+        {
+            return parts[i + 1].into();
+        }
+    }
+    if is(1, "Windows") {
+        return "Windows".into();
+    }
+    match parts.len() {
+        0 | 1 => path.into(),
+        n => parts[n - 2].into(),
+    }
 }
 
 pub fn file_result(hit: FileHit) -> ResultItem {
@@ -565,6 +599,32 @@ fn url_encode(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn apps_show_a_short_place() {
+        for (path, place) in [
+            ("::{52205FD8-5DFB-447D-801A-D0B52F2E83E1}", "Windows"),
+            (r"C:\Windows\explorer.exe", "Windows"),
+            (r"C:\WINDOWS\system32\eventvwr.msc", "Windows"),
+            (
+                r"C:\Program Files (x86)\Epic Games\Launcher\Portal\Binaries\Win32\EpicGamesLauncher.exe",
+                "Epic Games",
+            ),
+            (r"C:\Program Files\Everything\Everything.exe", "Everything"),
+            (
+                r"C:\Users\me\AppData\Local\Programs\Microsoft VS Code\Code.exe",
+                "Microsoft VS Code",
+            ),
+            (
+                r"C:\Program Files\WindowsApps\Microsoft.Paint_11.2_x64__8wekyb3d8bbwe",
+                "Microsoft Store",
+            ),
+            (r"D:\Tools\nvim\bin\nvim.exe", "bin"),
+            (r"C:\Program Files\app.exe", "Program Files"),
+        ] {
+            assert_eq!(app_place(path), place, "{path}");
+        }
+    }
 
     #[test]
     fn file_names_allow_one_mid_word_match_per_word() {

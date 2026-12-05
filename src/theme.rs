@@ -273,7 +273,7 @@ impl Palette {
                 text: rgba(0xF4F3F8, 1.0),
                 subtext: rgba(0xE6E3F0, 0.6),
                 placeholder: rgba(0xE6E3F0, 0.42),
-                row_selected: rgba(0xD9D0F2, 0.09),
+                row_selected: rgba(0xD9D0F2, 0.12),
                 divider: rgba(0xFFFFFF, 0.08),
                 accent: rgba(accent, 1.0),
                 match_text: rgba(accent, 1.0),
@@ -296,13 +296,15 @@ impl Palette {
                 text: rgba(0x1B1B1F, 1.0),
                 subtext: rgba(0x5F5F6B, 1.0),
                 placeholder: rgba(0x5F5F6B, 0.75),
-                // Over #F7F7FA these are #E6E4EC, #ECEBF1 and #DAD8E2.
+                // Over #F7F7FA the selected row is #E6E4EC and the scrollbar
+                // #DAD8E2; tiles are lighter than the surface, as in Windows'
+                // quick settings, so a selected tile stands apart from the rest.
                 row_selected: rgba(0x4D396E, 0.1),
                 divider: rgba(0x000000, 0.08),
                 accent: rgba(accent, 1.0),
                 match_text: rgba(accent, 1.0),
                 text_selection: rgba(accent, 0.3),
-                tile: rgba(0x4D396E, 0.065),
+                tile: rgba(0xFFFFFF, 0.7),
                 scrollbar: rgba(0x4D396E, 0.17),
                 icon: rgba(0x3E3E48, 1.0),
                 indicator: rgba(0x6A6A76, 1.0),

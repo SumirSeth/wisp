@@ -306,6 +306,8 @@ struct SearchAssets {
     stroke: ID2D1StrokeStyle,
     enter: Keycap,
     tab: Keycap,
+    /// The word before the Tab keycap, laid out like a keycap's text.
+    actions: Keycap,
 }
 
 struct Keycap {
@@ -388,6 +390,7 @@ impl SearchAssets {
                 stroke,
                 enter: Keycap::new(dw, keys, "Enter")?,
                 tab: Keycap::new(dw, keys, "Tab")?,
+                actions: Keycap::new(dw, keys, "Actions")?,
             })
         }
     }
@@ -982,7 +985,8 @@ unsafe fn draw_frame(
                         &rounded(rect(PAD, top + 1.0, width - PAD, top + ROW_H - 1.0), 6.0),
                         brush,
                     );
-                    rt.FillRoundedRectangle(&rounded(rect(PAD, mid - 10.0, PAD + 3.0, mid + 10.0), 1.5), accent);
+                    // Inside the row, clear of its rounded corners.
+                    rt.FillRoundedRectangle(&rounded(rect(PAD + 3.0, mid - 8.0, PAD + 6.0, mid + 8.0), 1.5), accent);
                 }
 
                 let icon_rect = rect(ICON_X, mid - ICON / 2.0, ICON_X + ICON, mid + ICON / 2.0);
@@ -1054,7 +1058,11 @@ unsafe fn draw_frame(
                 }
 
                 let more = f.chip.is_none() && item.has_more();
-                let hint_w = if selected && more { HINT_W + 44.0 } else { HINT_W };
+                let hint_w = if selected && more {
+                    HINT_W + 44.0 + search.actions.width
+                } else {
+                    HINT_W
+                };
                 let text_right = width - PAD - hint_w;
                 if t.titles.len() < f.rows {
                     t.titles.resize_with(f.rows, || None);
@@ -1112,11 +1120,19 @@ unsafe fn draw_frame(
                 }
 
                 if selected && !item.enter_label().is_empty() {
-                    // "Open [Enter]", then "[Tab]" when the item has more to show.
+                    // "Open [Enter]", then "Actions [Tab]" when the item has more to show.
                     let mut right = width - PAD - 14.0;
                     if more {
                         keycap(&search.tab, rt, brush, p, right, mid);
-                        right -= search.tab.width + 16.0;
+                        right -= search.tab.width;
+                        brush.SetColor(&p.icon);
+                        rt.DrawTextLayout(
+                            at(right - search.actions.width, mid - 9.0),
+                            &search.actions.layout,
+                            brush,
+                            D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                        );
+                        right -= search.actions.width + 14.0;
                     }
                     keycap(&search.enter, rt, brush, p, right, mid);
                     right -= search.enter.width + 6.0;
@@ -1284,7 +1300,10 @@ unsafe fn draw_surface(
                 // As in the results: a filled row and an accent bar on the middle of
                 // a row or card, or beside a taller card's first line.
                 let line = card_middle(widget, top, r.h);
-                rt.FillRoundedRectangle(&rounded(rect(left, line - 10.0, left + 3.0, line + 10.0), 1.5), accent);
+                rt.FillRoundedRectangle(
+                    &rounded(rect(left + 3.0, line - 8.0, left + 6.0, line + 8.0), 1.5),
+                    accent,
+                );
             }
             if widget.quiet
                 && matches!(
