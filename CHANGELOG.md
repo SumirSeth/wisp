@@ -17,6 +17,7 @@ User-facing changes in each release. Each release on GitHub lists these notes an
 - Search results are grouped into sections with headers. Apps show where they live instead of "App", and files and folders get their own icons. (#157, by @lukas0711)
 - Now has a brightness slider for laptop screens and DDC/CI monitors. The Wi-Fi and Bluetooth tiles show their versions, such as Wi-Fi 6E. (#157, by @lukas0711)
 - Now cards sit on one grid as tall as a search result, and the panel is only as tall as its grid. The Wi-Fi list shows known networks at once while it scans. (#157, by @lukas0711)
+- The calculator reads a comma as a decimal mark, like a dot, so `2,5 * 2` gives 5. (#169, by @lukas0711)
 
 ### Changes
 
