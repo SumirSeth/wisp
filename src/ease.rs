@@ -17,7 +17,13 @@ pub fn in_quad(t: f32) -> f32 {
     t * t
 }
 
-/// Quick, a little past the end, then back: things springing into place.
+/// Quick at first, then a long soft landing that stops exactly at the
+/// end: the dock sliding in.
+pub fn out_quart(t: f32) -> f32 {
+    1.0 - (1.0 - t.clamp(0.0, 1.0)).powi(4)
+}
+
+/// Quick, a little past the end, then back: the notification flyout's zoom.
 /// `overshoot` 1 goes about 4% past; 1.7 about 10%.
 pub fn out_back(t: f32, overshoot: f32) -> f32 {
     let u = t.clamp(0.0, 1.0) - 1.0;
@@ -36,7 +42,7 @@ mod tests {
 
     #[test]
     fn curves_start_at_zero_end_at_one_and_never_overshoot() {
-        for curve in [out_cubic, out_quint, in_quad, smoothstep] {
+        for curve in [out_cubic, out_quart, out_quint, in_quad, smoothstep] {
             assert_eq!(curve(0.0), 0.0);
             assert_eq!(curve(1.0), 1.0);
             assert_eq!(curve(-0.5), 0.0);
