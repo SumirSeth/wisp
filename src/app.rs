@@ -357,6 +357,7 @@ pub fn run() -> Result<()> {
             taskbar_failures: 0,
             dock_space: None,
             pending_dock_space: None,
+            minimize_hook: None,
             dock: None,
             morph: None,
             morphed: false,
@@ -529,6 +530,7 @@ struct Launcher {
     /// Room kept for a dock that stays visible.
     dock_space: Option<DockSpace>,
     pending_dock_space: Option<DockSpace>,
+    minimize_hook: Option<crate::minimize::Hook>,
     dock: Option<Dock>,
     morph: Option<Morph>,
     morphed: bool,
@@ -791,10 +793,16 @@ impl Launcher {
     /// Hides or restores the Windows taskbar and creates or removes the dock
     /// to match the config.
     fn sync_shell(&mut self) {
+        let side = Edge::parse(&self.config.dock_edge).vertical();
+        let needs_minimize_hook = self.config.dock && side;
+        if !needs_minimize_hook && let Some(hook) = self.minimize_hook.take() {
+            crate::minimize::clear();
+            hook.close();
+        }
         self.sync_taskbar();
         // A bottom launcher draws the dock inside itself. Down a side it does
         // too, wherever `position` puts the results, so it can grow from there.
-        let shared = self.config.position == Position::Bottom || Edge::parse(&self.config.dock_edge).vertical();
+        let shared = self.config.position == Position::Bottom || side;
         if self.dock.as_ref().is_some_and(|d| d.shared() != shared) {
             self.drop_dock();
         }
@@ -824,6 +832,12 @@ impl Launcher {
             if self.visible { dock.hide() } else { dock.show() }
         }
         self.sync_reserve();
+        if needs_minimize_hook && self.minimize_hook.is_none() {
+            match crate::minimize::Hook::start() {
+                Ok(hook) => self.minimize_hook = Some(hook),
+                Err(error) => eprintln!("could not start the minimize animation hook: {error}"),
+            }
+        }
     }
 
     /// A dock on the launcher's window leaves its last frame there, so the
@@ -3073,6 +3087,7 @@ impl Launcher {
     /// Each step can wait on Explorer or another thread, so a trace times
     /// them apart.
     fn shutdown(&mut self) {
+        crate::minimize::clear();
         self.surface = None;
         if let Err(error) = self.commands.shutdown() {
             eprintln!("Could not restore Power saver: {error}");
@@ -3084,6 +3099,10 @@ impl Launcher {
         {
             let _span = util::perf::Span::new("quit_dock");
             self.dock = None;
+        }
+        if let Some(hook) = self.minimize_hook.take() {
+            let _span = util::perf::Span::new("quit_minimize_hook");
+            hook.close();
         }
         {
             let _span = util::perf::Span::new("quit_taskbar");

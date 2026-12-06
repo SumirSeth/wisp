@@ -1508,6 +1508,9 @@ impl Dock {
             {
                 return;
             }
+            if s.edge != edge || s.screen != screen {
+                crate::minimize::clear();
+            }
             s.finish_press(false);
             s.hide_tip();
             s.hide_windows();
@@ -1539,6 +1542,7 @@ impl Dock {
             s.edge = edge;
             s.screen = screen;
             s.resolve_screen();
+            s.sync_minimize_target();
             s.away = 0;
             if !autohide && s.visible && !s.suspended && !s.revealed {
                 // Setting `revealed` alone would leave the slide hidden.
@@ -1564,6 +1568,7 @@ impl Dock {
 
     pub fn refresh(&mut self) {
         self.update(Some("refresh"), move |s| {
+            s.sync_minimize_target();
             s.refresh();
         });
     }
@@ -1705,6 +1710,7 @@ impl Dock {
 
 impl Drop for Dock {
     fn drop(&mut self) {
+        crate::minimize::clear();
         EVENT_TARGET.with(|target| target.set(HWND::default()));
         RECENT_FOREGROUND.with(|recent| recent.borrow_mut().clear());
         if let Ok(mut s) = self.state.try_borrow_mut() {
@@ -2902,6 +2908,62 @@ impl State {
         self.flyout_settle.is_some()
     }
 
+    fn side_rect(&self, bounds: RECT, along: i32, cross: i32, margin: i32) -> RECT {
+        let strip = space::reserved_rect(self.edge, bounds).unwrap_or(bounds);
+        let left = if self.edge == logic::Edge::Left {
+            strip.left + margin
+        } else {
+            strip.right - cross - margin
+        };
+        let top = bounds.top + (bounds.bottom - bounds.top - along) / 2;
+        RECT {
+            left,
+            top,
+            right: left + cross,
+            bottom: top + along,
+        }
+    }
+
+    /// Updates the enabled side dock's resting target even when it is hidden
+    /// or the launcher owns the shared surface.
+    fn sync_minimize_target(&self) {
+        if !self.edge.vertical() {
+            return;
+        }
+        unsafe {
+            let monitor = if let Some(fixed) = self.fixed {
+                MonitorFromRect(&fixed, MONITOR_DEFAULTTOPRIMARY)
+            } else if self.monitor_bounds != RECT::default() {
+                MonitorFromRect(&self.monitor_bounds, MONITOR_DEFAULTTOPRIMARY)
+            } else {
+                let mut cursor = POINT::default();
+                let _ = GetCursorPos(&mut cursor);
+                MonitorFromPoint(cursor, MONITOR_DEFAULTTOPRIMARY)
+            };
+            let mut info = MONITORINFO {
+                cbSize: size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if !GetMonitorInfoW(monitor, &mut info).as_bool() {
+                crate::minimize::clear();
+                return;
+            }
+            let (mut dpi, mut dpi_y) = (self.dpi, self.dpi);
+            let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut dpi_y);
+            let dpi = self.held_dpi.unwrap_or(dpi).max(96);
+            let bounds = info.rcMonitor;
+            let (_, _, along, cross) = self.dimensions(bounds.bottom - bounds.top, dpi);
+            let margin = (logic::margin(self.margin, logic::layout_scale(self.app_icon_size)) * dpi as f32 / 96.0)
+                .round() as i32;
+            self.publish_minimize_target(monitor, self.side_rect(bounds, along, cross, margin), dpi);
+        }
+    }
+
+    fn publish_minimize_target(&self, monitor: HMONITOR, dock: RECT, dpi: u32) {
+        let band = (logic::slot(logic::layout_scale(self.app_icon_size)) * dpi as f32 / 96.0).round() as i32;
+        crate::minimize::set(monitor, crate::minimize::target_rect(self.edge, dock, band));
+    }
+
     fn place(&mut self) {
         let previous = (self.dpi, self.left, self.top, self.width, self.scroll, self.capacity);
         if self.suspended {
@@ -3020,17 +3082,15 @@ impl State {
                     (x, y, along, cross, x, y + self.slide_offset(cross))
                 }
                 logic::Edge::Left | logic::Edge::Right => {
-                    let strip = space::reserved_rect(self.edge, info.rcMonitor).unwrap_or(info.rcMonitor);
-                    let y = info.rcMonitor.top + (monitor_height - along) / 2;
+                    let dock = self.side_rect(info.rcMonitor, along, cross, margin_px);
+                    self.publish_minimize_target(monitor, dock, self.dpi);
                     let offset = self.slide_offset(cross);
-                    let (x, slide_x) = if self.edge == logic::Edge::Left {
-                        let x = strip.left + margin_px;
-                        (x, x - offset)
+                    let slide_x = if self.edge == logic::Edge::Left {
+                        dock.left - offset
                     } else {
-                        let x = strip.right - cross - margin_px;
-                        (x, x + offset)
+                        dock.left + offset
                     };
-                    (x, y, cross, along, slide_x, y)
+                    (dock.left, dock.top, cross, along, slide_x, dock.top)
                 }
             };
             self.left = x;
@@ -5417,12 +5477,14 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
                 }
                 WM_DPICHANGED | WM_DISPLAYCHANGE => {
                     if msg == WM_DISPLAYCHANGE {
+                        crate::minimize::clear();
                         s.edge_previous = None;
                         s.edge_held = None;
                         s.monitor_bounds = RECT::default();
                         // The chosen screen may have come back, or gone.
                         s.resolve_screen();
                     }
+                    s.sync_minimize_target();
                     s.finish_press(false);
                     s.hide_windows();
                     let _ = PostMessageW(Some(hwnd), WM_REFRESH, WPARAM(0), LPARAM(0));
