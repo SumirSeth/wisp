@@ -43,7 +43,7 @@ struct Formats {
     /// A fallback tile's initial.
     letter: IDWriteTextFormat,
     time: IDWriteTextFormat,
-    side_time: IDWriteTextFormat,
+    side_time: std::cell::OnceCell<IDWriteTextFormat>,
     /// Measures the status slots, so their widths stay as they were.
     small: IDWriteTextFormat,
     /// The date and the status values: 11 px.
@@ -181,23 +181,32 @@ pub struct FlyoutFrame<'a> {
     pub(super) now: Instant,
 }
 
+fn centered_format(
+    dw: &IDWriteFactory,
+    family: PCWSTR,
+    weight: DWRITE_FONT_WEIGHT,
+    size: f32,
+) -> Result<IDWriteTextFormat> {
+    unsafe {
+        let format = dw.CreateTextFormat(
+            family,
+            None,
+            weight,
+            DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL,
+            size,
+            w!("en-us"),
+        )?;
+        format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
+        format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+        format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+        Ok(format)
+    }
+}
+
 fn create_formats(dw: &IDWriteFactory, text: PCWSTR, display: PCWSTR, icons: PCWSTR, scale: f32) -> Result<Formats> {
     unsafe {
-        let format = |family: PCWSTR, weight, size| -> Result<IDWriteTextFormat> {
-            let format = dw.CreateTextFormat(
-                family,
-                None,
-                weight,
-                DWRITE_FONT_STYLE_NORMAL,
-                DWRITE_FONT_STRETCH_NORMAL,
-                size * scale,
-                w!("en-us"),
-            )?;
-            format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
-            format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
-            format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
-            Ok(format)
-        };
+        let format = |family, weight, size| centered_format(dw, family, weight, size * scale);
         let tip = dw.CreateTextFormat(
             text,
             None,
@@ -255,7 +264,7 @@ fn create_formats(dw: &IDWriteFactory, text: PCWSTR, display: PCWSTR, icons: PCW
         Ok(Formats {
             letter: format(display, DWRITE_FONT_WEIGHT_SEMI_BOLD, 15.0)?,
             time: format(text, DWRITE_FONT_WEIGHT_SEMI_BOLD, 14.0)?,
-            side_time: format(text, DWRITE_FONT_WEIGHT_SEMI_BOLD, 12.0)?,
+            side_time: Default::default(),
             small: format(text, DWRITE_FONT_WEIGHT_NORMAL, 12.5)?,
             value: format(text, DWRITE_FONT_WEIGHT_NORMAL, 11.0)?,
             search: format(icons, DWRITE_FONT_WEIGHT_NORMAL, 21.0)?,
@@ -341,6 +350,7 @@ impl Renderer {
 
     pub fn draw(&mut self, hwnd: HWND, frame: &Frame) -> Result<()> {
         self.update_formats(frame.layout_scale)?;
+        self.ensure_side_time(frame)?;
         self.paint(hwnd, frame.dpi, frame.palette, |target, formats| {
             background(target, frame.palette, frame.layout_scale);
             unsafe { draw(target, formats, frame) }.and_then(|()| draw_status(target, formats, frame))
@@ -358,8 +368,22 @@ impl Renderer {
                 size: D2D_SIZE_U::default(),
             });
         }
+        self.ensure_side_time(frame)?;
         let target = self.shared_target.as_mut().unwrap();
         unsafe { draw(target, &self.formats, frame) }.and_then(|()| draw_status(target, &self.formats, frame))
+    }
+
+    fn ensure_side_time(&self, frame: &Frame) -> Result<()> {
+        if frame.edge.vertical() && self.formats.side_time.get().is_none() {
+            let format = centered_format(
+                &self.shared.dw,
+                self.shared.text_font,
+                DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                12.0 * frame.layout_scale,
+            )?;
+            let _ = self.formats.side_time.set(format);
+        }
+        Ok(())
     }
 
     fn update_formats(&mut self, scale: f32) -> Result<()> {
@@ -1207,7 +1231,11 @@ fn draw_status(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
                         left,
                         index,
                         frame.layout_scale,
-                        frame.layout.part_along(part, frame.layout_scale) / frame.layout_scale,
+                        if frame.edge.vertical() {
+                            logic::HEIGHT
+                        } else {
+                            logic::TRAY_W
+                        },
                         transition,
                         frame.now,
                     ),
@@ -1229,15 +1257,8 @@ fn draw_status(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
                 ));
             }
         }
-        if part == Part::Chevron && frame.flyout_open {
-            tile(
-                target,
-                frame,
-                left + 2.0 * frame.layout_scale,
-                right - 2.0 * frame.layout_scale,
-                &p.row_selected,
-            );
-        } else if *hover_part == Some(part) && *hover_part_level > 0.0 {
+        let open_chevron = part == Part::Chevron && frame.flyout_open;
+        if *hover_part == Some(part) && *hover_part_level > 0.0 && !(open_chevron && frame.edge.vertical()) {
             let mut color = p.row_selected;
             let eased = *hover_part_level * *hover_part_level * (3.0 - 2.0 * *hover_part_level);
             color.a *= eased * opacity;
@@ -1247,6 +1268,15 @@ fn draw_status(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
                 left + 2.0 * frame.layout_scale,
                 right - 2.0 * frame.layout_scale,
                 &color,
+            );
+        }
+        if open_chevron {
+            tile(
+                target,
+                frame,
+                left + 2.0 * frame.layout_scale,
+                right - 2.0 * frame.layout_scale,
+                &p.row_selected,
             );
         }
         match part {
@@ -1411,11 +1441,13 @@ fn draw_status(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
                 }
                 Part::Clock => {
                     brush.SetColor(&p.text);
-                    if frame.edge.vertical() {
+                    if frame.edge.vertical()
+                        && let Some(side_time) = formats.side_time.get()
+                    {
                         // The side dock keeps only the time, centered in its
                         // thin band; clicking it opens Notifications instead.
                         let area = rect(left, 14.0 * frame.layout_scale, right, 42.0 * frame.layout_scale);
-                        text(rt, brush, &formats.side_time, &status.time, area);
+                        text(rt, brush, side_time, &status.time, area);
                     } else {
                         text(rt, brush, &formats.time, &status.time, upper);
                         brush.SetColor(&p.subtext);

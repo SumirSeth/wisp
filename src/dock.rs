@@ -1536,6 +1536,10 @@ impl Dock {
                 let old = tray_positions(&s.tray, &s.inline, s.flyout_icons(), s.flyout_columns);
                 s.flyout_columns = logic::FLYOUT_COLUMNS;
                 s.flyout_limit = usize::MAX;
+                if !edge.vertical() {
+                    s.inline = tray::inline_indices(&s.tray).collect();
+                    s.hidden = tray::hidden_indices(s.tray.len(), &s.inline);
+                }
                 let next = tray_positions(&s.tray, &s.inline, &s.hidden, s.flyout_columns);
                 s.update_tray_motion(&[], old, &next);
             }
@@ -2371,10 +2375,7 @@ impl State {
     /// The near third of a monitor, where a hidden dock listens for movement.
     fn near_edge(&self, monitor: RECT, cursor: POINT) -> bool {
         match self.edge {
-            logic::Edge::Bottom => {
-                cursor.y >= monitor.bottom - (monitor.bottom - monitor.top) / 3
-                    && (monitor.left..monitor.right).contains(&cursor.x)
-            }
+            logic::Edge::Bottom => cursor.y >= monitor.bottom - (monitor.bottom - monitor.top) / 3,
             logic::Edge::Left => {
                 cursor.x <= monitor.left + (monitor.right - monitor.left) / 3
                     && (monitor.top..monitor.bottom).contains(&cursor.y)
@@ -2402,7 +2403,7 @@ impl State {
         } else {
             monitor.right - monitor.left
         };
-        let (_, _, along, _) = self.dimensions(available, dpi);
+        let (_, _, along, _, _) = self.dimensions(available, dpi);
         let start = if self.edge.vertical() {
             monitor.top + (available - along) / 2
         } else {
@@ -2548,16 +2549,18 @@ impl State {
             || cursor.x >= rect.left - slack
                 && cursor.x < rect.right + slack
                 && cursor.y >= rect.top - slack
-                && cursor.y < rect.bottom + slack
+                && (!self.edge.vertical() || cursor.y < rect.bottom + slack)
             // The whole edge reveals the dock, so resting anywhere on it keeps
             // it up. Otherwise a pointer beside it hides and shows it in a loop.
             || cursor_monitor(cursor).is_some_and(|m| {
-                m == self.monitor_bounds
-                    && self.at_edge(m, cursor)
-                    && match self.edge {
-                        logic::Edge::Bottom => rect.left < m.right && rect.right > m.left,
-                        logic::Edge::Left | logic::Edge::Right => rect.top < m.bottom && rect.bottom > m.top,
-                    }
+                if self.edge.vertical() {
+                    m == self.monitor_bounds
+                        && self.at_edge(m, cursor)
+                        && rect.top < m.bottom
+                        && rect.bottom > m.top
+                } else {
+                    cursor.y >= m.bottom - 2 && rect.left < m.right && rect.right > m.left
+                }
             });
         if near {
             self.away = 0;
@@ -2854,34 +2857,48 @@ impl State {
     /// The dock's extent along its own direction, in physical pixels: its
     /// width across the bottom, its height down a side.
     fn along_px(&self) -> i32 {
-        let scale = self.dpi as f32 / 96.0;
-        (self.row_layout().width(logic::layout_scale(self.app_icon_size)) * scale).ceil() as i32
+        if self.edge.vertical() {
+            let scale = self.dpi as f32 / 96.0;
+            (self.row_layout().width(logic::layout_scale(self.app_icon_size)) * scale).ceil() as i32
+        } else {
+            self.width
+        }
     }
 
     /// The dock's extent across its own direction: the bar's height at the
     /// bottom, the column's width down a side.
     fn cross_px(&self) -> i32 {
         let scale = self.dpi as f32 / 96.0;
-        (self.row_layout().cross(logic::layout_scale(self.app_icon_size)) * scale).round() as i32
+        (logic::height(logic::layout_scale(self.app_icon_size)) * scale).round() as i32
     }
 
     /// The same capacity and rounding for placement and a prospective edge hold.
-    fn dimensions(&self, available_px: i32, dpi: u32) -> (usize, usize, i32, i32) {
+    fn dimensions(&self, available_px: i32, dpi: u32) -> (usize, usize, i32, i32, usize) {
         let scale = dpi as f32 / 96.0;
         let layout_scale = logic::layout_scale(self.app_icon_size);
+        let cross = (logic::height(layout_scale) * scale).round() as i32;
+        let available = available_px as f32 / scale - 8.0 * layout_scale;
+        if self.edge.vertical() {
+            let row = self.fit_side(
+                available,
+                layout_scale,
+                &self.tray,
+                tray::inline_indices(&self.tray).count(),
+            );
+            let capacity = row.apps.count;
+            let scroll = self.scroll.min(self.items.len() - capacity);
+            let along = (row.width(layout_scale) * scale).ceil() as i32;
+            return (capacity, scroll, along, cross, row.tray.map_or(0, |tray| tray.inline));
+        }
+
         let mut fixed = self.row_layout();
         fixed.apps = logic::AppLayout {
             count: 1,
             pinned: 0,
             edge: self.edge,
         };
-        // Down a side an app takes a whole 56-DIP band rather than one slot.
-        let slot_along = if self.edge.vertical() {
-            logic::height(layout_scale)
-        } else {
-            logic::slot(layout_scale)
-        };
-        let available = available_px as f32 / scale - 8.0 * layout_scale - fixed.width(layout_scale) + slot_along
+        let slot_along = logic::slot(layout_scale);
+        let available = available - fixed.width(layout_scale) + slot_along
             - if !self.pinned.is_empty() && self.items.len() > self.pinned.len() {
                 logic::separator_width(layout_scale)
             } else {
@@ -2893,8 +2910,18 @@ impl State {
         row.apps.count = self.items.len().saturating_sub(scroll).min(capacity);
         row.apps.pinned = self.pinned.len().saturating_sub(scroll).min(row.apps.count);
         let along = (row.width(layout_scale) * scale).ceil() as i32;
-        let cross = (row.cross(layout_scale) * scale).round() as i32;
-        (capacity, scroll, along, cross)
+        (capacity, scroll, along, cross, self.inline.len())
+    }
+
+    fn fit_side(&self, available: f32, scale: f32, shown: &[tray::Shown], inline: usize) -> logic::RowLayout {
+        let mut row = self.row_layout();
+        row.apps.count = self.items.len();
+        row.apps.pinned = self.pinned.len().min(row.apps.count);
+        row.tray = self.tray_host.as_ref().map(|_| logic::TrayLayout {
+            inline,
+            overflow: inline < shown.len() || self.flyout_open,
+        });
+        row.fit_side(available, scale, self.scroll)
     }
 
     /// Keeps the flyout's opening bounce running until it settles.
@@ -2952,7 +2979,7 @@ impl State {
             let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut dpi_y);
             let dpi = self.held_dpi.unwrap_or(dpi).max(96);
             let bounds = info.rcMonitor;
-            let (_, _, along, cross) = self.dimensions(bounds.bottom - bounds.top, dpi);
+            let (_, _, along, cross, _) = self.dimensions(bounds.bottom - bounds.top, dpi);
             let margin = (logic::margin(self.margin, logic::layout_scale(self.app_icon_size)) * dpi as f32 / 96.0)
                 .round() as i32;
             self.publish_minimize_target(monitor, self.side_rect(bounds, along, cross, margin), dpi);
@@ -3062,9 +3089,21 @@ impl State {
             } else {
                 monitor_width
             };
-            let (capacity, scroll, along, cross) = self.dimensions(available, self.dpi);
+            let (capacity, scroll, along, cross, inline) = self.dimensions(available, self.dpi);
             self.capacity = capacity;
             self.scroll = scroll;
+            if self.edge.vertical() && inline != self.inline.len() {
+                let old = tray_positions(&self.tray, &self.inline, self.flyout_icons(), self.flyout_columns);
+                self.inline = tray::inline_indices(&self.tray).take(inline).collect();
+                self.hidden = tray::hidden_indices(self.tray.len(), &self.inline);
+                let next = tray_positions(&self.tray, &self.inline, self.flyout_icons(), self.flyout_columns);
+                self.update_tray_motion(&[], old, &next);
+                self.flyout_hover = None;
+                if matches!(self.hover_part, Some(logic::Part::Tray(_))) {
+                    self.hover_part = None;
+                }
+                self.hide_tip();
+            }
             self.slide_off_edge = match self.edge {
                 logic::Edge::Bottom => true,
                 logic::Edge::Left | logic::Edge::Right => {
@@ -3139,7 +3178,11 @@ impl State {
             left,
             position,
             scale,
-            row.part_along(part, scale) / scale,
+            if self.edge.vertical() {
+                logic::HEIGHT
+            } else {
+                logic::TRAY_W
+            },
             transition,
             self.motion_sample,
         ))
@@ -3181,43 +3224,41 @@ impl State {
         let scale = self.dpi as f32 / 96.0;
         let px = |dip: f32| (dip * scale).round() as i32;
         let rect = self.surface_rect;
-        let (along_start, along_span) = match rect {
-            Some(rect) if self.edge.vertical() => (rect.top, rect.bottom - rect.top),
-            Some(rect) => (rect.left, rect.right - rect.left),
-            None if self.edge.vertical() => (self.top, self.along_px()),
-            None => (self.left, self.along_px()),
-        };
-        let scaled = |dip: f32| (px(dip) as f32 * along_span as f32 / self.along_px().max(1) as f32).round() as i32;
-        let cross_start = match rect {
-            Some(rect) => match self.edge {
-                logic::Edge::Bottom => rect.bottom - self.cross_px(),
-                logic::Edge::Left => rect.left,
-                logic::Edge::Right => rect.right - self.cross_px(),
-            },
-            None => match self.edge {
-                logic::Edge::Bottom => self.top + self.slide_offset(self.cross_px()),
-                logic::Edge::Left => self.left - self.slide_offset(self.cross_px()),
-                logic::Edge::Right => self.left + self.slide_offset(self.cross_px()),
-            },
-        };
-        let a = along_start + scaled(along);
-        let a_end = along_start + scaled(along + along_extent);
-        let c = cross_start + px(cross);
-        let c_end = cross_start + px(cross + cross_extent);
-        if self.edge.vertical() {
-            RECT {
-                left: c,
-                top: a,
-                right: c_end,
-                bottom: a_end,
+        let thickness = self.cross_px();
+        if !self.edge.vertical() {
+            let x = |dip| match rect {
+                Some(rect) => {
+                    rect.left
+                        + (px(dip) as f32 * (rect.right - rect.left) as f32 / self.width.max(1) as f32).round() as i32
+                }
+                None => self.left + px(dip),
+            };
+            let top = rect.map_or(self.top + self.slide_offset(thickness), |r| r.bottom - thickness);
+            return RECT {
+                left: x(along),
+                top,
+                right: x(along + along_extent),
+                bottom: top + thickness,
+            };
+        }
+        let y = |dip| match rect {
+            Some(rect) => {
+                rect.top
+                    + (px(dip) as f32 * (rect.bottom - rect.top) as f32 / self.along_px().max(1) as f32).round() as i32
             }
-        } else {
-            RECT {
-                left: a,
-                top: c,
-                right: a_end,
-                bottom: c_end,
-            }
+            None => self.top + px(dip),
+        };
+        let left = match (rect, self.edge) {
+            (Some(r), logic::Edge::Left) => r.left,
+            (Some(r), _) => r.right - thickness,
+            (None, logic::Edge::Left) => self.left - self.slide_offset(thickness),
+            (None, _) => self.left + self.slide_offset(thickness),
+        };
+        RECT {
+            left: left + px(cross),
+            top: y(along),
+            right: left + px(cross + cross_extent),
+            bottom: y(along + along_extent),
         }
     }
 
@@ -3295,7 +3336,20 @@ impl State {
         let size = tray::icon_size(self.dpi);
         let old_tray = std::mem::take(&mut self.tray);
         let old_positions = tray_positions(&old_tray, &self.inline, self.flyout_icons(), self.flyout_columns);
-        let (next_tray, next_inline, next_hidden) = tray::update(&old_tray, icons, size);
+        let (next_tray, mut next_inline, mut next_hidden) = tray::update(&old_tray, icons, size);
+        if self.edge.vertical() && self.monitor_bounds != RECT::default() {
+            let scale = logic::layout_scale(self.app_icon_size);
+            let available =
+                (self.monitor_bounds.bottom - self.monitor_bounds.top) as f32 * 96.0 / self.dpi as f32 - 8.0 * scale;
+            let inline = self
+                .fit_side(available, scale, &next_tray, next_inline.len())
+                .tray
+                .map_or(0, |tray| tray.inline);
+            if inline < next_inline.len() {
+                next_inline.truncate(inline);
+                next_hidden = tray::hidden_indices(next_tray.len(), &next_inline);
+            }
+        }
         let shown = &next_hidden[..next_hidden.len().min(self.flyout_limit)];
         let next_positions = tray_positions(&next_tray, &next_inline, shown, self.flyout_columns);
         self.update_tray_motion(&old_tray, old_positions, &next_positions);
@@ -4269,7 +4323,11 @@ impl State {
             self.hide_tip();
             return;
         }
-        let max_width = text_space.max(1.0 / scale).min(TIP_MAX);
+        let max_width = if self.edge.vertical() {
+            text_space.max(1.0 / scale).min(TIP_MAX)
+        } else {
+            TIP_MAX
+        };
         let Ok((width, height)) = self.tip_renderer.measure_tip(&text, max_width) else {
             return;
         };
@@ -4284,7 +4342,12 @@ impl State {
             self.hide_tip();
             return;
         }
-        let (x, y) = if matches!(self.tip_target, Some(tray::Tip::Flyout(_))) {
+        let (x, y) = if !self.edge.vertical() {
+            let x = ((anchor.left + anchor.right - width) / 2)
+                .min(bounds.right - gap - width)
+                .max(bounds.left + gap);
+            (x, anchor.top - gap - height)
+        } else if matches!(self.tip_target, Some(tray::Tip::Flyout(_))) {
             let x = ((anchor.left + anchor.right - width) / 2)
                 .max(bounds.left + gap)
                 .min(bounds.right - gap - width);
@@ -4449,22 +4512,20 @@ impl State {
         let (width, height) = ((width * scale).ceil() as i32, (height * scale).ceil() as i32);
         let gap = (6.0 * scale).round() as i32;
         self.desktop_pill = Some(desktops);
-        let anchor = self.resting_rect();
-        let mut info = MONITORINFO {
-            cbSize: size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        let (x, y) = unsafe {
-            let _ = GetMonitorInfoW(MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST), &mut info);
-            let bounds = if self.edge.vertical() {
-                info.rcWork
-            } else {
-                info.rcMonitor
-            };
-            self.popup_origin(anchor, width, height, gap, bounds)
-        };
         unsafe {
             let _ = KillTimer(Some(self.hwnd), TIP_TIMER);
+            let (x, y) = if self.edge.vertical() {
+                let mut info = MONITORINFO {
+                    cbSize: size_of::<MONITORINFO>() as u32,
+                    ..Default::default()
+                };
+                let _ = GetMonitorInfoW(MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST), &mut info);
+                self.popup_origin(self.resting_rect(), width, height, gap, info.rcWork)
+            } else {
+                let mut dock = RECT::default();
+                let _ = GetWindowRect(self.hwnd, &mut dock);
+                ((dock.left + dock.right - width) / 2, dock.top - gap - height)
+            };
             let _ = SetWindowPos(
                 self.tip,
                 Some(HWND_TOPMOST),
@@ -5621,6 +5682,9 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
                     // Shift scrolls the apps when more run than fit.
                     if GetKeyState(VK_SHIFT.0 as i32) >= 0 {
                         s.wheel_desktops(delta.into());
+                        return LRESULT(0);
+                    }
+                    if s.capacity == 0 {
                         return LRESULT(0);
                     }
                     s.scroll = if delta < 0 {

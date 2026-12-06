@@ -1290,6 +1290,29 @@ impl RowLayout {
             .map_or(2.0 * pad(scale), |(_, left, width)| left + width + pad(scale))
     }
 
+    /// Keep side controls visible by moving tray icons into overflow before
+    /// taking away app slots.
+    pub fn fit_side(mut self, available: f32, scale: f32, scroll: usize) -> Self {
+        if let Some(mut tray) = self.tray {
+            while tray.inline > 0 && self.width(scale) > available {
+                tray.inline -= 1;
+                tray.overflow = true;
+                self.tray = Some(tray);
+            }
+        }
+        let AppLayout { count, pinned, .. } = self.apps;
+        // A count above this bound could never fit, even before the padding.
+        self.apps.count = count.min((available / height(scale)) as usize);
+        loop {
+            let start = scroll.min(count - self.apps.count);
+            self.apps.pinned = pinned.saturating_sub(start).min(self.apps.count);
+            if self.apps.count == 0 || self.width(scale) <= available {
+                return self;
+            }
+            self.apps.count -= 1;
+        }
+    }
+
     /// What the dock spans across its own direction: the bottom bar's height,
     /// and the same thickness down a side so the column never grows to fit the
     /// clock.
@@ -1963,6 +1986,42 @@ mod tests {
         assert_eq!(flyout_size_with_columns(capacity, columns), (136.0, 96.0));
         assert_eq!(side_flyout_grid(12, 47.0, 96.0).1, 0);
         assert_eq!(flyout_size_with_columns(12, FLYOUT_COLUMNS), (216.0, 136.0));
+    }
+
+    #[test]
+    fn short_side_rows_overflow_tray_icons_before_reducing_app_slots() {
+        let row = RowLayout {
+            launcher: true,
+            apps: AppLayout {
+                count: 1,
+                pinned: 0,
+                edge: Edge::Left,
+            },
+            order: DEFAULT_ORDER,
+            tray: Some(TrayLayout {
+                inline: 5,
+                overflow: false,
+            }),
+            status: StatusPlacement {
+                group: [true; 4],
+                icons: [false; 4],
+            },
+            percent_width: 34.0,
+            edge: Edge::Left,
+        };
+        assert!(row.width(1.0) > 480.0);
+        let fitted = row.fit_side(480.0, 1.0, 0);
+        assert_eq!(fitted.apps.count, 1);
+        let tray = fitted.tray.unwrap();
+        assert_eq!(tray.inline, 2);
+        assert!(tray.overflow);
+        assert!(fitted.width(1.0) <= 480.0);
+
+        let shorter = row.fit_side(270.0, 1.0, 0);
+        assert_eq!(shorter.apps.count, 0);
+        assert_eq!(shorter.tray.unwrap().inline, 0);
+        assert!(shorter.tray.unwrap().overflow);
+        assert!(shorter.width(1.0) <= 270.0);
     }
 
     #[test]

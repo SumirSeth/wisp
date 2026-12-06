@@ -56,19 +56,23 @@ pub fn update(old: &[Shown], icons: Vec<Icon>, size: i32) -> (Vec<Shown>, Vec<us
             Shown { icon, pixels }
         })
         .collect();
-    let inline: Vec<usize> = shown
+    let inline: Vec<usize> = inline_indices(&shown).collect();
+    let hidden = hidden_indices(shown.len(), &inline);
+    (shown, inline, hidden)
+}
+
+/// Promoted icons eligible for the dock row, before fitting it to the screen.
+pub(super) fn inline_indices(shown: &[Shown]) -> impl Iterator<Item = usize> + '_ {
+    shown
         .iter()
         .enumerate()
         .filter(|(_, shown)| shown.icon.promoted == Some(true) && shown.pixels.is_some())
         .map(|(index, _)| index)
         .take(logic::MAX_INLINE)
-        .collect();
-    let hidden = hidden_indices(shown.len(), &inline);
-    (shown, inline, hidden)
 }
 
 /// Indices into `shown` that stay in the flyout instead of the dock row.
-fn hidden_indices(count: usize, inline: &[usize]) -> Vec<usize> {
+pub(super) fn hidden_indices(count: usize, inline: &[usize]) -> Vec<usize> {
     (0..count).filter(|index| !inline.contains(index)).collect()
 }
 

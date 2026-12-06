@@ -1282,8 +1282,12 @@ unsafe fn draw_surface(
         let p = f.palette;
         let brush = &t.brush;
         let accent = &t.accent;
-        let window_h = f.content_size.map_or(rt.GetSize().height, |s| s.1);
-        let (ox, oy) = surface_origin(f.bottom, window_h, s.view_h);
+        let (ox, oy) = if f.edge.vertical() {
+            let window_h = f.content_size.map_or_else(|| rt.GetSize().height, |s| s.1);
+            surface_origin(f.bottom, window_h, s.view_h)
+        } else {
+            (PAD, if f.bottom { LIST_PAD } else { LIST_TOP })
+        };
         let view_h = s.view_h;
         let dy = oy - s.scroll;
         rt.PushAxisAlignedClip(

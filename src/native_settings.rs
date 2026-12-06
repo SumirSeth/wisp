@@ -523,7 +523,7 @@ impl Settings {
                 "Launcher at the bottom",
                 "",
                 Kind::Toggle(c.position == "bottom"),
-                crate::dock::logic::Edge::parse(&c.dock_edge) == crate::dock::logic::Edge::Bottom,
+                !c.dock || !edge.vertical(),
             );
             add("status", "Status", "", Kind::Heading, true);
             add(
@@ -2276,6 +2276,13 @@ mod tests {
         assert_eq!(s.store.load().unwrap().dock_screen, "main");
         activate(&mut s, "dock_edge", 2);
         assert_eq!(s.store.load().unwrap().dock_edge, "right");
+        assert!(!s.controls.iter().find(|c| c.id == "position").unwrap().enabled);
+        s.config.dock = false;
+        s.rebuild();
+        assert!(s.controls.iter().find(|c| c.id == "position").unwrap().enabled);
+        assert!(!s.controls.iter().find(|c| c.id == "dock_edge").unwrap().enabled);
+        s.config.dock = true;
+        s.rebuild();
         let i = s.controls.iter().position(|c| c.id == "hotkey").unwrap();
         s.focus_to(Some(i));
         s.editor.select_all();

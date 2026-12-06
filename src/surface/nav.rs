@@ -120,7 +120,9 @@ pub fn layout(widgets: &[Widget], width: f32) -> Vec<Rect> {
 
 /// A slider's track, from its left to its right end, relative to the surface.
 pub fn slider_track(rect: &Rect, quick: bool) -> (f32, f32) {
-    (rect.x + 48.0, rect.x + rect.w - if quick { 56.0 } else { 16.0 })
+    let x0 = rect.x + 48.0;
+    let x1 = rect.x + rect.w - if quick { 56.0 } else { 16.0 };
+    (x0, x1.max(x0))
 }
 
 /// The slider value at surface coordinate `x`.
@@ -201,6 +203,21 @@ pub fn scroll_to(rect: &Rect, scroll: f32, view_h: f32) -> f32 {
 mod tests {
     use super::*;
     use crate::surface::Target;
+
+    #[test]
+    fn narrow_sliders_have_a_non_reversed_track() {
+        let rect = Rect {
+            x: 12.0,
+            y: 0.0,
+            w: 60.0,
+            h: 40.0,
+        };
+        assert_eq!(slider_track(&rect, true), (60.0, 60.0));
+        assert_eq!(slider_track(&rect, false), (60.0, 60.0));
+        assert_eq!(slider_value(&rect, 59.0, true), 0);
+        assert_eq!(slider_value(&rect, 61.0, true), 100);
+        assert_eq!(slider_value(&rect, 60.0, true), 0);
+    }
 
     fn tile(label: &str) -> Widget {
         Widget {

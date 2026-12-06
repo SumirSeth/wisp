@@ -1206,7 +1206,12 @@ impl Launcher {
         let edge = self.dock_edge();
         let side = self.unified() && edge.vertical();
         let work = unsafe {
-            let monitor = match dock::chosen_screen().filter(|_| self.unified()) {
+            let dock_screen = if side {
+                dock::fixed_screen()
+            } else {
+                dock::chosen_screen().filter(|_| self.unified())
+            };
+            let monitor = match dock_screen {
                 Some(bounds) => MonitorFromRect(&bounds, MONITOR_DEFAULTTONEAREST),
                 None => {
                     let mut cursor = POINT::default();
@@ -1235,9 +1240,13 @@ impl Launcher {
         };
 
         let margin = self.px(16.0);
-        let available_width = (work.right - work.left - 2 * margin).max(1) as f32 * 96.0 / self.dpi as f32;
+        let width = if side {
+            self.px(layout::WIDTH).min((work.right - work.left).max(1))
+        } else {
+            self.px(layout::WIDTH)
+        };
         self.launcher_width = if side {
-            layout::WIDTH.min(available_width)
+            width as f32 * 96.0 / self.dpi as f32
         } else {
             layout::WIDTH
         };
@@ -1246,7 +1255,6 @@ impl Launcher {
         } else {
             0.0
         };
-        let width = self.px(self.launcher_width);
         let left = work.left + (work.right - work.left - width) / 2;
         if side {
             // Derive the dock column from the selected monitor, not its cached
@@ -1259,7 +1267,8 @@ impl Launcher {
                 bottom: work.bottom - dock_margin,
             };
             self.rows_that_fit = fit_rows(self.side_height);
-            let rect = side_launcher_rect(edge, work, dock, dock_margin, width, self.px(self.window_h()));
+            let inset = dock_margin.min((work.right - work.left - width).max(0));
+            let rect = side_launcher_rect(edge, work, dock, inset, width, self.px(self.window_h()));
             // `bottom()` is true for a side dock, so the launcher's position is
             // its bottom-right corner, as it is across the bottom.
             self.position = (rect.left, rect.bottom);
@@ -1317,15 +1326,12 @@ impl Launcher {
     /// and so does search away from the dock; beside it, search uses only
     /// its populated rows and their section headers.
     fn window_h(&self) -> f32 {
-        let height = if self.surface.is_some() {
+        if self.side_dock() {
+            self.side_height.max(1.0)
+        } else if self.surface.is_some() {
             layout::LIST_TOP + self.view_height() + layout::LIST_PAD
         } else {
             self.search_height(&self.visible_sections())
-        };
-        if self.side_dock() {
-            self.side_height.max(1.0)
-        } else {
-            height
         }
     }
 
@@ -2304,7 +2310,11 @@ impl Launcher {
     fn row_at(&self, y: i32) -> Option<usize> {
         let y = y as f32 * 96.0 / self.dpi as f32;
         let sections = self.visible_sections();
-        let window_h = self.window_h();
+        let window_h = if self.side_dock() {
+            self.side_height.max(1.0)
+        } else {
+            self.search_height(&sections)
+        };
         layout::row_at(y, &sections, window_h, self.bottom()).map(|row| self.scroll + row)
     }
 
@@ -3042,9 +3052,7 @@ impl Launcher {
         let Input::Slider { value, muted, target } = &open.widgets[index].input else {
             return;
         };
-        let (ox, _) =
-            crate::render::surface_origin(self.bottom(), self.window_h(), self.list_rows() as f32 * layout::ROW_H);
-        let sx = x as f32 * 96.0 / self.dpi as f32 - ox;
+        let sx = x as f32 * 96.0 / self.dpi as f32 - layout::PAD;
         let new = nav::slider_value(&open.rects[index], sx, open.widgets[index].quick.is_some());
         // Compare with the value last sent, not the shown one, which a device
         // that snaps to coarse steps can move back. The first press also

@@ -46,11 +46,9 @@ thread_local! {
     static EXTENT: Cell<f32> = const { Cell::new(0.0) };
     /// The strip last claimed, in physical pixels.
     static STRIP: Cell<RECT> = const { Cell::new(RECT { left: 0, top: 0, right: 0, bottom: 0 }) };
-    /// The edge, screen bounds and strip extent in pixels when it was last
+    /// The screen bounds and strip extent in pixels when it was last
     /// claimed, to tell a real display change from a broadcast.
-    static PLACED_FOR: Cell<(Edge, RECT, i32)> = const {
-        Cell::new((Edge::Bottom, RECT { left: 0, top: 0, right: 0, bottom: 0 }, 0))
-    };
+    static PLACED_FOR: Cell<(RECT, i32)> = const { Cell::new((RECT { left: 0, top: 0, right: 0, bottom: 0 }, 0)) };
     /// Explorer broadcasts this after it restarts, which drops every app bar.
     static TASKBAR_CREATED: Cell<u32> = const { Cell::new(0) };
     /// Checks left before the app bar may be registered afresh again.
@@ -208,13 +206,15 @@ fn run(edge: Edge, extent: f32, owner: usize, ready: mpsc::Sender<std::result::R
             return;
         }
     };
-    // Explorer can take seconds to place the app bar. Return the HWND first.
+    // Before registering: Explorer may still be busy removing an earlier
+    // space, and the UI thread must not wait for that.
     if ready.send(Ok(hwnd.0 as usize)).is_err() {
         unsafe {
             let _ = DestroyWindow(hwnd);
         }
         return;
     }
+    // A failure is retried by the check timer.
     if !register(hwnd) {
         eprintln!("could not keep space for the dock: {}", Error::from_thread());
     }
@@ -261,7 +261,7 @@ fn create() -> Result<HWND> {
 
 /// Cheap when nothing changed, so it can run on a timer.
 fn check(hwnd: HWND) {
-    if !REGISTERED.get() {
+    if EDGE.get().vertical() && !REGISTERED.get() {
         let backoff = BACKOFF.get();
         if backoff == 0 {
             register(hwnd);
@@ -290,14 +290,20 @@ fn check(hwnd: HWND) {
 /// Whether the work area stops before the strip on the dock's edge. Another
 /// app bar further out on the same edge is fine.
 fn kept() -> bool {
+    // A new strip that needs to notify the launcher still needs a successful
+    // placement, even if the work area already stops at the requested strip.
+    if !NOTIFY_PLACED.get().is_invalid() {
+        return false;
+    }
     let Some((_, work, _)) = screen() else {
         return true;
     };
-    if PLACED_FOR.get().2 == 0 {
+    let edge = EDGE.get();
+    if edge.vertical() && PLACED_FOR.get().1 == 0 {
         return false;
     }
     let strip = STRIP.get();
-    match EDGE.get() {
+    match edge {
         Edge::Bottom => work.bottom <= strip.top,
         Edge::Left => work.left >= strip.right,
         Edge::Right => work.right <= strip.left,
@@ -323,13 +329,17 @@ fn register(hwnd: HWND) -> bool {
     if send(ABM_NEW, &mut data) == 0 {
         return false;
     }
-    REGISTERED.set(true);
+    if EDGE.get().vertical() {
+        REGISTERED.set(true);
+    }
     place(hwnd);
     true
 }
 
 fn unregister(hwnd: HWND) {
-    REGISTERED.set(false);
+    if EDGE.get().vertical() {
+        REGISTERED.set(false);
+    }
     let mut data = bar(hwnd);
     send(ABM_REMOVE, &mut data);
     if PUBLISHED.replace(false) {
@@ -444,14 +454,14 @@ fn screen() -> Option<(RECT, RECT, i32)> {
 /// Claims a strip on the dock's edge of its screen, inside any app bar
 /// already there, at the screen's current scale.
 fn place(hwnd: HWND) {
-    if !REGISTERED.get() {
+    let edge = EDGE.get();
+    if edge.vertical() && !REGISTERED.get() {
         return;
     }
     let Some((monitor, _, extent)) = screen() else { return };
     let mut data = bar(hwnd);
     data.rc = monitor;
     // Windows moves the strip inward past other app bars on the same edge.
-    let edge = EDGE.get();
     let set_thickness = |rc: &mut RECT| match edge {
         Edge::Bottom => rc.top = rc.bottom - extent,
         Edge::Left => rc.right = rc.left + extent,
@@ -460,13 +470,17 @@ fn place(hwnd: HWND) {
     set_thickness(&mut data.rc);
     send(ABM_QUERYPOS, &mut data);
     set_thickness(&mut data.rc);
-    if send(ABM_SETPOS, &mut data) == 0 {
+    let placed = send(ABM_SETPOS, &mut data) != 0;
+    // The window never moves or shows, so it needs no ABM_WINDOWPOSCHANGED.
+    // The bottom worker checks the last requested strip even when Explorer
+    // returns zero. A handoff still requires successful placement.
+    if placed || edge == Edge::Bottom {
+        STRIP.set(data.rc);
+        PLACED_FOR.set((monitor, extent));
+    }
+    if !placed {
         return;
     }
-    // The window itself never moves or shows, so it needs no
-    // ABM_WINDOWPOSCHANGED.
-    STRIP.set(data.rc);
-    PLACED_FOR.set((edge, monitor, extent));
     let owner = NOTIFY_PLACED.get();
     if edge.vertical() || !owner.is_invalid() {
         let hwnd = hwnd.0 as usize;
@@ -489,11 +503,11 @@ fn place(hwnd: HWND) {
     }
 }
 
-/// Places the strip again only if the edge, screen or strip extent changed,
-/// so a broadcast caused by the strip itself does not repeat forever.
+/// Places the strip again only if the screen or strip extent changed, so a
+/// broadcast caused by the strip itself does not repeat forever.
 fn place_if_changed(hwnd: HWND) {
     let Some((monitor, _, extent)) = screen() else { return };
-    if PLACED_FOR.get() != (EDGE.get(), monitor, extent) {
+    if PLACED_FOR.get() != (monitor, extent) {
         place(hwnd);
     }
 }
@@ -540,8 +554,10 @@ unsafe extern "system" fn space_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpara
             LRESULT(0)
         }
         _ if msg != 0 && msg == TASKBAR_CREATED.get() => {
-            REGISTERED.set(false);
-            BACKOFF.set(0);
+            if EDGE.get().vertical() {
+                REGISTERED.set(false);
+                BACKOFF.set(0);
+            }
             register(hwnd);
             LRESULT(0)
         }
