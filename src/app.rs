@@ -3712,7 +3712,9 @@ fn group_by_section(results: &mut [ResultItem]) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Instant, SLIDE_TIME, Slide, fit_rows, group_by_section, mouse_moved, outside_updates, side_launcher_rect};
+    use super::{
+        Instant, SLIDE_TIME, Slide, fit_rows, group_by_section, mouse_moved, outside_updates, side_launcher_rect,
+    };
     use crate::dock::logic::Edge;
     use crate::render::layout;
     use crate::search::{Action, Kind, ResultItem};

@@ -6,6 +6,7 @@ User-facing changes in each release. Each release on GitHub lists these notes an
 
 ### New
 
+- **Edge** in Settings, or `dock_edge` in the config, puts the dock along the bottom, left or right of the screen. Down a side it becomes a column with a compact clock, and the launcher and minimized windows follow it. (#142, by @frypan05, fixes #85)
 - Right-click an app in the dock for **Minimize window** or **Minimize all windows**. (#162, by @waylaidwanderer)
 - **Clear search after opening** in Settings starts the launcher with an empty search box after you open a result. It's off by default. (#144)
 - **Show over fullscreen apps** in Settings. It's off by default, so the dock no longer comes up over fullscreen games and videos. (#155)
@@ -27,8 +28,6 @@ User-facing changes in each release. Each release on GitHub lists these notes an
 
 - The dock comes back at its normal width after closing the launcher over a fullscreen app.
 - Now's volume slider moves more smoothly, and its laptop brightness slider follows changes made in Windows.
-- The left and right dock edges keep their full hit areas, place launcher results under the pointer, and keep previews and tray popups aligned. Minimize hooks now validate shell requests and stop safely on shutdown.
-- The side-dock clock is larger and easier to read.
 - Clicking a focused app in the dock minimizes only its active window, not all of them, and clicking it again brings back the window you used last. (#162, by @waylaidwanderer, fixes #160)
 - Moving the pointer diagonally toward a window preview keeps the previews open. (#163, by @waylaidwanderer, fixes #161)
 - Power saver stays on after you turn it on. Windows checked its battery threshold again a second later and turned it off. Your threshold comes back when Power saver stops, also after a restart. (#158, by @lukas0711)
