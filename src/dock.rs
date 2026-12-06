@@ -3178,11 +3178,6 @@ impl State {
             left,
             position,
             scale,
-            if self.edge.vertical() {
-                logic::HEIGHT
-            } else {
-                logic::TRAY_W
-            },
             transition,
             self.motion_sample,
         ))

@@ -288,6 +288,14 @@ impl Frame<'_> {
     /// Down a side each part keeps its horizontal drawing, but moves to its
     /// own band: the along coordinate becomes the band's top, and the cross
     /// origin centers the part in the column. Across the bottom nothing moves.
+    /// Down a side, draws a compact part (the chevron or a tray icon) that
+    /// runs `run` DIPs from `along`: its bottom-dock tile centre lands on the
+    /// part's centre, `left` lands on `cross`.
+    fn compact(&self, base: Matrix3x2, left: f32, along: f32, run: f32, cross: f32) -> Matrix3x2 {
+        let middle = (TILE_TOP + TILE_BOTTOM) / 2.0 * self.layout_scale;
+        base * Matrix3x2::translation(self.snap(cross - left), self.snap(along + run / 2.0 - middle))
+    }
+
     fn band(&self, base: Matrix3x2, along: f32, cross: f32) -> Matrix3x2 {
         if self.edge.vertical() {
             base * Matrix3x2::translation(self.snap(cross - along), self.snap(along))
@@ -819,16 +827,27 @@ fn rounded(rect: D2D_RECT_F, radius: f32) -> D2D1_ROUNDED_RECT {
 
 /// The rounded highlight behind a hovered or active slot or part.
 fn tile(target: &Target, frame: &Frame, left: f32, right: f32, color: &D2D1_COLOR_F) {
+    tile_span(
+        target,
+        frame,
+        (left, TILE_TOP * frame.layout_scale),
+        (right, TILE_BOTTOM * frame.layout_scale),
+        color,
+    );
+}
+
+fn tile_span(
+    target: &Target,
+    frame: &Frame,
+    (left, top): (f32, f32),
+    (right, bottom): (f32, f32),
+    color: &D2D1_COLOR_F,
+) {
     unsafe {
         target.brush.SetColor(color);
         target.rt.FillRoundedRectangle(
             &rounded(
-                frame.snap_rect(
-                    left,
-                    TILE_TOP * frame.layout_scale,
-                    right,
-                    TILE_BOTTOM * frame.layout_scale,
-                ),
+                frame.snap_rect(left, top, right, bottom),
                 TILE_RADIUS * frame.layout_scale,
             ),
             &target.brush,
@@ -1227,18 +1246,7 @@ fn draw_status(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
                     .and_then(|motion| motion.inline);
                 (
                     shown,
-                    motion::inline_slot(
-                        left,
-                        index,
-                        frame.layout_scale,
-                        if frame.edge.vertical() {
-                            logic::HEIGHT
-                        } else {
-                            logic::TRAY_W
-                        },
-                        transition,
-                        frame.now,
-                    ),
+                    motion::inline_slot(left, index, frame.layout_scale, transition, frame.now),
                 )
             })
         } else {
@@ -1248,36 +1256,42 @@ fn draw_status(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
         let part_width = frame.layout.part_width(part, frame.layout_scale);
         let left = along;
         let right = left + part_width;
+        // Down a side the chevron and tray icons keep their compact run, so
+        // their highlight is only as tall as that run.
+        let compact = frame.edge.vertical() && matches!(part, Part::Chevron | Part::Tray(_));
+        let run = if compact {
+            frame.layout.part_along(part, frame.layout_scale)
+        } else {
+            0.0
+        };
         if frame.edge.vertical() {
-            unsafe {
-                target.rt.SetTransform(&frame.band(
-                    base_transform,
-                    along,
-                    frame.layout.cross_left(part_width, frame.layout_scale),
-                ));
-            }
+            let cross = frame.layout.cross_left(part_width, frame.layout_scale);
+            let transform = if compact {
+                frame.compact(base_transform, left, along, run, cross)
+            } else {
+                frame.band(base_transform, along, cross)
+            };
+            unsafe { target.rt.SetTransform(&transform) };
         }
+        let highlight = |color: &D2D1_COLOR_F| {
+            let (left, right) = (left + 2.0 * frame.layout_scale, right - 2.0 * frame.layout_scale);
+            if compact {
+                let middle = (TILE_TOP + TILE_BOTTOM) / 2.0 * frame.layout_scale;
+                let half = run / 2.0 - 2.0 * frame.layout_scale;
+                tile_span(target, frame, (left, middle - half), (right, middle + half), color);
+            } else {
+                tile(target, frame, left, right, color);
+            }
+        };
         let open_chevron = part == Part::Chevron && frame.flyout_open;
         if *hover_part == Some(part) && *hover_part_level > 0.0 && !(open_chevron && frame.edge.vertical()) {
             let mut color = p.row_selected;
             let eased = *hover_part_level * *hover_part_level * (3.0 - 2.0 * *hover_part_level);
             color.a *= eased * opacity;
-            tile(
-                target,
-                frame,
-                left + 2.0 * frame.layout_scale,
-                right - 2.0 * frame.layout_scale,
-                &color,
-            );
+            highlight(&color);
         }
         if open_chevron {
-            tile(
-                target,
-                frame,
-                left + 2.0 * frame.layout_scale,
-                right - 2.0 * frame.layout_scale,
-                &p.row_selected,
-            );
+            highlight(&p.row_selected);
         }
         match part {
             Part::Chevron => {
@@ -1463,23 +1477,24 @@ fn draw_status(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
         for exit in frame.tray_exits {
             let Some(inline) = exit.motion.inline else { continue };
             let (position, opacity, _) = inline.value(frame.now);
-            let along = if frame.edge.vertical() {
-                base + (position + 0.5) * logic::HEIGHT * frame.layout_scale
-            } else {
-                base + (chevron + (position + 0.5) * logic::TRAY_W) * frame.layout_scale
-            };
+            let along = base + (chevron + (position + 0.5) * logic::TRAY_W) * frame.layout_scale;
+            let mut x = along;
             if frame.edge.vertical() {
+                let width = frame.layout.part_width(Part::Tray(0), frame.layout_scale);
+                let cross = frame.layout.cross_left(width, frame.layout_scale) + width / 2.0;
+                // `along` is the icon's centre here, so it runs no further.
                 unsafe {
-                    let width = frame.layout.part_width(Part::Tray(0), frame.layout_scale);
-                    let cross = frame.layout.cross_left(width, frame.layout_scale) + width / 2.0;
-                    target.rt.SetTransform(&frame.band(base_transform, along, cross));
-                }
+                    target
+                        .rt
+                        .SetTransform(&frame.compact(base_transform, 0.0, along, 0.0, cross))
+                };
+                x = 0.0;
             }
             tray_icon(
                 target,
                 frame.dpi,
                 &exit.shown,
-                along,
+                x,
                 (TILE_TOP + TILE_BOTTOM) / 2.0 * frame.layout_scale,
                 opacity,
                 1.0,

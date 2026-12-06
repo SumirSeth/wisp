@@ -1241,12 +1241,10 @@ impl RowLayout {
                 // Down a side every block is one band tall however wide it is.
                 if along == 0.0 {
                     0.0
-                } else if self.edge.vertical() {
+                } else if self.edge.vertical() && !matches!(section, Section::Tray) {
+                    // The tray keeps its own compact run, as along the bottom.
                     let bands = match section {
                         Section::Apps => self.apps.count as f32,
-                        Section::Tray => self.tray.map_or(0.0, |tray| {
-                            (usize::from(tray.overflow) + tray.inline.min(MAX_INLINE)) as f32
-                        }),
                         _ => 1.0,
                     };
                     bands * HEIGHT
@@ -1368,13 +1366,7 @@ impl RowLayout {
             Part::Chevron => return None,
             Part::Tray(index) if self.tray.is_some_and(|tray| index < tray.inline.min(MAX_INLINE)) => {
                 let tray = self.tray.unwrap();
-                // Down a side each tray icon takes a whole band of its own.
-                let offset = if self.edge.vertical() {
-                    (usize::from(tray.overflow) + index) as f32 * HEIGHT
-                } else {
-                    tray.chevron_width() + index as f32 * TRAY_W
-                };
-                (Section::Tray, offset)
+                (Section::Tray, tray.chevron_width() + index as f32 * TRAY_W)
             }
             Part::Tray(_) => return None,
             Part::Status => (Section::Status, 0.0),
@@ -1406,10 +1398,10 @@ impl RowLayout {
         }
     }
 
-    /// How far a part runs along the dock: one band down a side, its own
-    /// width across the bottom.
+    /// How far a part runs along the dock: its own width across the bottom
+    /// and for the tray down a side, one band for the other side parts.
     pub fn part_along(self, part: Part, scale: f32) -> f32 {
-        if self.edge.vertical() {
+        if self.edge.vertical() && !matches!(part, Part::Chevron | Part::Tray(_)) {
             height(scale)
         } else {
             self.part_width(part, scale)
@@ -2009,13 +2001,19 @@ mod tests {
             percent_width: 34.0,
             edge: Edge::Left,
         };
-        assert!(row.width(1.0) > 480.0);
-        let fitted = row.fit_side(480.0, 1.0, 0);
+        // The tray keeps its compact bottom-dock run down a side.
+        let (_, _, run) = row
+            .sections(1.0)
+            .find(|&(section, _, _)| section == Section::Tray)
+            .unwrap();
+        assert_eq!(run, 5.0 * TRAY_W);
+        let available = row.width(1.0) - 1.0;
+        let fitted = row.fit_side(available, 1.0, 0);
         assert_eq!(fitted.apps.count, 1);
         let tray = fitted.tray.unwrap();
-        assert_eq!(tray.inline, 2);
+        assert_eq!(tray.inline, 4);
         assert!(tray.overflow);
-        assert!(fitted.width(1.0) <= 480.0);
+        assert!(fitted.width(1.0) <= available);
 
         let shorter = row.fit_side(270.0, 1.0, 0);
         assert_eq!(shorter.apps.count, 0);
