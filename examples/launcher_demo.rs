@@ -44,8 +44,6 @@ mod launch;
 mod messages;
 #[path = "../src/migration.rs"]
 mod migration;
-#[path = "../src/minimize.rs"]
-mod minimize;
 #[path = "../src/morph.rs"]
 mod morph;
 #[path = "../src/render.rs"]

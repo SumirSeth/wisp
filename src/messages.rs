@@ -49,6 +49,7 @@ pub const WM_TASKBAR_RESULT: u32 = WM_APP + 42;
 pub const WM_APPBAR: u32 = WM_APP + 50;
 pub const WM_CHECK: u32 = WM_APP + 51;
 pub const WM_SET_HEIGHT: u32 = WM_APP + 52;
+pub const WM_DOCK_SPACE_PLACED: u32 = WM_APP + 53;
 pub const WM_OUTRANK: u32 = WM_APP + 60;
 
 #[cfg(test)]
@@ -88,6 +89,7 @@ mod tests {
             WM_APPBAR,
             WM_CHECK,
             WM_SET_HEIGHT,
+            WM_DOCK_SPACE_PLACED,
             WM_OUTRANK,
         ];
         let mut sorted = all.to_vec();

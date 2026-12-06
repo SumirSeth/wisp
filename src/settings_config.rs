@@ -97,7 +97,10 @@ impl Config {
             .filter(|value| *value >= 0)
             .ok_or("dock_margin must be a positive whole number of DIP.")?
             .min(24);
-        let dock_edge = string("dock_edge")?;
+        let mut dock_edge = string("dock_edge")?;
+        if crate::dock::logic::Edge::try_parse(&dock_edge).is_none() {
+            dock_edge = crate::dock::logic::Edge::Bottom.name().to_owned();
+        }
         let dock_color = string("dock_color")?;
         validate_color(&dock_color)?;
         let transparency = get("transparency")
@@ -602,14 +605,11 @@ mod tests {
         assert_eq!(store.load().unwrap().dock_edge, "bottom");
         assert_eq!(store.set("dock_edge", "left".into()).unwrap().dock_edge, "left");
         assert_eq!(store.set("dock_edge", "right".into()).unwrap().dock_edge, "right");
-        assert_eq!(store.set("dock_edge", "top".into()).unwrap().dock_edge, "top");
+        assert!(store.set("dock_edge", "top".into()).is_err());
         assert!(std::fs::read_to_string(&store.path).unwrap().contains("# keep me"));
         let doc = "dock_edge = 'top'".parse().unwrap();
-        assert_eq!(Config::from_document(&doc).unwrap().dock_edge, "top");
-        assert_eq!(
-            crate::dock::logic::Edge::parse("  ToP "),
-            crate::dock::logic::Edge::Bottom
-        );
+        assert_eq!(Config::from_document(&doc).unwrap().dock_edge, "bottom");
+        assert_eq!(crate::dock::logic::Edge::try_parse("  ToP "), None);
         std::fs::write(&store.path, "dock_edge = 'top'\n").unwrap();
         assert_eq!(store.set("dock_edge", " LEFT ".into()).unwrap().dock_edge, " LEFT ");
     }

@@ -724,6 +724,7 @@ struct State {
     flyout_settle: Option<Instant>,
     flyout_hover: Option<usize>,
     flyout_columns: usize,
+    flyout_limit: usize,
     /// The process whose menu was opened from the flyout. The flyout stays
     /// open beside it, and closes when the menu closes or on a click outside both.
     flyout_menu: Option<ProcessIdentity>,
@@ -1091,6 +1092,7 @@ impl Dock {
             flyout_settle: None,
             flyout_hover: None,
             flyout_columns: logic::FLYOUT_COLUMNS,
+            flyout_limit: usize::MAX,
             flyout_menu: None,
             flyout_kin: Vec::new(),
             flyout_menus: Vec::new(),
@@ -1490,11 +1492,7 @@ impl Dock {
         self.app_icon_size.set(size);
         self.autohide.set(autohide);
         self.margin.set(margin);
-        let edge_changed = self.edge.get() != edge;
         self.edge.set(edge);
-        if edge_changed {
-            crate::minimize::set(edge, None);
-        }
         self.update(Some("configure"), move |s| {
             if s.status_placement == placement
                 && s.order == order
@@ -1529,9 +1527,17 @@ impl Dock {
             s.dodge_windows = dodge_windows;
             s.dodge_watch = None;
             s.dodge_watch = dodge_windows.then(|| dodge::Watch::new(s.hwnd));
-            s.screen = screen;
             s.margin = margin;
+            if s.edge != edge {
+                s.close_flyout();
+                let old = tray_positions(&s.tray, &s.inline, s.flyout_icons(), s.flyout_columns);
+                s.flyout_columns = logic::FLYOUT_COLUMNS;
+                s.flyout_limit = usize::MAX;
+                let next = tray_positions(&s.tray, &s.inline, &s.hidden, s.flyout_columns);
+                s.update_tray_motion(&[], old, &next);
+            }
             s.edge = edge;
+            s.screen = screen;
             s.resolve_screen();
             s.away = 0;
             if !autohide && s.visible && !s.suspended && !s.revealed {
@@ -1688,7 +1694,6 @@ impl Dock {
             s.retract();
             s.visible = false;
             s.revealed = false;
-            crate::minimize::set(s.edge, None);
             s.listen(false);
             unsafe {
                 let _ = KillTimer(Some(s.hwnd), POLL_TIMER);
@@ -2218,7 +2223,6 @@ impl State {
     }
 
     fn retract(&mut self) {
-        crate::minimize::set(self.edge, None);
         self.finish_press(false);
         self.close_flyout();
         self.hide_tip();
@@ -2592,7 +2596,11 @@ impl State {
             && let Some(lower) = cursor_monitor(*cursor)
             && self.crossing_toward(previous, *cursor, upper, lower)
             && self.fixed.is_none_or(|fixed| fixed == upper)
-            && !edge_blocked_by_fullscreen(upper)
+            && if self.edge.vertical() {
+                !edge_blocked_by_fullscreen(upper)
+            } else {
+                !fullscreen_foreground(self.hwnd)
+            }
         {
             let mut dpi_x = 96;
             let mut dpi_y = 96;
@@ -3005,40 +3013,26 @@ impl State {
             let margin_px = (logic::margin(self.margin, layout_scale) * scale).round() as i32;
             // One axis carries the row, the other is the dock's thickness.
             // The thickness is what slides off the edge when it hides.
-            let (mut x, mut y, window_width, window_height, mut slide_x, mut slide_y) = match self.edge {
+            let (x, y, window_width, window_height, slide_x, slide_y) = match self.edge {
                 logic::Edge::Bottom => {
                     let x = info.rcMonitor.left + (monitor_width - along) / 2;
                     let y = info.rcMonitor.bottom - cross - margin_px;
                     (x, y, along, cross, x, y + self.slide_offset(cross))
                 }
-                logic::Edge::Left => {
-                    let x = info.rcMonitor.left + margin_px;
+                logic::Edge::Left | logic::Edge::Right => {
+                    let strip = space::reserved_rect(self.edge, info.rcMonitor).unwrap_or(info.rcMonitor);
                     let y = info.rcMonitor.top + (monitor_height - along) / 2;
-                    (x, y, cross, along, x - self.slide_offset(cross), y)
-                }
-                logic::Edge::Right => {
-                    let x = info.rcMonitor.right - cross - margin_px;
-                    let y = info.rcMonitor.top + (monitor_height - along) / 2;
-                    (x, y, cross, along, x + self.slide_offset(cross), y)
+                    let offset = self.slide_offset(cross);
+                    let (x, slide_x) = if self.edge == logic::Edge::Left {
+                        let x = strip.left + margin_px;
+                        (x, x - offset)
+                    } else {
+                        let x = strip.right - cross - margin_px;
+                        (x, x + offset)
+                    };
+                    (x, y, cross, along, slide_x, y)
                 }
             };
-            if let Some(strip) = space::reserved_rect(self.edge, info.rcMonitor) {
-                match self.edge {
-                    logic::Edge::Bottom => y = strip.bottom - cross - margin_px,
-                    logic::Edge::Left => x = strip.left + margin_px,
-                    logic::Edge::Right => x = strip.right - cross - margin_px,
-                }
-                slide_x = match self.edge {
-                    logic::Edge::Left => x - self.slide_offset(cross),
-                    logic::Edge::Right => x + self.slide_offset(cross),
-                    logic::Edge::Bottom => x,
-                };
-                slide_y = if self.edge == logic::Edge::Bottom {
-                    y + self.slide_offset(cross)
-                } else {
-                    y
-                };
-            }
             self.left = x;
             self.top = y;
             self.width = window_width;
@@ -3064,26 +3058,6 @@ impl State {
             self.show_tip();
         }
         self.publish_rects();
-        self.publish_minimize_target();
-    }
-
-    /// Tells Windows where a window should shrink to. Down a side that is one
-    /// band of the column; across the bottom the native taskbar answer is left
-    /// alone.
-    fn publish_minimize_target(&self) {
-        if !self.visible || !self.revealed || self.suspended {
-            crate::minimize::set(self.edge, None);
-            return;
-        }
-        let scale = self.dpi as f32 / 96.0;
-        let band = (logic::slot(logic::layout_scale(self.app_icon_size)) * scale).round() as i32;
-        let dock = RECT {
-            left: self.left,
-            top: self.top,
-            right: self.left + self.cross_px(),
-            bottom: self.top + self.along_px(),
-        };
-        crate::minimize::set(self.edge, crate::minimize::target_rect(self.edge, dock, band));
     }
 
     /// The status parts, with the notification area while the dock hosts it.
@@ -3187,6 +3161,10 @@ impl State {
         }
     }
 
+    fn flyout_icons(&self) -> &[usize] {
+        &self.hidden[..self.hidden.len().min(self.flyout_limit)]
+    }
+
     fn flyout_geometry(&self) -> motion::FlyoutGeometry {
         motion::FlyoutGeometry::new(
             self.flyout_size(),
@@ -3220,9 +3198,9 @@ impl State {
         let (x, y) = self.client_dips(lp);
         let geometry = self.flyout_geometry();
         if geometry.zoom == 1.0 && self.tray_motion.is_empty() {
-            return logic::flyout_hit_with_columns(x, y, self.hidden.len(), self.flyout_columns);
+            return logic::flyout_hit_with_columns(x, y, self.flyout_icons().len(), self.flyout_columns);
         }
-        (0..self.hidden.len()).rev().find(|&index| {
+        (0..self.flyout_icons().len()).rev().find(|&index| {
             let (rect, opacity) = self.flyout_cell(&geometry, index);
             opacity > 0.0 && motion::contains(rect, x, y)
         })
@@ -3242,7 +3220,7 @@ impl State {
             }
         }
         if self.flyout_open {
-            for (position, &index) in self.hidden.iter().enumerate() {
+            for (position, &index) in self.flyout_icons().iter().enumerate() {
                 rects
                     .icons
                     .insert(self.tray[index].icon.key(), self.cell_rect(position));
@@ -3256,9 +3234,10 @@ impl State {
         let icons = self.tray_host.as_ref().map(TrayHost::icons).unwrap_or_default();
         let size = tray::icon_size(self.dpi);
         let old_tray = std::mem::take(&mut self.tray);
-        let old_positions = tray_positions(&old_tray, &self.inline, &self.hidden, self.flyout_columns);
+        let old_positions = tray_positions(&old_tray, &self.inline, self.flyout_icons(), self.flyout_columns);
         let (next_tray, next_inline, next_hidden) = tray::update(&old_tray, icons, size);
-        let next_positions = tray_positions(&next_tray, &next_inline, &next_hidden, self.flyout_columns);
+        let shown = &next_hidden[..next_hidden.len().min(self.flyout_limit)];
+        let next_positions = tray_positions(&next_tray, &next_inline, shown, self.flyout_columns);
         self.update_tray_motion(&old_tray, old_positions, &next_positions);
         self.tray = next_tray;
         self.inline = next_inline;
@@ -3298,7 +3277,7 @@ impl State {
             if !self.flyout_open {
                 self.open_flyout();
             }
-            self.flyout_hover = hover.filter(|&i| i < self.hidden.len());
+            self.flyout_hover = hover.filter(|&i| i < self.flyout_icons().len());
             self.tip_target = self.flyout_hover.map(tray::Tip::Flyout);
         } else {
             self.tip_target = match self.hover_part {
@@ -3335,6 +3314,9 @@ impl State {
             self.request_motion_tick();
         }
         self.layout_flyout();
+        if !self.flyout_open {
+            return;
+        }
         unsafe {
             let _ = SetWindowPos(
                 self.flyout,
@@ -3357,7 +3339,7 @@ impl State {
     }
 
     fn flyout_size(&self) -> (f32, f32) {
-        let mut size = logic::flyout_size_with_columns(self.hidden.len(), self.flyout_columns);
+        let mut size = logic::flyout_size_with_columns(self.flyout_icons().len(), self.flyout_columns);
         for (x, y) in self
             .tray_motion
             .values()
@@ -3368,7 +3350,21 @@ impl State {
             size.0 = size.0.max(x.from.max(x.to) + edge);
             size.1 = size.1.max(y.from.max(y.to) + edge);
         }
+        if self.flyout_limit != usize::MAX {
+            let (width, height) = logic::flyout_size_with_columns(self.flyout_limit, self.flyout_columns);
+            size.0 = size.0.min(width);
+            size.1 = size.1.min(height);
+        }
         size
+    }
+
+    /// Width between the side dock and the far edge of the work area.
+    fn side_popup_width(&self, work: RECT, gap: i32) -> i32 {
+        match self.edge {
+            logic::Edge::Bottom => work.right - work.left - 2 * gap,
+            logic::Edge::Left => work.right - (self.left + self.cross_px()).max(work.left) - 2 * gap,
+            logic::Edge::Right => self.left.min(work.right) - work.left - 2 * gap,
+        }
     }
 
     /// Sizes the flyout to its icons and centers it above the chevron.
@@ -3423,20 +3419,26 @@ impl State {
             info.rcMonitor
         };
         let margin = (logic::FLYOUT_GAP * scale).round() as i32;
-        if !self.hidden.is_empty() {
-            let max_rows = (((bounds.bottom - bounds.top - 2 * margin) as f32 / scale - 2.0 * logic::FLYOUT_PAD)
-                / logic::FLYOUT_CELL)
-                .floor()
-                .max(1.0) as usize;
-            let max_columns = (((bounds.right - bounds.left - 2 * margin) as f32 / scale - 2.0 * logic::FLYOUT_PAD)
-                / logic::FLYOUT_CELL)
-                .floor()
-                .max(1.0) as usize;
-            let columns = self.hidden.len().div_ceil(max_rows).min(max_columns).max(1);
-            if self.flyout_columns != columns {
+        if self.edge.vertical() {
+            let wide = self.side_popup_width(bounds, margin) as f32 / scale;
+            let tall = (bounds.bottom - bounds.top - 2 * margin) as f32 / scale;
+            let (columns, limit) = logic::side_flyout_grid(self.hidden.len(), wide, tall);
+            if limit == 0 {
+                self.close_flyout();
+                return;
+            }
+            if (self.flyout_columns, self.flyout_limit) != (columns, limit) {
+                let old = tray_positions(&self.tray, &self.inline, self.flyout_icons(), self.flyout_columns);
                 self.flyout_columns = columns;
-                self.tray_motion.clear();
-                self.tray_exits.clear();
+                self.flyout_limit = limit;
+                let next = tray_positions(&self.tray, &self.inline, self.flyout_icons(), columns);
+                self.update_tray_motion(&[], old, &next);
+                if self.flyout_hover.is_some_and(|i| i >= self.flyout_icons().len()) {
+                    self.flyout_hover = None;
+                }
+                if matches!(self.tip_target, Some(tray::Tip::Flyout(i)) if i >= self.flyout_icons().len()) {
+                    self.hide_tip();
+                }
             }
         }
         let (width, height) = self.flyout_size();
@@ -3987,11 +3989,14 @@ impl State {
         };
         // Previews stay in one horizontal row, so the room beside a side dock
         // limits how many columns fit.
-        let wide = match self.edge {
-            logic::Edge::Bottom => info.rcWork.right - info.rcWork.left - 2 * gap,
-            logic::Edge::Left => info.rcWork.right - (self.left + self.cross_px() + gap) - gap,
-            logic::Edge::Right => self.left - gap - info.rcWork.left - gap,
-        };
+        let wide = self.side_popup_width(info.rcWork, gap);
+        if self.edge.vertical()
+            && !thumbnails
+            && wide <= (2.0 * (logic::LIST_PAD.0 + logic::LIST_TEXT_PAD) * scale).ceil() as i32
+        {
+            self.hide_windows();
+            return;
+        }
         if thumbnails {
             unsafe {
                 let style = GetWindowLongPtrW(self.windows, GWL_EXSTYLE);
@@ -4035,23 +4040,34 @@ impl State {
                 self.hide_windows();
                 return;
             };
-            ((width * scale).ceil() as i32, (height * scale).ceil() as i32)
+            let width = (width * scale).ceil() as i32;
+            (
+                if self.edge.vertical() { width.min(wide) } else { width },
+                (height * scale).ceil() as i32,
+            )
         };
+        if width <= 0 {
+            self.hide_windows();
+            return;
+        }
         let (x, y) = self.popup_origin(anchor, width, height, gap, info.rcWork);
         self.hide_tip();
         self.windows_hover = self.windows_hover.filter(|&row| row < targets.len());
         self.windows_close_hover = None;
         self.windows_rows = rows;
         self.windows_targets = targets;
-        let base_top = anchor.top - gap - height;
+        let rest_top = if self.edge.vertical() {
+            y
+        } else {
+            anchor.top - gap - height
+        };
         let amount = self.thumbnails.amount();
         let (popup_x, popup_y) = if thumbnails {
-            let rest_top = if self.edge.vertical() { y } else { base_top };
             self.thumbnails.set_base(x, rest_top, self.edge);
             let (dx, dy) = thumbnails::rise_offset(amount, self.dpi, self.edge);
             (x + dx, rest_top + dy)
         } else {
-            (x, base_top)
+            (x, rest_top)
         };
         unsafe {
             let _ = SetWindowPos(
@@ -4182,11 +4198,32 @@ impl State {
         } else {
             info.rcMonitor
         };
-        let max_width = ((bounds.right - bounds.left - 2 * gap).max(1) as f32 / scale).min(TIP_MAX);
+        let beside_dock = self.edge.vertical() && !matches!(self.tip_target, Some(tray::Tip::Flyout(_)));
+        let wide = if beside_dock {
+            self.side_popup_width(bounds, gap)
+        } else {
+            bounds.right - bounds.left - 2 * gap
+        };
+        let text_space = wide as f32 / scale - if beside_dock { 2.0 * render::TIP_PAD.0 } else { 0.0 };
+        if beside_dock && text_space < 1.0 {
+            self.hide_tip();
+            return;
+        }
+        let max_width = text_space.max(1.0 / scale).min(TIP_MAX);
         let Ok((width, height)) = self.tip_renderer.measure_tip(&text, max_width) else {
             return;
         };
-        let (width, height) = ((width * scale).ceil() as i32, (height * scale).ceil() as i32);
+        let width = (width * scale).ceil() as i32;
+        let height = (height * scale).ceil() as i32;
+        let (width, height) = if beside_dock {
+            (width.min(wide), height.min(bounds.bottom - bounds.top - 2 * gap))
+        } else {
+            (width, height)
+        };
+        if beside_dock && height <= 0 {
+            self.hide_tip();
+            return;
+        }
         let (x, y) = if matches!(self.tip_target, Some(tray::Tip::Flyout(_))) {
             let x = ((anchor.left + anchor.right - width) / 2)
                 .max(bounds.left + gap)
@@ -4284,16 +4321,8 @@ impl State {
             return row.part_hit(along, cross, &parts, scale);
         }
         parts.into_iter().rev().find(|&part| {
-            self.part_position(row, part, scale).is_some_and(|(left, opacity)| {
-                let cross = row.part_cross(part, scale);
-                let cross_left = row.cross_left(cross, scale);
-                opacity > 0.0
-                    && motion::contains(
-                        [left, cross_left, left + row.part_along(part, scale), cross_left + cross],
-                        along,
-                        cross,
-                    )
-            })
+            self.part_position(row, part, scale)
+                .is_some_and(|(left, opacity)| opacity > 0.0 && row.part_contains(part, scale, left, along, cross))
         })
     }
 
@@ -5391,7 +5420,6 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
                         s.edge_previous = None;
                         s.edge_held = None;
                         s.monitor_bounds = RECT::default();
-                        crate::minimize::set(s.edge, None);
                         // The chosen screen may have come back, or gone.
                         s.resolve_screen();
                     }
@@ -5794,6 +5822,7 @@ unsafe fn popup_wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
                     palette,
                     dpi,
                     flyout_hover,
+                    flyout_limit,
                     flyout_renderer,
                     tip_renderer,
                     tip_text,
@@ -5817,7 +5846,7 @@ unsafe fn popup_wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
                             dpi: *dpi,
                             palette,
                             tray,
-                            hidden,
+                            hidden: &hidden[..hidden.len().min(*flyout_limit)],
                             tray_motion,
                             tray_exits,
                             hover: *flyout_hover,

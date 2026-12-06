@@ -38,11 +38,11 @@ use crate::taskbar::{self, Outcome, TaskbarWorker};
 use crate::theme::Palette;
 use crate::{hotkey, launch, system, tray, util};
 
-use crate::messages::WM_APP_FILES;
 use crate::messages::WM_APP_FRAME;
 use crate::messages::WM_APP_INDEX;
 use crate::messages::WM_APP_NOW_LEVEL;
 use crate::messages::WM_APP_QUIT;
+use crate::messages::{WM_APP_FILES, WM_DOCK_SPACE_PLACED};
 /// Settings posts this message after it changes the config.
 #[path = "app/capture.rs"]
 mod capture;
@@ -356,7 +356,7 @@ pub fn run() -> Result<()> {
             taskbar: None,
             taskbar_failures: 0,
             dock_space: None,
-            minimize_hook: None,
+            pending_dock_space: None,
             dock: None,
             morph: None,
             morphed: false,
@@ -528,8 +528,7 @@ struct Launcher {
     taskbar_failures: u32,
     /// Room kept for a dock that stays visible.
     dock_space: Option<DockSpace>,
-    /// Points native window animations at the dock's edge.
-    minimize_hook: Option<crate::minimize::Hook>,
+    pending_dock_space: Option<DockSpace>,
     dock: Option<Dock>,
     morph: Option<Morph>,
     morphed: bool,
@@ -792,30 +791,15 @@ impl Launcher {
     /// Hides or restores the Windows taskbar and creates or removes the dock
     /// to match the config.
     fn sync_shell(&mut self) {
-        let needs_minimize_hook = self.config.dock && Edge::parse(&self.config.dock_edge).vertical();
-        if needs_minimize_hook && self.minimize_hook.is_none() {
-            match crate::minimize::Hook::start() {
-                Ok(hook) => self.minimize_hook = Some(hook),
-                Err(error) => {
-                    crate::minimize::set(Edge::Bottom, None);
-                    eprintln!("could not start the minimize animation hook: {error}");
-                }
-            }
-        } else if !needs_minimize_hook && let Some(hook) = self.minimize_hook.take() {
-            hook.close();
-            crate::minimize::set(Edge::Bottom, None);
-        }
         self.sync_taskbar();
         // A bottom launcher draws the dock inside itself. Down a side it does
         // too, wherever `position` puts the results, so it can grow from there.
         let shared = self.config.position == Position::Bottom || Edge::parse(&self.config.dock_edge).vertical();
         if self.dock.as_ref().is_some_and(|d| d.shared() != shared) {
             self.drop_dock();
-            crate::minimize::set(Edge::Bottom, None);
         }
         if !self.config.dock {
             self.drop_dock();
-            crate::minimize::set(Edge::Bottom, None);
             self.sync_reserve();
             return;
         }
@@ -868,26 +852,50 @@ impl Launcher {
             hider.keep_edge(edge, true);
         }
         if !wanted {
+            self.pending_dock_space = None;
             self.dock_space = None;
-        } else if let Some(space) = &self.dock_space {
-            if space.edge() == edge {
+        } else {
+            if self
+                .pending_dock_space
+                .as_ref()
+                .is_some_and(|space| space.edge() != edge)
+            {
+                self.pending_dock_space = None;
+            }
+            if let Some(space) = self.pending_dock_space.as_ref().or(self.dock_space.as_ref())
+                && space.edge() == edge
+            {
                 // The taskbar hider may have just changed the work area.
                 space.set_extent(reserved_extent);
                 space.check();
             } else {
-                match DockSpace::new(edge, reserved_extent) {
+                let replacing = self.dock_space.is_some();
+                match DockSpace::new(
+                    edge,
+                    reserved_extent,
+                    (replacing || edge.vertical()).then_some(self.hwnd),
+                ) {
+                    Ok(space) if replacing => self.pending_dock_space = Some(space),
                     Ok(space) => self.dock_space = Some(space),
                     Err(e) => eprintln!("could not keep space for the dock: {e}"),
                 }
             }
-        } else {
-            match DockSpace::new(edge, reserved_extent) {
-                Ok(space) => self.dock_space = Some(space),
-                Err(e) => eprintln!("could not keep space for the dock: {e}"),
-            }
         }
         if let Some(hider) = &self.taskbar {
-            hider.keep_edge(edge, self.dock_space.as_ref().is_some_and(|space| space.edge() == edge));
+            let requested = self.pending_dock_space.as_ref().or(self.dock_space.as_ref());
+            hider.keep_edge(edge, requested.is_some_and(|space| space.edge() == edge));
+        }
+    }
+
+    fn dock_space_placed(&mut self, hwnd: WPARAM) {
+        if self.pending_dock_space.as_ref().is_some_and(|space| space.placed(hwnd)) {
+            // Only release the old strip after Explorer places the new one.
+            self.dock_space = self.pending_dock_space.take();
+        }
+        if self.dock_space.as_ref().is_some_and(|space| space.placed(hwnd))
+            && let Some(dock) = &mut self.dock
+        {
+            dock.refresh();
         }
     }
 
@@ -1181,6 +1189,8 @@ impl Launcher {
     /// launcher grows out of the dock. Reduces the result count and keeps the
     /// launcher inside the work area. A side dock anchors it to that edge.
     fn place_on_active_monitor(&mut self) {
+        let edge = self.dock_edge();
+        let side = self.unified() && edge.vertical();
         let work = unsafe {
             let monitor = match dock::chosen_screen().filter(|_| self.unified()) {
                 Some(bounds) => MonitorFromRect(&bounds, MONITOR_DEFAULTTONEAREST),
@@ -1203,12 +1213,14 @@ impl Launcher {
                     .and_then(|s| s.parse().ok())
                     .unwrap_or(dpi_x),
             );
-            if self.unified() { info.rcMonitor } else { info.rcWork }
+            if self.unified() && !side {
+                info.rcMonitor
+            } else {
+                info.rcWork
+            }
         };
 
         let margin = self.px(16.0);
-        let edge = self.dock_edge();
-        let side = self.unified() && edge.vertical();
         let available_width = (work.right - work.left - 2 * margin).max(1) as f32 * 96.0 / self.dpi as f32;
         self.launcher_width = if side {
             layout::WIDTH.min(available_width)
@@ -2922,7 +2934,12 @@ impl Launcher {
         let open = self.surface.as_ref()?;
         let scale = 96.0 / self.dpi as f32;
         let view_h = self.view_height();
-        let (ox, oy) = crate::render::surface_origin(self.bottom(), self.window_h(), view_h);
+        let height = if self.side_dock() {
+            self.side_height.max(1.0)
+        } else {
+            layout::LIST_TOP + view_h + layout::LIST_PAD
+        };
+        let (ox, oy) = crate::render::surface_origin(self.bottom(), height, view_h);
         let (x, y) = (x as f32 * scale, y as f32 * scale);
         if y < oy || y > oy + view_h {
             return None;
@@ -3069,12 +3086,6 @@ impl Launcher {
             self.dock = None;
         }
         {
-            let _span = util::perf::Span::new("quit_minimize_hook");
-            if let Some(hook) = self.minimize_hook.take() {
-                hook.close();
-            }
-        }
-        {
             let _span = util::perf::Span::new("quit_taskbar");
             if let Some(Err(e)) = self.taskbar.take().map(TaskbarWorker::shutdown) {
                 eprintln!("could not restore the taskbar: {e}");
@@ -3083,7 +3094,10 @@ impl Launcher {
         // Removed last, so Windows works the work area out again from the
         // restored taskbar and the remaining app bars. Waits, so the space
         // is back before Wisp exits.
-        if let Some(space) = self.dock_space.take() {
+        for space in [self.pending_dock_space.take(), self.dock_space.take()]
+            .into_iter()
+            .flatten()
+        {
             let _span = util::perf::Span::new("quit_dock_space");
             space.close();
         }
@@ -3228,6 +3242,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     | dock::WM_SHOW_NOW
                     | dock::WM_SHOW_LAUNCHER
                     | dock::WM_DOCK_SHOW_TASKBAR
+                    | WM_DOCK_SPACE_PLACED
                     | taskbar::WM_TASKBAR_SHOW
                     | taskbar::WM_RECOVERY_DONE
             )
@@ -3646,6 +3661,9 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
         }
         dock::WM_DOCK_SHOW_TASKBAR => {
             with_launcher(Launcher::peek_taskbar);
+        }
+        WM_DOCK_SPACE_PLACED => {
+            with_launcher(|l| l.dock_space_placed(wparam));
         }
         taskbar::WM_TASKBAR_RESULT => {
             with_launcher(Launcher::drain_taskbar_results);

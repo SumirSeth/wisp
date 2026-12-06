@@ -743,7 +743,7 @@ impl Renderer {
 }
 
 /// A tooltip's text inset, in DIPs.
-const TIP_PAD: (f32, f32) = (8.0, 5.0);
+pub(super) const TIP_PAD: (f32, f32) = (8.0, 5.0);
 /// The desktop pill's dots and spacing, in DIPs.
 const DESKTOP_PAD: f32 = 10.0;
 const DESKTOP_DOT: f32 = 6.0;
@@ -981,7 +981,9 @@ unsafe fn draw(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
         // The launcher may already have transformed the target. Every band is
         // placed relative to that transform, then the original is restored.
         let mut base = Matrix3x2::identity();
-        target.rt.GetTransform(&mut base);
+        if frame.edge.vertical() {
+            target.rt.GetTransform(&mut base);
+        }
         let running = frame.count();
         if frame.layout.apps.divider() {
             separator(
@@ -1091,10 +1093,10 @@ unsafe fn draw(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
                 continue;
             }
             let slot = logic::slot(frame.layout_scale);
-            let first_app = usize::from(frame.layout.launcher);
-            let along = frame.layout.left(first_app, frame.layout_scale)
-                + (position - *scroll as f32) * frame.layout.apps.step(frame.layout_scale);
-            target.rt.SetTransform(&frame.band(base, along, cross));
+            let along = frame.layout.app_exit_left(position, *scroll, frame.layout_scale);
+            if frame.edge.vertical() {
+                target.rt.SetTransform(&frame.band(base, along, cross));
+            }
             let size = *app_icon_size * motion::zoom(opacity);
             let top = ICON_CENTER_Y * frame.layout_scale - size / 2.0;
             let rect = frame.snap_rect(
@@ -1179,7 +1181,9 @@ fn draw_status(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
             || frame.tray_exits.iter().any(|exit| exit.shown.icon.key() == *key)
     });
     let mut base_transform = Matrix3x2::identity();
-    unsafe { target.rt.GetTransform(&mut base_transform) };
+    if frame.edge.vertical() {
+        unsafe { target.rt.GetTransform(&mut base_transform) };
+    }
     let mut previous_right = None;
     for (_, left, width) in frame.layout.sections(frame.layout_scale) {
         if previous_right.is_some_and(|right| left - right > logic::OWN_INNER_GAP * frame.layout_scale + 0.01) {
@@ -1434,15 +1438,9 @@ fn draw_status(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
             };
             if frame.edge.vertical() {
                 unsafe {
-                    target.rt.SetTransform(
-                        &frame.band(
-                            base_transform,
-                            along,
-                            frame
-                                .layout
-                                .cross_left(logic::slot(frame.layout_scale), frame.layout_scale),
-                        ),
-                    );
+                    let width = frame.layout.part_width(Part::Tray(0), frame.layout_scale);
+                    let cross = frame.layout.cross_left(width, frame.layout_scale) + width / 2.0;
+                    target.rt.SetTransform(&frame.band(base_transform, along, cross));
                 }
             }
             tray_icon(

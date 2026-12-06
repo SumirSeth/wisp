@@ -146,7 +146,10 @@ impl Config {
         let mut config = Self::parse(&text).map_err(|e| format!("config.toml: {}", e.message()))?;
         config.max_results = config.max_results.clamp(1, 20);
         config.dock_icon_size = config.dock_icon_size.clamp(24, 40);
-        let warning = config.drop_unusable_color();
+        let warning = match (config.drop_unusable_color(), config.drop_unusable_edge()) {
+            (Some(color), Some(edge)) => Some(format!("{color}\n{edge}")),
+            (color, edge) => color.or(edge),
+        };
         Ok((config, warning))
     }
 
@@ -162,6 +165,14 @@ impl Config {
         );
         self.dock_color.clear();
         Some(warning)
+    }
+
+    fn drop_unusable_edge(&mut self) -> Option<String> {
+        use crate::dock::logic::Edge;
+        Edge::try_parse(&self.dock_edge).is_none().then(|| {
+            let value = std::mem::replace(&mut self.dock_edge, Edge::Bottom.name().to_owned());
+            format!("config.toml: dock_edge \"{value}\" must be bottom, left or right. Using bottom.")
+        })
     }
 
     /// Reads a config, taking each missing key from `config-0.3.toml` or the
@@ -479,6 +490,14 @@ window_list = \"multiple\" # titles
         assert!(!Config::default().win_key);
         assert!(Config::parse("win_key = true").unwrap().win_key);
         assert!(Config::parse("win_key = 'true'").is_err());
+    }
+
+    #[test]
+    fn an_unknown_dock_edge_warns_and_preserves_other_settings() {
+        let mut config = Config::parse("dock_edge = 'top'\nmax_results = 5").unwrap();
+        assert!(config.drop_unusable_edge().unwrap().contains("top"));
+        assert_eq!(config.dock_edge, "bottom");
+        assert_eq!(config.max_results, 5);
     }
 
     #[test]

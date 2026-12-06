@@ -31,6 +31,7 @@ use crate::dock::logic::Edge;
 use crate::messages::WM_APPBAR;
 /// Asks the space's thread to check the space is still kept.
 use crate::messages::WM_CHECK;
+use crate::messages::WM_DOCK_SPACE_PLACED;
 /// Updates the reserved extent as the dock's icon size changes.
 use crate::messages::WM_SET_HEIGHT;
 /// Windows sends no message when it works the work area out again without
@@ -54,21 +55,32 @@ thread_local! {
     static TASKBAR_CREATED: Cell<u32> = const { Cell::new(0) };
     /// Checks left before the app bar may be registered afresh again.
     static BACKOFF: Cell<u32> = const { Cell::new(0) };
+    static REGISTERED: Cell<bool> = const { Cell::new(false) };
+    static PUBLISHED: Cell<bool> = const { Cell::new(false) };
+    static NOTIFY_PLACED: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
 }
 
 /// Checks between fresh registrations while Windows will not keep the space.
 const REREGISTER_EVERY: u32 = 10;
 
-static RESERVED: Mutex<Option<(Edge, RECT, RECT)>> = Mutex::new(None);
+struct Reservation {
+    edge: Edge,
+    hwnd: usize,
+    monitor: RECT,
+    strip: RECT,
+}
+
+static RESERVED: Mutex<Vec<Reservation>> = Mutex::new(Vec::new());
 
 /// The strip Explorer assigned to `edge` on `monitor`, if it is still active.
 pub fn reserved_rect(edge: Edge, monitor: RECT) -> Option<RECT> {
     RESERVED
         .lock()
         .ok()?
-        .as_ref()
-        .filter(|(reserved_edge, reserved_monitor, _)| *reserved_edge == edge && *reserved_monitor == monitor)
-        .map(|(_, _, rect)| *rect)
+        .iter()
+        .rev()
+        .find(|reserved| reserved.edge == edge && reserved.monitor == monitor)
+        .map(|reserved| reserved.strip)
 }
 
 /// How long quitting waits for the space to be given back. Explorer answers
@@ -86,11 +98,12 @@ pub struct DockSpace {
 
 impl DockSpace {
     /// Keeps `extent` DIPs free along `edge` of the primary screen.
-    pub fn new(edge: Edge, extent: f32) -> Result<Self> {
+    pub fn new(edge: Edge, extent: f32, notify_placed: Option<HWND>) -> Result<Self> {
         let (ready, started) = mpsc::channel();
+        let owner = notify_placed.map_or(0, |hwnd| hwnd.0 as usize);
         let thread = std::thread::Builder::new()
             .name("dock space".into())
-            .spawn(move || run(edge, extent, ready))
+            .spawn(move || run(edge, extent, owner, ready))
             .map_err(|e| Error::new(E_FAIL, e.to_string()))?;
         match started.recv() {
             Ok(Ok(hwnd)) => Ok(Self {
@@ -112,6 +125,14 @@ impl DockSpace {
     /// Which edge this space keeps free.
     pub fn edge(&self) -> Edge {
         self.edge
+    }
+
+    pub fn placed(&self, hwnd: WPARAM) -> bool {
+        hwnd.0 == self.hwnd.0 as usize
+            && RESERVED
+                .lock()
+                .ok()
+                .is_some_and(|slots| slots.iter().any(|reserved| reserved.hwnd == hwnd.0))
     }
 
     /// Claims the space again if something gave it away, such as the taskbar
@@ -176,9 +197,10 @@ impl Drop for DockSpace {
     }
 }
 
-fn run(edge: Edge, extent: f32, ready: mpsc::Sender<std::result::Result<usize, HRESULT>>) {
+fn run(edge: Edge, extent: f32, owner: usize, ready: mpsc::Sender<std::result::Result<usize, HRESULT>>) {
     EDGE.set(edge);
     EXTENT.set(extent);
+    NOTIFY_PLACED.set(HWND(owner as _));
     let hwnd = match create() {
         Ok(hwnd) => hwnd,
         Err(e) => {
@@ -186,20 +208,15 @@ fn run(edge: Edge, extent: f32, ready: mpsc::Sender<std::result::Result<usize, H
             return;
         }
     };
-    if !register(hwnd) {
-        let error = Error::from_thread();
+    // Explorer can take seconds to place the app bar. Return the HWND first.
+    if ready.send(Ok(hwnd.0 as usize)).is_err() {
         unsafe {
             let _ = DestroyWindow(hwnd);
         }
-        let _ = ready.send(Err(error.code()));
         return;
     }
-    if ready.send(Ok(hwnd.0 as usize)).is_err() {
-        unregister(hwnd);
-        unsafe {
-            let _ = DestroyWindow(hwnd);
-        }
-        return;
+    if !register(hwnd) {
+        eprintln!("could not keep space for the dock: {}", Error::from_thread());
     }
     unsafe {
         SetTimer(Some(hwnd), CHECK_TIMER, CHECK_MS, None);
@@ -244,6 +261,16 @@ fn create() -> Result<HWND> {
 
 /// Cheap when nothing changed, so it can run on a timer.
 fn check(hwnd: HWND) {
+    if !REGISTERED.get() {
+        let backoff = BACKOFF.get();
+        if backoff == 0 {
+            register(hwnd);
+            BACKOFF.set(REREGISTER_EVERY);
+        } else {
+            BACKOFF.set(backoff - 1);
+        }
+        return;
+    }
     if kept() {
         return;
     }
@@ -266,6 +293,9 @@ fn kept() -> bool {
     let Some((_, work, _)) = screen() else {
         return true;
     };
+    if PLACED_FOR.get().2 == 0 {
+        return false;
+    }
     let strip = STRIP.get();
     match EDGE.get() {
         Edge::Bottom => work.bottom <= strip.top,
@@ -293,19 +323,20 @@ fn register(hwnd: HWND) -> bool {
     if send(ABM_NEW, &mut data) == 0 {
         return false;
     }
+    REGISTERED.set(true);
     place(hwnd);
     true
 }
 
 fn unregister(hwnd: HWND) {
+    REGISTERED.set(false);
     let mut data = bar(hwnd);
     send(ABM_REMOVE, &mut data);
-    let mut reserved = RESERVED.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((edge, monitor, _)) = *reserved
-        && edge == EDGE.get()
-        && monitor == PLACED_FOR.get().1
-    {
-        *reserved = None;
+    if PUBLISHED.replace(false) {
+        RESERVED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|reserved| reserved.hwnd != hwnd.0 as usize);
     }
 }
 
@@ -413,22 +444,49 @@ fn screen() -> Option<(RECT, RECT, i32)> {
 /// Claims a strip on the dock's edge of its screen, inside any app bar
 /// already there, at the screen's current scale.
 fn place(hwnd: HWND) {
+    if !REGISTERED.get() {
+        return;
+    }
     let Some((monitor, _, extent)) = screen() else { return };
     let mut data = bar(hwnd);
     data.rc = monitor;
     // Windows moves the strip inward past other app bars on the same edge.
-    match EDGE.get() {
-        Edge::Bottom => data.rc.top = data.rc.bottom - extent,
-        Edge::Left => data.rc.right = data.rc.left + extent,
-        Edge::Right => data.rc.left = data.rc.right - extent,
-    }
+    let edge = EDGE.get();
+    let set_thickness = |rc: &mut RECT| match edge {
+        Edge::Bottom => rc.top = rc.bottom - extent,
+        Edge::Left => rc.right = rc.left + extent,
+        Edge::Right => rc.left = rc.right - extent,
+    };
+    set_thickness(&mut data.rc);
     send(ABM_QUERYPOS, &mut data);
-    send(ABM_SETPOS, &mut data);
+    set_thickness(&mut data.rc);
+    if send(ABM_SETPOS, &mut data) == 0 {
+        return;
+    }
     // The window itself never moves or shows, so it needs no
     // ABM_WINDOWPOSCHANGED.
     STRIP.set(data.rc);
-    PLACED_FOR.set((EDGE.get(), monitor, extent));
-    *RESERVED.lock().unwrap_or_else(|e| e.into_inner()) = Some((EDGE.get(), monitor, data.rc));
+    PLACED_FOR.set((edge, monitor, extent));
+    let owner = NOTIFY_PLACED.get();
+    if edge.vertical() || !owner.is_invalid() {
+        let hwnd = hwnd.0 as usize;
+        let mut slots = RESERVED.lock().unwrap_or_else(|e| e.into_inner());
+        slots.retain(|reserved| reserved.hwnd != hwnd);
+        slots.push(Reservation {
+            edge,
+            hwnd,
+            monitor,
+            strip: data.rc,
+        });
+        PUBLISHED.set(true);
+    }
+    if !owner.is_invalid() {
+        unsafe {
+            if PostMessageW(Some(owner), WM_DOCK_SPACE_PLACED, WPARAM(hwnd.0 as usize), LPARAM(0)).is_ok() {
+                NOTIFY_PLACED.set(HWND::default());
+            }
+        }
+    }
 }
 
 /// Places the strip again only if the edge, screen or strip extent changed,
@@ -482,6 +540,8 @@ unsafe extern "system" fn space_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpara
             LRESULT(0)
         }
         _ if msg != 0 && msg == TASKBAR_CREATED.get() => {
+            REGISTERED.set(false);
+            BACKOFF.set(0);
             register(hwnd);
             LRESULT(0)
         }

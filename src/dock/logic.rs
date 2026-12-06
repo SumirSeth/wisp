@@ -44,7 +44,7 @@ pub enum Edge {
 impl Edge {
     pub fn try_parse(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
-            "bottom" | "top" => Some(Self::Bottom),
+            "bottom" => Some(Self::Bottom),
             "left" => Some(Self::Left),
             "right" => Some(Self::Right),
             _ => None,
@@ -982,12 +982,10 @@ pub fn separator_width(scale: f32) -> f32 {
     SEPARATOR * scale
 }
 
-#[cfg(test)]
 pub fn left(index: usize) -> f32 {
     PAD + index as f32 * SLOT
 }
 
-#[cfg(test)]
 pub fn left_scaled(index: usize, scale: f32) -> f32 {
     left(index) * scale
 }
@@ -1321,6 +1319,14 @@ impl RowLayout {
             - self.first_app(scale)
     }
 
+    pub fn app_exit_left(self, position: f32, scroll: usize, scale: f32) -> f32 {
+        if self.edge.vertical() {
+            self.left(1, scale) + (position - scroll as f32) * self.apps.step(scale)
+        } else {
+            left_scaled(1, scale) + (position - scroll as f32) * SLOT * scale
+        }
+    }
+
     /// `x` runs along the dock; `y` crosses it, from its own near edge.
     pub fn hit(self, x: f32, y: f32, scale: f32) -> Option<usize> {
         let within = y - self.cross_left(self.apps.cross(scale), scale);
@@ -1388,14 +1394,17 @@ impl RowLayout {
     }
 
     pub fn part_hit(self, x: f32, y: f32, parts: &[Part], scale: f32) -> Option<Part> {
-        parts.iter().copied().find(|part| {
-            let Some(left) = self.part_left(*part, scale) else {
-                return false;
-            };
-            let cross = self.part_cross(*part, scale);
-            let origin = self.cross_left(cross, scale);
-            (left..left + self.part_along(*part, scale)).contains(&x) && (origin..origin + cross).contains(&y)
+        parts.iter().copied().find(|&part| {
+            self.part_left(part, scale)
+                .is_some_and(|left| self.part_contains(part, scale, left, x, y))
         })
+    }
+
+    /// Tests a part at its current along-axis position, including during motion.
+    pub fn part_contains(self, part: Part, scale: f32, left: f32, along: f32, cross: f32) -> bool {
+        let extent = self.part_cross(part, scale);
+        let origin = self.cross_left(extent, scale);
+        (left..left + self.part_along(part, scale)).contains(&along) && (origin..origin + extent).contains(&cross)
     }
 
     /// Gaps belong to their nearest block; no target splits the apps or tray.
@@ -1708,6 +1717,18 @@ pub fn flyout_size(count: usize) -> (f32, f32) {
     flyout_size_with_columns(count, FLYOUT_COLUMNS)
 }
 
+/// The columns and number of cells that fit beside a side dock.
+pub fn side_flyout_grid(count: usize, wide: f32, tall: f32) -> (usize, usize) {
+    let cells = |span: f32| ((span - 2.0 * FLYOUT_PAD) / FLYOUT_CELL).floor() as usize;
+    let rows = cells(tall);
+    let max_columns = cells(wide);
+    if rows == 0 || max_columns == 0 {
+        return (1, 0);
+    }
+    let columns = count.div_ceil(rows).clamp(1, max_columns);
+    (columns, columns * rows)
+}
+
 pub fn flyout_size_with_columns(count: usize, columns: usize) -> (f32, f32) {
     if count == 0 {
         return (0.0, 0.0);
@@ -1936,6 +1957,15 @@ mod tests {
     }
 
     #[test]
+    fn side_flyout_limits_rows_when_it_runs_out_of_columns() {
+        let (columns, capacity) = side_flyout_grid(12, 136.0, 96.0);
+        assert_eq!((columns, capacity), (3, 6));
+        assert_eq!(flyout_size_with_columns(capacity, columns), (136.0, 96.0));
+        assert_eq!(side_flyout_grid(12, 47.0, 96.0).1, 0);
+        assert_eq!(flyout_size_with_columns(12, FLYOUT_COLUMNS), (216.0, 136.0));
+    }
+
+    #[test]
     fn side_rows_run_down_in_bands_and_hit_by_cross_coordinate() {
         let row = RowLayout {
             launcher: true,
@@ -1964,6 +1994,34 @@ mod tests {
         let cross = row.cross_left(row.apps.cross(scale), scale);
         assert_eq!(row.hit(row.left(1, scale) + 1.0, cross + 1.0, scale), Some(1));
         assert_eq!(row.hit(row.left(1, scale) + 1.0, 0.0, scale), None);
+        let without_search = RowLayout {
+            launcher: false,
+            order: section_order(["clock", "apps"]),
+            ..row
+        };
+        assert_eq!(
+            without_search.app_exit_left(2.0, 2, scale),
+            without_search.left(1, scale)
+        );
+        assert_ne!(
+            without_search.app_exit_left(2.0, 2, scale),
+            without_search.left(0, scale)
+        );
+        let bottom = RowLayout {
+            edge: Edge::Bottom,
+            apps: AppLayout {
+                edge: Edge::Bottom,
+                ..without_search.apps
+            },
+            ..without_search
+        };
+        assert_eq!(bottom.app_exit_left(2.0, 2, scale), left_scaled(1, scale));
+        let moving = Part::Tray(0);
+        let along = 120.0;
+        let center = row.cross(scale) / 2.0;
+        assert!(row.part_contains(moving, scale, along, along + 1.0, center));
+        assert!(!row.part_contains(moving, scale, along, along + 1.0, 0.0));
+        assert!(!row.part_contains(moving, scale, along, along - 1.0, center));
     }
 
     #[test]
