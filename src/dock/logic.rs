@@ -678,9 +678,9 @@ pub fn slide_value(from: f32, to: f32, progress: f32) -> f32 {
         return to;
     }
     let ease = if to < from {
-        // A restrained ease-out-back makes the dock settle just past its
-        // visible position. Hiding remains a monotone smoothstep.
-        crate::ease::out_back(t, 1.1)
+        // Showing starts as fast as the old overshooting curve did, then
+        // slows into place without passing it. Hiding stays a smoothstep.
+        crate::ease::out_quart(t)
     } else {
         crate::ease::smoothstep(t)
     };
@@ -2297,11 +2297,15 @@ mod tests {
     }
 
     #[test]
-    fn slide_in_has_a_small_settle_overshoot_but_slide_out_does_not() {
-        let in_peak = slide_value(1.0, 0.0, 0.65);
-        assert!(in_peak < 0.0);
-        assert!(in_peak > -0.06);
-
+    fn slide_in_and_out_never_pass_their_ends() {
+        let mut last = 1.0;
+        for i in 0..=100 {
+            let value = slide_value(1.0, 0.0, i as f32 / 100.0);
+            assert!((0.0..=last).contains(&value), "{value}");
+            last = value;
+        }
+        // Showing still covers most of the way in the first half.
+        assert!(slide_value(1.0, 0.0, 0.5) < 0.07);
         let out_midpoint = slide_value(0.0, 1.0, 0.65);
         assert!((0.0..=1.0).contains(&out_midpoint));
     }

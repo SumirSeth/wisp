@@ -15,7 +15,7 @@ const ENTER_SCALE: f32 = 0.6;
 /// size, then rests at 1.
 pub fn flyout_settle(progress: f32) -> f32 {
     let t = progress.clamp(0.0, 1.0);
-    0.82 + 0.18 * (1.0 - super::logic::slide_value(1.0, 0.0, t))
+    0.82 + 0.18 * crate::ease::out_back(t, 1.1)
 }
 
 pub fn zoom(opacity: f32) -> f32 {
