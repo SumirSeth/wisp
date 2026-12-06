@@ -23,7 +23,9 @@ use windows::{
     core::{GUID, HRESULT, HSTRING, IUnknown, IUnknown_Vtbl, PCWSTR, interface},
 };
 
-#[derive(Debug, Clone, PartialEq)]
+use crate::messages::WM_APP_NOW_LEVEL;
+
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct State {
     /// 0 to 100.
     pub volume: u32,
@@ -105,6 +107,22 @@ pub fn state() -> Option<State> {
 /// Where to post a message when the volume, mute or default output changes.
 static LEVEL_TARGET: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static LEVEL_MESSAGE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static NOW_TARGET: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+pub fn notify_now_level_changes(hwnd: HWND) {
+    NOW_TARGET.store(hwnd.0 as usize, std::sync::atomic::Ordering::Release);
+    if !hwnd.is_invalid() {
+        let _ = level();
+    }
+}
+
+pub fn update_level(state: &mut Option<Option<State>>) -> bool {
+    let Some((volume, muted)) = level() else { return false };
+    let state = state.get_or_insert_default().get_or_insert_default();
+    let changed = (state.volume, state.muted) != (volume, muted);
+    (state.volume, state.muted) = (volume, muted);
+    changed
+}
 
 /// Posts `msg` to `hwnd` whenever the level [`level`] reads may have changed:
 /// volume keys, other apps, or a new default device. Call on the thread that
@@ -117,8 +135,14 @@ pub fn notify_level_changes(hwnd: HWND, msg: u32) {
     let _ = level();
 }
 
-fn post_level_change() {
+fn post_level_change(output: bool) {
+    use crate::messages::{NOW_OUTPUT, NOW_VOLUME};
     use std::sync::atomic::Ordering;
+    let now = NOW_TARGET.load(Ordering::Acquire);
+    if now != 0 {
+        let kind = if output { NOW_OUTPUT } else { NOW_VOLUME };
+        let _ = unsafe { PostMessageW(Some(HWND(now as _)), WM_APP_NOW_LEVEL, WPARAM(kind), LPARAM(0)) };
+    }
     let hwnd = LEVEL_TARGET.load(Ordering::Acquire);
     if hwnd != 0 {
         unsafe {
@@ -235,7 +259,7 @@ struct DeviceChanged(std::sync::Arc<std::sync::atomic::AtomicBool>);
 impl DeviceChanged_Impl {
     fn changed(&self) -> windows::core::Result<()> {
         self.0.store(true, std::sync::atomic::Ordering::Release);
-        post_level_change();
+        post_level_change(true);
         Ok(())
     }
 }
@@ -245,7 +269,7 @@ struct VolumeChanged;
 
 impl IAudioEndpointVolumeCallback_Impl for VolumeChanged_Impl {
     fn OnNotify(&self, _: *mut AUDIO_VOLUME_NOTIFICATION_DATA) -> windows::core::Result<()> {
-        post_level_change();
+        post_level_change(false);
         Ok(())
     }
 }

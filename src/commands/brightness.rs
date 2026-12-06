@@ -124,6 +124,15 @@ fn set_shown(level: Option<Option<u32>>) -> bool {
     changed
 }
 
+pub fn note(percent: u32) {
+    set_shown(Some(Some(percent)));
+}
+
+/// The cached level, without asking the displays.
+pub fn shown() -> Option<Option<u32>> {
+    WORKER.get()?.shown.lock().ok().and_then(|s| *s)
+}
+
 fn work(rx: Receiver<Msg>, changed: impl Fn()) {
     let mut displays = Vec::new();
     let read = |displays: &mut Vec<Display>, first: bool| {

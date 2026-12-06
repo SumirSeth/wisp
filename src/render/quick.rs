@@ -203,7 +203,8 @@ pub(super) unsafe fn draw(
                     let (x0, x1) = nav::slider_track(r, true);
                     let (x0, x1) = (x0 + origin.0, x1 + origin.0);
                     let mid = (top + bottom) / 2.0;
-                    let pos = x0 + (x1 - x0) * value as f32 / 100.0;
+                    let drawn = s.slider_positions[usize::from(slot == Slot::Brightness)].unwrap_or(value as f32);
+                    let pos = x0 + (x1 - x0) * drawn / 100.0;
                     brush.SetColor(&p.scrollbar);
                     rt.FillRoundedRectangle(&rounded(rect(x0, mid - 2.0, x1, mid + 2.0), 2.0), brush);
                     rt.FillRoundedRectangle(&rounded(rect(x0, mid - 2.0, pos, mid + 2.0), 2.0), accent);

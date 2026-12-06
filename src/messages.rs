@@ -21,6 +21,11 @@ pub const WM_APP_RELOAD: u32 = WM_APP + 6;
 pub const WM_APP_COMMANDS: u32 = WM_APP + 7;
 /// The next animation frame.
 pub const WM_APP_FRAME: u32 = WM_APP + 8;
+/// Now's volume or brightness changed outside Wisp; WPARAM says which.
+pub const WM_APP_NOW_LEVEL: u32 = WM_APP + 11;
+pub const NOW_VOLUME: usize = 0;
+pub const NOW_OUTPUT: usize = 1;
+pub const NOW_BRIGHTNESS: usize = 2;
 pub const WM_SHOW_LAUNCHER: u32 = WM_APP + 20;
 pub const WM_REFRESH: u32 = WM_APP + 21;
 pub const WM_TRAY_CHANGED: u32 = WM_APP + 22;
@@ -61,6 +66,7 @@ mod tests {
             WM_APP_RELOAD,
             WM_APP_COMMANDS,
             WM_APP_FRAME,
+            WM_APP_NOW_LEVEL,
             crate::update_notice::MESSAGE,
             crate::channel::NATIVE_SETTINGS_MESSAGE,
             WM_SHOW_LAUNCHER,

@@ -209,6 +209,7 @@ pub struct Frame<'a> {
 
 pub struct SurfaceFrame<'a> {
     pub widgets: &'a [Widget],
+    pub slider_positions: [Option<f32>; 2],
     /// From `nav::layout`, relative to the surface's top-left corner.
     pub rects: &'a [Rect],
     pub focus: usize,

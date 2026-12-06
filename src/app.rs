@@ -11,6 +11,7 @@ use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Ole::DROPEFFECT_NONE;
+use windows::Win32::System::Power::*;
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::*;
@@ -30,6 +31,7 @@ use crate::indexer::{AppEntry, IconPixels, IndexEvent, Indexer};
 use crate::render::{Frame, Renderer, SurfaceFrame, layout};
 use crate::search::{self, Action, Drill, FileScope, Kind, ResultItem, Searcher};
 use crate::surface::nav::{self, Direction, Rect};
+use crate::surface::quick::Slot;
 use crate::surface::{self, Input, Library, Widget};
 use crate::taskbar::{self, Outcome, TaskbarWorker};
 use crate::theme::Palette;
@@ -38,6 +40,7 @@ use crate::{hotkey, launch, system, tray, util};
 use crate::messages::WM_APP_FILES;
 use crate::messages::WM_APP_FRAME;
 use crate::messages::WM_APP_INDEX;
+use crate::messages::WM_APP_NOW_LEVEL;
 use crate::messages::WM_APP_QUIT;
 /// Settings posts this message after it changes the config.
 #[path = "app/capture.rs"]
@@ -104,8 +107,12 @@ fn request_frames() {
 
 /// Keeps frames coming while anything animates, and stops them after.
 fn sync_frames() {
-    let animating =
-        with_launcher(|l| l.morph.is_some() || l.dock.as_ref().is_some_and(Dock::animating)).unwrap_or(false);
+    let animating = with_launcher(|l| {
+        l.morph.is_some()
+            || l.surface.as_ref().is_some_and(|s| s.slides.iter().any(Option::is_some))
+            || l.dock.as_ref().is_some_and(Dock::animating)
+    })
+    .unwrap_or(false);
     PACER.with(|pacer| {
         if let Some(pacer) = pacer.borrow().as_ref() {
             pacer.active.store(animating, Ordering::Release);
@@ -319,6 +326,7 @@ pub fn run() -> Result<()> {
             surface: None,
             radios: surface::radios::Panel::default(),
             commands_sent: 0,
+            commands_ran: 0,
             taskbar: None,
             taskbar_failures: 0,
             dock_space: None,
@@ -483,6 +491,7 @@ struct Launcher {
     /// Commands sent to the worker. State read before the worker ran all of
     /// them would undo changes the launcher already shows.
     commands_sent: u64,
+    commands_ran: u64,
 
     /// Hides the Windows taskbar while `hide_taskbar` is on.
     taskbar: Option<TaskbarWorker>,
@@ -538,6 +547,8 @@ impl Morph {
 
 /// A surface shown instead of the results. The query filters its widgets.
 struct OpenSurface {
+    live: Option<NowNotifications>,
+    slides: [Option<Slide>; 2],
     /// Index into `Launcher::surfaces`.
     index: usize,
     parent: Option<usize>,
@@ -550,6 +561,44 @@ struct OpenSurface {
     scroll: f32,
     /// The query before the surface opened. Leaving it restores the query.
     query: String,
+}
+
+const NOW_SLIDERS: [Slot; 2] = [Slot::Volume, Slot::Brightness];
+const SLIDE_TIME: Duration = Duration::from_millis(90);
+const BRIGHTNESS_GUID: windows::core::GUID = windows::core::GUID::from_u128(0x8ffee2c6_2d01_46be_adb9_398addc5b4ff);
+
+struct NowNotifications(Option<HPOWERNOTIFY>);
+
+impl Drop for NowNotifications {
+    fn drop(&mut self) {
+        commands::audio::notify_now_level_changes(HWND::default());
+        if let Some(notification) = self.0 {
+            let _ = unsafe { UnregisterPowerSettingNotification(notification) };
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Slide {
+    from: f32,
+    to: u32,
+    started: Instant,
+}
+
+impl Slide {
+    fn position(self, now: Instant) -> f32 {
+        let t = now.duration_since(self.started).as_secs_f32() / SLIDE_TIME.as_secs_f32();
+        self.from + (self.to as f32 - self.from) * crate::ease::out_cubic(t)
+    }
+
+    fn retarget(active: Option<Self>, from: u32, to: u32, now: Instant) -> Self {
+        let from = active.map_or(from as f32, |slide| slide.position(now));
+        Self { from, to, started: now }
+    }
+}
+
+fn outside_updates(ran: u64, sent: u64, dragging: bool) -> bool {
+    ran >= sent && !dragging
 }
 
 /// A list that Tab opens on a result: its actions, or a command's items such
@@ -1037,6 +1086,10 @@ impl Launcher {
         let opacity = self.morph_opacity();
         self.trim_file_icons();
         self.visible = false;
+        if let Some(open) = &mut self.surface {
+            open.live = None;
+            open.slides = [None; 2];
+        }
         self.radios.close();
         if self.morphed && self.unified() && !self.taskbar.as_ref().is_some_and(TaskbarWorker::is_peeking) {
             let to = self.dock.as_ref().unwrap().resting_rect();
@@ -1900,12 +1953,22 @@ impl Launcher {
         true
     }
 
+    fn accepts_slider(&self, slot: Slot) -> bool {
+        let drag = self.slider_drag.as_ref();
+        self.surface.as_ref().is_some_and(|open| {
+            let dragging =
+                drag.is_some_and(|(id, _)| open.widgets.iter().any(|w| w.id == *id && w.quick == Some(slot)));
+            open.live.is_some() && outside_updates(self.commands_ran, self.commands_sent, dragging)
+        })
+    }
+
     fn drain_command_events(&mut self) {
         let mut changed = self.radios.wifi.is_some();
         self.radios.take();
         while let Ok(event) = self.command_events.try_recv() {
             match event {
                 commands::Event::State(mut state, icons, ran) => {
+                    self.commands_ran = ran;
                     // The worker read this before running every command sent,
                     // so keep what the launcher shows for those.
                     if ran < self.commands_sent {
@@ -1928,6 +1991,17 @@ impl Launcher {
                                 session.muted = old.muted;
                             }
                         }
+                    } else if self.surface.as_ref().is_some_and(|open| open.live.is_some()) {
+                        if self.accepts_slider(Slot::Volume) {
+                            commands::audio::update_level(&mut state.audio);
+                        } else {
+                            state.audio = self.command_state.audio.clone();
+                        }
+                        state.brightness = if self.accepts_slider(Slot::Brightness) {
+                            commands::brightness::shown().or(state.brightness)
+                        } else {
+                            self.command_state.brightness
+                        };
                     }
                     changed |= !icons.is_empty() || self.command_state != *state;
                     let saver_changed = self.command_state.power_saver != state.power_saver;
@@ -2211,6 +2285,7 @@ impl Launcher {
             icons: &self.icons,
             surface: self.surface.as_ref().map(|open| SurfaceFrame {
                 widgets: &open.widgets,
+                slider_positions: open.slides.map(|s| s.map(|s| s.position(Instant::now()))),
                 rects: &open.rects,
                 focus: open.focus,
                 stop: open.stop,
@@ -2308,6 +2383,7 @@ impl Launcher {
         let Some(spec) = self.surfaces.specs.get(index) else {
             return;
         };
+        let live_now = spec.parts.iter().any(|part| matches!(part, surface::Part::Quick)) && !capture::active();
         if spec
             .parts
             .iter()
@@ -2341,6 +2417,8 @@ impl Launcher {
         }
         let height_before = self.window_h();
         self.surface = Some(OpenSurface {
+            live: None,
+            slides: [None; 2],
             index,
             parent,
             parent_focus,
@@ -2351,6 +2429,13 @@ impl Launcher {
             scroll: 0.0,
             query,
         });
+        if live_now {
+            commands::audio::notify_now_level_changes(self.hwnd);
+            let power = unsafe {
+                RegisterPowerSettingNotification(HANDLE(self.hwnd.0), &BRIGHTNESS_GUID, DEVICE_NOTIFY_WINDOW_HANDLE)
+            };
+            self.surface.as_mut().unwrap().live = Some(NowNotifications(power.ok()));
+        }
         self.editor.select_all();
         self.editor.insert("");
         self.results.clear();
@@ -2369,9 +2454,10 @@ impl Launcher {
 
     /// Returns to the results the surface was opened from. Returns false if no surface is open.
     fn leave_surface(&mut self) -> bool {
-        let Some(open) = self.surface.take() else {
+        let Some(mut open) = self.surface.take() else {
             return false;
         };
+        open.live = None;
         self.radios.close();
         if let Some(parent) = open.parent {
             self.editor.select_all();
@@ -2400,6 +2486,7 @@ impl Launcher {
     /// on the same widget.
     fn update_surface(&mut self) {
         let height = self.window_h();
+        let accepts = NOW_SLIDERS.map(|slot| self.accepts_slider(slot));
         let Some(open) = &mut self.surface else {
             return;
         };
@@ -2410,11 +2497,28 @@ impl Launcher {
             .widgets
             .get(open.focus)
             .map(|w| (w.id.clone(), w.command_at(open.stop).cloned()));
-        open.widgets = if self.radios.wifi.is_some() {
+        let widgets = if self.radios.wifi.is_some() {
             self.radios.widgets(self.editor.text())
         } else {
             surface::resolve(spec, &self.command_state, self.editor.text())
         };
+        if open.live.is_some() {
+            for (i, slot) in NOW_SLIDERS.into_iter().enumerate() {
+                let value = |widgets: &[Widget]| {
+                    widgets.iter().find_map(|widget| match widget.input {
+                        Input::Slider { value, .. } if widget.quick == Some(slot) => Some(value),
+                        _ => None,
+                    })
+                };
+                let (old, new) = (value(&open.widgets), value(&widgets));
+                if old != new {
+                    let prior = open.slides[i];
+                    let next = old.zip(new).filter(|_| accepts[i]);
+                    open.slides[i] = next.map(|(from, to)| Slide::retarget(prior, from, to, Instant::now()));
+                }
+            }
+        }
+        open.widgets = widgets;
         if spec.title == "Sound"
             && open
                 .parent
@@ -2773,6 +2877,9 @@ impl Launcher {
             return false;
         }
         self.slider_drag = Some((widget.id.clone(), None));
+        if let Some(i) = NOW_SLIDERS.iter().position(|slot| widget.quick == Some(*slot)) {
+            self.surface.as_mut().unwrap().slides[i] = None;
+        }
         self.focus_widget(index);
         self.drag_slider(x);
         true
@@ -2834,6 +2941,7 @@ impl Launcher {
     /// Each step can wait on Explorer or another thread, so a trace times
     /// them apart.
     fn shutdown(&mut self) {
+        self.surface = None;
         if let Err(error) = self.commands.shutdown() {
             eprintln!("Could not restore Power saver: {error}");
         }
@@ -2933,6 +3041,25 @@ fn replay_pending_messages() {
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    // The brightness payload is valid only during this call, before broadcast filtering or deferral.
+    if msg == WM_POWERBROADCAST && wparam.0 == PBT_POWERSETTINGCHANGE as usize && lparam.0 != 0 {
+        let setting = lparam.0 as *const POWERBROADCAST_SETTING;
+        if unsafe { (&raw const (*setting).PowerSetting).read_unaligned() } == BRIGHTNESS_GUID
+            && unsafe { (&raw const (*setting).DataLength).read_unaligned() } >= 4
+        {
+            let percent = unsafe { (&raw const (*setting).Data).cast::<u32>().read_unaligned() }.min(100);
+            commands::brightness::note(percent);
+            let _ = unsafe {
+                PostMessageW(
+                    Some(hwnd),
+                    WM_APP_NOW_LEVEL,
+                    WPARAM(crate::messages::NOW_BRIGHTNESS),
+                    LPARAM(0),
+                )
+            };
+            return LRESULT(1);
+        }
+    }
     let Some(filtered) = (unsafe { crate::theme::filter_broadcast(msg, wparam, lparam) }) else {
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
     };
@@ -2974,6 +3101,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     | WM_APP_INDEX
                     | WM_APP_FILES
                     | WM_APP_COMMANDS
+                    | WM_APP_NOW_LEVEL
                     | WM_APP_FRAME
                     | WM_CLOSE
                     | dock::WM_SHOW_NOW
@@ -3124,6 +3252,13 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             });
             with_launcher(|l| {
                 l.step_morph();
+                if let Some(open) = &mut l.surface
+                    && open.slides.iter().any(Option::is_some)
+                {
+                    let ongoing = |slide: &Slide| slide.started.elapsed() < SLIDE_TIME;
+                    open.slides = open.slides.map(|slide| slide.filter(ongoing));
+                    l.invalidate();
+                }
                 if let Some(dock) = &mut l.dock {
                     dock.frame();
                 }
@@ -3134,6 +3269,23 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
         WM_APP_INDEX => with_launcher_or_requeue(hwnd, msg, wparam, lparam, Launcher::drain_index_events),
         WM_APP_FILES => with_launcher_or_requeue(hwnd, msg, wparam, lparam, Launcher::drain_file_results),
         WM_APP_COMMANDS => with_launcher_or_requeue(hwnd, msg, wparam, lparam, Launcher::drain_command_events),
+        WM_APP_NOW_LEVEL => {
+            with_launcher(|l| match wparam.0 {
+                crate::messages::NOW_OUTPUT => l.commands.refresh(),
+                crate::messages::NOW_BRIGHTNESS => {
+                    let shown = commands::brightness::shown();
+                    if l.accepts_slider(Slot::Brightness) && shown.is_some() && shown != l.command_state.brightness {
+                        l.command_state.brightness = shown;
+                        l.update_surface();
+                    }
+                }
+                _ => {
+                    if l.accepts_slider(Slot::Volume) && commands::audio::update_level(&mut l.command_state.audio) {
+                        l.update_surface();
+                    }
+                }
+            });
+        }
         WM_ACTIVATE if loword(wparam.0) == WA_INACTIVE => {
             with_launcher_or_requeue(hwnd, msg, wparam, lparam, Launcher::hide)
         }
@@ -3439,8 +3591,26 @@ fn group_by_section(results: &mut [ResultItem]) {
 
 #[cfg(test)]
 mod tests {
-    use super::{group_by_section, mouse_moved};
+    use super::{Instant, SLIDE_TIME, Slide, group_by_section, mouse_moved, outside_updates};
     use crate::search::{Action, Kind, ResultItem};
+
+    #[test]
+    fn slide_eases_and_retargets_from_its_current_position() {
+        let start = Instant::now();
+        let slide = Slide::retarget(None, 20, 100, start);
+        let halfway = start + SLIDE_TIME / 2;
+        assert_eq!(slide.position(halfway), 90.0);
+        let next = Slide::retarget(Some(slide), 100, 40, halfway);
+        assert_eq!(next.position(halfway), 90.0);
+        assert_eq!(next.position(halfway + SLIDE_TIME * 2), 40.0);
+    }
+
+    #[test]
+    fn outside_updates_wait_for_commands_and_dragging() {
+        assert!(outside_updates(2, 2, false));
+        assert!(!outside_updates(1, 2, false));
+        assert!(!outside_updates(2, 2, true));
+    }
 
     #[test]
     fn results_group_by_section_in_the_order_of_their_best_match() {
