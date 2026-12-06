@@ -71,8 +71,8 @@ dock_screen = "pointer"
 # The edge the dock sits on: "bottom" (the default), "left", or "right".
 # Down a side the row becomes a column as thick as the bottom bar. Its clock
 # shows only the time and opens Notifications when clicked, as on the bottom.
-# The launcher grows out of the same edge, and windows minimize to and restore
-# from it.
+# The launcher opens beside it, centered down the screen, and windows minimize
+# to and restore from it.
 dock_edge = "bottom"
 
 # Show the search button at the start of the dock.

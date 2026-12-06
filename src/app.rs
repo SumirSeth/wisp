@@ -79,18 +79,21 @@ fn fit_rows(available: f32) -> usize {
 
 /// A side launcher's window: pinned to the dock's edge, top aligned with its
 /// column, and tall enough to keep every dock band.
-fn side_launcher_rect(edge: Edge, work: RECT, dock: RECT, margin: i32, width: i32, height: i32) -> RECT {
-    let height = height.max(dock.bottom - dock.top);
+/// Beside a side dock, centered down the work area at its tallest `height`,
+/// so the query box stays put while results come and go.
+fn side_launcher_rect(edge: Edge, work: RECT, margin: i32, width: i32, height: i32) -> RECT {
     let left = match edge {
         Edge::Left => work.left + margin,
         Edge::Right => work.right - margin - width,
         Edge::Bottom => work.left + (work.right - work.left - width) / 2,
     };
+    let height = height.min(work.bottom - work.top - 2 * margin).max(1);
+    let top = (work.top + (work.bottom - work.top - height) / 2).max(work.top + margin);
     RECT {
         left,
-        top: dock.top,
+        top,
         right: left + width,
-        bottom: dock.top + height,
+        bottom: top + height,
     }
 }
 
@@ -316,7 +319,6 @@ pub fn run() -> Result<()> {
             dpi: system_dpi,
             position: (0, 0),
             launcher_width: layout::WIDTH,
-            side_height: 0.0,
             rows_that_fit: usize::MAX,
             visible: false,
             editor: crate::editor::Editor::default(),
@@ -466,7 +468,6 @@ struct Launcher {
     /// bottom edge at the bottom of the screen, in physical pixels.
     position: (i32, i32),
     launcher_width: f32,
-    side_height: f32,
     /// Number of results that fit in the current monitor's work area.
     rows_that_fit: usize,
     visible: bool,
@@ -1201,7 +1202,8 @@ impl Launcher {
 
     /// Uses the monitor under the cursor, or the dock's chosen screen when the
     /// launcher grows out of the dock. Reduces the result count and keeps the
-    /// launcher inside the work area. A side dock anchors it to that edge.
+    /// launcher inside the work area. Beside a side dock it is centered down
+    /// the screen.
     fn place_on_active_monitor(&mut self) {
         let edge = self.dock_edge();
         let side = self.unified() && edge.vertical();
@@ -1250,28 +1252,17 @@ impl Launcher {
         } else {
             layout::WIDTH
         };
-        self.side_height = if side {
-            ((work.bottom - work.top - 2 * self.px(dock::margin(&self.config))).max(1) as f32) * 96.0 / self.dpi as f32
-        } else {
-            0.0
-        };
         let left = work.left + (work.right - work.left - width) / 2;
         if side {
-            // Derive the dock column from the selected monitor, not its cached
-            // HWND rectangle, which may still belong to another display.
+            // Placed from the selected monitor, not the dock's cached HWND
+            // rectangle, which may still belong to another display.
             let dock_margin = self.px(dock::margin(&self.config));
-            let dock = RECT {
-                left: work.left + dock_margin,
-                top: work.top + dock_margin,
-                right: work.right - dock_margin,
-                bottom: work.bottom - dock_margin,
-            };
-            self.rows_that_fit = fit_rows(self.side_height);
             let inset = dock_margin.min((work.right - work.left - width).max(0));
-            let rect = side_launcher_rect(edge, work, dock, inset, width, self.px(self.window_h()));
-            // `bottom()` is true for a side dock, so the launcher's position is
-            // its bottom-right corner, as it is across the bottom.
-            self.position = (rect.left, rect.bottom);
+            let tallest = self.px(layout::height(self.config.max_results));
+            let rect = side_launcher_rect(edge, work, inset, width, tallest);
+            self.rows_that_fit = fit_rows((work.bottom - inset - rect.top) as f32 * 96.0 / self.dpi as f32);
+            // The query box sits at the top and results grow down from it.
+            self.position = (rect.left, rect.top);
         } else if self.bottom() {
             // The query box covers the dock's spot, and results grow upward.
             let bottom = work.bottom
@@ -1317,18 +1308,16 @@ impl Launcher {
     }
 
     /// The query box sits at the bottom of the screen and results stack upward.
-    /// A launcher grown from a side dock keeps that same orientation.
+    /// Beside a side dock the query box is at the top instead.
     fn bottom(&self) -> bool {
-        self.config.position == Position::Bottom || self.side_dock()
+        self.config.position == Position::Bottom && !self.side_dock()
     }
 
     /// The launcher's height in DIPs. Surfaces reserve their widget budget,
     /// and so does search away from the dock; beside it, search uses only
     /// its populated rows and their section headers.
     fn window_h(&self) -> f32 {
-        if self.side_dock() {
-            self.side_height.max(1.0)
-        } else if self.surface.is_some() {
+        if self.surface.is_some() {
             layout::LIST_TOP + self.view_height() + layout::LIST_PAD
         } else {
             self.search_height(&self.visible_sections())
@@ -1367,7 +1356,7 @@ impl Launcher {
         rows
     }
 
-    /// Whether this launcher grows out of a dock down a screen side.
+    /// Whether this launcher opens beside a dock down a screen side.
     fn side_dock(&self) -> bool {
         self.dock
             .as_ref()
@@ -2310,12 +2299,7 @@ impl Launcher {
     fn row_at(&self, y: i32) -> Option<usize> {
         let y = y as f32 * 96.0 / self.dpi as f32;
         let sections = self.visible_sections();
-        let window_h = if self.side_dock() {
-            self.side_height.max(1.0)
-        } else {
-            self.search_height(&sections)
-        };
-        layout::row_at(y, &sections, window_h, self.bottom()).map(|row| self.scroll + row)
+        layout::row_at(y, &sections, self.search_height(&sections), self.bottom()).map(|row| self.scroll + row)
     }
 
     /// Moves the selection by `delta` rows on screen. At the bottom of the
@@ -2394,7 +2378,7 @@ impl Launcher {
         let opacity = self.morph_opacity();
         let sections = self.visible_sections();
         let content_size = self.morph.as_ref().map(|_| {
-            let height = if self.surface.is_some() || self.side_dock() {
+            let height = if self.surface.is_some() {
                 self.window_h()
             } else {
                 self.search_height(&sections)
@@ -2958,11 +2942,7 @@ impl Launcher {
         let open = self.surface.as_ref()?;
         let scale = 96.0 / self.dpi as f32;
         let view_h = self.view_height();
-        let height = if self.side_dock() {
-            self.side_height.max(1.0)
-        } else {
-            layout::LIST_TOP + view_h + layout::LIST_PAD
-        };
+        let height = layout::LIST_TOP + view_h + layout::LIST_PAD;
         let (ox, oy) = crate::render::surface_origin(self.bottom(), height, view_h);
         let (x, y) = (x as f32 * scale, y as f32 * scale);
         if y < oy || y > oy + view_h {
@@ -3839,43 +3819,34 @@ mod tests {
     }
 
     #[test]
-    fn side_launcher_grows_out_of_the_dock_column() {
+    fn side_launcher_sits_beside_the_dock_centered_down_the_side() {
         let work = RECT {
             left: 0,
             top: 0,
             right: 1920,
             bottom: 1080,
         };
-        let left_dock = RECT {
-            left: 0,
-            top: 200,
-            right: 56,
-            bottom: 700,
-        };
         assert_eq!(
-            side_launcher_rect(Edge::Left, work, left_dock, 12, 680, 400),
+            side_launcher_rect(Edge::Left, work, 12, 680, 400),
             RECT {
                 left: 12,
-                top: 200,
+                top: 340,
                 right: 692,
-                bottom: 700
+                bottom: 740
             }
         );
-        let right_dock = RECT {
-            left: 1900,
-            top: 200,
-            right: 1956,
-            bottom: 700,
-        };
         assert_eq!(
-            side_launcher_rect(Edge::Right, work, right_dock, 12, 680, 400),
+            side_launcher_rect(Edge::Right, work, 12, 680, 400),
             RECT {
                 left: 1228,
-                top: 200,
+                top: 340,
                 right: 1908,
-                bottom: 700
+                bottom: 740
             }
         );
+        // Taller than the screen: clamped inside the margins.
+        let tall = side_launcher_rect(Edge::Left, work, 12, 680, 2000);
+        assert_eq!((tall.top, tall.bottom), (12, 1068));
     }
 
     #[test]

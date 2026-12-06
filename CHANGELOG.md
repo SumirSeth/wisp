@@ -6,7 +6,7 @@ User-facing changes in each release. Each release on GitHub lists these notes an
 
 ### New
 
-- **Edge** in Settings, or `dock_edge` in the config, puts the dock along the bottom, left or right of the screen. Down a side it becomes a column with a compact clock, the launcher grows from that edge, and windows on that screen animate to and from the dock when minimized or restored. (#142, by @frypan05, fixes #85)
+- **Edge** in Settings, or `dock_edge` in the config, puts the dock along the bottom, left or right of the screen. Down a side it becomes a column with a compact clock, the launcher opens beside it, and windows on that screen animate to and from the dock when minimized or restored. (#142, by @frypan05, fixes #85)
 - Right-click an app in the dock for **Minimize window** or **Minimize all windows**. (#162, by @waylaidwanderer)
 - **Clear search after opening** in Settings starts the launcher with an empty search box after you open a result. It's off by default. (#144)
 - **Show over fullscreen apps** in Settings. It's off by default, so the dock no longer comes up over fullscreen games and videos. (#155)
