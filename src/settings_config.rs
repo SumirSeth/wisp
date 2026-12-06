@@ -98,7 +98,6 @@ impl Config {
             .ok_or("dock_margin must be a positive whole number of DIP.")?
             .min(24);
         let dock_edge = string("dock_edge")?;
-        choice(&dock_edge, &["bottom", "left", "right"], "dock_edge")?;
         let dock_color = string("dock_color")?;
         validate_color(&dock_color)?;
         let transparency = get("transparency")
@@ -321,7 +320,7 @@ fn validate_edit(key: &str, value: &Value) -> Result<(), String> {
         "dock_color" => validate_color(value.as_str().ok_or("Dock color must be text.")?)?,
         "highlight_color" => validate_color(value.as_str().ok_or("Highlight color must be text.")?)?,
         "dock_screen" if !value.is_str() => return Err("dock_screen must be text.".into()),
-        "dock_edge" if !matches!(value.as_str(), Some("bottom" | "left" | "right")) => {
+        "dock_edge" if value.as_str().and_then(crate::dock::logic::Edge::try_parse).is_none() => {
             return Err("dock_edge must be bottom, left or right.".into());
         }
         "dock_icon_size" if !value.as_integer().is_some_and(|size| (24..=40).contains(&size)) => {
@@ -603,10 +602,16 @@ mod tests {
         assert_eq!(store.load().unwrap().dock_edge, "bottom");
         assert_eq!(store.set("dock_edge", "left".into()).unwrap().dock_edge, "left");
         assert_eq!(store.set("dock_edge", "right".into()).unwrap().dock_edge, "right");
-        assert!(store.set("dock_edge", "top".into()).is_err());
+        assert_eq!(store.set("dock_edge", "top".into()).unwrap().dock_edge, "top");
         assert!(std::fs::read_to_string(&store.path).unwrap().contains("# keep me"));
         let doc = "dock_edge = 'top'".parse().unwrap();
-        assert!(Config::from_document(&doc).is_err());
+        assert_eq!(Config::from_document(&doc).unwrap().dock_edge, "top");
+        assert_eq!(
+            crate::dock::logic::Edge::parse("  ToP "),
+            crate::dock::logic::Edge::Bottom
+        );
+        std::fs::write(&store.path, "dock_edge = 'top'\n").unwrap();
+        assert_eq!(store.set("dock_edge", " LEFT ".into()).unwrap().dock_edge, " LEFT ");
     }
 
     #[test]

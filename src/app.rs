@@ -315,6 +315,8 @@ pub fn run() -> Result<()> {
             renderer,
             dpi: system_dpi,
             position: (0, 0),
+            launcher_width: layout::WIDTH,
+            side_height: 0.0,
             rows_that_fit: usize::MAX,
             visible: false,
             editor: crate::editor::Editor::default(),
@@ -354,13 +356,7 @@ pub fn run() -> Result<()> {
             taskbar: None,
             taskbar_failures: 0,
             dock_space: None,
-            minimize_hook: match crate::minimize::Hook::start() {
-                Ok(hook) => Some(hook),
-                Err(error) => {
-                    eprintln!("could not start the minimize animation hook: {error}");
-                    None
-                }
-            },
+            minimize_hook: None,
             dock: None,
             morph: None,
             morphed: false,
@@ -468,6 +464,8 @@ struct Launcher {
     /// Screen coordinates of the launcher's left edge and its top edge, or its
     /// bottom edge at the bottom of the screen, in physical pixels.
     position: (i32, i32),
+    launcher_width: f32,
+    side_height: f32,
     /// Number of results that fit in the current monitor's work area.
     rows_that_fit: usize,
     visible: bool,
@@ -794,6 +792,19 @@ impl Launcher {
     /// Hides or restores the Windows taskbar and creates or removes the dock
     /// to match the config.
     fn sync_shell(&mut self) {
+        let needs_minimize_hook = self.config.dock && Edge::parse(&self.config.dock_edge).vertical();
+        if needs_minimize_hook && self.minimize_hook.is_none() {
+            match crate::minimize::Hook::start() {
+                Ok(hook) => self.minimize_hook = Some(hook),
+                Err(error) => {
+                    crate::minimize::set(Edge::Bottom, None);
+                    eprintln!("could not start the minimize animation hook: {error}");
+                }
+            }
+        } else if !needs_minimize_hook && let Some(hook) = self.minimize_hook.take() {
+            hook.close();
+            crate::minimize::set(Edge::Bottom, None);
+        }
         self.sync_taskbar();
         // A bottom launcher draws the dock inside itself. Down a side it does
         // too, wherever `position` puts the results, so it can grow from there.
@@ -856,12 +867,19 @@ impl Launcher {
         if wanted && let Some(hider) = &self.taskbar {
             hider.keep_edge(edge, true);
         }
-        if !wanted || self.dock_space.as_ref().is_some_and(|space| space.edge() != edge) {
+        if !wanted {
             self.dock_space = None;
         } else if let Some(space) = &self.dock_space {
-            // The taskbar hider may have just changed the work area.
-            space.set_extent(reserved_extent);
-            space.check();
+            if space.edge() == edge {
+                // The taskbar hider may have just changed the work area.
+                space.set_extent(reserved_extent);
+                space.check();
+            } else {
+                match DockSpace::new(edge, reserved_extent) {
+                    Ok(space) => self.dock_space = Some(space),
+                    Err(e) => eprintln!("could not keep space for the dock: {e}"),
+                }
+            }
         } else {
             match DockSpace::new(edge, reserved_extent) {
                 Ok(space) => self.dock_space = Some(space),
@@ -869,7 +887,7 @@ impl Launcher {
             }
         }
         if let Some(hider) = &self.taskbar {
-            hider.keep_edge(edge, self.dock_space.is_some());
+            hider.keep_edge(edge, self.dock_space.as_ref().is_some_and(|space| space.edge() == edge));
         }
     }
 
@@ -1189,25 +1207,33 @@ impl Launcher {
         };
 
         let margin = self.px(16.0);
-        let width = self.px(layout::WIDTH);
-        let left = work.left + (work.right - work.left - width) / 2;
         let edge = self.dock_edge();
         let side = self.unified() && edge.vertical();
+        let available_width = (work.right - work.left - 2 * margin).max(1) as f32 * 96.0 / self.dpi as f32;
+        self.launcher_width = if side {
+            layout::WIDTH.min(available_width)
+        } else {
+            layout::WIDTH
+        };
+        self.side_height = if side {
+            ((work.bottom - work.top - 2 * self.px(dock::margin(&self.config))).max(1) as f32) * 96.0 / self.dpi as f32
+        } else {
+            0.0
+        };
+        let width = self.px(self.launcher_width);
+        let left = work.left + (work.right - work.left - width) / 2;
         if side {
-            // The dock's column is the launcher's near edge; grow outward from
-            // it, keeping the column's height so every band still fits.
-            let dock = self.dock.as_ref().unwrap().resting_rect();
-            let scale = self.dpi as f32 / 96.0;
-            let available = (dock.bottom - dock.top) as f32 / scale;
-            self.rows_that_fit = fit_rows(available);
-            let rect = side_launcher_rect(
-                edge,
-                work,
-                dock,
-                self.px(dock::margin(&self.config)),
-                width,
-                self.px(self.window_h()),
-            );
+            // Derive the dock column from the selected monitor, not its cached
+            // HWND rectangle, which may still belong to another display.
+            let dock_margin = self.px(dock::margin(&self.config));
+            let dock = RECT {
+                left: work.left + dock_margin,
+                top: work.top + dock_margin,
+                right: work.right - dock_margin,
+                bottom: work.bottom - dock_margin,
+            };
+            self.rows_that_fit = fit_rows(self.side_height);
+            let rect = side_launcher_rect(edge, work, dock, dock_margin, width, self.px(self.window_h()));
             // `bottom()` is true for a side dock, so the launcher's position is
             // its bottom-right corner, as it is across the bottom.
             self.position = (rect.left, rect.bottom);
@@ -1271,12 +1297,7 @@ impl Launcher {
             self.search_height(&self.visible_sections())
         };
         if self.side_dock() {
-            if let Some(dock) = &self.dock {
-                let rect = dock.resting_rect();
-                height.max((rect.bottom - rect.top) as f32 * 96.0 / self.dpi as f32)
-            } else {
-                height
-            }
+            self.side_height.max(1.0)
         } else {
             height
         }
@@ -1363,7 +1384,7 @@ impl Launcher {
     }
 
     fn launcher_rect(&self) -> RECT {
-        let width = self.px(layout::WIDTH);
+        let width = self.px(self.launcher_width);
         let height = self.px(self.window_h());
         let top = if self.bottom() {
             self.position.1 - height
@@ -2257,7 +2278,8 @@ impl Launcher {
     fn row_at(&self, y: i32) -> Option<usize> {
         let y = y as f32 * 96.0 / self.dpi as f32;
         let sections = self.visible_sections();
-        layout::row_at(y, &sections, self.search_height(&sections), self.bottom()).map(|row| self.scroll + row)
+        let window_h = self.window_h();
+        layout::row_at(y, &sections, window_h, self.bottom()).map(|row| self.scroll + row)
     }
 
     /// Moves the selection by `delta` rows on screen. At the bottom of the
@@ -2277,7 +2299,7 @@ impl Launcher {
             self.dock_edge(),
             (r.right - r.left) as f32,
             (r.bottom - r.top) as f32,
-            layout::WIDTH * scale,
+            self.launcher_width * scale,
             self.window_h() * scale,
         );
         ((x as f32 - ox).round() as i32, (y as f32 - oy).round() as i32)
@@ -2336,17 +2358,18 @@ impl Launcher {
         let opacity = self.morph_opacity();
         let sections = self.visible_sections();
         let content_size = self.morph.as_ref().map(|_| {
-            let height = if self.surface.is_some() {
+            let height = if self.surface.is_some() || self.side_dock() {
                 self.window_h()
             } else {
                 self.search_height(&sections)
             };
-            (layout::WIDTH, height)
+            (self.launcher_width, height)
         });
         let edge = self.dock_edge();
         let text = self.editor.text();
         let frame = Frame {
             palette: &self.palette,
+            width: self.launcher_width,
             text,
             caret: util::utf16_offset(text, self.editor.caret()),
             anchor: util::utf16_offset(text, self.editor.anchor()),
@@ -2638,7 +2661,7 @@ impl Launcher {
                 hint.detail = "confirm".into();
             }
         }
-        open.rects = nav::layout(&open.widgets, crate::render::surface_width());
+        open.rects = nav::layout(&open.widgets, crate::render::surface_width_for(self.launcher_width));
         let same = focused
             .as_ref()
             .and_then(|(id, _)| open.widgets.iter().position(|w| &w.id == id));
@@ -2697,7 +2720,11 @@ impl Launcher {
                     .is_some_and(|spec| spec.parts.iter().any(|p| matches!(p, surface::Part::Quick))) =>
             {
                 let now = surface::quick::widgets(&self.command_state);
-                nav::content_height(&nav::layout(&now, crate::render::surface_width())).min(room)
+                nav::content_height(&nav::layout(
+                    &now,
+                    crate::render::surface_width_for(self.launcher_width),
+                ))
+                .min(room)
             }
             _ => list,
         }
@@ -2894,10 +2921,10 @@ impl Launcher {
     fn surface_point(&self, x: i32, y: i32) -> Option<(f32, f32)> {
         let open = self.surface.as_ref()?;
         let scale = 96.0 / self.dpi as f32;
-        let (ox, oy) =
-            crate::render::surface_origin(self.bottom(), self.window_h(), self.list_rows() as f32 * layout::ROW_H);
+        let view_h = self.view_height();
+        let (ox, oy) = crate::render::surface_origin(self.bottom(), self.window_h(), view_h);
         let (x, y) = (x as f32 * scale, y as f32 * scale);
-        if y < oy || y > oy + self.view_height() {
+        if y < oy || y > oy + view_h {
             return None;
         }
         Some((x - ox, y - oy + open.scroll))
@@ -3687,6 +3714,7 @@ fn group_by_section(results: &mut [ResultItem]) {
 mod tests {
     use super::{Instant, SLIDE_TIME, Slide, fit_rows, group_by_section, mouse_moved, outside_updates, side_launcher_rect};
     use crate::dock::logic::Edge;
+    use crate::render::layout;
     use crate::search::{Action, Kind, ResultItem};
     use windows::Win32::Foundation::RECT;
 
@@ -3724,6 +3752,19 @@ mod tests {
         let titles: Vec<_> = results.iter().map(|r| r.title.as_str()).collect();
         assert_eq!(titles, ["wifi", "time", "app 1", "app 2", "file 1", "folder", "web"]);
     }
+
+    #[test]
+    fn side_results_hit_their_bottom_aligned_painted_rows() {
+        let sections = [0];
+        let column_height = 500.0;
+        let row_top = layout::row_top(0, &sections, column_height, true);
+        assert_eq!(
+            layout::row_at(row_top + layout::ROW_H / 2.0, &sections, column_height, true),
+            Some(0)
+        );
+        assert_eq!(layout::row_at(10.0, &sections, column_height, true), None);
+    }
+
     #[test]
     fn stationary_cursor_keeps_selection_across_layout_changes() {
         let mut last = Some((800, 600));

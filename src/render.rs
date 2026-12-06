@@ -205,6 +205,7 @@ const INPUT_TEXT_X: f32 = 52.0;
 
 pub struct Frame<'a> {
     pub palette: &'a Palette,
+    pub width: f32,
     pub text: &'a str,
     /// UTF-16 offsets into `text`.
     pub caret: u32,
@@ -250,8 +251,13 @@ pub fn surface_origin(bottom: bool, window_h: f32, view_h: f32) -> (f32, f32) {
     (PAD, surface_top(bottom, window_h, view_h))
 }
 
+#[cfg(test)]
 pub fn surface_width() -> f32 {
     WIDTH - 2.0 * PAD
+}
+
+pub fn surface_width_for(width: f32) -> f32 {
+    (width - 2.0 * PAD).max(1.0)
 }
 
 struct Formats {
@@ -1281,7 +1287,7 @@ unsafe fn draw_surface(
         let view_h = s.view_h;
         let dy = oy - s.scroll;
         rt.PushAxisAlignedClip(
-            &rect(0.0, oy - 2.0, WIDTH, oy + view_h + 2.0),
+            &rect(0.0, oy - 2.0, f.width, oy + view_h + 2.0),
             D2D1_ANTIALIAS_MODE_ALIASED,
         );
         if s.widgets.is_empty() {
@@ -1290,7 +1296,7 @@ unsafe fn draw_surface(
                 rt,
                 "Nothing matches",
                 &fm.small,
-                rect(ox, oy, ox + surface_width(), oy + 48.0),
+                rect(ox, oy, ox + surface_width_for(f.width), oy + 48.0),
                 brush,
             );
         }
@@ -1778,7 +1784,7 @@ unsafe fn draw_surface(
             let thumb_h = (view_h * view_h / content).max(24.0);
             let thumb_top = oy + (view_h - thumb_h) * (s.scroll / (content - view_h));
             brush.SetColor(&p.scrollbar);
-            let x = WIDTH - 5.0;
+            let x = f.width - 5.0;
             rt.FillRoundedRectangle(&rounded(rect(x, thumb_top, x + 2.5, thumb_top + thumb_h), 1.25), brush);
         }
         Ok(())

@@ -6,6 +6,7 @@
 
 use std::cell::Cell;
 use std::os::windows::io::AsRawHandle;
+use std::sync::Mutex;
 use std::sync::mpsc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -57,6 +58,18 @@ thread_local! {
 
 /// Checks between fresh registrations while Windows will not keep the space.
 const REREGISTER_EVERY: u32 = 10;
+
+static RESERVED: Mutex<Option<(Edge, RECT, RECT)>> = Mutex::new(None);
+
+/// The strip Explorer assigned to `edge` on `monitor`, if it is still active.
+pub fn reserved_rect(edge: Edge, monitor: RECT) -> Option<RECT> {
+    RESERVED
+        .lock()
+        .ok()?
+        .as_ref()
+        .filter(|(reserved_edge, reserved_monitor, _)| *reserved_edge == edge && *reserved_monitor == monitor)
+        .map(|(_, _, rect)| *rect)
+}
 
 /// How long quitting waits for the space to be given back. Explorer answers
 /// within its own 5 s limit, so this only ends a wait that went wrong.
@@ -173,17 +186,20 @@ fn run(edge: Edge, extent: f32, ready: mpsc::Sender<std::result::Result<usize, H
             return;
         }
     };
-    // Before registering: Explorer may still be busy removing an earlier
-    // space, and the UI thread must not wait for that.
+    if !register(hwnd) {
+        let error = Error::from_thread();
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+        let _ = ready.send(Err(error.code()));
+        return;
+    }
     if ready.send(Ok(hwnd.0 as usize)).is_err() {
+        unregister(hwnd);
         unsafe {
             let _ = DestroyWindow(hwnd);
         }
         return;
-    }
-    // A failure is retried by the check timer.
-    if !register(hwnd) {
-        eprintln!("could not keep space for the dock: {}", Error::from_thread());
     }
     unsafe {
         SetTimer(Some(hwnd), CHECK_TIMER, CHECK_MS, None);
@@ -284,6 +300,13 @@ fn register(hwnd: HWND) -> bool {
 fn unregister(hwnd: HWND) {
     let mut data = bar(hwnd);
     send(ABM_REMOVE, &mut data);
+    let mut reserved = RESERVED.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((edge, monitor, _)) = *reserved
+        && edge == EDGE.get()
+        && monitor == PLACED_FOR.get().1
+    {
+        *reserved = None;
+    }
 }
 
 /// `APPBARDATA` as `SHAppBarMessage` sends it to the taskbar: handles and
@@ -400,17 +423,12 @@ fn place(hwnd: HWND) {
         Edge::Right => data.rc.left = data.rc.right - extent,
     }
     send(ABM_QUERYPOS, &mut data);
-    // Keep the outward edge Windows moved, restoring only the strip's extent.
-    match EDGE.get() {
-        Edge::Bottom => data.rc.top = data.rc.bottom - extent,
-        Edge::Left => data.rc.right = data.rc.left + extent,
-        Edge::Right => data.rc.left = data.rc.right - extent,
-    }
     send(ABM_SETPOS, &mut data);
     // The window itself never moves or shows, so it needs no
     // ABM_WINDOWPOSCHANGED.
     STRIP.set(data.rc);
     PLACED_FOR.set((EDGE.get(), monitor, extent));
+    *RESERVED.lock().unwrap_or_else(|e| e.into_inner()) = Some((EDGE.get(), monitor, data.rc));
 }
 
 /// Places the strip again only if the edge, screen or strip extent changed,

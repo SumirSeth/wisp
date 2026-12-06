@@ -523,7 +523,7 @@ impl Settings {
                 "Launcher at the bottom",
                 "",
                 Kind::Toggle(c.position == "bottom"),
-                true,
+                crate::dock::logic::Edge::parse(&c.dock_edge) == crate::dock::logic::Edge::Bottom,
             );
             add("status", "Status", "", Kind::Heading, true);
             add(

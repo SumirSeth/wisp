@@ -43,6 +43,7 @@ struct Formats {
     /// A fallback tile's initial.
     letter: IDWriteTextFormat,
     time: IDWriteTextFormat,
+    side_time: IDWriteTextFormat,
     /// Measures the status slots, so their widths stay as they were.
     small: IDWriteTextFormat,
     /// The date and the status values: 11 px.
@@ -60,6 +61,16 @@ struct Formats {
     row: IDWriteTextFormat,
     /// Thumbnail titles, shortened with an ellipsis when they overrun.
     thumb_row: IDWriteTextFormat,
+}
+
+/// Taskbar-style chevron: up/down on the bottom dock, left/right on a side dock.
+fn chevron_glyph(open: bool, vertical: bool) -> &'static str {
+    match (vertical, open) {
+        (false, true) => "\u{E70D}",
+        (false, false) => "\u{E70E}",
+        (true, true) => "\u{E76C}",
+        (true, false) => "\u{E76B}",
+    }
 }
 
 /// The factories, fonts and text formats every dock window draws with. The
@@ -244,6 +255,7 @@ fn create_formats(dw: &IDWriteFactory, text: PCWSTR, display: PCWSTR, icons: PCW
         Ok(Formats {
             letter: format(display, DWRITE_FONT_WEIGHT_SEMI_BOLD, 15.0)?,
             time: format(text, DWRITE_FONT_WEIGHT_SEMI_BOLD, 14.0)?,
+            side_time: format(text, DWRITE_FONT_WEIGHT_SEMI_BOLD, 12.0)?,
             small: format(text, DWRITE_FONT_WEIGHT_NORMAL, 12.5)?,
             value: format(text, DWRITE_FONT_WEIGHT_NORMAL, 11.0)?,
             search: format(icons, DWRITE_FONT_WEIGHT_NORMAL, 21.0)?,
@@ -938,7 +950,10 @@ fn draw_flyout(target: &mut Target, frame: &FlyoutFrame) -> Result<()> {
 fn separator(target: &Target, frame: &Frame, x: f32) {
     let x = frame.snap(x);
     unsafe {
-        target.brush.SetColor(&frame.palette.divider);
+        target.brush.SetColor(&D2D1_COLOR_F {
+            a: if frame.palette.text.r > 0.5 { 0.14 } else { 0.12 },
+            ..frame.palette.text
+        });
         let area = if frame.edge.vertical() {
             frame.snap_rect(0.0, x, frame.layout.cross(frame.layout_scale), x + frame.hairline())
         } else {
@@ -987,7 +1002,9 @@ unsafe fn draw(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
             let item = index.checked_sub(1).and_then(|i| items.get(i + scroll));
             let transition = item.and_then(|item| frame.app_motion.get(&item.key));
             let (draw_x, opacity) = motion::app_slot(frame.layout, index, *scroll, frame.layout_scale, transition, now);
-            target.rt.SetTransform(&frame.band(base, draw_x, cross));
+            if frame.edge.vertical() {
+                target.rt.SetTransform(&frame.band(base, draw_x, cross));
+            }
             let active = item.is_some_and(|item| item.windows.iter().any(|window| window.hwnd == foreground));
             let progress = frame.hover_levels.get(index).copied().unwrap_or(0.0);
             if progress > 0.0 {
@@ -1074,7 +1091,8 @@ unsafe fn draw(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
                 continue;
             }
             let slot = logic::slot(frame.layout_scale);
-            let along = frame.layout.left(1, frame.layout_scale)
+            let first_app = usize::from(frame.layout.launcher);
+            let along = frame.layout.left(first_app, frame.layout_scale)
                 + (position - *scroll as f32) * frame.layout.apps.step(frame.layout_scale);
             target.rt.SetTransform(&frame.band(base, along, cross));
             let size = *app_icon_size * motion::zoom(opacity);
@@ -1102,7 +1120,9 @@ unsafe fn draw(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
                 text(&target.rt, &target.brush, &formats.letter, &initial, rect);
             }
         }
-        target.rt.SetTransform(&base);
+        if frame.edge.vertical() {
+            target.rt.SetTransform(&base);
+        }
         Ok(())
     }
 }
@@ -1196,14 +1216,24 @@ fn draw_status(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
         let part_width = frame.layout.part_width(part, frame.layout_scale);
         let left = along;
         let right = left + part_width;
-        unsafe {
-            target.rt.SetTransform(&frame.band(
-                base_transform,
-                along,
-                frame.layout.cross_left(part_width, frame.layout_scale),
-            ));
+        if frame.edge.vertical() {
+            unsafe {
+                target.rt.SetTransform(&frame.band(
+                    base_transform,
+                    along,
+                    frame.layout.cross_left(part_width, frame.layout_scale),
+                ));
+            }
         }
-        if *hover_part == Some(part) && *hover_part_level > 0.0 {
+        if part == Part::Chevron && frame.flyout_open {
+            tile(
+                target,
+                frame,
+                left + 2.0 * frame.layout_scale,
+                right - 2.0 * frame.layout_scale,
+                &p.row_selected,
+            );
+        } else if *hover_part == Some(part) && *hover_part_level > 0.0 {
             let mut color = p.row_selected;
             let eased = *hover_part_level * *hover_part_level * (3.0 - 2.0 * *hover_part_level);
             color.a *= eased * opacity;
@@ -1214,20 +1244,11 @@ fn draw_status(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
                 right - 2.0 * frame.layout_scale,
                 &color,
             );
-        } else if part == Part::Chevron && frame.flyout_open {
-            tile(
-                target,
-                frame,
-                left + 2.0 * frame.layout_scale,
-                right - 2.0 * frame.layout_scale,
-                &p.row_selected,
-            );
         }
         match part {
             Part::Chevron => {
                 unsafe { target.brush.SetColor(&p.icon) };
-                // Up opens the flyout and down closes it, as on the taskbar.
-                let glyph = if frame.flyout_open { "\u{E70D}" } else { "\u{E70E}" };
+                let glyph = chevron_glyph(frame.flyout_open, frame.edge.vertical());
                 let area = rect(
                     left,
                     TILE_TOP * frame.layout_scale,
@@ -1390,7 +1411,7 @@ fn draw_status(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
                         // The side dock keeps only the time, centered in its
                         // thin band; clicking it opens Notifications instead.
                         let area = rect(left, 14.0 * frame.layout_scale, right, 42.0 * frame.layout_scale);
-                        text(rt, brush, &formats.time, &status.time, area);
+                        text(rt, brush, &formats.side_time, &status.time, area);
                     } else {
                         text(rt, brush, &formats.time, &status.time, upper);
                         brush.SetColor(&p.subtext);
@@ -1428,20 +1449,30 @@ fn draw_status(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
                 target,
                 frame.dpi,
                 &exit.shown,
-                along + logic::slot(frame.layout_scale) / 2.0,
+                along,
                 (TILE_TOP + TILE_BOTTOM) / 2.0 * frame.layout_scale,
                 opacity,
                 1.0,
             )?;
         }
     }
-    unsafe { target.rt.SetTransform(&base_transform) };
+    if frame.edge.vertical() {
+        unsafe { target.rt.SetTransform(&base_transform) };
+    }
     Ok(())
 }
 
 #[cfg(test)]
 mod own_width_tests {
     use super::*;
+
+    #[test]
+    fn chevron_glyphs_match_taskbar_and_turn_on_side_edges() {
+        assert_eq!(chevron_glyph(false, false), "\u{E70E}");
+        assert_eq!(chevron_glyph(true, false), "\u{E70D}");
+        assert_eq!(chevron_glyph(false, true), "\u{E76B}");
+        assert_eq!(chevron_glyph(true, true), "\u{E76C}");
+    }
 
     #[test]
     fn percentage_measurement_is_cached_and_fits_stable_slots() -> Result<()> {

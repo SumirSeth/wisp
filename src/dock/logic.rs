@@ -42,12 +42,17 @@ pub enum Edge {
 }
 
 impl Edge {
-    pub fn parse(value: &str) -> Self {
+    pub fn try_parse(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
-            "left" => Self::Left,
-            "right" => Self::Right,
-            _ => Self::Bottom,
+            "bottom" | "top" => Some(Self::Bottom),
+            "left" => Some(Self::Left),
+            "right" => Some(Self::Right),
+            _ => None,
         }
+    }
+
+    pub fn parse(value: &str) -> Self {
+        Self::try_parse(value).unwrap_or_default()
     }
 
     pub fn name(self) -> &'static str {
@@ -315,11 +320,68 @@ impl PointerTrail {
         let (ax, ay) = (f64::from(origin.x), f64::from(origin.y));
         ray_hits_box(ax, ay, dx, dy, target) || (dy < 0.0 && ray_hits_box(ax, ay, dx, dy - 0.5 * scale, target))
     }
+
+    /// Applies the bottom-edge aim test in the side edge's local frame, where
+    /// "toward the popup" is always upward.
+    pub fn aiming_at_edge(
+        &self,
+        now: std::time::Instant,
+        anchor: windows::Win32::Foundation::RECT,
+        popup: windows::Win32::Foundation::RECT,
+        scale: f32,
+        edge: Edge,
+    ) -> bool {
+        if edge == Edge::Bottom {
+            return self.aiming_at(now, anchor, popup, scale);
+        }
+        let rotate_point = |point: windows::Win32::Foundation::POINT| match edge {
+            Edge::Left => windows::Win32::Foundation::POINT {
+                x: point.y,
+                y: -point.x,
+            },
+            Edge::Right => windows::Win32::Foundation::POINT { x: point.y, y: point.x },
+            Edge::Bottom => point,
+        };
+        let rotate_rect = |rect: windows::Win32::Foundation::RECT| {
+            let points = [
+                rotate_point(windows::Win32::Foundation::POINT {
+                    x: rect.left,
+                    y: rect.top,
+                }),
+                rotate_point(windows::Win32::Foundation::POINT {
+                    x: rect.right,
+                    y: rect.top,
+                }),
+                rotate_point(windows::Win32::Foundation::POINT {
+                    x: rect.left,
+                    y: rect.bottom,
+                }),
+                rotate_point(windows::Win32::Foundation::POINT {
+                    x: rect.right,
+                    y: rect.bottom,
+                }),
+            ];
+            windows::Win32::Foundation::RECT {
+                left: points.iter().map(|point| point.x).min().unwrap(),
+                top: points.iter().map(|point| point.y).min().unwrap(),
+                right: points.iter().map(|point| point.x).max().unwrap(),
+                bottom: points.iter().map(|point| point.y).max().unwrap(),
+            }
+        };
+        let mut rotated = self.clone();
+        for (point, _) in rotated.anchors.iter_mut().take(rotated.len).flatten() {
+            *point = rotate_point(*point);
+        }
+        if let Some((point, _)) = &mut rotated.latest {
+            *point = rotate_point(*point);
+        }
+        rotated.aiming_at(now, rotate_rect(anchor), rotate_rect(popup), scale)
+    }
 }
 
 #[cfg(test)]
 mod preview_aim_tests {
-    use super::{AIM_HOLD_MS, PointerTrail};
+    use super::{AIM_HOLD_MS, Edge, PointerTrail};
     use std::time::{Duration, Instant};
     use windows::Win32::Foundation::{POINT, RECT};
 
@@ -408,6 +470,7 @@ mod preview_aim_tests {
             trail.record(pt(960 + delta.0, 1020 + delta.1), now, 1.0);
             assert!(!trail.aiming_at(now, ANCHOR, POPUP, 1.0), "delta {delta:?}");
         }
+
         // Moving diagonally away past the popup's outer edge also releases immediately.
         let mut away = PointerTrail::default();
         away.record(pt(600, 1030), base, 1.0);
@@ -428,6 +491,53 @@ mod preview_aim_tests {
         let down = base + Duration::from_millis(35);
         reversed.record(pt(1002, 1026), down, 1.0);
         assert!(!reversed.aiming_at(down, ANCHOR, POPUP, 1.0));
+    }
+
+    #[test]
+    fn side_preview_aim_uses_the_dock_edges_local_frame() {
+        let base = Instant::now();
+        let now = base + Duration::from_millis(20);
+        for (edge, anchor, popup, start, current) in [
+            (
+                Edge::Left,
+                RECT {
+                    left: 0,
+                    top: 500,
+                    right: 56,
+                    bottom: 556,
+                },
+                RECT {
+                    left: 62,
+                    top: 330,
+                    right: 722,
+                    bottom: 494,
+                },
+                pt(28, 528),
+                pt(58, 500),
+            ),
+            (
+                Edge::Right,
+                RECT {
+                    left: 1864,
+                    top: 500,
+                    right: 1920,
+                    bottom: 556,
+                },
+                RECT {
+                    left: 1204,
+                    top: 330,
+                    right: 1858,
+                    bottom: 494,
+                },
+                pt(1892, 528),
+                pt(1858, 500),
+            ),
+        ] {
+            let mut trail = PointerTrail::default();
+            trail.record(start, base, 1.0);
+            trail.record(current, now, 1.0);
+            assert!(trail.aiming_at_edge(now, anchor, popup, 1.0, edge), "{edge:?}");
+        }
     }
 
     #[test]
@@ -1257,6 +1367,16 @@ impl RowLayout {
         }
     }
 
+    /// The part's extent across the dock: its own width on a side, the full
+    /// dock thickness across the bottom.
+    pub fn part_cross(self, part: Part, scale: f32) -> f32 {
+        if self.edge.vertical() {
+            self.part_width(part, scale)
+        } else {
+            height(scale)
+        }
+    }
+
     /// How far a part runs along the dock: one band down a side, its own
     /// width across the bottom.
     pub fn part_along(self, part: Part, scale: f32) -> f32 {
@@ -1272,9 +1392,9 @@ impl RowLayout {
             let Some(left) = self.part_left(*part, scale) else {
                 return false;
             };
-            let width = self.part_width(*part, scale);
-            let origin = self.cross_left(width, scale);
-            (left..left + self.part_along(*part, scale)).contains(&x) && (origin..origin + width).contains(&y)
+            let cross = self.part_cross(*part, scale);
+            let origin = self.cross_left(cross, scale);
+            (left..left + self.part_along(*part, scale)).contains(&x) && (origin..origin + cross).contains(&y)
         })
     }
 
@@ -1583,12 +1703,17 @@ pub const FLYOUT_COLUMNS: usize = 5;
 pub const FLYOUT_GAP: f32 = 8.0;
 
 /// The flyout's size in DIPs for `count` icons; no icons need no space.
+#[cfg(test)]
 pub fn flyout_size(count: usize) -> (f32, f32) {
+    flyout_size_with_columns(count, FLYOUT_COLUMNS)
+}
+
+pub fn flyout_size_with_columns(count: usize, columns: usize) -> (f32, f32) {
     if count == 0 {
         return (0.0, 0.0);
     }
-    let columns = count.min(FLYOUT_COLUMNS);
-    let rows = count.div_ceil(FLYOUT_COLUMNS);
+    let columns = count.min(columns.max(1));
+    let rows = count.div_ceil(columns);
     (
         2.0 * FLYOUT_PAD + columns as f32 * FLYOUT_CELL,
         2.0 * FLYOUT_PAD + rows as f32 * FLYOUT_CELL,
@@ -1596,20 +1721,32 @@ pub fn flyout_size(count: usize) -> (f32, f32) {
 }
 
 /// The cell's top-left corner.
+#[cfg(test)]
 pub fn flyout_cell(index: usize) -> (f32, f32) {
+    flyout_cell_with_columns(index, FLYOUT_COLUMNS)
+}
+
+pub fn flyout_cell_with_columns(index: usize, columns: usize) -> (f32, f32) {
+    let columns = columns.max(1);
     (
-        FLYOUT_PAD + (index % FLYOUT_COLUMNS) as f32 * FLYOUT_CELL,
-        FLYOUT_PAD + (index / FLYOUT_COLUMNS) as f32 * FLYOUT_CELL,
+        FLYOUT_PAD + (index % columns) as f32 * FLYOUT_CELL,
+        FLYOUT_PAD + (index / columns) as f32 * FLYOUT_CELL,
     )
 }
 
+#[cfg(test)]
 pub fn flyout_hit(x: f32, y: f32, count: usize) -> Option<usize> {
+    flyout_hit_with_columns(x, y, count, FLYOUT_COLUMNS)
+}
+
+pub fn flyout_hit_with_columns(x: f32, y: f32, count: usize, columns: usize) -> Option<usize> {
     if x < FLYOUT_PAD || y < FLYOUT_PAD {
         return None;
     }
+    let columns = columns.max(1);
     let column = ((x - FLYOUT_PAD) / FLYOUT_CELL) as usize;
-    let index = ((y - FLYOUT_PAD) / FLYOUT_CELL) as usize * FLYOUT_COLUMNS + column;
-    (column < FLYOUT_COLUMNS && index < count).then_some(index)
+    let index = ((y - FLYOUT_PAD) / FLYOUT_CELL) as usize * columns + column;
+    (column < columns && index < count).then_some(index)
 }
 
 /// Wheel delta per volume percent, for 2% per 120-delta notch.
@@ -1781,12 +1918,21 @@ mod tests {
             ("bottom", Edge::Bottom, "bottom", false),
             ("LEFT", Edge::Left, "left", true),
             (" right ", Edge::Right, "right", true),
+            (" TOP ", Edge::Bottom, "bottom", false),
             ("unknown", Edge::Bottom, "bottom", false),
         ] {
             assert_eq!(Edge::parse(value), edge);
             assert_eq!(edge.name(), name);
             assert_eq!(edge.vertical(), vertical);
         }
+    }
+
+    #[test]
+    fn flyout_can_fit_more_rows_by_using_the_available_width() {
+        assert_eq!(flyout_size_with_columns(11, 3), (136.0, 176.0));
+        assert_eq!(flyout_cell_with_columns(4, 3), (48.0, 48.0));
+        assert_eq!(flyout_hit_with_columns(49.0, 49.0, 11, 3), Some(4));
+        assert_eq!(flyout_hit_with_columns(129.0, 10.0, 11, 3), None);
     }
 
     #[test]
@@ -2934,9 +3080,12 @@ mod tests {
         assert_eq!(chevron, 170.0);
         assert_eq!(row.part_left(Part::Tray(0), 1.0), Some(198.0));
         assert_eq!(row.part_hit(chevron + 1.0, 20.0, &tray, 1.0), Some(Part::Chevron));
+        assert_eq!(row.part_hit(chevron + 1.0, 55.0, &tray, 1.0), Some(Part::Chevron));
+        assert_eq!(row.part_hit(199.0, 55.0, &tray, 1.0), Some(Part::Tray(0)));
         let status = row.part_left(Part::Status, 1.0).unwrap();
         assert_eq!(status, 271.0);
         assert_eq!(row.part_hit(status - 1.0, 20.0, &tray, 1.0), None);
+        assert_eq!(row.part_hit(status + 1.0, 55.0, &tray, 1.0), Some(Part::Status));
         // Inline icons are capped; hidden icons still need the chevron.
         assert_eq!(
             parts(Some(TrayLayout {

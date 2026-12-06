@@ -119,7 +119,7 @@ Type `wifi` or `bluetooth` to go straight to a list.
 
 ### Dock
 
-The dock appears when the pointer touches its screen edge: the bottom by default, or the left or right edge when `dock_edge` says so. It hides when you move away. Down a side the dock becomes a vertical column as thick as the bottom bar, showing just the time; clicking it opens Notifications just like the bottom dock, the launcher grows out of that edge, and windows animate to and from it. To keep it on screen, turn on **Keep the dock visible** in Settings; maximized windows then stop clear of it. Full-screen apps hide it; touch its edge to reveal it until you move away, in either mode. This works with borderless fullscreen apps; exclusive fullscreen games may block overlays. With autohide on, turn on **Hide only when windows overlap** to keep the dock shown on an empty desktop.
+The dock appears when the pointer touches its screen edge: the bottom by default, or the left or right edge when `dock_edge` says so. It hides when you move away. Down a side the dock becomes a vertical column as thick as the bottom bar, showing just the time; clicking it opens Notifications just like the bottom dock, the launcher grows out of that edge, and windows animate to and from it. To keep it on screen, turn on **Keep the dock visible** in Settings; maximized windows then stop clear of it. Full-screen apps hide the dock by default, and touching its edge does not reveal it unless **Show over fullscreen apps** is enabled. This works with borderless fullscreen apps; exclusive fullscreen games may block overlays. With autohide on, turn on **Hide only when windows overlap** to keep the dock shown on an empty desktop.
 
 | Do this | To |
 | --- | --- |
