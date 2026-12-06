@@ -14,13 +14,17 @@ const PRESETS: [&str; 9] = [
 impl Settings {
     pub(super) fn page_rows(&self, rows: &mut Vec<Control>) {
         let c = &self.config;
+        let edge = crate::dock::logic::Edge::parse(&c.dock_edge);
+        let edge_name = edge.name();
         let mut add =
             |id: &str, label: &str, hint: &str, kind: Kind| rows.push(Control::new(id, label, hint, kind, true));
         if let Some(step) = self.welcome {
             if step == 0 {
                 add(
                     "intro",
-                    "Move the pointer to the bottom edge of the screen to see the dock. Press the shortcut, type a few letters of an app or file, and press Enter.",
+                    &format!(
+                        "Move the pointer to the {edge_name} edge of the screen to see the dock. Press the shortcut, type a few letters of an app or file, and press Enter."
+                    ),
                     "",
                     Kind::Heading,
                 );
@@ -142,7 +146,11 @@ impl Settings {
                 if self.advanced {
                     add(
                         "dock_margin",
-                        "Gap below the dock",
+                        if edge.vertical() {
+                            "Gap beside the dock"
+                        } else {
+                            "Gap below the dock"
+                        },
                         "",
                         Kind::Slider {
                             value: c.dock_margin,

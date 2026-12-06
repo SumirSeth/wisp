@@ -452,6 +452,25 @@ impl Settings {
                 },
                 c.dock,
             );
+            let edge = crate::dock::logic::Edge::parse(&c.dock_edge);
+            let edge_choices = [("bottom", "Bottom"), ("left", "Left"), ("right", "Right")];
+            let edge_selected = edge_choices
+                .iter()
+                .position(|(value, _)| *value == edge.name())
+                .unwrap_or(0);
+            add(
+                "dock_edge",
+                "Edge",
+                "",
+                Kind::Select {
+                    choices: edge_choices
+                        .into_iter()
+                        .map(|(value, label)| (value.into(), label.into()))
+                        .collect(),
+                    selected: edge_selected,
+                },
+                c.dock,
+            );
             add(
                 "dock_search_button",
                 "Search button",
@@ -504,7 +523,7 @@ impl Settings {
                 "Launcher at the bottom",
                 "",
                 Kind::Toggle(c.position == "bottom"),
-                true,
+                crate::dock::logic::Edge::parse(&c.dock_edge) == crate::dock::logic::Edge::Bottom,
             );
             add("status", "Status", "", Kind::Heading, true);
             add(
@@ -2255,6 +2274,8 @@ mod tests {
         assert!(!s.store.load().unwrap().dock_status_icons.contains(&"sound".into()));
         activate(&mut s, "dock_screen", 1);
         assert_eq!(s.store.load().unwrap().dock_screen, "main");
+        activate(&mut s, "dock_edge", 2);
+        assert_eq!(s.store.load().unwrap().dock_edge, "right");
         let i = s.controls.iter().position(|c| c.id == "hotkey").unwrap();
         s.focus_to(Some(i));
         s.editor.select_all();

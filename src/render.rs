@@ -16,6 +16,7 @@ use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 use windows::core::{Interface, PCWSTR, Result, w};
 use windows_numerics::{Matrix3x2, Vector2};
 
+use crate::dock::logic::Edge;
 use crate::indexer::IconPixels;
 use crate::search::{Kind, ResultItem};
 use crate::surface::nav::{self, Rect};
@@ -105,9 +106,14 @@ pub mod layout {
     }
 
     /// Where a surface's widgets start. At the bottom of the screen the
-    /// surface fills the window above the query box.
-    pub fn surface_top(bottom: bool) -> f32 {
-        if bottom { LIST_PAD } else { LIST_TOP }
+    /// surface fills the rows above the query box, even in a taller window
+    /// grown from a side dock.
+    pub fn surface_top(bottom: bool, window_h: f32, view_h: f32) -> f32 {
+        if bottom {
+            (window_h - LIST_TOP - view_h).max(LIST_PAD)
+        } else {
+            LIST_TOP
+        }
     }
 
     #[cfg(test)]
@@ -124,6 +130,23 @@ pub mod layout {
             assert_eq!(row_top(0, &[0; 3], h, true), 110.0);
             assert_eq!(row_top(2, &[0; 3], h, true), 6.0);
             assert_eq!(row_top(1, &[0; 3], h, false), 117.0);
+        }
+
+        #[test]
+        fn surface_and_rows_share_the_bottom_anchor_in_a_tall_window() {
+            assert_eq!(surface_top(true, INPUT_H, 0.0), LIST_PAD);
+            for rows in 1..=4 {
+                let h = height(rows);
+                let view_h = rows as f32 * ROW_H;
+                assert_eq!(surface_top(true, h, view_h), LIST_PAD);
+                let tall = h + 160.0;
+                assert_eq!(surface_top(true, tall, view_h), LIST_PAD + 160.0);
+                // The last visible result is the top of the rows area.
+                assert_eq!(
+                    row_top(rows - 1, &[0; 4][..rows], tall, true),
+                    surface_top(true, tall, view_h)
+                );
+            }
         }
 
         #[test]
@@ -182,6 +205,7 @@ const INPUT_TEXT_X: f32 = 52.0;
 
 pub struct Frame<'a> {
     pub palette: &'a Palette,
+    pub width: f32,
     pub text: &'a str,
     /// UTF-16 offsets into `text`.
     pub caret: u32,
@@ -201,6 +225,8 @@ pub struct Frame<'a> {
     pub surface: Option<SurfaceFrame<'a>>,
     /// The query box is at the bottom and results stack upward.
     pub bottom: bool,
+    /// The edge this launcher grew from, for pinning content during a morph.
+    pub edge: Edge,
     pub opacity: f32,
     pub dock_opacity: f32,
     pub radius: f32,
@@ -220,12 +246,17 @@ pub struct SurfaceFrame<'a> {
 }
 
 /// Where the surface's widgets start, in window DIPs.
-pub fn surface_origin(bottom: bool) -> (f32, f32) {
-    (PAD, surface_top(bottom))
+pub fn surface_origin(bottom: bool, window_h: f32, view_h: f32) -> (f32, f32) {
+    (PAD, surface_top(bottom, window_h, view_h))
 }
 
+#[cfg(test)]
 pub fn surface_width() -> f32 {
     WIDTH - 2.0 * PAD
+}
+
+pub fn surface_width_for(width: f32) -> f32 {
+    (width - 2.0 * PAD).max(1.0)
 }
 
 struct Formats {
@@ -550,7 +581,7 @@ impl Renderer {
             crate::theme::paint_background(&rt, &target.brush, frame.palette, frame.radius);
             let size = rt.GetSize();
             let (width, height) = frame.content_size.unwrap_or((size.width, size.height));
-            let (x, y) = crate::morph::content_offset(size.width, size.height, width, height);
+            let (x, y) = crate::morph::content_offset_on(frame.edge, size.width, size.height, width, height);
             let layer = |opacity| D2D1_LAYER_PARAMETERS {
                 contentBounds: rect(-10000., -10000., 10000., 10000.),
                 opacity,
@@ -844,7 +875,8 @@ unsafe fn draw_frame(
 
         // The query box is drawn from y = 0 and moved to where it sits.
         let window_h = f.content_size.map_or(rt.GetSize().height, |s| s.1);
-        let (ox, oy) = crate::morph::content_offset(rt.GetSize().width, rt.GetSize().height, width, window_h);
+        let (ox, oy) =
+            crate::morph::content_offset_on(f.edge, rt.GetSize().width, rt.GetSize().height, width, window_h);
         let input_y = input_top(window_h, f.bottom);
         rt.SetTransform(&Matrix3x2::translation(ox, oy + input_y));
         let mid = INPUT_H / 2.0;
@@ -1249,11 +1281,12 @@ unsafe fn draw_surface(
         let p = f.palette;
         let brush = &t.brush;
         let accent = &t.accent;
-        let (ox, oy) = surface_origin(f.bottom);
+        let window_h = f.content_size.map_or(rt.GetSize().height, |s| s.1);
+        let (ox, oy) = surface_origin(f.bottom, window_h, s.view_h);
         let view_h = s.view_h;
         let dy = oy - s.scroll;
         rt.PushAxisAlignedClip(
-            &rect(0.0, oy - 2.0, WIDTH, oy + view_h + 2.0),
+            &rect(0.0, oy - 2.0, f.width, oy + view_h + 2.0),
             D2D1_ANTIALIAS_MODE_ALIASED,
         );
         if s.widgets.is_empty() {
@@ -1262,7 +1295,7 @@ unsafe fn draw_surface(
                 rt,
                 "Nothing matches",
                 &fm.small,
-                rect(ox, oy, ox + surface_width(), oy + 48.0),
+                rect(ox, oy, ox + surface_width_for(f.width), oy + 48.0),
                 brush,
             );
         }
@@ -1750,7 +1783,7 @@ unsafe fn draw_surface(
             let thumb_h = (view_h * view_h / content).max(24.0);
             let thumb_top = oy + (view_h - thumb_h) * (s.scroll / (content - view_h));
             brush.SetColor(&p.scrollbar);
-            let x = WIDTH - 5.0;
+            let x = f.width - 5.0;
             rt.FillRoundedRectangle(&rounded(rect(x, thumb_top, x + 2.5, thumb_top + thumb_h), 1.25), brush);
         }
         Ok(())

@@ -29,6 +29,47 @@ pub fn glided(
     distance <= MAX_GLIDE_SPEED * elapsed.max(MIN_SAMPLE_GAP).as_secs_f64()
 }
 
+/// Which screen edge the dock sits on: `dock_edge` in the config.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Edge {
+    /// Along the bottom, with the row running left to right.
+    #[default]
+    Bottom,
+    /// Down the left side, with the row running top to bottom.
+    Left,
+    /// Down the right side, with the row running top to bottom.
+    Right,
+}
+
+impl Edge {
+    pub fn try_parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "bottom" | "top" => Some(Self::Bottom),
+            "left" => Some(Self::Left),
+            "right" => Some(Self::Right),
+            _ => None,
+        }
+    }
+
+    pub fn parse(value: &str) -> Self {
+        Self::try_parse(value).unwrap_or_default()
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Bottom => "bottom",
+            Self::Left => "left",
+            Self::Right => "right",
+        }
+    }
+
+    /// A side edge runs the dock down the screen: its row becomes a column,
+    /// and the pointer reaches it along x instead of y.
+    pub fn vertical(self) -> bool {
+        !matches!(self, Self::Bottom)
+    }
+}
+
 /// Hold one downward crossing of a shared monitor edge inside the dock's span.
 /// All coordinates are physical pixels; right and bottom edges are exclusive.
 /// This only decides geometry and never reads or changes the actual pointer.
@@ -279,11 +320,68 @@ impl PointerTrail {
         let (ax, ay) = (f64::from(origin.x), f64::from(origin.y));
         ray_hits_box(ax, ay, dx, dy, target) || (dy < 0.0 && ray_hits_box(ax, ay, dx, dy - 0.5 * scale, target))
     }
+
+    /// Applies the bottom-edge aim test in the side edge's local frame, where
+    /// "toward the popup" is always upward.
+    pub fn aiming_at_edge(
+        &self,
+        now: std::time::Instant,
+        anchor: windows::Win32::Foundation::RECT,
+        popup: windows::Win32::Foundation::RECT,
+        scale: f32,
+        edge: Edge,
+    ) -> bool {
+        if edge == Edge::Bottom {
+            return self.aiming_at(now, anchor, popup, scale);
+        }
+        let rotate_point = |point: windows::Win32::Foundation::POINT| match edge {
+            Edge::Left => windows::Win32::Foundation::POINT {
+                x: point.y,
+                y: -point.x,
+            },
+            Edge::Right => windows::Win32::Foundation::POINT { x: point.y, y: point.x },
+            Edge::Bottom => point,
+        };
+        let rotate_rect = |rect: windows::Win32::Foundation::RECT| {
+            let points = [
+                rotate_point(windows::Win32::Foundation::POINT {
+                    x: rect.left,
+                    y: rect.top,
+                }),
+                rotate_point(windows::Win32::Foundation::POINT {
+                    x: rect.right,
+                    y: rect.top,
+                }),
+                rotate_point(windows::Win32::Foundation::POINT {
+                    x: rect.left,
+                    y: rect.bottom,
+                }),
+                rotate_point(windows::Win32::Foundation::POINT {
+                    x: rect.right,
+                    y: rect.bottom,
+                }),
+            ];
+            windows::Win32::Foundation::RECT {
+                left: points.iter().map(|point| point.x).min().unwrap(),
+                top: points.iter().map(|point| point.y).min().unwrap(),
+                right: points.iter().map(|point| point.x).max().unwrap(),
+                bottom: points.iter().map(|point| point.y).max().unwrap(),
+            }
+        };
+        let mut rotated = self.clone();
+        for (point, _) in rotated.anchors.iter_mut().take(rotated.len).flatten() {
+            *point = rotate_point(*point);
+        }
+        if let Some((point, _)) = &mut rotated.latest {
+            *point = rotate_point(*point);
+        }
+        rotated.aiming_at(now, rotate_rect(anchor), rotate_rect(popup), scale)
+    }
 }
 
 #[cfg(test)]
 mod preview_aim_tests {
-    use super::{AIM_HOLD_MS, PointerTrail};
+    use super::{AIM_HOLD_MS, Edge, PointerTrail};
     use std::time::{Duration, Instant};
     use windows::Win32::Foundation::{POINT, RECT};
 
@@ -372,6 +470,7 @@ mod preview_aim_tests {
             trail.record(pt(960 + delta.0, 1020 + delta.1), now, 1.0);
             assert!(!trail.aiming_at(now, ANCHOR, POPUP, 1.0), "delta {delta:?}");
         }
+
         // Moving diagonally away past the popup's outer edge also releases immediately.
         let mut away = PointerTrail::default();
         away.record(pt(600, 1030), base, 1.0);
@@ -392,6 +491,53 @@ mod preview_aim_tests {
         let down = base + Duration::from_millis(35);
         reversed.record(pt(1002, 1026), down, 1.0);
         assert!(!reversed.aiming_at(down, ANCHOR, POPUP, 1.0));
+    }
+
+    #[test]
+    fn side_preview_aim_uses_the_dock_edges_local_frame() {
+        let base = Instant::now();
+        let now = base + Duration::from_millis(20);
+        for (edge, anchor, popup, start, current) in [
+            (
+                Edge::Left,
+                RECT {
+                    left: 0,
+                    top: 500,
+                    right: 56,
+                    bottom: 556,
+                },
+                RECT {
+                    left: 62,
+                    top: 330,
+                    right: 722,
+                    bottom: 494,
+                },
+                pt(28, 528),
+                pt(58, 500),
+            ),
+            (
+                Edge::Right,
+                RECT {
+                    left: 1864,
+                    top: 500,
+                    right: 1920,
+                    bottom: 556,
+                },
+                RECT {
+                    left: 1204,
+                    top: 330,
+                    right: 1858,
+                    bottom: 494,
+                },
+                pt(1892, 528),
+                pt(1858, 500),
+            ),
+        ] {
+            let mut trail = PointerTrail::default();
+            trail.record(start, base, 1.0);
+            trail.record(current, now, 1.0);
+            assert!(trail.aiming_at_edge(now, anchor, popup, 1.0, edge), "{edge:?}");
+        }
     }
 
     #[test]
@@ -450,6 +596,100 @@ mod preview_aim_tests {
             assert!(!trail.aiming_at(side, anchor, popup, scale), "scale {scale}");
         }
     }
+}
+
+/// The same hold on a side edge: turn the space so the edge the pointer
+/// reaches lies at its bottom, reuse [`bottom_edge_hold`], then turn back.
+/// A side edge spans y, so the dock's span is still a range of y in screen
+/// space and of x once turned, and needs no rescaling.
+pub fn edge_hold(
+    edge: Edge,
+    monitors: &[windows::Win32::Foundation::RECT],
+    previous: windows::Win32::Foundation::POINT,
+    current: windows::Win32::Foundation::POINT,
+    dock_span: std::ops::Range<i32>,
+    already_held: bool,
+) -> Option<windows::Win32::Foundation::POINT> {
+    use windows::Win32::Foundation::{POINT, RECT};
+    if edge == Edge::Bottom {
+        return bottom_edge_hold(monitors, previous, current, dock_span, already_held);
+    }
+    // One quarter turn each way: left turns by -90 degrees, right by 90.
+    // Left mirrors through -1 - x so the seam pixel stays its own pixel
+    // instead of landing one pixel inside the screen.
+    let turn = |point: POINT| match edge {
+        Edge::Left => POINT {
+            x: point.y,
+            y: -1 - point.x,
+        },
+        _ => POINT { x: point.y, y: point.x },
+    };
+    let back = |point: POINT| match edge {
+        Edge::Left => POINT {
+            x: -1 - point.y,
+            y: point.x,
+        },
+        _ => POINT { x: point.y, y: point.x },
+    };
+    let monitors: Vec<RECT> = monitors
+        .iter()
+        .map(|rect| {
+            let a = turn(POINT {
+                x: rect.left,
+                y: rect.top,
+            });
+            // Turn the last pixel inside, not the exclusive corner, so the
+            // turned rectangle covers exactly the same pixels.
+            let b = turn(POINT {
+                x: rect.right - 1,
+                y: rect.bottom - 1,
+            });
+            RECT {
+                left: a.x.min(b.x),
+                top: a.y.min(b.y),
+                right: a.x.max(b.x) + 1,
+                bottom: a.y.max(b.y) + 1,
+            }
+        })
+        .collect();
+    bottom_edge_hold(&monitors, turn(previous), turn(current), dock_span, already_held).map(back)
+}
+
+/// Whether the pointer rests in the two-pixel band at the seam it was held on.
+pub fn at_held_edge_on(
+    edge: Edge,
+    monitor: windows::Win32::Foundation::RECT,
+    cursor: windows::Win32::Foundation::POINT,
+    dock_span: &std::ops::Range<i32>,
+) -> bool {
+    if edge == Edge::Bottom {
+        return at_held_edge(monitor, cursor, dock_span);
+    }
+    use windows::Win32::Foundation::{POINT, RECT};
+    let turn = |point: POINT| match edge {
+        Edge::Left => POINT {
+            x: point.y,
+            y: -1 - point.x,
+        },
+        _ => POINT { x: point.y, y: point.x },
+    };
+    let a = turn(POINT {
+        x: monitor.left,
+        y: monitor.top,
+    });
+    // Turn the last pixel inside, not the exclusive corner, so the turned
+    // rectangle covers exactly the same pixels.
+    let b = turn(POINT {
+        x: monitor.right - 1,
+        y: monitor.bottom - 1,
+    });
+    let turned = RECT {
+        left: a.x.min(b.x),
+        top: a.y.min(b.y),
+        right: a.x.max(b.x) + 1,
+        bottom: a.y.max(b.y) + 1,
+    };
+    at_held_edge(turned, turn(cursor), dock_span)
 }
 
 #[cfg(test)]
@@ -742,14 +982,17 @@ pub fn separator_width(scale: f32) -> f32 {
     SEPARATOR * scale
 }
 
+#[cfg(test)]
 pub fn left(index: usize) -> f32 {
     PAD + index as f32 * SLOT
 }
 
+#[cfg(test)]
 pub fn left_scaled(index: usize, scale: f32) -> f32 {
     left(index) * scale
 }
 
+#[cfg(test)]
 pub fn hit(x: f32, y: f32, running: usize) -> Option<usize> {
     if !(0.0..HEIGHT).contains(&y) {
         return None;
@@ -757,6 +1000,7 @@ pub fn hit(x: f32, y: f32, running: usize) -> Option<usize> {
     (0..1 + running).find(|&i| (left(i)..left(i) + SLOT).contains(&x))
 }
 
+#[cfg(test)]
 pub fn hit_scaled(x: f32, y: f32, running: usize, scale: f32) -> Option<usize> {
     hit(x / scale, y / scale, running)
 }
@@ -766,6 +1010,7 @@ pub fn hit_scaled(x: f32, y: f32, running: usize, scale: f32) -> Option<usize> {
 pub struct AppLayout {
     pub count: usize,
     pub pinned: usize,
+    pub edge: Edge,
 }
 
 impl AppLayout {
@@ -775,8 +1020,26 @@ impl AppLayout {
     pub fn gap(self) -> f32 {
         if self.divider() { SEPARATOR } else { 0.0 }
     }
+    /// How far apart the slots run: across the bottom, a slot apart; down a
+    /// side, one band apart, so the icons keep the dock's own thickness.
+    pub fn step(self, scale: f32) -> f32 {
+        if self.edge.vertical() {
+            height(scale)
+        } else {
+            slot(scale)
+        }
+    }
+    /// What a slot spans across the dock, the other way round from its step.
+    pub fn cross(self, scale: f32) -> f32 {
+        if self.edge.vertical() {
+            slot(scale)
+        } else {
+            height(scale)
+        }
+    }
     pub fn left(self, index: usize, scale: f32) -> f32 {
-        (left(index)
+        let step = if self.edge.vertical() { HEIGHT } else { SLOT };
+        (PAD + index as f32 * step
             + if self.divider() && index > self.pinned {
                 SEPARATOR
             } else {
@@ -784,21 +1047,25 @@ impl AppLayout {
             })
             * scale
     }
+    /// `y` is measured from the first slot's own edge across the dock.
     pub fn hit(self, x: f32, y: f32, scale: f32) -> Option<usize> {
-        if !self.divider() {
-            return hit_scaled(x, y, self.count, scale);
-        }
-        if !(0.0..height(scale)).contains(&y) {
+        if !(0.0..self.cross(scale)).contains(&y) {
             return None;
         }
-        (0..=self.count).find(|&i| (self.left(i, scale)..self.left(i, scale) + slot(scale)).contains(&x))
+        (0..=self.count).find(|&i| {
+            let left = self.left(i, scale);
+            (left..left + self.step(scale)).contains(&x)
+        })
     }
     /// Clamps a drag to an app slot, including the divider and outside edges.
     pub fn slot_at(self, x: f32, scale: f32) -> Option<usize> {
         if self.count == 0 {
             return None;
         }
-        let x = x.clamp(self.left(1, scale), self.left(self.count, scale) + slot(scale) - 0.01);
+        let x = x.clamp(
+            self.left(1, scale),
+            self.left(self.count, scale) + self.step(scale) - 0.01,
+        );
         self.hit(x, 0.0, scale).or(Some(
             if x < self.left(self.pinned + 1, scale) - separator_width(scale) / 2.0 {
                 self.pinned
@@ -812,17 +1079,17 @@ impl AppLayout {
     pub fn drop_target(self, x: f32, scale: f32, scroll: usize, pins: usize) -> Option<DropTarget> {
         let mut index = self.slot_at(x, scale)? - 1 + scroll;
         let boundary = if pins == 0 {
-            self.left(1, scale) + slot(scale) / 2.0
+            self.left(1, scale) + self.step(scale) / 2.0
         } else if pins < scroll {
             f32::NEG_INFINITY
         } else if pins >= scroll + self.count {
-            self.left(pins - scroll, scale) + slot(scale)
+            self.left(pins - scroll, scale) + self.step(scale)
         } else {
             self.left(pins - scroll + 1, scale) - self.gap() * scale / 2.0
         };
         let pinned = x < boundary;
         // The pin side of the gap appends to the pins instead of replacing the last pin's slot.
-        if pinned && self.divider() && x >= self.left(self.pinned, scale) + slot(scale) {
+        if pinned && self.divider() && x >= self.left(self.pinned, scale) + self.step(scale) {
             index = pins;
         }
         Some(DropTarget { index, pinned })
@@ -938,35 +1205,61 @@ pub struct RowLayout {
     pub tray: Option<TrayLayout>,
     pub status: StatusPlacement,
     pub percent_width: f32,
+    /// Which screen edge it sits on: a side edge turns the row into a column.
+    pub edge: Edge,
 }
 
 impl RowLayout {
+    /// Blocks along the dock, in DIPs from its start: left to right across
+    /// the bottom, top to bottom down a side.
     pub fn sections(self, scale: f32) -> impl Iterator<Item = (Section, f32, f32)> {
         let mut x = pad(scale);
         let mut previous = None;
         self.order.into_iter().filter_map(move |section| {
-            let width = match section {
-                Section::Launcher if self.launcher => SLOT,
-                Section::Launcher => 0.0,
-                Section::Apps => self.apps.count as f32 * SLOT + self.apps.gap(),
-                Section::Tray => self.tray.map_or(0.0, |tray| {
-                    tray.chevron_width() + tray.inline.min(MAX_INLINE) as f32 * TRAY_W
-                }),
-                Section::Status => {
-                    if self.status.group.contains(&true) {
-                        STATUS_W
-                    } else {
-                        0.0
+            let width = {
+                let along = match section {
+                    Section::Launcher if self.launcher => SLOT,
+                    Section::Launcher => 0.0,
+                    Section::Apps => self.apps.count as f32 * SLOT + self.apps.gap(),
+                    Section::Tray => self.tray.map_or(0.0, |tray| {
+                        tray.chevron_width() + tray.inline.min(MAX_INLINE) as f32 * TRAY_W
+                    }),
+                    Section::Status => {
+                        if self.status.group.contains(&true) {
+                            STATUS_W
+                        } else {
+                            0.0
+                        }
                     }
-                }
-                Section::Icon(item) => {
-                    if self.status.icons[item as usize] {
-                        own_icon_width(item, self.percent_width)
-                    } else {
-                        0.0
+                    Section::Icon(item) => {
+                        if self.status.icons[item as usize] {
+                            own_icon_width(item, self.percent_width)
+                        } else {
+                            0.0
+                        }
                     }
+                    Section::Clock => CLOCK_W,
+                };
+                // Down a side every block is one band tall however wide it is.
+                if along == 0.0 {
+                    0.0
+                } else if self.edge.vertical() {
+                    let bands = match section {
+                        Section::Apps => self.apps.count as f32,
+                        Section::Tray => self.tray.map_or(0.0, |tray| {
+                            (usize::from(tray.overflow) + tray.inline.min(MAX_INLINE)) as f32
+                        }),
+                        _ => 1.0,
+                    };
+                    bands * HEIGHT
+                        + if matches!(section, Section::Apps) {
+                            self.apps.gap()
+                        } else {
+                            0.0
+                        }
+                } else {
+                    along
                 }
-                Section::Clock => CLOCK_W,
             } * scale;
             if width == 0.0 {
                 return None;
@@ -991,10 +1284,33 @@ impl RowLayout {
             .map(|(_, left, _)| left)
     }
 
+    /// How far the dock runs along its own direction: its width across the
+    /// bottom, and its height down a side.
     pub fn width(self, scale: f32) -> f32 {
         self.sections(scale)
             .last()
             .map_or(2.0 * pad(scale), |(_, left, width)| left + width + pad(scale))
+    }
+
+    /// What the dock spans across its own direction: the bottom bar's height,
+    /// and the same thickness down a side so the column never grows to fit the
+    /// clock.
+    pub fn cross(self, scale: f32) -> f32 {
+        height(scale)
+    }
+
+    /// Where a block `width` DIPs wide starts across the dock.
+    pub fn cross_left(self, width: f32, scale: f32) -> f32 {
+        if self.edge.vertical() {
+            (self.cross(scale) - width) / 2.0
+        } else {
+            0.0
+        }
+    }
+
+    /// Where the apps section puts its first app: after the launcher's slot.
+    fn first_app(self, scale: f32) -> f32 {
+        (PAD + if self.edge.vertical() { HEIGHT } else { SLOT }) * scale
     }
 
     pub fn left(self, index: usize, scale: f32) -> f32 {
@@ -1002,25 +1318,35 @@ impl RowLayout {
             return self.section_left(Section::Launcher, scale).unwrap_or(pad(scale));
         }
         self.section_left(Section::Apps, scale).unwrap_or(pad(scale)) + self.apps.left(index, scale)
-            - left_scaled(1, scale)
+            - self.first_app(scale)
     }
 
+    /// `x` runs along the dock; `y` crosses it, from its own near edge.
     pub fn hit(self, x: f32, y: f32, scale: f32) -> Option<usize> {
-        if !(0.0..height(scale)).contains(&y) {
+        let within = y - self.cross_left(self.apps.cross(scale), scale);
+        if !(0.0..self.apps.cross(scale)).contains(&within) {
             return None;
         }
-        (usize::from(!self.launcher)..=self.apps.count)
-            .find(|&index| (self.left(index, scale)..self.left(index, scale) + slot(scale)).contains(&x))
+        (usize::from(!self.launcher)..=self.apps.count).find(|&index| {
+            let left = self.left(index, scale);
+            (left..left + self.apps.step(scale)).contains(&x)
+        })
     }
 
     pub fn part_left(self, part: Part, scale: f32) -> Option<f32> {
         let (section, offset) = match part {
             Part::Chevron if self.tray.is_some_and(|tray| tray.overflow) => (Section::Tray, 0.0),
             Part::Chevron => return None,
-            Part::Tray(index) if self.tray.is_some_and(|tray| index < tray.inline.min(MAX_INLINE)) => (
-                Section::Tray,
-                self.tray.unwrap().chevron_width() + index as f32 * TRAY_W,
-            ),
+            Part::Tray(index) if self.tray.is_some_and(|tray| index < tray.inline.min(MAX_INLINE)) => {
+                let tray = self.tray.unwrap();
+                // Down a side each tray icon takes a whole band of its own.
+                let offset = if self.edge.vertical() {
+                    (usize::from(tray.overflow) + index) as f32 * HEIGHT
+                } else {
+                    tray.chevron_width() + index as f32 * TRAY_W
+                };
+                (Section::Tray, offset)
+            }
             Part::Tray(_) => return None,
             Part::Status => (Section::Status, 0.0),
             Part::Icon(item) => (Section::Icon(item), 0.0),
@@ -1029,20 +1355,46 @@ impl RowLayout {
         self.section_left(section, scale).map(|left| left + offset * scale)
     }
 
+    /// Across a side dock a block's width is what it spans; along the bottom
+    /// it is how far the block runs.
     pub fn part_width(self, part: Part, scale: f32) -> f32 {
         match part {
             Part::Icon(item) => own_icon_width(item, self.percent_width) * scale,
+            // The side clock keeps only the time, so it fills the bar's
+            // thickness instead of the bottom clock's two-line width.
+            Part::Clock if self.edge.vertical() => height(scale),
             _ => part.width_scaled(scale),
         }
     }
 
-    pub fn part_hit(self, x: f32, y: f32, parts: &[Part], scale: f32) -> Option<Part> {
-        if !(0.0..height(scale)).contains(&y) {
-            return None;
+    /// The part's extent across the dock: its own width on a side, the full
+    /// dock thickness across the bottom.
+    pub fn part_cross(self, part: Part, scale: f32) -> f32 {
+        if self.edge.vertical() {
+            self.part_width(part, scale)
+        } else {
+            height(scale)
         }
+    }
+
+    /// How far a part runs along the dock: one band down a side, its own
+    /// width across the bottom.
+    pub fn part_along(self, part: Part, scale: f32) -> f32 {
+        if self.edge.vertical() {
+            height(scale)
+        } else {
+            self.part_width(part, scale)
+        }
+    }
+
+    pub fn part_hit(self, x: f32, y: f32, parts: &[Part], scale: f32) -> Option<Part> {
         parts.iter().copied().find(|part| {
-            self.part_left(*part, scale)
-                .is_some_and(|left| (left..left + self.part_width(*part, scale)).contains(&x))
+            let Some(left) = self.part_left(*part, scale) else {
+                return false;
+            };
+            let cross = self.part_cross(*part, scale);
+            let origin = self.cross_left(cross, scale);
+            (left..left + self.part_along(*part, scale)).contains(&x) && (origin..origin + cross).contains(&y)
         })
     }
 
@@ -1079,7 +1431,7 @@ impl RowLayout {
     }
 
     pub fn drop_target(self, x: f32, scale: f32, scroll: usize, pins: usize) -> Option<DropTarget> {
-        let local = x - self.section_left(Section::Apps, scale)? + left_scaled(1, scale);
+        let local = x - self.section_left(Section::Apps, scale)? + self.first_app(scale);
         self.apps.drop_target(local, scale, scroll, pins)
     }
 }
@@ -1351,12 +1703,17 @@ pub const FLYOUT_COLUMNS: usize = 5;
 pub const FLYOUT_GAP: f32 = 8.0;
 
 /// The flyout's size in DIPs for `count` icons; no icons need no space.
+#[cfg(test)]
 pub fn flyout_size(count: usize) -> (f32, f32) {
+    flyout_size_with_columns(count, FLYOUT_COLUMNS)
+}
+
+pub fn flyout_size_with_columns(count: usize, columns: usize) -> (f32, f32) {
     if count == 0 {
         return (0.0, 0.0);
     }
-    let columns = count.min(FLYOUT_COLUMNS);
-    let rows = count.div_ceil(FLYOUT_COLUMNS);
+    let columns = count.min(columns.max(1));
+    let rows = count.div_ceil(columns);
     (
         2.0 * FLYOUT_PAD + columns as f32 * FLYOUT_CELL,
         2.0 * FLYOUT_PAD + rows as f32 * FLYOUT_CELL,
@@ -1364,20 +1721,32 @@ pub fn flyout_size(count: usize) -> (f32, f32) {
 }
 
 /// The cell's top-left corner.
+#[cfg(test)]
 pub fn flyout_cell(index: usize) -> (f32, f32) {
+    flyout_cell_with_columns(index, FLYOUT_COLUMNS)
+}
+
+pub fn flyout_cell_with_columns(index: usize, columns: usize) -> (f32, f32) {
+    let columns = columns.max(1);
     (
-        FLYOUT_PAD + (index % FLYOUT_COLUMNS) as f32 * FLYOUT_CELL,
-        FLYOUT_PAD + (index / FLYOUT_COLUMNS) as f32 * FLYOUT_CELL,
+        FLYOUT_PAD + (index % columns) as f32 * FLYOUT_CELL,
+        FLYOUT_PAD + (index / columns) as f32 * FLYOUT_CELL,
     )
 }
 
+#[cfg(test)]
 pub fn flyout_hit(x: f32, y: f32, count: usize) -> Option<usize> {
+    flyout_hit_with_columns(x, y, count, FLYOUT_COLUMNS)
+}
+
+pub fn flyout_hit_with_columns(x: f32, y: f32, count: usize, columns: usize) -> Option<usize> {
     if x < FLYOUT_PAD || y < FLYOUT_PAD {
         return None;
     }
+    let columns = columns.max(1);
     let column = ((x - FLYOUT_PAD) / FLYOUT_CELL) as usize;
-    let index = ((y - FLYOUT_PAD) / FLYOUT_CELL) as usize * FLYOUT_COLUMNS + column;
-    (column < FLYOUT_COLUMNS && index < count).then_some(index)
+    let index = ((y - FLYOUT_PAD) / FLYOUT_CELL) as usize * columns + column;
+    (column < columns && index < count).then_some(index)
 }
 
 /// Wheel delta per volume percent, for 2% per 120-delta notch.
@@ -1544,10 +1913,152 @@ mod tests {
     use super::*;
 
     #[test]
+    fn edge_names_and_orientation_follow_the_config() {
+        for (value, edge, name, vertical) in [
+            ("bottom", Edge::Bottom, "bottom", false),
+            ("LEFT", Edge::Left, "left", true),
+            (" right ", Edge::Right, "right", true),
+            (" TOP ", Edge::Bottom, "bottom", false),
+            ("unknown", Edge::Bottom, "bottom", false),
+        ] {
+            assert_eq!(Edge::parse(value), edge);
+            assert_eq!(edge.name(), name);
+            assert_eq!(edge.vertical(), vertical);
+        }
+    }
+
+    #[test]
+    fn flyout_can_fit_more_rows_by_using_the_available_width() {
+        assert_eq!(flyout_size_with_columns(11, 3), (136.0, 176.0));
+        assert_eq!(flyout_cell_with_columns(4, 3), (48.0, 48.0));
+        assert_eq!(flyout_hit_with_columns(49.0, 49.0, 11, 3), Some(4));
+        assert_eq!(flyout_hit_with_columns(129.0, 10.0, 11, 3), None);
+    }
+
+    #[test]
+    fn side_rows_run_down_in_bands_and_hit_by_cross_coordinate() {
+        let row = RowLayout {
+            launcher: true,
+            apps: AppLayout {
+                count: 2,
+                pinned: 0,
+                edge: Edge::Left,
+            },
+            order: DEFAULT_ORDER,
+            tray: None,
+            status: StatusPlacement {
+                group: [false; 4],
+                icons: [false; 4],
+            },
+            percent_width: 34.0,
+            edge: Edge::Left,
+        };
+        let scale = 1.0;
+        assert_eq!(row.apps.step(scale), HEIGHT);
+        assert_eq!(row.apps.cross(scale), SLOT);
+        // The side dock is as thin as the bottom bar, not padded out to fit
+        // the clock's two-line date.
+        assert_eq!(row.cross(scale), height(scale));
+        assert_eq!(row.part_width(Part::Clock, scale), height(scale));
+        assert!(row.width(scale) > row.apps.step(scale) * 3.0);
+        let cross = row.cross_left(row.apps.cross(scale), scale);
+        assert_eq!(row.hit(row.left(1, scale) + 1.0, cross + 1.0, scale), Some(1));
+        assert_eq!(row.hit(row.left(1, scale) + 1.0, 0.0, scale), None);
+    }
+
+    #[test]
+    fn side_edge_holds_a_crossing_inside_the_dock_span() {
+        use windows::Win32::Foundation::{POINT, RECT};
+        let monitors = [
+            RECT {
+                left: -1920,
+                top: 0,
+                right: 0,
+                bottom: 1080,
+            },
+            RECT {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1080,
+            },
+        ];
+        let held = edge_hold(
+            Edge::Right,
+            &monitors,
+            POINT { x: -8, y: 600 },
+            POINT { x: 8, y: 610 },
+            400..800,
+            false,
+        )
+        .unwrap();
+        assert_eq!(held.x, -1);
+        assert!((400..800).contains(&held.y));
+        assert_eq!(
+            edge_hold(
+                Edge::Right,
+                &monitors,
+                POINT { x: -8, y: 600 },
+                POINT { x: 8, y: 610 },
+                200..400,
+                false,
+            ),
+            None
+        );
+        assert!(at_held_edge_on(
+            Edge::Right,
+            monitors[0],
+            POINT { x: -1, y: held.y },
+            &(400..800)
+        ));
+    }
+
+    #[test]
+    fn left_side_edge_holds_on_the_seam_pixel() {
+        use windows::Win32::Foundation::{POINT, RECT};
+        let monitors = [
+            RECT {
+                left: -1920,
+                top: 0,
+                right: 0,
+                bottom: 1080,
+            },
+            RECT {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1080,
+            },
+        ];
+        let held = edge_hold(
+            Edge::Left,
+            &monitors,
+            POINT { x: 8, y: 600 },
+            POINT { x: -8, y: 610 },
+            400..800,
+            false,
+        );
+        assert_eq!(held.map(|p| p.x), Some(0), "held at");
+        let from_seam = edge_hold(
+            Edge::Left,
+            &monitors,
+            POINT { x: 0, y: 600 },
+            POINT { x: -8, y: 610 },
+            400..800,
+            false,
+        );
+        assert!(from_seam.is_some(), "a sample on the seam pixel x=0 slips through");
+    }
+
+    #[test]
     fn own_fixed_widths_drive_all_pointer_geometry() {
         let row = RowLayout {
             launcher: true,
-            apps: AppLayout { count: 1, pinned: 0 },
+            apps: AppLayout {
+                count: 1,
+                pinned: 0,
+                edge: Edge::Bottom,
+            },
             order: DEFAULT_ORDER,
             tray: None,
             status: StatusPlacement {
@@ -1555,6 +2066,7 @@ mod tests {
                 icons: [true; 4],
             },
             percent_width: 34.0,
+            edge: Edge::Bottom,
         };
         for scale in [0.75, 1.0, 1.25, 2.0] {
             let mut end = None;
@@ -1582,6 +2094,8 @@ mod tests {
             let clock = row.part_left(Part::Clock, scale).unwrap();
             assert_eq!(clock, end.unwrap() + SEPARATOR * scale);
             assert_eq!(row.width(scale), clock + (CLOCK_W + PAD) * scale);
+            assert_eq!(row.cross(scale), height(scale));
+            assert_eq!(row.part_width(Part::Clock, scale), CLOCK_W * scale);
         }
         assert_eq!(own_icon_width(StatusItem::Sound, 0.0), 21.0);
         assert_eq!(own_icon_width(StatusItem::Sound, 34.0), 38.0);
@@ -1620,7 +2134,12 @@ mod tests {
         let row = RowLayout {
             launcher: true,
             percent_width: 28.0,
-            apps: AppLayout { count: 0, pinned: 0 },
+            edge: Edge::Bottom,
+            apps: AppLayout {
+                count: 0,
+                pinned: 0,
+                edge: Edge::Bottom,
+            },
             order: DEFAULT_ORDER,
             tray: None,
             status: StatusPlacement {
@@ -1683,7 +2202,12 @@ mod tests {
             let row = RowLayout {
                 launcher: true,
                 percent_width: 28.0,
-                apps: AppLayout { count: 0, pinned: 0 },
+                edge: Edge::Bottom,
+                apps: AppLayout {
+                    count: 0,
+                    pinned: 0,
+                    edge: Edge::Bottom,
+                },
                 order: DEFAULT_ORDER,
                 tray: None,
                 status: StatusPlacement { group, icons },
@@ -1708,7 +2232,12 @@ mod tests {
                 let row = RowLayout {
                     launcher: true,
                     percent_width: 28.0,
-                    apps: AppLayout { count: 0, pinned: 0 },
+                    edge: Edge::Bottom,
+                    apps: AppLayout {
+                        count: 0,
+                        pinned: 0,
+                        edge: Edge::Bottom,
+                    },
                     order: DEFAULT_ORDER,
                     tray: None,
                     status: StatusPlacement { group, icons },
@@ -1815,8 +2344,13 @@ mod tests {
                         let row = RowLayout {
                             launcher: true,
                             percent_width: 28.0,
+                            edge: Edge::Bottom,
                             status: StatusPlacement::default(),
-                            apps: AppLayout { count, pinned },
+                            apps: AppLayout {
+                                count,
+                                pinned,
+                                edge: Edge::Bottom,
+                            },
                             order,
                             tray,
                         };
@@ -1860,11 +2394,16 @@ mod tests {
                 let mut row = RowLayout {
                     launcher: true,
                     percent_width: 28.0,
+                    edge: Edge::Bottom,
                     status: StatusPlacement {
                         group: [true; 4],
                         icons: [true; 4],
                     },
-                    apps: AppLayout { count: 8, pinned: 2 },
+                    apps: AppLayout {
+                        count: 8,
+                        pinned: 2,
+                        edge: Edge::Bottom,
+                    },
                     order: DEFAULT_ORDER,
                     tray: Some(TrayLayout {
                         inline: 2,
@@ -1890,8 +2429,13 @@ mod tests {
             let row = RowLayout {
                 launcher: true,
                 percent_width: 28.0,
+                edge: Edge::Bottom,
                 status: StatusPlacement::default(),
-                apps: AppLayout { count: 0, pinned: 0 },
+                apps: AppLayout {
+                    count: 0,
+                    pinned: 0,
+                    edge: Edge::Bottom,
+                },
                 order: DEFAULT_ORDER,
                 tray: None,
             };
@@ -1916,7 +2460,11 @@ mod tests {
         for size in [24.0, 32.0, 40.0] {
             for dpi in [96.0, 144.0, 192.0] {
                 let scale = layout_scale(size);
-                let layout = AppLayout { count: 4, pinned: 2 };
+                let layout = AppLayout {
+                    count: 4,
+                    pinned: 2,
+                    edge: Edge::Bottom,
+                };
                 let target = |x: f32| layout.drop_target(x * dpi / 96.0 / (dpi / 96.0), scale, 3, 5).unwrap();
                 assert_eq!(target(-100.0), DropTarget { index: 3, pinned: true });
                 for index in 1..=4 {
@@ -1939,13 +2487,25 @@ mod tests {
                         pinned: false
                     }
                 );
-                let empty = AppLayout { count: 0, pinned: 0 };
+                let empty = AppLayout {
+                    count: 0,
+                    pinned: 0,
+                    edge: Edge::Bottom,
+                };
                 assert_eq!(empty.slot_at(10.0, scale), None);
-                let all = AppLayout { count: 2, pinned: 2 };
+                let all = AppLayout {
+                    count: 2,
+                    pinned: 2,
+                    edge: Edge::Bottom,
+                };
                 let end = all.left(2, scale) + slot(scale);
                 assert!(all.drop_target(end - 0.1, scale, 0, 2).unwrap().pinned);
                 assert!(!all.drop_target(end, scale, 0, 2).unwrap().pinned);
-                let none = AppLayout { count: 2, pinned: 0 };
+                let none = AppLayout {
+                    count: 2,
+                    pinned: 0,
+                    edge: Edge::Bottom,
+                };
                 let start = none.left(1, scale) + slot(scale) / 2.0;
                 assert!(none.drop_target(start - 0.1, scale, 0, 0).unwrap().pinned);
                 assert!(!none.drop_target(start, scale, 0, 0).unwrap().pinned);
@@ -2016,7 +2576,11 @@ mod tests {
     fn pin_divider_geometry_and_hits_agree() {
         for scale in [0.75, 1.0, 1.25, 1.5, 2.0] {
             for (count, pinned) in [(0, 0), (3, 0), (3, 3), (3, 1), (3, 2)] {
-                let layout = AppLayout { count, pinned };
+                let layout = AppLayout {
+                    count,
+                    pinned,
+                    edge: Edge::Bottom,
+                };
                 assert_eq!(layout.divider(), pinned > 0 && pinned < count);
                 for i in 0..=count {
                     let x = layout.left(i, scale);
@@ -2211,8 +2775,13 @@ mod tests {
         let row = |launcher| RowLayout {
             launcher,
             percent_width: 28.0,
+            edge: Edge::Bottom,
             status: StatusPlacement::default(),
-            apps: AppLayout { count: 2, pinned: 0 },
+            apps: AppLayout {
+                count: 2,
+                pinned: 0,
+                edge: Edge::Bottom,
+            },
             order: DEFAULT_ORDER,
             tray: None,
         };
@@ -2246,8 +2815,13 @@ mod tests {
             let row = RowLayout {
                 launcher: true,
                 percent_width: 28.0,
+                edge: Edge::Bottom,
                 status: StatusPlacement::default(),
-                apps: AppLayout { count: 2, pinned: 1 },
+                apps: AppLayout {
+                    count: 2,
+                    pinned: 1,
+                    edge: Edge::Bottom,
+                },
                 order: DEFAULT_ORDER,
                 tray: None,
             };
@@ -2485,8 +3059,13 @@ mod tests {
         let row = RowLayout {
             launcher: true,
             percent_width: 28.0,
+            edge: Edge::Bottom,
             status: StatusPlacement::default(),
-            apps: AppLayout { count: 2, pinned: 0 },
+            apps: AppLayout {
+                count: 2,
+                pinned: 0,
+                edge: Edge::Bottom,
+            },
             order: DEFAULT_ORDER,
             tray: Some(TrayLayout {
                 inline: 2,
@@ -2497,9 +3076,12 @@ mod tests {
         assert_eq!(chevron, 170.0);
         assert_eq!(row.part_left(Part::Tray(0), 1.0), Some(198.0));
         assert_eq!(row.part_hit(chevron + 1.0, 20.0, &tray, 1.0), Some(Part::Chevron));
+        assert_eq!(row.part_hit(chevron + 1.0, 55.0, &tray, 1.0), Some(Part::Chevron));
+        assert_eq!(row.part_hit(199.0, 55.0, &tray, 1.0), Some(Part::Tray(0)));
         let status = row.part_left(Part::Status, 1.0).unwrap();
         assert_eq!(status, 271.0);
         assert_eq!(row.part_hit(status - 1.0, 20.0, &tray, 1.0), None);
+        assert_eq!(row.part_hit(status + 1.0, 55.0, &tray, 1.0), Some(Part::Status));
         // Inline icons are capped; hidden icons still need the chevron.
         assert_eq!(
             parts(Some(TrayLayout {
@@ -2521,11 +3103,16 @@ mod tests {
     fn tray_without_overflow_has_no_chevron_or_extra_gap() {
         let row = |inline, overflow| RowLayout {
             launcher: false,
-            apps: AppLayout { count: 0, pinned: 0 },
+            apps: AppLayout {
+                count: 0,
+                pinned: 0,
+                edge: Edge::Bottom,
+            },
             order: DEFAULT_ORDER,
             tray: Some(TrayLayout { inline, overflow }),
             status: StatusPlacement::default(),
             percent_width: 28.0,
+            edge: Edge::Bottom,
         };
         for (inline, overflow, width, status_left) in [
             (0, false, 161.0, 8.0),
