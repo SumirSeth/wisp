@@ -1,9 +1,9 @@
 //! Physical-pixel geometry and timing for the shared dock/launcher surface.
 use windows::Win32::Foundation::RECT;
 
-/// How long the dock and launcher contents take to cross-fade.
 use crate::dock::logic::Edge;
 
+/// How long the dock and launcher contents take to cross-fade.
 pub const OPEN_MS: f32 = 155.0;
 pub const CLOSE_MS: f32 = 135.0;
 /// The window's size runs a little longer than the fade on a steep

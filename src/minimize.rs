@@ -9,9 +9,13 @@
 use std::sync::RwLock;
 use std::sync::mpsc;
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{E_FAIL, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONULL, MonitorFromRect, MonitorFromWindow};
+use windows::Win32::System::Diagnostics::Debug::{ReadProcessMemory, WriteProcessMemory};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::{GetCurrentProcess, GetCurrentThreadId};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{Error, Result, w};
 
@@ -25,6 +29,7 @@ const HSHELL_GETMINRECT: usize = 5;
 struct Target {
     edge: Edge,
     rect: RECT,
+    monitor: usize,
 }
 
 static TARGET: RwLock<Option<Target>> = RwLock::new(None);
@@ -36,7 +41,11 @@ thread_local! {
 
 /// Sets the animation target, or clears it when the dock is absent or bottom.
 pub fn set(edge: Edge, rect: Option<RECT>) {
-    let target = rect.map(|rect| Target { edge, rect });
+    let target = rect.map(|rect| Target {
+        edge,
+        rect,
+        monitor: unsafe { MonitorFromRect(&rect, MONITOR_DEFAULTTONULL).0 as usize },
+    });
     if let Ok(mut slot) = TARGET.write() {
         *slot = target;
     }
@@ -64,11 +73,16 @@ pub fn target_rect(edge: Edge, dock: RECT, band: i32) -> Option<RECT> {
     }
 }
 
-fn answer() -> Option<RECT> {
+fn answer(hwnd: HWND) -> Option<RECT> {
     TARGET
         .read()
         .unwrap_or_else(|e| e.into_inner())
-        .filter(|target| target.edge.vertical())
+        .filter(|target| {
+            target.edge.vertical()
+                && target.monitor != 0
+                && unsafe { IsWindow(Some(hwnd)).as_bool() }
+                && unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL).0 as usize == target.monitor }
+        })
         .map(|target| target.rect)
 }
 
@@ -88,23 +102,53 @@ fn short(value: i32) -> i16 {
 }
 
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    if msg == SHELL_MESSAGE.get()
-        && wparam.0 == HSHELL_GETMINRECT
-        && lparam.0 != 0
-        && let Some(rect) = answer()
-    {
-        unsafe {
-            let info = lparam.0 as *mut ShellHookRect;
-            (*info).left = short(rect.left);
-            (*info).top = short(rect.top);
-            (*info).right = short(rect.right);
-            (*info).bottom = short(rect.bottom);
+    if msg == SHELL_MESSAGE.get() && wparam.0 == HSHELL_GETMINRECT && lparam.0 != 0 {
+        let process = unsafe { GetCurrentProcess() };
+        let mut info = ShellHookRect {
+            hwnd: HWND::default(),
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        let mut read = 0;
+        if unsafe {
+            ReadProcessMemory(
+                process,
+                lparam.0 as *const std::ffi::c_void,
+                (&mut info as *mut ShellHookRect).cast(),
+                std::mem::size_of::<ShellHookRect>(),
+                Some(&mut read),
+            )
         }
-        // Tell the system to use the rectangle we just wrote.
-        return LRESULT(1);
+        .is_ok()
+            && read == std::mem::size_of::<ShellHookRect>()
+            && let Some(rect) = answer(info.hwnd)
+        {
+            info.left = short(rect.left);
+            info.top = short(rect.top);
+            info.right = short(rect.right);
+            info.bottom = short(rect.bottom);
+            let mut written = 0;
+            if unsafe {
+                WriteProcessMemory(
+                    process,
+                    lparam.0 as *mut std::ffi::c_void,
+                    (&info as *const ShellHookRect).cast(),
+                    std::mem::size_of::<ShellHookRect>(),
+                    Some(&mut written),
+                )
+            }
+            .is_ok()
+                && written == std::mem::size_of::<ShellHookRect>()
+            {
+                return LRESULT(1);
+            }
+        }
     }
     if msg == WM_CLOSE {
         unsafe {
+            let _ = DeregisterShellHookWindow(hwnd);
             let _ = DestroyWindow(hwnd);
             PostQuitMessage(0);
         }
@@ -116,6 +160,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
 /// Owns the message-loop thread that answers the shell hook.
 pub struct Hook {
     hwnd: HWND,
+    thread_id: u32,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -127,8 +172,9 @@ impl Hook {
             .spawn(move || run(ready))
             .map_err(|e| Error::new(E_FAIL, e.to_string()))?;
         match started.recv() {
-            Ok(Ok(hwnd)) => Ok(Self {
+            Ok(Ok((hwnd, thread_id))) => Ok(Self {
                 hwnd: HWND(hwnd as _),
+                thread_id,
                 thread: Some(thread),
             }),
             Ok(Err(code)) => {
@@ -144,14 +190,25 @@ impl Hook {
 
     pub fn close(mut self) {
         self.stop();
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
+        self.finish_thread();
     }
 
     fn stop(&self) {
         unsafe {
-            let _ = PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+            if PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)).is_err() {
+                let _ = PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+
+    fn finish_thread(&mut self) {
+        let Some(thread) = self.thread.take() else { return };
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while !thread.is_finished() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        if thread.is_finished() {
+            let _ = thread.join();
         }
     }
 }
@@ -160,12 +217,17 @@ impl Drop for Hook {
     fn drop(&mut self) {
         if self.thread.is_some() {
             self.stop();
+            self.finish_thread();
         }
     }
 }
 
-fn run(ready: mpsc::Sender<std::result::Result<usize, windows::core::HRESULT>>) {
+fn run(ready: mpsc::Sender<std::result::Result<(usize, u32), windows::core::HRESULT>>) {
     SHELL_MESSAGE.set(unsafe { RegisterWindowMessageW(w!("SHELLHOOK")) });
+    if SHELL_MESSAGE.get() == 0 {
+        let _ = ready.send(Err(Error::from_thread().code()));
+        return;
+    }
     let hwnd = match create() {
         Ok(hwnd) => hwnd,
         Err(e) => {
@@ -173,20 +235,31 @@ fn run(ready: mpsc::Sender<std::result::Result<usize, windows::core::HRESULT>>) 
             return;
         }
     };
-    if ready.send(Ok(hwnd.0 as usize)).is_err() {
+    if !unsafe { RegisterShellHookWindow(hwnd) }.as_bool() {
+        let error = Error::from_thread();
         unsafe {
             let _ = DestroyWindow(hwnd);
         }
+        let _ = ready.send(Err(error.code()));
         return;
     }
-    if !unsafe { RegisterShellHookWindow(hwnd) }.as_bool() {
-        eprintln!("could not redirect minimize animations: {}", Error::from_thread());
+    let thread_id = unsafe { GetCurrentThreadId() };
+    if ready.send(Ok((hwnd.0 as usize, thread_id))).is_err() {
+        unsafe {
+            let _ = DeregisterShellHookWindow(hwnd);
+            let _ = DestroyWindow(hwnd);
+        }
+        return;
     }
     unsafe {
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
             let _ = TranslateMessage(&msg);
             let _ = DispatchMessageW(&msg);
+        }
+        if IsWindow(Some(hwnd)).as_bool() {
+            let _ = DeregisterShellHookWindow(hwnd);
+            let _ = DestroyWindow(hwnd);
         }
     }
 }

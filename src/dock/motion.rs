@@ -56,15 +56,21 @@ pub(super) fn inline_slot(
 pub(super) struct FlyoutGeometry {
     width: f32,
     height: f32,
+    columns: usize,
     pub zoom: f32,
 }
 
 impl FlyoutGeometry {
-    pub fn new((width, height): (f32, f32), opening: Option<Instant>, now: Instant) -> Self {
+    pub fn new((width, height): (f32, f32), columns: usize, opening: Option<Instant>, now: Instant) -> Self {
         let zoom = opening.map_or(1.0, |started| {
             flyout_settle(now.duration_since(started).as_secs_f32() * 1000.0 / FLYOUT_SETTLE_MS as f32)
         });
-        Self { width, height, zoom }
+        Self {
+            width,
+            height,
+            columns,
+            zoom,
+        }
     }
 
     /// Samples one cell's drawn and interactive bounds, in DIPs.
@@ -75,7 +81,7 @@ impl FlyoutGeometry {
                 Some((x.value(now).0, y.value(now).0, transition.fade.value(now).1))
             })
             .unwrap_or_else(|| {
-                let (x, y) = super::logic::flyout_cell(index);
+                let (x, y) = super::logic::flyout_cell_with_columns(index, self.columns);
                 (x, y, 1.0)
             });
         let left = self.width / 2.0 + (x - self.width / 2.0) * self.zoom;
@@ -155,9 +161,20 @@ mod tests {
     #[test]
     fn flyout_hits_use_zoomed_cell_edges() {
         let start = Instant::now();
-        let (opening, _) =
-            FlyoutGeometry::new(super::super::logic::flyout_size(5), Some(start), start).cell(0, None, start);
-        let (rest, _) = FlyoutGeometry::new(super::super::logic::flyout_size(5), None, start).cell(0, None, start);
+        let (opening, _) = FlyoutGeometry::new(
+            super::super::logic::flyout_size(5),
+            super::super::logic::FLYOUT_COLUMNS,
+            Some(start),
+            start,
+        )
+        .cell(0, None, start);
+        let (rest, _) = FlyoutGeometry::new(
+            super::super::logic::flyout_size(5),
+            super::super::logic::FLYOUT_COLUMNS,
+            None,
+            start,
+        )
+        .cell(0, None, start);
         assert!(contains(rest, rest[0], rest[1]));
         assert!(!contains(opening, rest[0], rest[1]));
         assert!(contains(opening, opening[0], opening[1]));
