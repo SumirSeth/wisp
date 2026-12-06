@@ -533,11 +533,18 @@ pub fn apply_backdrop(
             let _ = windows::Win32::Graphics::Gdi::SetWindowRgn(hwnd, None, false);
         }
         let composition = composition_accent(hwnd, if accent { Accent::Blur } else { Accent::Off }, &palette);
-        if !system || accent && !composition {
+        if !translucency_took(accent, system, composition) {
             palette = Palette::with_tint(dark, false, tint);
         }
     }
     palette
+}
+
+/// Whether the blur a surface asked for actually took. Persistent surfaces
+/// blur through composition and set no system backdrop, which Windows 10
+/// rejects, so only the call each surface relies on decides.
+fn translucency_took(accent: bool, system: bool, composition: bool) -> bool {
+    if accent { composition } else { system }
 }
 
 /// The shared tint and hairline, in device-independent coordinates.
@@ -586,6 +593,17 @@ pub fn paint_background(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_surface_falls_back_only_when_its_own_blur_fails() {
+        // Windows 10: no system backdrop, composition blur still works.
+        assert!(translucency_took(true, false, true));
+        assert!(!translucency_took(true, false, false));
+        assert!(translucency_took(true, true, true));
+        assert!(!translucency_took(true, true, false));
+        assert!(translucency_took(false, true, false));
+        assert!(!translucency_took(false, false, false));
+    }
 
     #[test]
     fn extreme_accents_stay_readable_as_match_text() {
