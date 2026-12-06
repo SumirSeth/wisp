@@ -64,12 +64,19 @@ struct Formats {
 }
 
 /// Taskbar-style chevron: up/down on the bottom dock, left/right on a side dock.
-fn chevron_glyph(open: bool, vertical: bool) -> &'static str {
-    match (vertical, open) {
-        (false, true) => "\u{E70D}",
-        (false, false) => "\u{E70E}",
-        (true, true) => "\u{E76C}",
-        (true, false) => "\u{E76B}",
+/// Closed, the chevron points away from the dock's edge, where the flyout
+/// opens; open, it points back toward the edge.
+fn chevron_glyph(open: bool, edge: logic::Edge) -> &'static str {
+    use logic::Edge;
+    const UP: &str = "\u{E70E}";
+    const DOWN: &str = "\u{E70D}";
+    const LEFT: &str = "\u{E76B}";
+    const RIGHT: &str = "\u{E76C}";
+    match (edge, open) {
+        (Edge::Bottom, false) => UP,
+        (Edge::Bottom, true) => DOWN,
+        (Edge::Left, false) | (Edge::Right, true) => RIGHT,
+        (Edge::Left, true) | (Edge::Right, false) => LEFT,
     }
 }
 
@@ -1296,7 +1303,7 @@ fn draw_status(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
         match part {
             Part::Chevron => {
                 unsafe { target.brush.SetColor(&p.icon) };
-                let glyph = chevron_glyph(frame.flyout_open, frame.edge.vertical());
+                let glyph = chevron_glyph(frame.flyout_open, frame.edge);
                 let area = rect(
                     left,
                     TILE_TOP * frame.layout_scale,
@@ -1513,10 +1520,13 @@ mod own_width_tests {
 
     #[test]
     fn chevron_glyphs_match_taskbar_and_turn_on_side_edges() {
-        assert_eq!(chevron_glyph(false, false), "\u{E70E}");
-        assert_eq!(chevron_glyph(true, false), "\u{E70D}");
-        assert_eq!(chevron_glyph(false, true), "\u{E76B}");
-        assert_eq!(chevron_glyph(true, true), "\u{E76C}");
+        use logic::Edge;
+        assert_eq!(chevron_glyph(false, Edge::Bottom), "\u{E70E}");
+        assert_eq!(chevron_glyph(true, Edge::Bottom), "\u{E70D}");
+        assert_eq!(chevron_glyph(false, Edge::Left), "\u{E76C}");
+        assert_eq!(chevron_glyph(true, Edge::Left), "\u{E76B}");
+        assert_eq!(chevron_glyph(false, Edge::Right), "\u{E76B}");
+        assert_eq!(chevron_glyph(true, Edge::Right), "\u{E76C}");
     }
 
     #[test]
