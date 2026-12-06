@@ -9,6 +9,24 @@ const MAX_DEPTH: usize = 64;
 /// Rejects plain numbers and invalid expressions so app names such as
 /// "7-Zip" do not produce calculator results.
 pub fn evaluate(input: &str) -> Option<f64> {
+    evaluate_grouped(input, grouping_mark())
+}
+
+/// The mark Windows' regional settings group digits with, such as `,` in
+/// English (US) or `.` in German. Read on each evaluation so a change in
+/// Settings applies at once.
+fn grouping_mark() -> char {
+    use windows::Win32::Globalization::{GetLocaleInfoEx, LOCALE_STHOUSAND};
+    let mut buffer = [0u16; 8];
+    let len = unsafe { GetLocaleInfoEx(windows::core::PCWSTR::null(), LOCALE_STHOUSAND, Some(&mut buffer)) };
+    let text = buffer.get(..(len.max(1) - 1) as usize).unwrap_or_default();
+    char::decode_utf16(text.iter().copied())
+        .next()
+        .and_then(Result::ok)
+        .unwrap_or(',')
+}
+
+fn evaluate_grouped(input: &str, group: char) -> Option<f64> {
     let s = input.trim();
     if s.len() > MAX_LEN {
         return None;
@@ -35,6 +53,7 @@ pub fn evaluate(input: &str) -> Option<f64> {
         chars,
         pos: 0,
         depth: 0,
+        group,
     };
     let value = parser.expr()?;
     (parser.pos == parser.chars.len() && value.is_finite()).then_some(value)
@@ -60,6 +79,8 @@ struct Parser {
     chars: Vec<char>,
     pos: usize,
     depth: usize,
+    /// Windows' digit-grouping mark.
+    group: char,
 }
 
 impl Parser {
@@ -165,7 +186,7 @@ impl Parser {
                 self.pos += 1;
             }
             let text: String = self.chars[start..self.pos].iter().collect();
-            return number(&text);
+            return number(&text, self.group);
         }
         if c.is_ascii_alphabetic() {
             let start = self.pos;
@@ -193,28 +214,15 @@ impl Parser {
     }
 }
 
-/// Reads `2.5` and `2,5` alike. When a number has both marks, as in
-/// `1.234,5` or `1,234.5`, the last one is the decimal mark and the other
-/// groups digits; one mark repeated, as in `1.000.000`, only groups digits.
-fn number(text: &str) -> Option<f64> {
-    let Some(last) = text.rfind(['.', ',']) else {
-        return text.parse().ok();
-    };
-    let mark = &text[last..=last];
-    let (whole, fraction) = if text.matches(mark).count() == 1 {
-        (&text[..last], &text[last + 1..])
-    } else {
-        (text, "")
-    };
-    let mut groups = whole.split(['.', ',']);
-    let first = groups.next()?;
-    let grouped = whole.len() > first.len();
-    let one_kind = !(whole.contains('.') && whole.contains(','));
-    if grouped && (!one_kind || first.is_empty() || first.len() > 3 || !groups.all(|g| g.len() == 3)) {
-        return None;
-    }
-    let digits: String = whole.chars().filter(char::is_ascii_digit).collect();
-    format!("{digits}.{fraction}").parse().ok()
+/// Skips Windows' digit-grouping mark and reads the other mark as the
+/// decimal point: `2,5` is 25 where `,` groups digits and 2.5 where `.` does.
+fn number(text: &str, group: char) -> Option<f64> {
+    let number: String = text
+        .chars()
+        .filter(|&c| c != group)
+        .map(|c| if c.is_ascii_digit() { c } else { '.' })
+        .collect();
+    number.parse().ok()
 }
 
 fn apply(func: &str, x: f64) -> Option<f64> {
@@ -243,8 +251,9 @@ fn apply(func: &str, x: f64) -> Option<f64> {
 mod tests {
     use super::*;
 
+    /// As in English (US), where `,` groups digits.
     fn calc(s: &str) -> Option<String> {
-        evaluate(s).map(format)
+        evaluate_grouped(s, ',').map(format)
     }
 
     #[test]
@@ -260,15 +269,22 @@ mod tests {
     }
 
     #[test]
-    fn reads_comma_and_dot_as_decimal_marks() {
-        assert_eq!(calc("2,5 * 2").as_deref(), Some("5"));
-        assert_eq!(calc("2.5 * 2").as_deref(), Some("5"));
-        assert_eq!(calc("0,1 + 0.2").as_deref(), Some("0.3"));
-        assert_eq!(calc(",5 + 1").as_deref(), Some("1.5"));
-        assert_eq!(calc("1.234,5 + 1").as_deref(), Some("1235.5"));
+    fn reads_numbers_with_windows_grouping_mark() {
+        // `,` groups digits, as in English (US).
+        assert_eq!(calc("2,200 + 2").as_deref(), Some("2202"));
+        assert_eq!(calc("2,2 + 2").as_deref(), Some("24"));
         assert_eq!(calc("1,234.5 + 1").as_deref(), Some("1235.5"));
-        assert_eq!(calc("1.000.000 / 4").as_deref(), Some("250000"));
-        assert_eq!(calc("1,5,2 + 1"), None);
+        assert_eq!(calc("2.5 * 2").as_deref(), Some("5"));
+        assert_eq!(calc("1.5.2 + 1"), None);
+        // `.` groups digits, as in German: `,` is the decimal mark.
+        let german = |s| evaluate_grouped(s, '.').map(format);
+        assert_eq!(german("2,5 * 2").as_deref(), Some("5"));
+        assert_eq!(german("1.234,5 + 1").as_deref(), Some("1235.5"));
+        assert_eq!(german("2.200 + 2").as_deref(), Some("2202"));
+        // A space groups digits, as in French: both marks are decimal.
+        let french = |s| evaluate_grouped(s, '\u{202F}').map(format);
+        assert_eq!(french("2,5 * 2").as_deref(), Some("5"));
+        assert_eq!(french("2.5 * 2").as_deref(), Some("5"));
     }
 
     #[test]
