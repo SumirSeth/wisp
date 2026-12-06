@@ -1567,6 +1567,9 @@ impl Dock {
             if s.visible && !s.suspended {
                 return;
             }
+            // The launcher sized the shared window. A hidden refresh skips
+            // placement, and the overlap watcher could reveal it at that size.
+            let restore_bounds = s.suspended && s.autohide;
             s.suspended = false;
             s.visible = true;
             // A dock that stays visible comes back in place, without sliding.
@@ -1576,6 +1579,9 @@ impl Dock {
             }
             s.surface_rect = None;
             s.stop_slide();
+            if restore_bounds {
+                s.place();
+            }
             s.start_poll(POLL_MS);
             s.refresh();
         });
