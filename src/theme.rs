@@ -410,7 +410,8 @@ pub fn transparency_available() -> bool {
     }
 }
 
-/// Nonactivating surfaces need the composition acrylic policy as well as DWM's backdrop.
+/// Nonactivating surfaces blur through the composition accent: DWM draws its
+/// own backdrop only behind an active window.
 fn composition_accent(hwnd: windows::Win32::Foundation::HWND, accent: Accent, palette: &Palette) -> bool {
     use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
     use windows::core::{BOOL, s, w};
@@ -533,17 +534,17 @@ pub fn apply_backdrop(
             let _ = windows::Win32::Graphics::Gdi::SetWindowRgn(hwnd, None, false);
         }
         let composition = composition_accent(hwnd, if accent { Accent::Blur } else { Accent::Off }, &palette);
-        if !translucency_took(accent, system, composition) {
+        if !backdrop_call_succeeded(accent, system, composition) {
             palette = Palette::with_tint(dark, false, tint);
         }
     }
     palette
 }
 
-/// Whether the blur a surface asked for actually took. Persistent surfaces
+/// Whether the call a surface's blur relies on succeeded. Persistent surfaces
 /// blur through composition and set no system backdrop, which Windows 10
-/// rejects, so only the call each surface relies on decides.
-fn translucency_took(accent: bool, system: bool, composition: bool) -> bool {
+/// rejects, so a failed system call must not turn them opaque.
+fn backdrop_call_succeeded(accent: bool, system: bool, composition: bool) -> bool {
     if accent { composition } else { system }
 }
 
@@ -597,12 +598,15 @@ mod tests {
     #[test]
     fn each_surface_falls_back_only_when_its_own_blur_fails() {
         // Windows 10: no system backdrop, composition blur still works.
-        assert!(translucency_took(true, false, true));
-        assert!(!translucency_took(true, false, false));
-        assert!(translucency_took(true, true, true));
-        assert!(!translucency_took(true, true, false));
-        assert!(translucency_took(false, true, false));
-        assert!(!translucency_took(false, false, false));
+        assert!(backdrop_call_succeeded(true, false, true));
+        assert!(!backdrop_call_succeeded(true, false, false));
+        assert!(backdrop_call_succeeded(true, true, true));
+        assert!(!backdrop_call_succeeded(true, true, false));
+        assert!(backdrop_call_succeeded(false, true, false));
+        assert!(!backdrop_call_succeeded(false, false, false));
+        // Turning the accent off succeeding doesn't make Mica work.
+        assert!(!backdrop_call_succeeded(false, false, true));
+        assert!(backdrop_call_succeeded(false, true, true));
     }
 
     #[test]
