@@ -70,7 +70,7 @@ pub fn chip_rects(rect: &Rect, names: &[&str]) -> Vec<Rect> {
     names
         .iter()
         .map(|name| {
-            let w = (name.chars().count() as f32 * 6.6 + 24.0).clamp(56.0, right - left);
+            let w = (name.chars().count() as f32 * 6.6 + 24.0).clamp(56.0, (right - left).max(56.0));
             if x + w > right && x > left {
                 x = left;
                 y += CHIP_H + CHIP_GAP;
@@ -202,6 +202,17 @@ pub fn scroll_to(rect: &Rect, scroll: f32, view_h: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chips_in_a_narrow_widget_do_not_panic() {
+        let rect = Rect {
+            x: 0.0,
+            y: 0.0,
+            w: 100.0,
+            h: 80.0,
+        };
+        assert_eq!(chip_rects(&rect, &["Speakers", "Headphones"]).len(), 2);
+    }
     use crate::surface::Target;
 
     #[test]

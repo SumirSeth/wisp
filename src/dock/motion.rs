@@ -35,7 +35,13 @@ pub(super) fn app_slot(
     transition.map_or((left, 1.0), |transition| {
         let (position, opacity, _) = transition.value(now);
         let destination = (slot - 1 + scroll) as f32;
-        (left + (position - destination) * row.apps.step(scale), opacity)
+        // Bottom keeps main's arithmetic, so its rounding and hit edges match.
+        let offset = if row.apps.edge.vertical() {
+            (position - destination) * row.apps.step(scale)
+        } else {
+            (position - destination) * super::logic::SLOT * scale
+        };
+        (left + offset, opacity)
     })
 }
 
