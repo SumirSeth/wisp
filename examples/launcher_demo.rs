@@ -1,6 +1,8 @@
 #![allow(dead_code)]
 #[path = "../src/app.rs"]
 mod app;
+#[path = "../src/bangs.rs"]
+mod bangs;
 #[path = "../src/calc.rs"]
 mod calc;
 #[path = "../src/commands/mod.rs"]
