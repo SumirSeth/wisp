@@ -47,7 +47,7 @@ impl Payload {
                 },
             ) => Some(Self::App(path.clone())),
             (_, Action::Copy(text)) => Some(Self::Text(text.clone())),
-            (Kind::Url | Kind::Web, Action::Open(url)) => Some(Self::Url(url.clone())),
+            (Kind::Url | Kind::Web | Kind::Bang, Action::Open(url)) => Some(Self::Url(url.clone())),
             _ => None,
         }
     }

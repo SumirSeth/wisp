@@ -164,6 +164,8 @@ Type `settings` in the launcher, or edit `%APPDATA%\wisp\config.toml`. Wisp's tr
 | `show_recent` | `true` | Shows recent apps when the box is empty |
 | `clear_search` | `false` | Starts with an empty box after you open a result |
 | `search_url` | Google | Web search URL. `{query}` is replaced by your search. |
+| `[[bangs]]` | none | Your own bangs, in the format of [Kagi's list](https://github.com/kagisearch/bangs): `t` is the trigger, `ts` more triggers, `s` the site's name and `u` the URL with `{{{s}}}` for your search. They win over the built-in ones, 57 common sites from Kagi's list. |
+| `[[bangs]]` | none | Your own bangs, in the format of [Kagi's list](https://github.com/kagisearch/bangs): `t` is the trigger, `ts` more triggers, `s` the site's name and `u` the URL with `{{{s}}}` for your search. They win over the built-in ones, which are about 60 common sites from Kagi's list. |
 | `file_search` | `true` | Searches file names |
 | `file_search_everything` | `true` | Uses [Everything](https://www.voidtools.com/) when it's running, on every drive. Otherwise the Windows Search index. |
 | `file_search_exclude` | `["node_modules", …]` | Folder names file search skips. Names that start with a dot are always skipped. |

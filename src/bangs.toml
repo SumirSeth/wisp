@@ -1,0 +1,418 @@
+# Bangs built into Wisp: a small subset of Kagi's open list, with Kagi's
+# fields and triggers, so the common bangs work as on Kagi and DuckDuckGo.
+# Source: https://github.com/kagisearch/bangs, data/bangs.json at commit
+# daaeff6928c951d17a54cb7ec34b9e28bb5223a6. Add more with [[bangs]] in config.toml.
+#
+# MIT License
+#
+# Copyright (c) 2024 Kagi Search
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in all
+# copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
+[[bangs]]
+s = "Google"
+d = "www.google.com"
+t = "g"
+ts = ["google", "п", "goog"]
+u = "https://www.google.com/search?q={{{s}}}"
+
+[[bangs]]
+s = "DuckDuckGo"
+d = "duckduckgo.com"
+t = "dax"
+ts = ["ddg", "duckduckgo"]
+u = "https://duckduckgo.com/?q={{{s}}}"
+
+[[bangs]]
+s = "Bing"
+d = "bing.com"
+t = "b"
+ts = ["bing"]
+u = "https://bing.com/search?q={{{s}}}"
+
+[[bangs]]
+s = "Wikipedia"
+d = "wikipedia.org"
+t = "wikipedia"
+ts = ["wiki", "w", "encyclopedia", "wi", "wk"]
+u = "https://wikipedia.org/w/index.php?search={{{s}}}"
+
+[[bangs]]
+s = "German Wikipedia"
+d = "de.wikipedia.org"
+t = "wde"
+ts = ["dewiki", "wikide", "w.de", "wge", "wiki.de", "wikipediade"]
+u = "https://de.wikipedia.org/w/index.php?search={{{s}}}"
+
+[[bangs]]
+s = "YouTube"
+d = "www.youtube.com"
+t = "yt"
+ts = ["ty", "watch", "youtube", "you", "ytb", "ют", "ютуб", "υτ"]
+u = "https://www.youtube.com/results?search_query={{{s}}}"
+
+[[bangs]]
+s = "GitHub"
+d = "github.com"
+t = "gh"
+ts = ["git", "github"]
+u = "https://github.com/search?q={{{s}}}"
+
+[[bangs]]
+s = "Google Maps"
+d = "maps.google.com"
+t = "gmap"
+ts = ["gmaps", "gm", "гкарты", "googlemap", "googlemaps"]
+u = "https://maps.google.com/maps?q={{{s}}}"
+
+[[bangs]]
+s = "OpenStreetMap"
+d = "www.openstreetmap.org"
+t = "osm"
+ts = ["openstreetmap", "openstreet", "openmaps", "omap", "ost"]
+u = "https://www.openstreetmap.org/search?query={{{s}}}"
+
+[[bangs]]
+s = "Amazon.com"
+d = "www.amazon.com"
+t = "a"
+ts = ["amazon", "amus", "amz", "aus", "az", "buy", "price"]
+u = "https://www.amazon.com/s?k={{{s}}}"
+
+[[bangs]]
+s = "eBay"
+d = "www.ebay.com"
+t = "ebay"
+ts = ["eb", "e"]
+u = "https://www.ebay.com/sch/items/?_nkw={{{s}}}"
+
+[[bangs]]
+s = "Reddit"
+d = "www.reddit.com"
+t = "reddit"
+ts = ["r"]
+u = "https://www.reddit.com/search?q={{{s}}}"
+
+[[bangs]]
+s = "X"
+d = "x.com"
+t = "x"
+ts = ["twitter", "twit", "twid", "tweet"]
+u = "https://x.com/search?q={{{s}}}"
+
+[[bangs]]
+s = "Facebook"
+d = "www.facebook.com"
+t = "facebook"
+ts = ["fb", "fbk"]
+u = "https://www.facebook.com/s.php?q={{{s}}}"
+
+[[bangs]]
+s = "Instagram"
+d = "www.instagram.com"
+t = "ig"
+ts = ["igu", "instagram", "insta"]
+u = "https://www.instagram.com/explore/tags/{{{s}}}/"
+
+[[bangs]]
+s = "LinkedIn"
+d = "www.linkedin.com"
+t = "li"
+ts = ["linkedin"]
+u = "https://www.linkedin.com/search/results/all/?keywords={{{s}}}"
+
+[[bangs]]
+s = "Pinterest"
+d = "pinterest.com"
+t = "pin"
+u = "https://pinterest.com/search/pins/?q={{{s}}}"
+
+[[bangs]]
+s = "TikTok"
+d = "www.tiktok.com"
+t = "tiktok"
+u = "https://www.tiktok.com/search?q={{{s}}}"
+
+[[bangs]]
+s = "Spotify"
+d = "open.spotify.com"
+t = "spotify"
+ts = ["spy", "spotifysearch", "spt"]
+u = "https://open.spotify.com/search/{{{s}}}"
+
+[[bangs]]
+s = "Netflix"
+d = "www.netflix.com"
+t = "netflix"
+ts = ["net", "nf"]
+u = "https://www.netflix.com/search?q={{{s}}}"
+
+[[bangs]]
+s = "Twitch Channel"
+d = "twitch.tv"
+t = "twitchc"
+ts = ["twitch"]
+u = "https://twitch.tv/{{{s}}}"
+
+[[bangs]]
+s = "IMDB"
+d = "www.imdb.com"
+t = "imdb"
+u = "https://www.imdb.com/find?s=all&q={{{s}}}"
+
+[[bangs]]
+s = "Rotten Tomatoes"
+d = "www.rottentomatoes.com"
+t = "rottentomatoes"
+ts = ["rottentomato", "rt"]
+u = "https://www.rottentomatoes.com/search/?search={{{s}}}"
+
+[[bangs]]
+s = "Letterboxd"
+d = "letterboxd.com"
+t = "lbx"
+ts = ["lb", "ltr", "letterboxd"]
+u = "https://letterboxd.com/search/{{{s}}}"
+
+[[bangs]]
+s = "GoodReads"
+d = "www.goodreads.com"
+t = "goodreads"
+u = "https://www.goodreads.com/search/search?search_type=books&search[query]={{{s}}}"
+
+[[bangs]]
+s = "Genius"
+d = "genius.com"
+t = "gen"
+ts = ["genius", "rap", "rg"]
+u = "https://genius.com/search?q={{{s}}}"
+
+[[bangs]]
+s = "StackOverflow"
+d = "stackoverflow.com"
+t = "ov"
+ts = ["sof", "so", "stackoverflow", "stack"]
+u = "https://stackoverflow.com/search?q={{{s}}}"
+
+[[bangs]]
+s = "MDN Web Docs"
+d = "developer.mozilla.org"
+t = "javascript"
+ts = ["mdc", "mdn"]
+u = "https://developer.mozilla.org/search?q={{{s}}}"
+
+[[bangs]]
+s = "npm"
+d = "www.npmjs.com"
+t = "npmjs"
+ts = ["npm"]
+u = "https://www.npmjs.com/search?q={{{s}}}"
+
+[[bangs]]
+s = "Cargo"
+d = "crates.io"
+t = "cargo"
+ts = ["crates"]
+u = "https://crates.io/search?q={{{s}}}"
+
+[[bangs]]
+s = "Docs.rs"
+d = "docs.rs"
+t = "docsrs"
+ts = ["docs.rs"]
+u = "https://docs.rs/releases/search?query={{{s}}}"
+
+[[bangs]]
+s = "PyPI"
+d = "pypi.org"
+t = "pypi"
+ts = ["pip", "pypa"]
+u = "https://pypi.org/search/?q={{{s}}}"
+
+[[bangs]]
+s = "MSDN"
+d = "learn.microsoft.com"
+t = "msdn"
+u = "https://learn.microsoft.com/en-us/search?terms={{{s}}}"
+
+[[bangs]]
+s = "Arch Linux Wiki"
+d = "wiki.archlinux.org"
+t = "archlinuxit"
+ts = ["aw", "archwiki"]
+u = "https://wiki.archlinux.org/index.php?title=Special:Search&search={{{s}}}"
+
+[[bangs]]
+s = "Arch User Repository"
+d = "aur.archlinux.org"
+t = "aur"
+u = "https://aur.archlinux.org/packages/?K={{{s}}}"
+
+[[bangs]]
+s = "Hacker News"
+d = "hn.algolia.com"
+t = "hn"
+ts = ["newsyc", "searchyc", "hnsearch", "hackernews"]
+u = "https://hn.algolia.com/?q={{{s}}}"
+ad = "news.ycombinator.com"
+fmt = ["open_snap_domain", "url_encode_placeholder", "url_encode_space_to_plus"]
+
+[[bangs]]
+s = "Google Images"
+d = "google.com"
+t = "gi"
+ts = ["gimages", "gim", "googleimages", "googleimg", "gimg"]
+u = "https://google.com/search?tbm=isch&q={{{s}}}&tbs=imgo:1"
+
+[[bangs]]
+s = "Google News"
+d = "news.google.com"
+t = "gnews"
+ts = ["gnus", "gn"]
+u = "https://news.google.com/search?q={{{s}}}"
+
+[[bangs]]
+s = "Google Shopping"
+d = "www.google.com"
+t = "gs"
+ts = ["gshopping", "shopping"]
+u = "https://www.google.com/search?q={{{s}}}&udm=28"
+
+[[bangs]]
+s = "Google Scholar"
+d = "scholar.google.com"
+t = "gsch"
+ts = ["gsc", "gscholar", "scholar", "gschol", "papers", "googlescholar"]
+u = "https://scholar.google.com/scholar?&q={{{s}}}"
+
+[[bangs]]
+s = "arXiv.org"
+d = "arxiv.org"
+t = "arx"
+ts = ["arxiv"]
+u = "https://arxiv.org/search?query={{{s}}}&searchtype=all"
+
+[[bangs]]
+s = "Google Translate (to English)"
+d = "translate.google.com"
+t = "gten"
+ts = ["gt-english", "gtenglish", "gt", "gtranslate", "гп"]
+u = "https://translate.google.com/#auto/en/{{{s}}}"
+
+[[bangs]]
+s = "DeepL Translator"
+d = "www.deepl.com"
+t = "deepl"
+ts = ["dpl"]
+u = "https://www.deepl.com/translator#xx/en/{{{s}}}"
+fmt = ["open_base_path", "url_encode_placeholder"]
+
+[[bangs]]
+s = "dict.leo.org"
+d = "dict.leo.org"
+t = "leo"
+u = "https://dict.leo.org/englisch-deutsch/{{{s}}}"
+
+[[bangs]]
+s = "dict.cc"
+d = "www.dict.cc"
+t = "dcc"
+ts = ["deen", "dende", "dictcc", "dict.cc"]
+u = "https://www.dict.cc/?s={{{s}}}"
+
+[[bangs]]
+s = "Merriam-Webster"
+d = "www.merriam-webster.com"
+t = "dic"
+ts = ["dmw", "merriamwebster", "mwd", "mweb", "mw"]
+u = "https://www.merriam-webster.com/dictionary/{{{s}}}"
+
+[[bangs]]
+s = "Wiktionary"
+d = "en.wiktionary.org"
+t = "wtionary"
+ts = ["wt", "wdic", "wictionary", "wkten"]
+u = "https://en.wiktionary.org/w/index.php?search={{{s}}}&title=Special:Search&go=Go"
+
+[[bangs]]
+s = "Urban Dictionary"
+d = "www.urbandictionary.com"
+t = "ud"
+ts = ["urbandictionary", "urban", "u"]
+u = "https://www.urbandictionary.com/define.php?term={{{s}}}"
+
+[[bangs]]
+s = "Wolfram Alpha"
+d = "wolframalpha.com"
+t = "wa"
+u = "https://wolframalpha.com/input?i={{{s}}}"
+
+[[bangs]]
+s = "Perplexity AI"
+d = "perplexity.ai"
+t = "perplexity"
+ts = ["ppx", "pplx"]
+u = "https://perplexity.ai/?q={{{s}}}"
+
+[[bangs]]
+s = "ChatGPT"
+d = "chatgpt.com"
+t = "chatgpt"
+ts = ["cgpt"]
+u = "https://chatgpt.com/?prompt={{{s}}}"
+
+[[bangs]]
+s = "Claude"
+d = "claude.ai"
+t = "claude"
+u = "https://claude.ai/new?q={{{s}}}"
+
+[[bangs]]
+s = "Brave Search"
+d = "search.brave.com"
+t = "brave"
+u = "https://search.brave.com/search?q={{{s}}}"
+ad = "brave.com"
+
+[[bangs]]
+s = "Ecosia"
+d = "www.ecosia.org"
+t = "ec"
+ts = ["eco", "ecosia"]
+u = "https://www.ecosia.org/search?q={{{s}}}"
+
+[[bangs]]
+s = "Steam"
+d = "store.steampowered.com"
+t = "steam"
+ts = ["steme", "ste"]
+u = "https://store.steampowered.com/search/?term={{{s}}}"
+
+[[bangs]]
+s = "Booking.com"
+d = "www.booking.com"
+t = "book"
+ts = ["booking"]
+u = "https://www.booking.com/searchresults.html?ss={{{s}}}&si=ai"
+
+[[bangs]]
+s = "Yelp"
+d = "www.yelp.com"
+t = "yelp"
+u = "https://www.yelp.com/search?find_desc={{{s}}}&ns=1&rpp=10&find_loc="

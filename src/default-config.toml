@@ -32,6 +32,15 @@ clear_search = false
 # Web search URL. Wisp replaces {query} with the encoded search text.
 search_url = "https://www.google.com/search?q={query}"
 
+# Bangs search a site: type "!yt cats" or "cats !yt". Common ones are built
+# in. Add your own at the end of this file, in the format of Kagi's list
+# (github.com/kagisearch/bangs). They win over the built-in ones:
+#
+# [[bangs]]
+# t = "rs"
+# s = "Docs.rs"
+# u = "https://docs.rs/releases/search?query={{{s}}}"
+
 # Search file names.
 file_search = true
 
