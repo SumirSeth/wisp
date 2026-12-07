@@ -476,7 +476,13 @@ impl Renderer {
             };
             // Columns share the width; one column fills it, as before.
             let column = (size.width - 2.0 * logic::LIST_PAD.0) / list.columns.max(1) as f32;
-            let foreground = crate::commands::open_windows::root_owner(unsafe { GetForegroundWindow() }.0 as isize);
+            let foreground = unsafe { GetForegroundWindow() }.0 as isize;
+            let has_attention = !attention.is_empty();
+            let root_foreground = if has_attention {
+                crate::commands::open_windows::root_owner(foreground)
+            } else {
+                0
+            };
             for (index, row) in rows.iter().enumerate() {
                 let (mut line, highlight) = if let Some(p) = previews {
                     let [left, top, right, bottom] =
@@ -504,7 +510,9 @@ impl Renderer {
                 };
                 let row_hwnd = targets.get(index).copied();
                 let is_active = row_hwnd == Some(foreground) && foreground != 0;
-                let needs_attention = !is_active && row_hwnd.is_some_and(|h| attention.contains(h));
+                let needs_attention = has_attention
+                    && !is_active
+                    && row_hwnd.is_some_and(|h| h != root_foreground && attention.contains(h));
                 let radius = if previews.is_some() {
                     TILE_RADIUS
                 } else {
@@ -1068,10 +1076,18 @@ unsafe fn draw(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
                     - logic::separator_width(frame.layout_scale) / 2.0,
             );
         }
-        let foreground = crate::commands::open_windows::root_owner(GetForegroundWindow().0 as isize);
+        let foreground = GetForegroundWindow().0 as isize;
         let now = frame.now;
-        let pulse_now = Instant::now();
-        let slowdown = crate::util::perf::slowdown();
+        let has_attention = !frame.attention.is_empty();
+        let (root_foreground, pulse_now, slowdown) = if has_attention {
+            (
+                crate::commands::open_windows::root_owner(foreground),
+                Instant::now(),
+                crate::util::perf::slowdown(),
+            )
+        } else {
+            (0, now, 1.0)
+        };
         target.bitmaps.retain(|key, _| icons.contains_key(key));
         let cross = frame
             .layout
@@ -1084,18 +1100,21 @@ unsafe fn draw(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
             if frame.edge.vertical() {
                 target.rt.SetTransform(&frame.band(base, draw_x, cross));
             }
-            let active =
-                foreground != 0 && item.is_some_and(|item| item.windows.iter().any(|window| window.hwnd == foreground));
-            let attention = item.and_then(|item| {
-                frame.attention.pulse_at(
-                    item.windows
-                        .iter()
-                        .map(|window| window.hwnd)
-                        .filter(|&hwnd| hwnd != foreground),
-                    pulse_now,
-                    slowdown,
-                )
-            });
+            let active = item.is_some_and(|item| item.windows.iter().any(|window| window.hwnd == foreground));
+            let attention = if has_attention {
+                item.and_then(|item| {
+                    frame.attention.pulse_at(
+                        item.windows
+                            .iter()
+                            .map(|window| window.hwnd)
+                            .filter(|&hwnd| hwnd != foreground && hwnd != root_foreground),
+                        pulse_now,
+                        slowdown,
+                    )
+                })
+            } else {
+                None
+            };
             if let Some(pulse) = attention {
                 let pulse = if frame.animations_enabled { pulse } else { 0.0 };
                 let fill = attention_tile_color(p, pulse, opacity);

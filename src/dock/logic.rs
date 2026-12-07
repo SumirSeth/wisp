@@ -900,141 +900,71 @@ mod edge_tests {
     }
 }
 
-/// Synthetic dock ID shared by background UAC and security prompts.
+/// Synthetic dock ID shared by verified background UAC and security prompts.
 pub const UAC_APP_ID: &str = "system:uac";
 /// Duration of the two-beat arrival pulse on an attention slot before settling
 /// to a static amber highlight with zero frame-pacer activity.
 pub const ATTENTION_PULSE_MS: f32 = 900.0;
 
-const UNIDENTIFIED_WINDOW_PREFIX: &str = "hwnd:";
-
-pub fn unidentified_window_id(hwnd: isize) -> String {
-    format!("{UNIDENTIFIED_WINDOW_PREFIX}{hwnd}")
-}
-
-pub fn is_unidentified_window_id(id: &str) -> bool {
-    id.starts_with(UNIDENTIFIED_WINDOW_PREFIX)
-}
-
-/// Picks the frontmost non-foreground window requesting attention, if any.
+/// Picks the frontmost non-satisfied window requesting attention, if any.
 pub fn first_attention_window(
     z_order: &[isize],
-    mut is_foreground: impl FnMut(isize) -> bool,
+    mut is_satisfied: impl FnMut(isize) -> bool,
     mut has_attention: impl FnMut(isize) -> bool,
 ) -> Option<isize> {
     z_order
         .iter()
         .copied()
-        .find(|&hwnd| !is_foreground(hwnd) && has_attention(hwnd))
+        .find(|&hwnd| !is_satisfied(hwnd) && has_attention(hwnd))
 }
 
-/// Picks the window to activate from a menu: a non-foreground window requesting
-/// attention first, otherwise the item's preferred window (`RecentFocus` then `z_order`).
-pub fn preferred_attention_window(
-    z_order: &[isize],
-    is_foreground: impl FnMut(isize) -> bool,
-    has_attention: impl FnMut(isize) -> bool,
-    focus_seq: impl FnMut(isize) -> u64,
-) -> Option<isize> {
-    first_attention_window(z_order, is_foreground, has_attention).or_else(|| preferred_window(z_order, focus_seq))
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum FlashPhase {
-    Lit { permanent_source: Option<isize> },
-    PendingStop { deadline: std::time::Instant },
+/// Adjusts `scroll` only enough to include `target` within `[scroll .. scroll + capacity)`.
+pub fn scroll_into_view(scroll: usize, capacity: usize, target: usize, len: usize) -> usize {
+    if capacity == 0 || target >= len {
+        return scroll.min(len.saturating_sub(capacity));
+    }
+    let max_scroll = len.saturating_sub(capacity);
+    let clamped = scroll.min(max_scroll);
+    if target < clamped {
+        target
+    } else if target >= clamped + capacity {
+        (target + 1 - capacity).min(max_scroll)
+    } else {
+        clamped
+    }
 }
 
 struct AttentionEntry {
-    phase: FlashPhase,
     started: std::time::Instant,
-    title: String,
+    source: Option<isize>,
 }
 
 /// Tracks windows requesting user attention via `SHELLHOOK` (`HSHELL_FLASH`)
-/// or background UAC elevation prompts, distinguishing blink-off half-cycles
-/// and title changes from `FlashWindowEx(FLASHW_STOP)`.
+/// or verified background UAC prompts until activated, hidden, or destroyed.
 #[derive(Default)]
 pub struct AttentionTracker {
     entries: std::collections::HashMap<isize, AttentionEntry>,
 }
 
 impl AttentionTracker {
-    pub fn flash(
-        &mut self,
-        hwnd: isize,
-        title: String,
-        permanent_source: Option<isize>,
-        now: std::time::Instant,
-    ) -> bool {
+    pub fn flash(&mut self, hwnd: isize, source: Option<isize>, now: std::time::Instant) -> bool {
         if hwnd == 0 {
             return false;
         }
-        let permanent_source = permanent_source.filter(|&src| src != 0);
+        let source = source.filter(|&src| src != 0 && src != hwnd);
         if let Some(entry) = self.entries.get_mut(&hwnd) {
-            let source = permanent_source.or(match entry.phase {
-                FlashPhase::Lit { permanent_source } => permanent_source,
-                FlashPhase::PendingStop { .. } => None,
-            });
-            entry.phase = FlashPhase::Lit {
-                permanent_source: source,
-            };
-            entry.title = title;
+            entry.source = source.or(entry.source);
             return false;
         }
-        self.entries.insert(
-            hwnd,
-            AttentionEntry {
-                phase: FlashPhase::Lit { permanent_source },
-                started: now,
-                title,
-            },
-        );
+        self.entries.insert(hwnd, AttentionEntry { started: now, source });
         true
-    }
-
-    pub fn redraw(
-        &mut self,
-        hwnd: isize,
-        current_title: &str,
-        stop_grace: std::time::Duration,
-        now: std::time::Instant,
-    ) {
-        let Some(entry) = self.entries.get_mut(&hwnd) else {
-            return;
-        };
-        if matches!(
-            entry.phase,
-            FlashPhase::Lit {
-                permanent_source: Some(_)
-            }
-        ) {
-            entry.title = current_title.to_owned();
-            return;
-        }
-        if current_title != entry.title {
-            entry.title = current_title.to_owned();
-            entry.phase = FlashPhase::Lit { permanent_source: None };
-            return;
-        }
-        if matches!(entry.phase, FlashPhase::Lit { permanent_source: None }) {
-            entry.phase = FlashPhase::PendingStop {
-                deadline: now + stop_grace,
-            };
-        }
     }
 
     pub fn clear(&mut self, hwnd: isize) -> bool {
         if hwnd == 0 {
             return false;
         }
-        self.retain_entries(|key, entry| {
-            key != hwnd && !matches!(entry.phase, FlashPhase::Lit { permanent_source: Some(src) } if src == hwnd)
-        })
-    }
-
-    pub fn expire(&mut self, now: std::time::Instant) -> bool {
-        self.retain_entries(|_, entry| !matches!(entry.phase, FlashPhase::PendingStop { deadline } if now >= deadline))
+        self.retain_entries(|key, entry| key != hwnd && entry.source != Some(hwnd))
     }
 
     pub fn retain_live(
@@ -1042,15 +972,7 @@ impl AttentionTracker {
         mut keep_window: impl FnMut(isize) -> bool,
         mut keep_source: impl FnMut(isize) -> bool,
     ) -> bool {
-        self.retain_entries(|hwnd, entry| {
-            keep_window(hwnd)
-                && match entry.phase {
-                    FlashPhase::Lit {
-                        permanent_source: Some(src),
-                    } => keep_source(src),
-                    _ => true,
-                }
-        })
+        self.retain_entries(|hwnd, entry| keep_window(hwnd) && entry.source.is_none_or(&mut keep_source))
     }
 
     fn retain_entries(&mut self, mut keep: impl FnMut(isize, &AttentionEntry) -> bool) -> bool {
@@ -1063,18 +985,13 @@ impl AttentionTracker {
         self.entries.keys().copied().any(&mut predicate)
     }
 
-    pub fn next_deadline(&self) -> Option<std::time::Instant> {
-        self.entries
-            .values()
-            .filter_map(|entry| match entry.phase {
-                FlashPhase::PendingStop { deadline } => Some(deadline),
-                FlashPhase::Lit { .. } => None,
-            })
-            .min()
-    }
-
     pub fn contains(&self, hwnd: isize) -> bool {
         self.entries.contains_key(&hwnd)
+    }
+
+    /// Returns the owned dialog/popup `HWND` that originated `hwnd`'s attention, if any.
+    pub fn source(&self, hwnd: isize) -> Option<isize> {
+        self.entries.get(&hwnd).and_then(|entry| entry.source)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -1111,85 +1028,38 @@ impl AttentionTracker {
 
 #[cfg(test)]
 mod attention_tests {
-    use super::{
-        ATTENTION_PULSE_MS, AttentionTracker, is_unidentified_window_id, preferred_attention_window,
-        unidentified_window_id,
-    };
+    use super::{ATTENTION_PULSE_MS, AttentionTracker, first_attention_window, scroll_into_view};
     use std::time::{Duration, Instant};
 
     #[test]
-    fn finite_blink_cycles_settle_lit_without_pending_stop_or_restarting_pulse() {
+    fn repeated_flashes_stay_lit_without_restarting_arrival_pulse_until_cleared() {
         let base = Instant::now();
-        let grace = Duration::from_millis(1500);
         let mut tracker = AttentionTracker::default();
-        assert!(!tracker.flash(0, "Ignored".into(), None, base));
+        assert!(!tracker.flash(0, None, base));
         assert!(tracker.is_empty());
 
-        // Blink 1 ON -> Blink 1 OFF -> Blink 2 ON (final resting state from win32k).
-        assert!(tracker.flash(101, "Installer".into(), None, base));
+        assert!(tracker.flash(101, None, base));
         assert!(tracker.contains(101));
-        assert_eq!(tracker.next_deadline(), None);
 
-        let half_blink = base + Duration::from_millis(530);
-        tracker.redraw(101, "Installer", grace, half_blink);
+        let later = base + Duration::from_secs(5);
+        assert!(!tracker.flash(101, None, later));
+        assert!(!tracker.animating(later, 1.0));
+        assert_eq!(tracker.pulse_at([101], later, 1.0), Some(0.0));
         assert!(tracker.contains(101));
-        assert_eq!(tracker.next_deadline(), Some(half_blink + grace));
-
-        let settled = base + Duration::from_millis(1060);
-        assert!(!tracker.flash(101, "Installer".into(), None, settled));
-        assert_eq!(tracker.next_deadline(), None);
-        // Repeated HSHELL_FLASH ticks must not restart the 900 ms arrival pulse.
-        assert!(!tracker.animating(settled, 1.0));
-        assert_eq!(tracker.pulse_at([101], settled, 1.0), Some(0.0));
-        assert!(!tracker.expire(settled + Duration::from_secs(60)));
-        assert!(tracker.contains(101));
+        assert!(tracker.clear(101));
+        assert!(!tracker.clear(101));
+        assert!(tracker.is_empty());
     }
 
     #[test]
-    fn title_updates_keep_attention_lit_while_flashw_stop_expires_once_after_grace() {
+    fn owned_dialog_attention_tracks_popup_lifetime_and_clears_with_popup() {
         let base = Instant::now();
-        let grace = Duration::from_millis(1500);
         let mut tracker = AttentionTracker::default();
-        assert!(tracker.flash(202, "Slack".into(), None, base));
-
-        // Changing the window title sends HSHELL_REDRAW, which must not clear attention.
-        tracker.redraw(202, "(1) Slack", grace, base + Duration::from_millis(100));
-        assert_eq!(tracker.next_deadline(), None);
-        assert!(!tracker.expire(base + Duration::from_secs(10)));
-        assert!(tracker.contains(202));
-
-        // Unchanged-title HSHELL_REDRAW from FLASHW_STOP schedules a single deadline.
-        let stop_at = base + Duration::from_secs(12);
-        tracker.redraw(202, "(1) Slack", grace, stop_at);
-        let deadline = stop_at + grace;
-        assert_eq!(tracker.next_deadline(), Some(deadline));
-        // Extra unchanged redraws must not push the deadline out indefinitely.
-        tracker.redraw(202, "(1) Slack", grace, stop_at + Duration::from_millis(400));
-        assert_eq!(tracker.next_deadline(), Some(deadline));
-
-        assert!(!tracker.expire(deadline - Duration::from_millis(1)));
-        assert!(tracker.contains(202));
-        assert!(tracker.expire(deadline));
-        assert!(!tracker.contains(202));
-        assert_eq!(tracker.next_deadline(), None);
-    }
-
-    #[test]
-    fn permanent_uac_entries_track_owned_dialog_lifetime_and_ignore_redraw_stops() {
-        let base = Instant::now();
-        let grace = Duration::from_millis(1500);
-        let mut tracker = AttentionTracker::default();
-        assert!(tracker.flash(303, "User Account Control".into(), Some(303), base));
-        tracker.redraw(303, "User Account Control", grace, base + Duration::from_millis(200));
-        assert_eq!(tracker.next_deadline(), None);
-        assert!(!tracker.expire(base + Duration::from_secs(30)));
-        assert!(tracker.contains(303));
-        assert!(tracker.clear(303));
-        assert!(!tracker.clear(303));
 
         // Owned security dialog `909` attached to owner window `505`: closing `909`
-        // while `505` remains open clears permanent attention automatically.
-        assert!(tracker.flash(505, "Edge".into(), Some(909), base));
+        // while `505` remains open clears attention automatically.
+        assert!(tracker.flash(505, Some(909), base));
+        assert_eq!(tracker.source(505), Some(909));
         assert!(tracker.any(|hwnd| hwnd == 505));
         assert!(!tracker.retain_live(|hwnd| hwnd == 505, |src| src == 909));
         assert!(tracker.contains(505));
@@ -1197,7 +1067,7 @@ mod attention_tests {
         assert!(tracker.is_empty());
 
         // Explicit `clear(909)` on the owned popup also clears its owner entry.
-        assert!(tracker.flash(505, "Edge".into(), Some(909), base));
+        assert!(tracker.flash(505, Some(909), base));
         assert!(tracker.clear(909));
         assert!(tracker.is_empty());
     }
@@ -1206,7 +1076,7 @@ mod attention_tests {
     fn arrival_pulse_peaks_twice_and_parks_after_duration() {
         let base = Instant::now();
         let mut tracker = AttentionTracker::default();
-        tracker.flash(404, "Prompt".into(), None, base);
+        tracker.flash(404, None, base);
         let at_ms = |ms: f32| base + Duration::from_micros((ms * 1000.0) as u64);
 
         assert!(tracker.animating(base, 1.0));
@@ -1226,27 +1096,20 @@ mod attention_tests {
     }
 
     #[test]
-    fn preferred_attention_window_and_synthetic_ids_stay_consistent() {
-        let id = unidentified_window_id(42);
-        assert!(is_unidentified_window_id(&id));
-        assert!(!is_unidentified_window_id("system:uac"));
-        assert!(!is_unidentified_window_id(r"C:\Apps\Code.exe"));
+    fn first_attention_window_and_scroll_into_view_reveal_waiting_slots() {
+        assert_eq!(
+            first_attention_window(&[10, 20], |h| h == 10, |h| matches!(h, 10 | 20)),
+            Some(20)
+        );
+        assert_eq!(first_attention_window(&[10, 20], |_| false, |_| false), None);
 
-        // Foreground window 10 with background attention window 20 selects 20.
-        assert_eq!(
-            preferred_attention_window(&[10, 20], |h| h == 10, |h| matches!(h, 10 | 20), |_| 0),
-            Some(20)
-        );
-        // Without background attention, falls back to RecentFocus then z-order.
-        assert_eq!(
-            preferred_attention_window(&[10, 20], |h| h == 10, |_| false, |h| if h == 20 { 5 } else { 1 }),
-            Some(20)
-        );
-        assert_eq!(
-            preferred_attention_window(&[10, 20], |h| h == 10, |_| false, |_| 0),
-            Some(10)
-        );
-        assert_eq!(preferred_attention_window(&[], |_| false, |_| true, |_| 0), None);
+        // Already visible in [2..6): leaves scroll untouched.
+        assert_eq!(scroll_into_view(2, 4, 4, 10), 2);
+        // Above scrolled slice: scrolls up to target.
+        assert_eq!(scroll_into_view(5, 4, 2, 10), 2);
+        // Below scrolled slice on a short side dock: scrolls down just enough to show target.
+        assert_eq!(scroll_into_view(0, 4, 7, 10), 4);
+        assert_eq!(scroll_into_view(0, 4, 9, 10), 6);
     }
 }
 

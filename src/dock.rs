@@ -95,7 +95,6 @@ const TIP_MS: u32 = 450;
 const MENU_PIN: usize = 1;
 const MENU_CLOSE: usize = 2;
 const MENU_MINIMIZE: usize = 3;
-const MENU_ACTIVATE: usize = 4;
 /// The app's name, which starts a new window, and its second menu.
 const MENU_NEW_WINDOW: usize = 10;
 const MENU_ADMIN: usize = 12;
@@ -109,9 +108,8 @@ const TIP_MAX: f32 = 320.0;
 const WINDOWS_TIMER: usize = 107;
 const WINDOWS_HIDE_TIMER: usize = 108;
 const WINDOWS_HIDE_MS: u32 = 220;
-const ATTENTION_TIMER: usize = 112;
 /// The last timer ID handled by the dock's wndproc.
-const LAST_TIMER: usize = ATTENTION_TIMER;
+const LAST_TIMER: usize = thumbnails::TIMER;
 const REFRESH_TIMER: usize = 101;
 /// WM_REFRESH's wParam when only other apps' windows changed.
 const REFRESH_WINDOWS: usize = 1;
@@ -121,7 +119,6 @@ const REFRESH_ATTENTION: usize = 2;
 const HSHELL_WINDOWCREATED: usize = 1;
 const HSHELL_WINDOWDESTROYED: usize = 2;
 const HSHELL_WINDOWACTIVATED: usize = 4;
-const HSHELL_REDRAW: usize = 6;
 const HSHELL_RUDEAPPACTIVATED: usize = 0x8004;
 const HSHELL_FLASH: usize = 0x8006;
 
@@ -150,16 +147,6 @@ fn init_shell_hook_message() -> u32 {
         SHELL_HOOK_MSG.store(msg, Ordering::Relaxed);
     }
     msg
-}
-
-fn attention_stop_grace() -> Duration {
-    let blink = unsafe { GetCaretBlinkTime() };
-    let base = if blink == 0 || blink == u32::MAX {
-        530
-    } else {
-        blink.clamp(200, 2500)
-    };
-    Duration::from_millis(u64::from(base) * 2 + 400)
 }
 /// Watches the pointer for the bottom edge while the dock is hidden, and
 /// for leaving while it shows.
@@ -281,17 +268,10 @@ fn window_focus_seq(hwnd: isize) -> u64 {
     RECENT_FOREGROUND.with(|recent| recent.borrow().get(hwnd))
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ItemKind {
-    App,
-    Uac,
-    UnidentifiedWindow,
-}
-
 #[derive(Clone)]
 pub(super) struct Item {
     app: AppEntry,
-    kind: ItemKind,
+    is_uac: bool,
     key: String,
     exe_icon: Option<String>,
     windows: Vec<Window>,
@@ -300,12 +280,12 @@ pub(super) struct Item {
 }
 
 impl Item {
-    fn new(app: AppEntry, kind: ItemKind) -> Self {
+    fn new(app: AppEntry, is_uac: bool) -> Self {
         let key = app.id.to_ascii_lowercase();
         let exe_icon = app.path.as_ref().map(|path| format!("exe:{}", path.to_lowercase()));
         Self {
             app,
-            kind,
+            is_uac,
             key,
             exe_icon,
             windows: Vec::new(),
@@ -326,7 +306,6 @@ enum Outside {
 /// What a menu choice asks of the dock's state afterwards.
 enum AfterMenu {
     TogglePin(String),
-    ClearAttention(isize),
 }
 
 impl Outside {
@@ -396,12 +375,11 @@ struct AppMenu {
     app: AppEntry,
     windows: Vec<isize>,
     minimize_windows: Vec<isize>,
-    activate_target: Option<isize>,
     location: Option<String>,
     ending: Option<open_windows::EndTask>,
     jump_items: Vec<jump_lists::Item>,
-    new_window: Option<Launch>,
-    admin: Option<Launch>,
+    new_window: Launch,
+    admin: Launch,
     owner: HWND,
 }
 
@@ -414,7 +392,6 @@ impl AppMenu {
             app,
             windows,
             minimize_windows,
-            activate_target,
             location,
             ending,
             jump_items,
@@ -446,30 +423,13 @@ impl AppMenu {
                     }
                 }
             }
-            MENU_ACTIVATE => {
-                if let Some(target) = activate_target {
-                    record_window_focus(target);
-                    if let Err(error) = open_windows::focus(target) {
-                        eprintln!("Dock activation: {error}");
-                    }
-                    return Some(AfterMenu::ClearAttention(target));
-                }
-            }
             MENU_CLOSE => {
                 for hwnd in windows {
                     let _ = open_windows::close(hwnd);
                 }
             }
-            MENU_NEW_WINDOW => {
-                if let Some(new_window) = new_window {
-                    new_window.run();
-                }
-            }
-            MENU_ADMIN => {
-                if let Some(admin) = admin {
-                    admin.run();
-                }
-            }
+            MENU_NEW_WINDOW => new_window.run(),
+            MENU_ADMIN => admin.run(),
             MENU_LOCATION => {
                 if let Some(path) = &location
                     && let Err(error) = crate::launch::reveal(path)
@@ -840,6 +800,7 @@ struct State {
     /// Windows currently requesting user attention (`HSHELL_FLASH` or UAC).
     attention: logic::AttentionTracker,
     attention_pulse: bool,
+    scroll_to_attention: bool,
     /// Each window's program and app ID, read once and checked again after
     /// [`WINDOW_ID_TTL`]: reading an app ID asks the shell.
     window_ids: HashMap<isize, WindowId>,
@@ -895,10 +856,8 @@ impl StateCell {
         let after = outside.run(hwnd);
         self.modal.set(self.modal.get() - 1);
         self.run(None, move |s| {
-            match &after {
-                Some(AfterMenu::TogglePin(id)) => s.toggle_pin(id),
-                Some(AfterMenu::ClearAttention(target)) => s.clear_attention(*target),
-                None => {}
+            if let Some(AfterMenu::TogglePin(id)) = &after {
+                s.toggle_pin(id);
             }
             // The menu's choice may have closed, started or ended apps.
             s.refresh();
@@ -948,30 +907,32 @@ impl StateCell {
 /// Only retain scalar payloads: DPI/setting pointers expire with SendMessage.
 /// Dock handlers recompute placement and material without using those pointers.
 pub(crate) fn retain_message(msg: u32) -> bool {
-    is_shell_hook_message(msg)
-        || matches!(
-            msg,
-            WM_TIMER
-                | WM_CLOSE
-                | WM_MOUSELEAVE
-                | WM_REFRESH
-                | WM_ARTWORK
-                | WM_DOCK_STATUS
-                | WM_TRAY_CHANGED
-                | WM_RADIOS
-                | WM_CLOSE_FLYOUT
-                | WM_FLYOUT_MENU
-                | WM_DOCK_WAKE
-                | WM_PAINT
-                | WM_DISPLAYCHANGE
-                | WM_SHOWWINDOW
-                | WM_DPICHANGED
-                | WM_SETTINGCHANGE
-                | WM_THEMECHANGED
-                | WM_POWERBROADCAST
-                | WM_CAPTURECHANGED
-                | WM_ACTIVATE
-        )
+    if is_shell_hook_message(msg) {
+        return true;
+    }
+    matches!(
+        msg,
+        WM_TIMER
+            | WM_CLOSE
+            | WM_MOUSELEAVE
+            | WM_REFRESH
+            | WM_ARTWORK
+            | WM_DOCK_STATUS
+            | WM_TRAY_CHANGED
+            | WM_RADIOS
+            | WM_CLOSE_FLYOUT
+            | WM_FLYOUT_MENU
+            | WM_DOCK_WAKE
+            | WM_PAINT
+            | WM_DISPLAYCHANGE
+            | WM_SHOWWINDOW
+            | WM_DPICHANGED
+            | WM_SETTINGCHANGE
+            | WM_THEMECHANGED
+            | WM_POWERBROADCAST
+            | WM_CAPTURECHANGED
+            | WM_ACTIVATE
+    )
 }
 
 /// Where the dock shows: `dock_screen` in the config.
@@ -1202,6 +1163,7 @@ impl Dock {
             windows_aim: logic::PointerTrail::default(),
             attention: logic::AttentionTracker::default(),
             attention_pulse: false,
+            scroll_to_attention: false,
             window_ids: HashMap::new(),
             app_matches: HashMap::new(),
             matched_pins: 0,
@@ -1742,6 +1704,9 @@ impl Dock {
             if restore_bounds {
                 s.place();
             }
+            if active_attention {
+                s.scroll_to_attention = true;
+            }
             s.start_poll(POLL_MS);
             s.refresh();
         });
@@ -1841,7 +1806,6 @@ impl Drop for Dock {
             let _ = KillTimer(Some(self.hwnd), CLOCK_TIMER);
             let _ = KillTimer(Some(self.hwnd), DODGE_TIMER);
             let _ = KillTimer(Some(self.hwnd), HOVER_TIMER);
-            let _ = KillTimer(Some(self.hwnd), ATTENTION_TIMER);
             // Remove the pointer before synchronous destruction can reenter the wndproc.
             for hwnd in self.popups.iter().copied().chain(std::iter::once(self.hwnd)) {
                 if !hwnd.is_invalid() {
@@ -2161,6 +2125,7 @@ impl State {
         if self.suspended || !self.visible {
             return;
         }
+        let mut attention_changed = self.prune_attention();
         // Other apps' windows change constantly. A hidden dock skips the window
         // scan and catches up in `reveal`.
         if self.visible && !self.revealed && self.slide.is_none() && !self.held {
@@ -2179,16 +2144,7 @@ impl State {
                 .retain_live(|hwnd| unsafe { IsWindow(Some(HWND(hwnd as _))) }.as_bool());
         });
         let now = Instant::now();
-        let mut attention_changed = false;
         let foreground = unsafe { GetForegroundWindow() }.0 as isize;
-        if foreground != 0 {
-            attention_changed |= self.attention.clear(foreground);
-            attention_changed |= self.attention.clear(open_windows::root_owner(foreground));
-        }
-        attention_changed |= self.attention.retain_live(
-            open_windows::is_live_attention_window,
-            open_windows::is_live_popup_window,
-        );
         let pins = pins_key(&self.pinned);
         if pins != self.matched_pins {
             self.matched_pins = pins;
@@ -2199,14 +2155,13 @@ impl State {
         let mut items: Vec<Item> = Vec::new();
         let mut new_uac_pulse = false;
         for window in windows {
-            let (app, kind) = if open_windows::is_uac_window(window.hwnd, &window.exe, &window.title) {
-                if !open_windows::is_foreground(window.hwnd)
-                    && self
-                        .attention
-                        .flash(window.hwnd, window.title.clone(), Some(window.hwnd), now)
+            let (app, is_uac) = if open_windows::is_uac_window(window.hwnd, &window.exe) {
+                if !open_windows::is_attention_satisfied(foreground, window.hwnd)
+                    && self.attention.flash(window.hwnd, None, now)
                 {
                     attention_changed = true;
                     new_uac_pulse = true;
+                    self.scroll_to_attention = true;
                 }
                 let name = if window.title.trim().is_empty() {
                     "User Account Control".into()
@@ -2221,7 +2176,7 @@ impl State {
                         id: logic::UAC_APP_ID.into(),
                         path: None,
                     },
-                    ItemKind::Uac,
+                    true,
                 )
             } else {
                 let aumid = match self.window_ids.get(&window.hwnd) {
@@ -2255,42 +2210,32 @@ impl State {
                     })
                     .clone();
                 match matched {
-                    Some(app) => (app, ItemKind::App),
+                    Some(app) => (app, false),
                     None => {
                         let id = aumid.filter(|s| !s.is_empty()).unwrap_or_else(|| window.exe.clone());
                         if id.is_empty() {
-                            (
-                                AppEntry {
-                                    location: None,
-                                    aliases: Vec::new(),
-                                    name: window.title.clone(),
-                                    id: logic::unidentified_window_id(window.hwnd),
-                                    path: None,
-                                },
-                                ItemKind::UnidentifiedWindow,
-                            )
-                        } else {
-                            (
-                                AppEntry {
-                                    location: None,
-                                    aliases: Vec::new(),
-                                    name: open_windows::program_name(&window.exe).into(),
-                                    id,
-                                    path: (!window.exe.is_empty()).then(|| window.exe.clone()),
-                                },
-                                ItemKind::App,
-                            )
+                            continue;
                         }
+                        (
+                            AppEntry {
+                                location: None,
+                                aliases: Vec::new(),
+                                name: open_windows::program_name(&window.exe).into(),
+                                id,
+                                path: (!window.exe.is_empty()).then(|| window.exe.clone()),
+                            },
+                            false,
+                        )
                     }
                 }
             };
             let item = if let Some(index) = items.iter().position(|item| item.app.id.eq_ignore_ascii_case(&app.id)) {
-                if kind == ItemKind::Uac && !window.title.trim().is_empty() {
+                if is_uac && !window.title.trim().is_empty() {
                     items[index].app.name = window.title.clone();
                 }
                 &mut items[index]
             } else {
-                items.push(Item::new(app, kind));
+                items.push(Item::new(app, is_uac));
                 items.last_mut().unwrap()
             };
             item.z_order.push(window.hwnd);
@@ -2316,7 +2261,6 @@ impl State {
         }
         self.order_pins();
         self.update_app_motion(&old_items);
-        self.sync_attention_timer();
         if attention_changed {
             unsafe {
                 if IsWindowVisible(self.windows).as_bool() {
@@ -2344,9 +2288,11 @@ impl State {
         let status = status::read(self.status_placement);
         let unchanged = before.is_some_and(|before| before == items_key(&self.items)) && status == self.status;
         self.status = status;
-        if !unchanged {
+        let old_scroll = self.scroll;
+        if !unchanged || self.scroll_to_attention {
             self.place();
         }
+        let scrolled = self.scroll != old_scroll;
         if self.suspended {
             return;
         }
@@ -2377,7 +2323,7 @@ impl State {
                 self.attention_pulse = false;
             }
             let _ = ShowWindow(self.hwnd, if shown { SW_SHOWNOACTIVATE } else { SW_HIDE });
-            if unchanged && !attention_changed && shown && was_shown {
+            if unchanged && !attention_changed && !scrolled && shown && was_shown {
                 // Nothing to draw: the same apps, windows and status.
             } else if shown && !was_shown {
                 // Layout no longer reorders the dock; come back above other
@@ -2466,7 +2412,7 @@ impl State {
                         name: pin.name.clone(),
                         path: pin.path.clone(),
                     },
-                    ItemKind::App,
+                    false,
                 )
             }),
             running,
@@ -2501,31 +2447,69 @@ impl State {
         }
     }
 
-    fn prune_and_check_active_attention(&mut self) -> bool {
+    fn prune_attention(&mut self) -> bool {
+        if self.attention.is_empty() {
+            return false;
+        }
+        let mut changed = false;
         let foreground = unsafe { GetForegroundWindow() }.0 as isize;
         if foreground != 0 {
-            self.attention.clear(foreground);
-            self.attention.clear(open_windows::root_owner(foreground));
+            changed |= self.attention.clear(foreground);
+            changed |= self.attention.clear(open_windows::root_owner(foreground));
         }
-        self.attention.retain_live(
+        changed |= self.attention.retain_live(
             open_windows::is_live_attention_window,
             open_windows::is_live_popup_window,
         );
-        self.sync_attention_timer();
-        let root_fg = open_windows::root_owner(foreground);
-        !self.attention.is_empty()
-            && !fullscreen_foreground(self.hwnd)
-            && self
-                .attention
-                .any(|hwnd| hwnd != root_fg && open_windows::is_alt_tab_window(hwnd))
+        changed
+    }
+
+    fn reveal_target_monitor(&self, cursor: Option<POINT>) -> HMONITOR {
+        unsafe {
+            if self.dragging() {
+                MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTOPRIMARY)
+            } else if let Some(fixed) = self.fixed {
+                MonitorFromRect(&fixed, MONITOR_DEFAULTTOPRIMARY)
+            } else if self.autohide {
+                let point = self.reveal_at.filter(|_| self.revealed).or(cursor).unwrap_or_else(|| {
+                    let mut current = POINT::default();
+                    let _ = GetCursorPos(&mut current);
+                    current
+                });
+                MonitorFromPoint(point, MONITOR_DEFAULTTOPRIMARY)
+            } else {
+                MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY)
+            }
+        }
+    }
+
+    fn attention_blocked_by_fullscreen(&self, cursor: Option<POINT>) -> bool {
+        if self.revealed {
+            return fullscreen_foreground(self.hwnd);
+        }
+        is_fullscreen_on_monitor(self.reveal_target_monitor(cursor), self.hwnd)
+    }
+
+    fn prune_and_check_active_attention(&mut self) -> bool {
+        self.prune_attention();
+        if self.attention.is_empty() || self.attention_blocked_by_fullscreen(None) {
+            return false;
+        }
+        let foreground = unsafe { GetForegroundWindow() }.0 as isize;
+        self.attention.any(|hwnd| {
+            !open_windows::is_attention_satisfied(foreground, hwnd) && open_windows::is_alt_tab_window(hwnd)
+        })
     }
 
     fn has_visible_attention(&self) -> bool {
-        let foreground = open_windows::root_owner(unsafe { GetForegroundWindow() }.0 as isize);
+        if self.attention.is_empty() {
+            return false;
+        }
+        let foreground = unsafe { GetForegroundWindow() }.0 as isize;
         self.items.iter().any(|item| {
-            item.windows
-                .iter()
-                .any(|window| window.hwnd != foreground && self.attention.contains(window.hwnd))
+            item.windows.iter().any(|window| {
+                !open_windows::is_attention_satisfied(foreground, window.hwnd) && self.attention.contains(window.hwnd)
+            })
         })
     }
 
@@ -2547,20 +2531,6 @@ impl State {
         }
     }
 
-    fn sync_attention_timer(&self) {
-        unsafe {
-            if let Some(deadline) = self.attention.next_deadline() {
-                let ms = deadline
-                    .saturating_duration_since(Instant::now())
-                    .as_millis()
-                    .clamp(1, u32::MAX as u128) as u32;
-                let _ = SetTimer(Some(self.hwnd), ATTENTION_TIMER, ms, None);
-            } else {
-                let _ = KillTimer(Some(self.hwnd), ATTENTION_TIMER);
-            }
-        }
-    }
-
     fn clear_attention(&mut self, hwnd: isize) {
         let mut changed = self.attention.clear(hwnd);
         changed |= self.attention.clear(open_windows::root_owner(hwnd));
@@ -2568,20 +2538,8 @@ impl State {
             self.attention_pulse = self.animations_enabled
                 && self.can_paint_dock()
                 && self.attention.animating(Instant::now(), crate::util::perf::slowdown());
-            self.sync_attention_timer();
             self.invalidate_attention();
         }
-    }
-
-    fn expire_attention(&mut self) {
-        let now = Instant::now();
-        if self.attention.expire(now) {
-            self.attention_pulse = self.animations_enabled
-                && self.can_paint_dock()
-                && self.attention.animating(now, crate::util::perf::slowdown());
-            self.invalidate_attention();
-        }
-        self.sync_attention_timer();
     }
 
     fn step_attention(&mut self) {
@@ -2596,7 +2554,7 @@ impl State {
     }
 
     fn reveal_for_attention(&mut self, target: isize) {
-        if !self.visible || self.suspended || fullscreen_foreground(self.hwnd) {
+        if !self.visible || self.suspended || self.attention_blocked_by_fullscreen(None) {
             self.attention_pulse = false;
             return;
         }
@@ -2617,6 +2575,12 @@ impl State {
             .any(|item| item.windows.iter().any(|window| window.hwnd == target));
         if !known {
             self.refresh();
+        } else if self.scroll_to_attention {
+            if self.items.len() > self.capacity {
+                self.place();
+            } else {
+                self.scroll_to_attention = false;
+            }
         }
         if self.attention_pulse {
             self.request_frame();
@@ -2625,8 +2589,9 @@ impl State {
     }
 
     fn on_uac_shown(&mut self, raw_hwnd: isize) {
+        let foreground = unsafe { GetForegroundWindow() }.0 as isize;
         if raw_hwnd == 0
-            || open_windows::is_foreground(raw_hwnd)
+            || open_windows::is_attention_satisfied(foreground, raw_hwnd)
             || !open_windows::is_visible_uncloaked_window(raw_hwnd)
             || !open_windows::is_uac_hwnd(raw_hwnd)
         {
@@ -2636,14 +2601,13 @@ impl State {
         if target == 0
             || target == self.hwnd.0 as isize
             || target == self.owner.0 as isize
-            || open_windows::is_foreground(target)
+            || open_windows::is_attention_satisfied(foreground, target)
             || !open_windows::is_alt_tab_window(target)
         {
             return;
         }
-        let title = open_windows::window_title(target);
-        if self.attention.flash(target, title, Some(raw_hwnd), Instant::now()) {
-            self.sync_attention_timer();
+        if self.attention.flash(target, Some(raw_hwnd), Instant::now()) {
+            self.scroll_to_attention = true;
             self.reveal_for_attention(target);
         }
     }
@@ -2669,42 +2633,21 @@ impl State {
                 self.on_uac_shown(raw_hwnd);
             }
             HSHELL_FLASH => {
+                let foreground = unsafe { GetForegroundWindow() }.0 as isize;
                 let target = open_windows::root_owner(raw_hwnd);
                 if target == 0
                     || target == self.hwnd.0 as isize
                     || target == self.owner.0 as isize
-                    || open_windows::is_foreground(raw_hwnd)
-                    || open_windows::is_foreground(target)
+                    || open_windows::is_attention_satisfied(foreground, raw_hwnd)
+                    || open_windows::is_attention_satisfied(foreground, target)
                     || !open_windows::is_alt_tab_window(target)
                 {
                     return;
                 }
-                let permanent_source = open_windows::is_uac_hwnd(raw_hwnd)
-                    .then_some(raw_hwnd)
-                    .or_else(|| (target != raw_hwnd && open_windows::is_uac_hwnd(target)).then_some(target));
-                let title = open_windows::window_title(target);
-                let added = self.attention.flash(target, title, permanent_source, Instant::now());
-                self.sync_attention_timer();
-                if added {
+                let source = (raw_hwnd != target).then_some(raw_hwnd);
+                if self.attention.flash(target, source, Instant::now()) {
+                    self.scroll_to_attention = true;
                     self.reveal_for_attention(target);
-                }
-            }
-            HSHELL_REDRAW => {
-                let target = open_windows::root_owner(raw_hwnd);
-                if target == 0 {
-                    return;
-                }
-                if self.attention.contains(target) {
-                    if !open_windows::is_live_attention_window(target) || open_windows::is_foreground(target) {
-                        self.clear_attention(target);
-                    } else {
-                        let title = open_windows::window_title(target);
-                        self.attention
-                            .redraw(target, &title, attention_stop_grace(), Instant::now());
-                        self.sync_attention_timer();
-                    }
-                } else {
-                    self.on_uac_shown(raw_hwnd);
                 }
             }
             _ => {}
@@ -2854,20 +2797,14 @@ impl State {
             self.finish_press(true);
         }
         if !self.revealed {
-            if !fullscreen
-                && !self.attention.is_empty()
-                && self.attention.retain_live(
-                    open_windows::is_live_attention_window,
-                    open_windows::is_live_popup_window,
-                )
-            {
-                self.sync_attention_timer();
-            }
-            let pending_attention = !fullscreen && !self.attention.is_empty() && {
-                let fg = open_windows::root_owner(unsafe { GetForegroundWindow() }.0 as isize);
-                self.attention
-                    .any(|hwnd| hwnd != fg && open_windows::is_alt_tab_window(hwnd))
-            };
+            self.prune_attention();
+            let pending_attention =
+                !self.attention.is_empty() && !self.attention_blocked_by_fullscreen(Some(cursor)) && {
+                    let fg = unsafe { GetForegroundWindow() }.0 as isize;
+                    self.attention.any(|hwnd| {
+                        !open_windows::is_attention_satisfied(fg, hwnd) && open_windows::is_alt_tab_window(hwnd)
+                    })
+                };
             if ((!self.autohide || self.dodge_windows && !self.overlapped) && !fullscreen) || pending_attention {
                 // Back after a fullscreen app, after the launcher closed, or for a waiting prompt.
                 if pending_attention && self.autohide && self.fixed.is_none() && self.reveal_at.is_none() {
@@ -3110,6 +3047,9 @@ impl State {
     fn reveal(&mut self) {
         let hidden = !self.revealed && self.slide.is_none();
         self.revealed = true;
+        if hidden && !self.attention.is_empty() {
+            self.scroll_to_attention = true;
+        }
         self.update_status();
         self.away = 0;
         if hidden {
@@ -3428,20 +3368,8 @@ impl State {
         }
         unsafe {
             // The dock appears on its chosen screen, or on the screen whose
-            // bottom edge the pointer touched.
-            let mut cursor = POINT::default();
-            if let Some(point) = self.reveal_at.filter(|_| self.autohide && self.revealed) {
-                cursor = point;
-            } else if self.autohide {
-                let _ = GetCursorPos(&mut cursor);
-            }
-            let monitor = if self.dragging() {
-                MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTOPRIMARY)
-            } else if let Some(fixed) = self.fixed {
-                MonitorFromRect(&fixed, MONITOR_DEFAULTTOPRIMARY)
-            } else {
-                MonitorFromPoint(cursor, MONITOR_DEFAULTTOPRIMARY)
-            };
+            // edge the pointer touched.
+            let monitor = self.reveal_target_monitor(None);
             let mut info = MONITORINFO {
                 cbSize: size_of::<MONITORINFO>() as u32,
                 ..Default::default()
@@ -3495,31 +3423,16 @@ impl State {
             }
             let size = logic::icon_pixels(self.dpi, self.app_icon_size);
             self.artwork.drain();
-            self.icons.retain(|key, _| {
-                !logic::is_unidentified_window_id(key)
-                    || self.items.iter().any(|item| item.app.id == *key)
-                    || self.app_exits.iter().any(|exit| exit.app.id == *key)
-            });
-            self.artwork.remove_matching(|id| {
-                logic::is_unidentified_window_id(id)
-                    && !self.items.iter().any(|item| item.app.id == id)
-                    && !self.app_exits.iter().any(|exit| exit.app.id == id)
-            });
             for item in &self.items {
-                let source = match item.kind {
-                    ItemKind::App => artwork::Source::ShellPath(
+                let source = if item.is_uac {
+                    artwork::Source::Shield
+                } else {
+                    artwork::Source::ShellPath(
                         item.app
                             .path
                             .clone()
                             .unwrap_or_else(|| format!("shell:AppsFolder\\{}", item.app.id)),
-                    ),
-                    ItemKind::Uac => artwork::Source::Shield,
-                    ItemKind::UnidentifiedWindow => {
-                        let Some(window) = item.windows.first() else {
-                            continue;
-                        };
-                        artwork::Source::Window(window.hwnd)
-                    }
+                    )
                 };
                 if let Some(pixels) = self.artwork.request(self.hwnd, &item.app.id, source, size) {
                     self.icons.insert(item.app.id.clone(), pixels);
@@ -3533,7 +3446,21 @@ impl State {
             } else {
                 monitor_width
             };
-            let (capacity, scroll, along, cross, inline) = self.dimensions(available, self.dpi);
+            let (mut capacity, mut scroll, mut along, mut cross, mut inline) = self.dimensions(available, self.dpi);
+            if std::mem::take(&mut self.scroll_to_attention) {
+                let foreground = GetForegroundWindow().0 as isize;
+                if let Some(target) = self.items.iter().position(|item| {
+                    item.windows.iter().any(|w| {
+                        !open_windows::is_attention_satisfied(foreground, w.hwnd) && self.attention.contains(w.hwnd)
+                    })
+                }) {
+                    let next_scroll = logic::scroll_into_view(scroll, capacity, target, self.items.len());
+                    if next_scroll != scroll {
+                        self.scroll = next_scroll;
+                        (capacity, scroll, along, cross, inline) = self.dimensions(available, self.dpi);
+                    }
+                }
+            }
             self.capacity = capacity;
             self.scroll = scroll;
             if self.edge.vertical() && inline != self.inline.len() {
@@ -4677,7 +4604,7 @@ impl State {
     fn windows_popup_closable(&self) -> bool {
         self.windows_slot
             .and_then(|slot| self.item_at(slot))
-            .is_none_or(|item| item.kind != ItemKind::Uac)
+            .is_none_or(|item| !item.is_uac)
     }
 
     /// The close button beneath the pointer, excluding text, overflow, and UAC rows.
@@ -5049,24 +4976,43 @@ impl State {
         }
     }
 
+    fn activate_window(&self, hwnd: isize, is_uac: bool) -> std::result::Result<(), String> {
+        let popup = (!self.attention.is_empty())
+            .then(|| self.attention.source(hwnd))
+            .flatten()
+            .filter(|&src| open_windows::is_live_popup_window(src));
+        let target = popup.unwrap_or(hwnd);
+        if is_uac || popup.is_some_and(open_windows::is_uac_hwnd) {
+            open_windows::focus_uac(target)
+        } else {
+            open_windows::focus(target)
+        }
+    }
+
     fn click(&mut self, index: usize, new_instance: bool) -> Option<Outside> {
         if index == 0 {
             unsafe {
                 let _ = PostMessageW(Some(self.owner), WM_SHOW_LAUNCHER, WPARAM(0), LPARAM(0));
             }
         } else if let Some(item) = self.items.get(index - 1 + self.scroll) {
+            let is_uac = item.is_uac;
             if !new_instance && !item.windows.is_empty() {
                 // Focus an awaiting attention window first; otherwise minimize only
                 // the focused window when one is in front, or restore the app's most
                 // recently active window.
-                if let Some(target) =
-                    logic::first_attention_window(&item.z_order, open_windows::is_foreground, |hwnd| {
-                        self.attention.contains(hwnd)
+                let foreground = unsafe { GetForegroundWindow() }.0 as isize;
+                let attention_target = (!self.attention.is_empty())
+                    .then(|| {
+                        logic::first_attention_window(
+                            &item.z_order,
+                            |hwnd| open_windows::is_attention_satisfied(foreground, hwnd),
+                            |hwnd| self.attention.contains(hwnd),
+                        )
                     })
-                {
+                    .flatten();
+                if let Some(target) = attention_target {
                     record_window_focus(target);
-                    self.clear_attention(target);
-                    if let Err(error) = open_windows::focus(target) {
+                    if let Err(error) = self.activate_window(target, is_uac) {
                         eprintln!("Dock activation: {error}");
                     }
                 } else if let Some(focused) = item.windows.iter().find(|w| open_windows::is_foreground(w.hwnd)) {
@@ -5076,12 +5022,11 @@ impl State {
                     }
                 } else if let Some(hwnd) = logic::preferred_window(&item.z_order, window_focus_seq) {
                     record_window_focus(hwnd);
-                    self.clear_attention(hwnd);
-                    if let Err(error) = open_windows::focus(hwnd) {
+                    if let Err(error) = self.activate_window(hwnd, is_uac) {
                         eprintln!("Dock activation: {error}");
                     }
                 }
-            } else if item.kind == ItemKind::App {
+            } else if !is_uac {
                 return Some(Outside::Launch(self.launch(&item.app, false)));
             }
         }
@@ -5122,78 +5067,13 @@ impl State {
     /// Builds an app's menu from the state. It opens outside, see [`AppMenu::track`].
     fn menu_plan(&mut self, index: usize) -> Option<AppMenu> {
         let item = index.checked_sub(1).and_then(|i| self.items.get(i + self.scroll))?;
-        let kind = item.kind;
+        if item.is_uac {
+            return None;
+        }
         let (id, path, windows) = self.app_at(index)?;
         let minimize_windows = logic::minimize_all_order(&item.z_order, window_focus_seq);
         let can_minimize = minimize_windows.iter().any(|&hwnd| !open_windows::is_minimized(hwnd));
         let app = item.app.clone();
-        if kind != ItemKind::App {
-            let owners: Vec<_> = item
-                .windows
-                .iter()
-                .map(|w| open_windows::owner(w.hwnd, window_aumid(HWND(w.hwnd as _)).as_deref()))
-                .collect();
-            let shell = owners.contains(&open_windows::Owner::Shell);
-            let mut pids: Vec<u32> = owners
-                .iter()
-                .filter_map(|owner| match owner {
-                    open_windows::Owner::Process(pid) => Some(*pid),
-                    _ => None,
-                })
-                .collect();
-            pids.sort_unstable();
-            pids.dedup();
-            let ending = (kind != ItemKind::Uac && !shell && end_task_enabled())
-                .then(|| open_windows::EndTask::open(&pids))
-                .filter(open_windows::EndTask::has_target);
-            let activate_target = logic::preferred_attention_window(
-                &item.z_order,
-                open_windows::is_foreground,
-                |hwnd| self.attention.contains(hwnd),
-                window_focus_seq,
-            );
-            return unsafe {
-                let menu = CreatePopupMenu().ok()?;
-                let name = HSTRING::from(app.name.as_str());
-                let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, &name);
-                if activate_target.is_some() {
-                    let _ = AppendMenuW(menu, MF_STRING, MENU_ACTIVATE, w!("Switch to window"));
-                    if kind != ItemKind::Uac {
-                        if can_minimize {
-                            let minimize = if windows.len() > 1 {
-                                w!("Minimize all windows")
-                            } else {
-                                w!("Minimize window")
-                            };
-                            let _ = AppendMenuW(menu, MF_STRING, MENU_MINIMIZE, minimize);
-                        }
-                        let close = if windows.len() > 1 {
-                            w!("Close all windows")
-                        } else {
-                            w!("Close window")
-                        };
-                        let _ = AppendMenuW(menu, MF_STRING, MENU_CLOSE, close);
-                    }
-                }
-                if ending.is_some() {
-                    let _ = AppendMenuW(menu, MF_STRING, MENU_END_TASK, w!("End task"));
-                }
-                Some(AppMenu {
-                    menu,
-                    id,
-                    app,
-                    windows,
-                    minimize_windows,
-                    activate_target,
-                    location: None,
-                    ending,
-                    jump_items: Vec::new(),
-                    new_window: None,
-                    admin: None,
-                    owner: self.owner,
-                })
-            };
-        }
         let pinned = self.pinned.iter().any(|pin| pin.id.eq_ignore_ascii_case(&id));
         // A Store app starts by its ID and runs from its package: it has no file
         // to show, and its windows belong to hosts such as ApplicationFrameHost.
@@ -5309,15 +5189,14 @@ impl State {
                 if location.is_some() {
                     let _ = AppendMenuW(submenu, MF_STRING, MENU_PROPERTIES, w!("Properties"));
                 }
-                let new_window = Some(self.launch(&app, false));
-                let admin = Some(self.launch(&app, true));
+                let new_window = self.launch(&app, false);
+                let admin = self.launch(&app, true);
                 Some(AppMenu {
                     menu,
                     id,
                     app,
                     windows,
                     minimize_windows,
-                    activate_target: None,
                     location,
                     ending,
                     jump_items,
@@ -5340,6 +5219,9 @@ impl State {
         let scale = logic::layout_scale(self.app_icon_size);
         let x = self.along_coord(lp) as f32 * 96.0 / self.dpi as f32;
         let target = if let Some(item) = self.hit(lp).and_then(|slot| self.item_at(slot)) {
+            if item.is_uac {
+                return;
+            }
             PressTarget::App(item.app.id.clone())
         } else {
             // Notification icons keep their app-owned click behavior.
@@ -5408,10 +5290,7 @@ impl State {
             self.finish_press(false);
             return true;
         };
-        if let Some(mut target) = self.row_layout().drop_target(x, scale, self.scroll, self.pinned.len()) {
-            if self.items[from].kind != ItemKind::App {
-                target.pinned = false;
-            }
+        if let Some(target) = self.row_layout().drop_target(x, scale, self.scroll, self.pinned.len()) {
             let old_pins = self.pinned.len();
             if target.index == from && target.pinned == (from < old_pins) {
                 return true;
@@ -5489,7 +5368,7 @@ impl State {
         } else if let Some(item) = self
             .items
             .iter()
-            .find(|item| item.kind == ItemKind::App && item.app.id.eq_ignore_ascii_case(id))
+            .find(|item| !item.is_uac && item.app.id.eq_ignore_ascii_case(id))
         {
             self.pinned.push(AppEntry {
                 location: None,
@@ -5617,10 +5496,17 @@ fn fullscreen_foreground(_: HWND) -> bool {
     FOREGROUND_FULLSCREEN.with(Cell::get)
 }
 
+thread_local! {
+    static LAST_FULLSCREEN: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
+}
+
+fn is_fullscreen_on_monitor(monitor: HMONITOR, dock: HWND) -> bool {
+    let hwnd = unsafe { GetForegroundWindow() };
+    let previous = LAST_FULLSCREEN.with(Cell::get);
+    fullscreen_window_on_monitor(monitor, dock, hwnd, previous == hwnd)
+}
+
 fn sample_fullscreen_foreground(dock: HWND) -> bool {
-    thread_local! {
-        static LAST_FULLSCREEN: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
-    }
     let hwnd = unsafe { GetForegroundWindow() };
     let previous = LAST_FULLSCREEN.with(Cell::get);
     let fullscreen = fullscreen_window(dock, hwnd, previous == hwnd);
@@ -5664,11 +5550,15 @@ fn edge_blocked_by_fullscreen(screen: RECT) -> bool {
 }
 
 fn fullscreen_window(dock: HWND, hwnd: HWND, was_fullscreen: bool) -> bool {
+    fullscreen_window_on_monitor(dock_monitor(dock), dock, hwnd, was_fullscreen)
+}
+
+fn fullscreen_window_on_monitor(monitor: HMONITOR, dock: HWND, hwnd: HWND, was_fullscreen: bool) -> bool {
     unsafe {
         if hwnd.is_invalid()
             || hwnd == dock
             || IsIconic(hwnd).as_bool()
-            || MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) != dock_monitor(dock)
+            || MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) != monitor
         {
             return false;
         }
@@ -5742,10 +5632,7 @@ unsafe extern "system" fn window_event(
         if event != EVENT_OBJECT_DESTROY && unsafe { GetAncestor(hwnd, GA_ROOT) } != hwnd {
             return;
         }
-        if matches!(event, EVENT_OBJECT_SHOW | EVENT_OBJECT_UNCLOAKED)
-            && open_windows::is_uac_window_class(hwnd.0 as isize)
-            && open_windows::is_uac_hwnd(hwnd.0 as isize)
-        {
+        if matches!(event, EVENT_OBJECT_SHOW | EVENT_OBJECT_UNCLOAKED) && open_windows::is_uac_hwnd(hwnd.0 as isize) {
             EVENT_TARGET.with(|target| unsafe {
                 let target = target.get();
                 if !target.is_invalid() {
@@ -5912,10 +5799,6 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
                 return LRESULT(0);
             }
             match msg {
-                WM_TIMER if wp.0 == ATTENTION_TIMER => {
-                    s.expire_attention();
-                    return LRESULT(0);
-                }
                 WM_SETTINGCHANGE | WM_POWERBROADCAST | WM_THEMECHANGED => {
                     let dark = s.dark;
                     let (backdrop, tint) = (s.backdrop, s.tint);
@@ -6406,6 +6289,10 @@ unsafe fn popup_wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
                         && let Some(&target) = s.windows_targets.get(row)
                     {
                         let can_close = s.windows_popup_closable();
+                        let is_uac = !can_close;
+                        if msg == WM_MBUTTONUP && !can_close {
+                            return LRESULT(0);
+                        }
                         let close = can_close && (msg == WM_MBUTTONUP || s.windows_close_hit(lp) == Some(row));
                         if close && s.window_list_mode == WindowListMode::Thumbnails {
                             // Keep preview strip open while closing one tile.
@@ -6418,8 +6305,7 @@ unsafe fn popup_wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
                             }
                         } else if msg == WM_LBUTTONUP {
                             record_window_focus(target);
-                            s.clear_attention(target);
-                            if let Err(error) = open_windows::focus(target) {
+                            if let Err(error) = s.activate_window(target, is_uac) {
                                 eprintln!("Dock window: {error}");
                             }
                         }
@@ -6840,7 +6726,6 @@ mod tests {
     #[test]
     fn shared_surface_routes_radio_and_shell_hook_messages_to_the_dock() {
         assert!(Dock::owns_message(WM_RADIOS, WPARAM(0)));
-        assert!(Dock::owns_message(WM_TIMER, WPARAM(ATTENTION_TIMER)));
         assert!(!Dock::owns_message(WM_SHOW_NOW, WPARAM(0)));
 
         let hook_msg = init_shell_hook_message();

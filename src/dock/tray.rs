@@ -286,48 +286,6 @@ pub fn shield_pixels(size: i32) -> Option<IconPixels> {
     }
 }
 
-/// Reads a running window's own icon when Windows withholds its executable path.
-pub fn window_icon_pixels(hwnd: isize, size: i32) -> Option<IconPixels> {
-    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-    use windows::Win32::UI::WindowsAndMessaging::{
-        GCLP_HICON, GCLP_HICONSM, GetClassLongPtrW, ICON_BIG, ICON_SMALL, ICON_SMALL2, IsWindow, SMTO_ABORTIFHUNG,
-        SMTO_BLOCK, SendMessageTimeoutW, WM_GETICON,
-    };
-    let hwnd = HWND(hwnd as _);
-    unsafe {
-        if !IsWindow(Some(hwnd)).as_bool() {
-            return None;
-        }
-        for kind in [ICON_BIG, ICON_SMALL2, ICON_SMALL] {
-            let mut raw = 0usize;
-            if SendMessageTimeoutW(
-                hwnd,
-                WM_GETICON,
-                WPARAM(kind as usize),
-                LPARAM(0),
-                SMTO_ABORTIFHUNG | SMTO_BLOCK,
-                50,
-                Some(&mut raw),
-            )
-            .0 != 0
-                && raw != 0
-                && let Some(pixels) = icon_pixels(HICON(raw as _), size)
-            {
-                return Some(pixels);
-            }
-        }
-        for index in [GCLP_HICON, GCLP_HICONSM] {
-            let raw = GetClassLongPtrW(hwnd, index);
-            if raw != 0
-                && let Some(pixels) = icon_pixels(HICON(raw as _), size)
-            {
-                return Some(pixels);
-            }
-        }
-        None
-    }
-}
-
 /// Loads shell artwork for the exact physical size used by the dock.
 pub fn app_pixels(path: &str, size: i32) -> Option<IconPixels> {
     use windows::Win32::UI::Shell::{IShellItem, SHCreateItemFromParsingName};
@@ -404,15 +362,7 @@ mod tests {
     }
 
     #[test]
-    fn stock_uac_shield_and_window_icon_render_valid_premultiplied_pixels() {
-        use windows::Win32::Foundation::HINSTANCE;
-        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-        use windows::Win32::UI::WindowsAndMessaging::{
-            CreateWindowExW, DestroyWindow, IDI_APPLICATION, LoadIconW, RegisterClassW, UnregisterClassW,
-            WINDOW_EX_STYLE, WNDCLASSW, WS_POPUP,
-        };
-        use windows::core::w;
-
+    fn stock_uac_shield_renders_valid_premultiplied_pixels() {
         for size in [32, 48] {
             let shield = shield_pixels(size).expect("Windows stock shield icon");
             assert_eq!((shield.width, shield.height), (size as u32, size as u32));
@@ -420,88 +370,6 @@ mod tests {
             assert!(rem.is_empty());
             assert!(rows.iter().any(|p| p[3] > 0));
             assert!(rows.iter().all(|p| p[0] <= p[3] && p[1] <= p[3] && p[2] <= p[3]));
-        }
-
-        unsafe extern "system" fn test_wndproc(
-            hwnd: windows::Win32::Foundation::HWND,
-            msg: u32,
-            wp: windows::Win32::Foundation::WPARAM,
-            lp: windows::Win32::Foundation::LPARAM,
-        ) -> windows::Win32::Foundation::LRESULT {
-            unsafe { windows::Win32::UI::WindowsAndMessaging::DefWindowProcW(hwnd, msg, wp, lp) }
-        }
-
-        unsafe {
-            let instance: HINSTANCE = GetModuleHandleW(None).unwrap().into();
-            let class_name = w!("Wisp.Test.WindowIcon");
-            let class = WNDCLASSW {
-                lpfnWndProc: Some(test_wndproc),
-                hInstance: instance,
-                hIcon: LoadIconW(None, IDI_APPLICATION).unwrap(),
-                lpszClassName: class_name,
-                ..Default::default()
-            };
-            assert_ne!(RegisterClassW(&class), 0);
-            let hwnd = CreateWindowExW(
-                WINDOW_EX_STYLE(0),
-                class_name,
-                w!("Icon test"),
-                WS_POPUP,
-                0,
-                0,
-                16,
-                16,
-                None,
-                None,
-                Some(instance),
-                None,
-            )
-            .unwrap();
-            let pixels = window_icon_pixels(hwnd.0 as isize, 40).expect("Class HICON fallback");
-            assert_eq!((pixels.width, pixels.height), (40, 40));
-            assert!(pixels.bgra.as_chunks::<4>().0.iter().any(|p| p[3] > 0));
-
-            let no_class_icon = w!("Wisp.Test.WindowIconMsg");
-            let msg_class = WNDCLASSW {
-                lpfnWndProc: Some(test_wndproc),
-                hInstance: instance,
-                lpszClassName: no_class_icon,
-                ..Default::default()
-            };
-            assert_ne!(RegisterClassW(&msg_class), 0);
-            let msg_hwnd = CreateWindowExW(
-                WINDOW_EX_STYLE(0),
-                no_class_icon,
-                w!("WM_GETICON test"),
-                WS_POPUP,
-                0,
-                0,
-                16,
-                16,
-                None,
-                None,
-                Some(instance),
-                None,
-            )
-            .unwrap();
-            assert!(window_icon_pixels(msg_hwnd.0 as isize, 32).is_none());
-            let app_icon = LoadIconW(None, IDI_APPLICATION).unwrap();
-            windows::Win32::UI::WindowsAndMessaging::SendMessageW(
-                msg_hwnd,
-                windows::Win32::UI::WindowsAndMessaging::WM_SETICON,
-                Some(windows::Win32::Foundation::WPARAM(
-                    windows::Win32::UI::WindowsAndMessaging::ICON_BIG as usize,
-                )),
-                Some(windows::Win32::Foundation::LPARAM(app_icon.0 as isize)),
-            );
-            let msg_pixels = window_icon_pixels(msg_hwnd.0 as isize, 32).expect("WM_GETICON primary path");
-            assert_eq!((msg_pixels.width, msg_pixels.height), (32, 32));
-            DestroyWindow(msg_hwnd).unwrap();
-            UnregisterClassW(no_class_icon, Some(instance)).unwrap();
-
-            DestroyWindow(hwnd).unwrap();
-            assert!(window_icon_pixels(hwnd.0 as isize, 40).is_none());
-            UnregisterClassW(class_name, Some(instance)).unwrap();
         }
     }
 

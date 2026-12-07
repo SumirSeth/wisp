@@ -15,7 +15,6 @@ type Worker = (mpsc::Sender<(Key, Source)>, mpsc::Receiver<Reply>);
 pub enum Source {
     ShellPath(String),
     Shield,
-    Window(isize),
 }
 
 #[derive(Default)]
@@ -50,7 +49,6 @@ impl Artwork {
                                 initialized.then(|| super::tray::app_pixels(&path, key.1)).flatten()
                             }
                             Source::Shield => super::tray::shield_pixels(key.1),
-                            Source::Window(target) => super::tray::window_icon_pixels(target, key.1),
                         }
                         .map(Arc::new);
                         if replies.send((key, pixels)).is_err() {
@@ -82,12 +80,6 @@ impl Artwork {
             self.cache.insert(key, None);
         }
         None
-    }
-
-    /// Drops cached entries matching `predicate` so transient window-handle IDs
-    /// cannot outlive their windows or collide with recycled handles.
-    pub fn remove_matching(&mut self, mut predicate: impl FnMut(&str) -> bool) {
-        self.cache.retain(|(id, _), _| !predicate(id));
     }
     pub fn drain(&mut self) {
         if let Some((_, replies)) = &self.worker {

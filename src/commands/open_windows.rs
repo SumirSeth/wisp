@@ -1,17 +1,22 @@
 //! Open windows, for switching to one or closing it.
 
+use std::sync::OnceLock;
 use windows::{
     Win32::{
         Foundation::{CloseHandle, E_ACCESSDENIED, HANDLE, HWND, LPARAM, WAIT_OBJECT_0, WPARAM},
         Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute},
-        System::Threading::{
-            OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
-            QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
+        Storage::FileSystem::QueryDosDeviceW,
+        System::{
+            SystemInformation::GetSystemDirectoryW,
+            Threading::{
+                OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+                PROCESS_TERMINATE, QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
+            },
         },
         UI::Input::KeyboardAndMouse::{KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, VK_ESCAPE, keybd_event},
         UI::WindowsAndMessaging::*,
     },
-    core::{BOOL, PWSTR},
+    core::{BOOL, PCWSTR, PWSTR},
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -80,8 +85,20 @@ pub fn process_path(pid: u32) -> String {
 }
 
 /// Brings the window to the front, restoring it if minimized. Works while the
-/// launcher is the foreground window or in response to a dock click.
+/// launcher is the foreground window.
 pub fn focus(hwnd: isize) -> Result<(), String> {
+    focus_inner(hwnd, false)
+}
+
+/// Switches to a verified UAC prompt window, re-verifying it before any retry.
+pub fn focus_uac(hwnd: isize) -> Result<(), String> {
+    if !is_uac_hwnd(hwnd) {
+        return Err("The UAC prompt is no longer active.".into());
+    }
+    focus_inner(hwnd, true)
+}
+
+fn focus_inner(hwnd: isize, uac: bool) -> Result<(), String> {
     cancel_focus();
     let target = HWND(hwnd as _);
     unsafe {
@@ -90,28 +107,17 @@ pub fn focus(hwnd: isize) -> Result<(), String> {
         }
         let mut pid = 0;
         GetWindowThreadProcessId(target, Some(&mut pid));
-        let mut denied_restore = false;
-        if IsIconic(target).as_bool()
-            && let Err(error) = ShowWindowAsync(target, SW_RESTORE).ok()
-        {
-            if error.code() == E_ACCESSDENIED {
-                denied_restore = true;
-            } else {
-                return Err(error.message());
-            }
+        if !uac && IsIconic(target).as_bool() {
+            ShowWindowAsync(target, SW_RESTORE).ok().map_err(|e| e.message())?;
         }
-        let activate = active_popup(target);
-        let force_switch =
-            denied_restore || is_uac_hwnd(hwnd) || (activate != target && is_uac_hwnd(activate.0 as isize));
-        if force_switch {
-            SwitchToThisWindow(activate, true);
+        if uac {
+            SwitchToThisWindow(target, true);
         }
-        let _ = SetForegroundWindow(activate);
-        let foreground = GetForegroundWindow();
-        if foreground == activate || foreground == target {
+        let _ = SetForegroundWindow(target);
+        if GetForegroundWindow() == target {
             return Ok(());
         }
-        dismiss_shell_flyout(foreground);
+        dismiss_shell_flyout(GetForegroundWindow());
         new_press();
         let timer = SetTimer(None, 0, 20, Some(focus_tick));
         if timer == 0 {
@@ -122,7 +128,7 @@ pub fn focus(hwnd: isize) -> Result<(), String> {
                 hwnd,
                 pid,
                 timer,
-                force_switch,
+                uac,
                 started: std::time::Instant::now(),
                 generation: FOCUS_GENERATION.with(|g| g.get()),
             })
@@ -131,22 +137,11 @@ pub fn focus(hwnd: isize) -> Result<(), String> {
     Ok(())
 }
 
-unsafe fn active_popup(target: HWND) -> HWND {
-    unsafe {
-        let popup = GetLastActivePopup(target);
-        if !popup.is_invalid() && popup != target && IsWindowVisible(popup).as_bool() {
-            popup
-        } else {
-            target
-        }
-    }
-}
-
 struct FocusRequest {
     hwnd: isize,
     pid: u32,
     timer: usize,
-    force_switch: bool,
+    uac: bool,
     started: std::time::Instant,
     generation: u64,
 }
@@ -188,21 +183,19 @@ unsafe extern "system" fn focus_tick(_: HWND, _: u32, timer: usize, _: u32) {
     unsafe {
         GetWindowThreadProcessId(target, Some(&mut pid));
     }
-    let activate = unsafe { active_popup(target) };
-    let foreground = unsafe { GetForegroundWindow() };
     let done = pid != request.pid
         || !unsafe { IsWindow(Some(target)) }.as_bool()
-        || foreground == activate
-        || foreground == target
+        || (request.uac && !is_uac_hwnd(request.hwnd))
+        || unsafe { GetForegroundWindow() } == target
         || request.started.elapsed() >= std::time::Duration::from_millis(600)
         // The user moved on, maybe to another window: don't take it back.
         || new_press();
     if !done {
         unsafe {
-            if request.force_switch {
-                SwitchToThisWindow(activate, true);
+            if request.uac {
+                SwitchToThisWindow(target, true);
             }
-            let _ = SetForegroundWindow(activate);
+            let _ = SetForegroundWindow(target);
         }
     }
     if done || FOCUS_GENERATION.with(|g| g.get()) != request.generation {
@@ -216,11 +209,12 @@ unsafe extern "system" fn focus_tick(_: HWND, _: u32, timer: usize, _: u32) {
 
 /// True when the window is the foreground one, so the dock can toggle it.
 pub fn is_foreground(hwnd: isize) -> bool {
-    if hwnd == 0 {
-        return false;
-    }
-    let foreground = unsafe { GetForegroundWindow() }.0 as isize;
-    foreground == hwnd || root_owner(foreground) == hwnd
+    hwnd != 0 && unsafe { GetForegroundWindow() }.0 as isize == hwnd
+}
+
+/// True when `foreground` is `target` or an owned dialog of `target`.
+pub fn is_attention_satisfied(foreground: isize, target: isize) -> bool {
+    foreground != 0 && target != 0 && (foreground == target || root_owner(foreground) == target)
 }
 
 /// Walks `GW_OWNER` to the unowned top-level window represented in the dock.
@@ -239,20 +233,6 @@ pub fn root_owner(hwnd: isize) -> isize {
         current = owner;
     }
     current.0 as isize
-}
-
-/// Current window title, or empty when absent.
-pub fn window_title(hwnd: isize) -> String {
-    if hwnd == 0 {
-        return String::new();
-    }
-    let mut title = [0u16; 512];
-    let len = unsafe { GetWindowTextW(HWND(hwnd as _), &mut title) };
-    if len > 0 {
-        String::from_utf16_lossy(&title[..len as usize])
-    } else {
-        String::new()
-    }
 }
 
 unsafe fn taskbar_window_pid(hwnd: HWND, allow_owned: bool) -> Option<u32> {
@@ -300,30 +280,112 @@ pub fn is_live_popup_window(hwnd: isize) -> bool {
     unsafe { taskbar_window_pid(HWND(hwnd as _), true).is_some() }
 }
 
-fn is_uac_class_candidate(class: &str) -> bool {
-    class.starts_with("$$$Secure UAP") || class == "Credential Dialog Xaml Host" || class == "#32770"
+#[repr(C)]
+struct UnicodeString {
+    length: u16,
+    maximum_length: u16,
+    buffer: *mut u16,
 }
 
-fn is_uac_exe_candidate(exe: &str) -> bool {
-    if exe.is_empty() {
-        return true;
-    }
-    let name = program_name(exe);
-    name.eq_ignore_ascii_case("consent")
-        || name.eq_ignore_ascii_case("CredentialUIBroker")
-        || name.eq_ignore_ascii_case("svchost")
+#[repr(C)]
+struct SystemProcessIdInformation {
+    process_id: usize,
+    image_name: UnicodeString,
 }
 
-/// Fast `GetClassNameW`-only prefilter without opening processes or allocating strings.
-pub fn is_uac_window_class(hwnd: isize) -> bool {
-    if hwnd == 0 {
-        return false;
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    fn NtQuerySystemInformation(
+        info_class: u32,
+        info: *mut core::ffi::c_void,
+        info_length: u32,
+        return_length: *mut u32,
+    ) -> i32;
+}
+
+const SYSTEM_PROCESS_ID_INFORMATION: u32 = 88;
+
+/// Reads a process's kernel NT image path (`\Device\HarddiskVolume…\Windows\System32\…`)
+/// without opening a handle to `SYSTEM`-owned UAC host processes.
+fn kernel_process_path(pid: u32) -> String {
+    if pid == 0 {
+        return String::new();
     }
-    let mut class = [0u16; 128];
-    let len = unsafe { GetClassNameW(HWND(hwnd as _), &mut class) }.max(0) as usize;
-    if len == 0 {
-        return false;
+    let mut buffer = [0u16; 1024];
+    let mut info = SystemProcessIdInformation {
+        process_id: pid as usize,
+        image_name: UnicodeString {
+            length: 0,
+            maximum_length: (buffer.len() * size_of::<u16>()) as u16,
+            buffer: buffer.as_mut_ptr(),
+        },
+    };
+    let mut returned = 0u32;
+    let status = unsafe {
+        NtQuerySystemInformation(
+            SYSTEM_PROCESS_ID_INFORMATION,
+            (&raw mut info).cast(),
+            size_of::<SystemProcessIdInformation>() as u32,
+            &raw mut returned,
+        )
+    };
+    let chars = info.image_name.length as usize / size_of::<u16>();
+    if status == 0 && chars > 0 && chars <= buffer.len() {
+        String::from_utf16_lossy(&buffer[..chars])
+    } else {
+        String::new()
     }
+}
+
+fn system32_dirs() -> &'static (String, Option<String>) {
+    static DIRS: OnceLock<(String, Option<String>)> = OnceLock::new();
+    DIRS.get_or_init(|| unsafe {
+        let mut sys = [0u16; 512];
+        let len = GetSystemDirectoryW(Some(&mut sys)) as usize;
+        let win32 = if len > 0 && len < sys.len() {
+            String::from_utf16_lossy(&sys[..len]).trim_end_matches('\\').to_owned()
+        } else {
+            String::new()
+        };
+        let nt = (win32.len() >= 2 && win32.as_bytes()[1] == b':').then(|| {
+            let drive = [sys[0], sys[1], 0];
+            let mut dev = [0u16; 512];
+            let dev_len = QueryDosDeviceW(PCWSTR(drive.as_ptr()), Some(&mut dev)) as usize;
+            if dev_len == 0 {
+                return None;
+            }
+            let end = dev[..dev_len.min(dev.len())]
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(dev_len.min(dev.len()));
+            if end == 0 {
+                return None;
+            }
+            let mut full = String::from_utf16_lossy(&dev[..end]).trim_end_matches('\\').to_owned();
+            full.push_str(&win32[2..]);
+            Some(full)
+        });
+        (win32, nt.flatten())
+    })
+}
+
+fn strip_ci_dir<'a>(path: &'a str, dir: &str) -> Option<&'a str> {
+    if dir.is_empty() || path.len() <= dir.len() + 1 || !path.is_char_boundary(dir.len()) {
+        return None;
+    }
+    let (prefix, rest) = path.split_at(dir.len());
+    if !prefix.eq_ignore_ascii_case(dir) {
+        return None;
+    }
+    let file = rest.strip_prefix('\\')?;
+    (!file.is_empty() && !file.contains('\\')).then_some(file)
+}
+
+fn system32_file<'a>(path: &'a str, win32_sys32: &str, nt_sys32: Option<&str>) -> Option<&'a str> {
+    strip_ci_dir(path, win32_sys32).or_else(|| nt_sys32.and_then(|nt| strip_ci_dir(path, nt)))
+}
+
+fn is_uac_class_slice(slice: &[u16]) -> bool {
     const SECURE_UAP: [u16; 13] = [
         b'$' as u16,
         b'$' as u16,
@@ -347,66 +409,83 @@ pub fn is_uac_window_class(hwnd: isize) -> bool {
         b'7' as u16,
         b'0' as u16,
     ];
-    let slice = &class[..len];
-    if slice.starts_with(&SECURE_UAP) || slice == DIALOG {
-        return true;
-    }
-    len == "Credential Dialog Xaml Host".len() && slice.iter().copied().eq("Credential Dialog Xaml Host".encode_utf16())
+    !slice.is_empty()
+        && (slice.starts_with(&SECURE_UAP)
+            || slice == DIALOG
+            || (slice.len() == "Credential Dialog Xaml Host".len()
+                && slice.iter().copied().eq("Credential Dialog Xaml Host".encode_utf16())))
 }
 
-/// Pure classifier for UAC elevation placeholders and Windows Security prompts.
-pub fn is_uac_window_parts(class: &str, exe: &str, title: &str) -> bool {
-    let name = program_name(exe);
-    if name.eq_ignore_ascii_case("consent") {
-        return true;
+fn is_uac_window_parts_in(class: &str, path: &str, win32_sys32: &str, nt_sys32: Option<&str>) -> bool {
+    let Some(file) = system32_file(path, win32_sys32, nt_sys32) else {
+        return false;
+    };
+    if file.eq_ignore_ascii_case("consent.exe") {
+        return class.starts_with("$$$Secure UAP") || class == "Credential Dialog Xaml Host" || class == "#32770";
     }
-    if class.starts_with("$$$Secure UAP") && (exe.is_empty() || name.eq_ignore_ascii_case("svchost")) {
-        return true;
+    if file.eq_ignore_ascii_case("svchost.exe") {
+        return class.starts_with("$$$Secure UAP");
     }
-    if class == "Credential Dialog Xaml Host" && (exe.is_empty() || name.eq_ignore_ascii_case("CredentialUIBroker")) {
-        return true;
+    if file.eq_ignore_ascii_case("CredentialUIBroker.exe") {
+        return class == "Credential Dialog Xaml Host";
     }
-    exe.is_empty() && class == "#32770" && title == "User Account Control"
+    false
 }
 
-/// True when `hwnd` is a UAC elevation placeholder or security credential prompt.
-/// Skips querying the window class for ordinary executables.
-pub fn is_uac_window(hwnd: isize, exe: &str, title: &str) -> bool {
-    if hwnd == 0 || !is_uac_exe_candidate(exe) {
+/// True when `hwnd` is a verified `System32` UAC elevation placeholder or security prompt.
+/// Skips querying window classes for ordinary executables outside `System32`.
+pub fn is_uac_window(hwnd: isize, exe: &str) -> bool {
+    if hwnd == 0 {
         return false;
     }
-    let mut class = [0u16; 128];
-    let len = unsafe { GetClassNameW(HWND(hwnd as _), &mut class) }.max(0) as usize;
-    let class = String::from_utf16_lossy(&class[..len]);
-    is_uac_window_parts(&class, exe, title)
+    let (win32, nt) = system32_dirs();
+    if !exe.is_empty() {
+        let Some(file) = system32_file(exe, win32, nt.as_deref()) else {
+            return false;
+        };
+        if !file.eq_ignore_ascii_case("consent.exe")
+            && !file.eq_ignore_ascii_case("svchost.exe")
+            && !file.eq_ignore_ascii_case("CredentialUIBroker.exe")
+        {
+            return false;
+        }
+    }
+    let raw = HWND(hwnd as _);
+    let mut class_buf = [0u16; 128];
+    let len = unsafe { GetClassNameW(raw, &mut class_buf) }.max(0) as usize;
+    if !is_uac_class_slice(&class_buf[..len]) {
+        return false;
+    }
+    let class = String::from_utf16_lossy(&class_buf[..len]);
+    if !exe.is_empty() {
+        return is_uac_window_parts_in(&class, exe, win32, nt.as_deref());
+    }
+    let kernel_path = kernel_process_path(window_pid(raw));
+    is_uac_window_parts_in(&class, &kernel_path, win32, nt.as_deref())
 }
 
-/// True when `hwnd` belongs to a UAC or Windows Security prompt.
+/// True when `hwnd` belongs to a verified `System32` UAC or Windows Security prompt.
 pub fn is_uac_hwnd(hwnd: isize) -> bool {
     if hwnd == 0 {
         return false;
     }
     let raw = HWND(hwnd as _);
+    let mut class_buf = [0u16; 128];
+    let len = unsafe { GetClassNameW(raw, &mut class_buf) }.max(0) as usize;
+    if !is_uac_class_slice(&class_buf[..len]) {
+        return false;
+    }
     let pid = window_pid(raw);
     if pid == 0 || pid == std::process::id() {
         return false;
     }
-    let mut class_buf = [0u16; 128];
-    let len = unsafe { GetClassNameW(raw, &mut class_buf) }.max(0) as usize;
     let class = String::from_utf16_lossy(&class_buf[..len]);
-    let exe = process_path(pid);
-    if !is_uac_exe_candidate(&exe) {
-        return false;
+    let mut path = process_path(pid);
+    if path.is_empty() {
+        path = kernel_process_path(pid);
     }
-    if !is_uac_class_candidate(&class) && !program_name(&exe).eq_ignore_ascii_case("consent") {
-        return false;
-    }
-    let title = if exe.is_empty() && class == "#32770" {
-        window_title(hwnd)
-    } else {
-        String::new()
-    };
-    is_uac_window_parts(&class, &exe, &title)
+    let (win32, nt) = system32_dirs();
+    is_uac_window_parts_in(&class, &path, win32, nt.as_deref())
 }
 
 /// True when the window is minimized.
@@ -947,50 +1026,49 @@ mod tests {
     }
 
     #[test]
-    fn uac_classifier_matches_secure_desktop_placeholders_and_rejects_unprivileged_spoofs() {
-        assert!(is_uac_window_parts(
-            "$$$Secure UAP Dummy Window Class For Interim Dialog",
-            "",
-            "Benutzerkontensteuerung",
-        ));
-        assert!(is_uac_window_parts(
+    fn uac_classifier_requires_verified_system32_paths_and_rejects_spoofs() {
+        let win32 = r"C:\WINDOWS\system32";
+        let nt = Some(r"\Device\HarddiskVolume3\WINDOWS\system32");
+        let check = |class, path| is_uac_window_parts_in(class, path, win32, nt);
+
+        assert!(check(
             "$$$Secure UAP Dummy Window Class For Interim Dialog",
             r"C:\Windows\System32\svchost.exe",
-            "User Account Control",
         ));
-        assert!(is_uac_window_parts(
-            "Credential Dialog Xaml Host",
-            "",
-            "Windows Security",
+        assert!(check(
+            "$$$Secure UAP Dummy Window Class For Interim Dialog",
+            r"\Device\HarddiskVolume3\Windows\System32\svchost.exe",
         ));
-        assert!(is_uac_window_parts(
+        assert!(check(
             "Credential Dialog Xaml Host",
             r"C:\Windows\System32\CredentialUIBroker.exe",
-            "Windows Security",
         ));
-        assert!(is_uac_window_parts(
-            "#32770",
-            r"C:\Windows\System32\consent.exe",
-            "User Account Control",
-        ));
-        assert!(is_uac_window_parts("#32770", "", "User Account Control"));
-        // Normal user executables cannot claim the UAC shield via class or title alone.
-        assert!(!is_uac_window_parts(
-            "$$$Secure UAP Dummy Window Class For Interim Dialog",
-            r"C:\Users\alice\app.exe",
-            "User Account Control",
-        ));
-        assert!(!is_uac_window_parts(
+        assert!(check(
             "Credential Dialog Xaml Host",
-            r"C:\Users\alice\app.exe",
-            "Windows Security",
+            r"\Device\HarddiskVolume3\Windows\System32\consent.exe",
         ));
-        assert!(!is_uac_window_parts(
-            "#32770",
-            r"C:\Apps\installer.exe",
-            "User Account Control"
+        assert!(check("#32770", r"C:\Windows\System32\consent.exe"));
+
+        // Missing paths, non-System32 binaries named consent.exe, and System32 subfolders are rejected.
+        assert!(!check("$$$Secure UAP Dummy Window Class For Interim Dialog", ""));
+        assert!(!check("Credential Dialog Xaml Host", ""));
+        assert!(!check("#32770", ""));
+        assert!(!check("#32770", r"C:\Users\alice\Downloads\consent.exe"));
+        assert!(!check("Credential Dialog Xaml Host", r"C:\Temp\consent.exe"));
+        assert!(!check("#32770", r"C:\Windows\System32\spool\drivers\color\consent.exe"));
+        assert!(!check("#32770", r"C:\Windows\System32_fake\consent.exe"));
+        assert!(!check("#32770", r"C:\Windows\System32\svchost.exe"));
+        assert!(!check(
+            "$$$Secure UAP Dummy Window Class For Interim Dialog",
+            r"C:\Users\alice\svchost.exe",
         ));
-        assert!(!is_uac_window_parts("#32770", "", "Setup"));
+
+        // Live kernel NT path lookup works on the current process and resolves System32 directories.
+        let (live_win32, live_nt) = system32_dirs();
+        assert!(!live_win32.is_empty());
+        assert!(live_nt.as_deref().is_some_and(|p| p.starts_with(r"\Device\")));
+        let self_nt = kernel_process_path(std::process::id());
+        assert!(self_nt.starts_with(r"\Device\"), "unexpected NT path: {self_nt}");
     }
 
     #[test]
