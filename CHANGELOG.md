@@ -28,7 +28,7 @@ User-facing changes in each release. Each release on GitHub lists these notes an
 - Search results are grouped into sections with headers. Apps show where they live instead of "App", and files and folders get their own icons. (#157, by @lukas0711)
 - Now has a brightness slider for laptop screens and DDC/CI monitors. The Wi-Fi and Bluetooth tiles show their versions, such as Wi-Fi 6E. (#157, by @lukas0711)
 - Now cards sit on one grid as tall as a search result, and the panel is only as tall as its grid. The Wi-Fi list shows known networks at once while it scans. (#157, by @lukas0711)
-- Bangs search a site from the launcher: type `!yt cats` or `cats !yt`. `!yt` alone opens YouTube, and typing `!g` lists the bangs that start with it. 57 common sites from Kagi's open list are built in, with Kagi's triggers. Add your own with `[[bangs]]` in the config, in Kagi's format; they win over the built-in ones. (by @RayTrunk, fixes #95)
+- Bangs search a site from the launcher: type `!yt cats` or `cats !yt`. `!yt` alone opens YouTube, and typing `!g` lists the bangs that start with it. 57 common sites from Kagi's open list are built in, with Kagi's triggers. Add your own with `[[bangs]]` in the config, in Kagi's format; they win over the built-in ones. (#176, by @RayTrunk, fixes #95)
 - The calculator follows the number format in Windows' region settings: where a comma is the decimal mark, `2,5 * 2` gives 5, and where it groups digits, `2,200 + 2` gives 2202. (#169, by @lukas0711)
 
 ### Changes
