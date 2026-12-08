@@ -7,7 +7,7 @@ use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
-type Key = (String, i32);
+type Key = (Option<String>, i32);
 type Reply = (Key, Option<Arc<IconPixels>>);
 type Worker = (mpsc::Sender<(Key, Source)>, mpsc::Receiver<Reply>);
 
@@ -15,6 +15,10 @@ type Worker = (mpsc::Sender<(Key, Source)>, mpsc::Receiver<Reply>);
 pub enum Source {
     ShellPath(String),
     Shield,
+}
+
+fn cache_key(id: &str, source: &Source, size: i32) -> Key {
+    (matches!(source, Source::ShellPath(_)).then(|| id.to_owned()), size)
 }
 
 #[derive(Default)]
@@ -27,7 +31,7 @@ pub struct Artwork {
 }
 impl Artwork {
     pub fn request(&mut self, hwnd: HWND, id: &str, source: Source, size: i32) -> Option<Arc<IconPixels>> {
-        let key = (id.to_owned(), size);
+        let key = cache_key(id, &source, size);
         if let Some(pixels) = self.cache.get(&key) {
             return pixels.clone();
         }
@@ -93,6 +97,19 @@ impl Artwork {
                 }
                 self.cache.insert(key, pixels);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shield_key_is_disjoint_from_app_ids() {
+        let shell = Source::ShellPath(String::new());
+        for id in ["", "system:uac", "SYSTEM:UAC"] {
+            assert_ne!(cache_key(id, &shell, 32), cache_key(id, &Source::Shield, 32));
         }
     }
 }

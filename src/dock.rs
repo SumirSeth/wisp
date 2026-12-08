@@ -272,7 +272,7 @@ fn window_focus_seq(hwnd: isize) -> u64 {
 pub(super) struct Item {
     app: AppEntry,
     is_uac: bool,
-    key: String,
+    key: Option<String>,
     exe_icon: Option<String>,
     windows: Vec<Window>,
     /// Live z-order (frontmost first), kept separate from preview column order.
@@ -281,7 +281,7 @@ pub(super) struct Item {
 
 impl Item {
     fn new(app: AppEntry, is_uac: bool) -> Self {
-        let key = app.id.to_ascii_lowercase();
+        let key = (!is_uac).then(|| app.id.to_ascii_lowercase());
         let exe_icon = app.path.as_ref().map(|path| format!("exe:{}", path.to_lowercase()));
         Self {
             app,
@@ -539,10 +539,15 @@ fn arm_clock(hwnd: HWND) {
 }
 
 /// What the dock shows for its items: their apps and windows.
-fn items_key(items: &[Item]) -> Vec<(String, Vec<isize>)> {
+fn items_key(items: &[Item]) -> Vec<(Option<String>, Vec<isize>)> {
     items
         .iter()
-        .map(|item| (item.app.id.clone(), item.windows.iter().map(|w| w.hwnd).collect()))
+        .map(|item| {
+            (
+                (!item.is_uac).then(|| item.app.id.clone()),
+                item.windows.iter().map(|w| w.hwnd).collect(),
+            )
+        })
         .collect()
 }
 
@@ -567,14 +572,14 @@ struct Press {
     sections: [logic::Section; 9],
     x: i32,
     dragging: bool,
-    order: Vec<String>,
+    order: Vec<Option<String>>,
     pins: Vec<AppEntry>,
 }
 
 #[derive(Clone)]
 pub(super) struct AppExit {
     pub(super) app: AppEntry,
-    pub(super) key: String,
+    pub(super) key: Option<String>,
     pub(super) exe_icon: Option<String>,
     pub(super) motion: motion::Motion,
 }
@@ -648,6 +653,7 @@ struct State {
     owner: HWND,
     apps: Vec<AppEntry>,
     icons: HashMap<String, Arc<IconPixels>>,
+    shield: Option<Arc<IconPixels>>,
     artwork: artwork::Artwork,
     items: Vec<Item>,
     pinned: Vec<AppEntry>,
@@ -656,7 +662,7 @@ struct State {
     suppress_click: bool,
     motion_sample: Instant,
     motion_timer: bool,
-    app_motion: HashMap<String, motion::Motion>,
+    app_motion: HashMap<Option<String>, motion::Motion>,
     app_exits: Vec<AppExit>,
     palette: Palette,
     backdrop: Backdrop,
@@ -1053,6 +1059,7 @@ impl Dock {
             owner,
             apps: Vec::new(),
             icons: HashMap::new(),
+            shield: None,
             artwork: artwork::Artwork::default(),
             items: Vec::new(),
             pinned: load_pins(),
@@ -1901,14 +1908,14 @@ impl State {
                     .app_motion
                     .get(&item.key)
                     .map_or((index as f32, 1.0, false), |transition| transition.value(now));
-                (item.key.as_str(), (position, opacity))
+                (item.key.as_deref(), (position, opacity))
             })
             .collect();
         self.app_exits.retain(|exit| {
             let (position, opacity, active) = exit.motion.value(now);
             if let Some(item) = self.items.iter().find(|item| item.key == exit.key) {
                 if active {
-                    prior.insert(item.key.as_str(), (position, opacity));
+                    prior.insert(item.key.as_deref(), (position, opacity));
                 }
                 false
             } else {
@@ -1919,7 +1926,7 @@ impl State {
         for (index, item) in self.items.iter().enumerate() {
             let target = index as f32;
             let (from, opacity, duration) = prior
-                .remove(item.key.as_str())
+                .remove(&item.key.as_deref())
                 .map_or((target, 0.0, motion::ENTER_MS), |(from, opacity)| {
                     (from, opacity, motion::MOVE_MS)
                 });
@@ -1931,7 +1938,7 @@ impl State {
             }
         }
         for item in old {
-            if let Some((position, opacity)) = prior.remove(item.key.as_str()) {
+            if let Some((position, opacity)) = prior.remove(&item.key.as_deref()) {
                 self.app_exits.push(AppExit {
                     app: item.app.clone(),
                     key: item.key.clone(),
@@ -2046,6 +2053,7 @@ impl State {
             app_motion,
             app_exits,
             icons,
+            shield,
             attention,
             animations_enabled,
             palette,
@@ -2075,6 +2083,7 @@ impl State {
             app_motion,
             app_exits,
             icons,
+            shield,
             attention,
             animations_enabled: *animations_enabled,
             hover_levels,
@@ -2173,7 +2182,7 @@ impl State {
                         location: None,
                         aliases: Vec::new(),
                         name,
-                        id: logic::UAC_APP_ID.into(),
+                        id: String::new(),
                         path: None,
                     },
                     true,
@@ -2229,7 +2238,10 @@ impl State {
                     }
                 }
             };
-            let item = if let Some(index) = items.iter().position(|item| item.app.id.eq_ignore_ascii_case(&app.id)) {
+            let item = if let Some(index) = items
+                .iter()
+                .position(|item| item.is_uac == is_uac && item.app.id.eq_ignore_ascii_case(&app.id))
+            {
                 if is_uac && !window.title.trim().is_empty() {
                     items[index].app.name = window.title.clone();
                 }
@@ -2416,7 +2428,7 @@ impl State {
                 )
             }),
             running,
-            |a, b| a.app.id.eq_ignore_ascii_case(&b.app.id),
+            |a, b| a.key == b.key,
         );
     }
 
@@ -3435,7 +3447,11 @@ impl State {
                     )
                 };
                 if let Some(pixels) = self.artwork.request(self.hwnd, &item.app.id, source, size) {
-                    self.icons.insert(item.app.id.clone(), pixels);
+                    if item.is_uac {
+                        self.shield = Some(pixels);
+                    } else {
+                        self.icons.insert(item.app.id.clone(), pixels);
+                    }
                 }
             }
             let layout_scale = logic::layout_scale(self.app_icon_size);
@@ -5235,7 +5251,7 @@ impl State {
             sections: self.order,
             x: self.along_coord(lp),
             dragging: false,
-            order: self.items.iter().map(|item| item.app.id.clone()).collect(),
+            order: self.items.iter().map(|item| item.key.clone()).collect(),
             pins: self.pinned.clone(),
         });
         unsafe {
@@ -5286,7 +5302,11 @@ impl State {
             }
             PressTarget::App(id) => id,
         };
-        let Some(from) = self.items.iter().position(|item| item.app.id.eq_ignore_ascii_case(id)) else {
+        let Some(from) = self
+            .items
+            .iter()
+            .position(|item| !item.is_uac && item.app.id.eq_ignore_ascii_case(id))
+        else {
             self.finish_press(false);
             return true;
         };
@@ -5344,7 +5364,7 @@ impl State {
         } else if !drop {
             self.pinned = press.pins;
             self.items
-                .sort_by_key(|item| press.order.iter().position(|id| id.eq_ignore_ascii_case(&item.app.id)));
+                .sort_by_key(|item| press.order.iter().position(|key| *key == item.key));
             self.update_pins();
         } else if self
             .pinned
@@ -6334,6 +6354,9 @@ unsafe fn popup_wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
                         .windows_slot
                         .and_then(|slot| s.item_at(slot))
                         .and_then(|item| {
+                            if item.is_uac {
+                                return s.shield.as_ref();
+                            }
                             s.icons.get(&item.app.id).or_else(|| {
                                 item.app
                                     .path
@@ -6702,6 +6725,21 @@ impl Drop for State {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn uac_slot_has_no_app_id_key() {
+        let app = super::AppEntry {
+            id: "system:uac".into(),
+            name: String::new(),
+            location: None,
+            aliases: Vec::new(),
+            path: None,
+        };
+        assert_ne!(
+            super::Item::new(app.clone(), false).key,
+            super::Item::new(app, true).key
+        );
+    }
 
     #[test]
     fn destroyed_windows_cannot_lend_focus_history_to_reused_handles() {

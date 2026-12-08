@@ -900,8 +900,6 @@ mod edge_tests {
     }
 }
 
-/// Synthetic dock ID shared by verified background UAC and security prompts.
-pub const UAC_APP_ID: &str = "system:uac";
 /// Duration of the two-beat arrival pulse on an attention slot before settling
 /// to a static amber highlight with zero frame-pacer activity.
 pub const ATTENTION_PULSE_MS: f32 = 900.0;

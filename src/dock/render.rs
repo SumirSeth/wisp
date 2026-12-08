@@ -38,6 +38,7 @@ struct Target {
     rt: ID2D1HwndRenderTarget,
     brush: ID2D1SolidColorBrush,
     bitmaps: HashMap<String, (Arc<IconPixels>, ID2D1Bitmap)>,
+    shield_bitmap: Option<(Arc<IconPixels>, ID2D1Bitmap)>,
     /// Notification-area icons, by their tray identity.
     tray: HashMap<Key, (Arc<IconPixels>, ID2D1Bitmap)>,
     size: D2D_SIZE_U,
@@ -157,9 +158,10 @@ pub struct Frame<'a> {
     pub dpi: u32,
     pub palette: &'a Palette,
     pub items: &'a [Item],
-    pub(super) app_motion: &'a HashMap<String, motion::Motion>,
+    pub(super) app_motion: &'a HashMap<Option<String>, motion::Motion>,
     pub(super) app_exits: &'a [AppExit],
     pub icons: &'a HashMap<String, Arc<IconPixels>>,
+    pub shield: &'a Option<Arc<IconPixels>>,
     pub attention: &'a logic::AttentionTracker,
     pub animations_enabled: bool,
     pub hover_levels: &'a [f32],
@@ -385,6 +387,7 @@ impl Renderer {
                 rt: rt.clone(),
                 brush: unsafe { rt.CreateSolidColorBrush(&frame.palette.text, None)? },
                 bitmaps: HashMap::new(),
+                shield_bitmap: None,
                 tray: HashMap::new(),
                 size: D2D_SIZE_U::default(),
             });
@@ -485,8 +488,7 @@ impl Renderer {
             };
             for (index, row) in rows.iter().enumerate() {
                 let (mut line, highlight) = if let Some(p) = previews {
-                    let [left, top, right, bottom] =
-                        logic::thumbnail_rect(&p.grid, index, dpi as f32 / 96.0);
+                    let [left, top, right, bottom] = logic::thumbnail_rect(&p.grid, index, dpi as f32 / 96.0);
                     let trailing = if closable {
                         logic::THUMB_TITLE_H
                     } else {
@@ -791,6 +793,7 @@ impl Renderer {
                     brush: rt.CreateSolidColorBrush(&palette.text, None)?,
                     rt,
                     bitmaps: HashMap::new(),
+                    shield_bitmap: None,
                     tray: HashMap::new(),
                     size,
                 });
@@ -825,28 +828,40 @@ const DESKTOP_LABEL_GAP: f32 = 9.0;
 
 /// Reuses an app bitmap until its pixel allocation or render target changes.
 fn app_bitmap(target: &mut Target, key: &str, pixels: &Arc<IconPixels>) -> Result<ID2D1Bitmap> {
-    if target.bitmaps.get(key).is_none_or(|(old, _)| !Arc::ptr_eq(old, pixels)) {
-        let bitmap = unsafe {
-            target.rt.CreateBitmap(
-                D2D_SIZE_U {
-                    width: pixels.width,
-                    height: pixels.height,
-                },
-                Some(pixels.bgra.as_ptr().cast()),
-                pixels.width * 4,
-                &D2D1_BITMAP_PROPERTIES {
-                    pixelFormat: D2D1_PIXEL_FORMAT {
-                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                        alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-                    },
-                    dpiX: 96.0,
-                    dpiY: 96.0,
-                },
-            )
-        }?;
-        target.bitmaps.insert(key.to_string(), (pixels.clone(), bitmap));
+    Ok(cached_app_bitmap(&target.rt, &mut target.bitmaps, key, pixels)?.clone())
+}
+
+fn cached_app_bitmap<'a>(
+    rt: &ID2D1HwndRenderTarget,
+    bitmaps: &'a mut HashMap<String, (Arc<IconPixels>, ID2D1Bitmap)>,
+    key: &str,
+    pixels: &Arc<IconPixels>,
+) -> Result<&'a ID2D1Bitmap> {
+    if bitmaps.get(key).is_none_or(|(old, _)| !Arc::ptr_eq(old, pixels)) {
+        bitmaps.insert(key.to_owned(), (pixels.clone(), create_app_bitmap(rt, pixels)?));
     }
-    Ok(target.bitmaps[key].1.clone())
+    Ok(&bitmaps[key].1)
+}
+
+fn create_app_bitmap(rt: &ID2D1HwndRenderTarget, pixels: &IconPixels) -> Result<ID2D1Bitmap> {
+    unsafe {
+        rt.CreateBitmap(
+            D2D_SIZE_U {
+                width: pixels.width,
+                height: pixels.height,
+            },
+            Some(pixels.bgra.as_ptr().cast()),
+            pixels.width * 4,
+            &D2D1_BITMAP_PROPERTIES {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+            },
+        )
+    }
 }
 
 fn rect(left: f32, top: f32, right: f32, bottom: f32) -> D2D_RECT_F {
@@ -946,36 +961,26 @@ fn tray_icon(target: &mut Target, dpi: u32, shown: &Shown, x: f32, y: f32, opaci
 
 fn draw_app_bitmap(
     target: &mut Target,
-    key: &str,
+    key: Option<&str>,
     pixels: &Arc<IconPixels>,
     area: D2D_RECT_F,
     opacity: f32,
 ) -> Result<()> {
-    let stale = target.bitmaps.get(key).is_none_or(|(old, _)| !Arc::ptr_eq(old, pixels));
-    if stale {
-        let bitmap = unsafe {
-            target.rt.CreateBitmap(
-                D2D_SIZE_U {
-                    width: pixels.width,
-                    height: pixels.height,
-                },
-                Some(pixels.bgra.as_ptr().cast()),
-                pixels.width * 4,
-                &D2D1_BITMAP_PROPERTIES {
-                    pixelFormat: D2D1_PIXEL_FORMAT {
-                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                        alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-                    },
-                    dpiX: 96.0,
-                    dpiY: 96.0,
-                },
-            )?
-        };
-        target.bitmaps.insert(key.to_owned(), (pixels.clone(), bitmap));
-    }
+    let bitmap = if let Some(key) = key {
+        cached_app_bitmap(&target.rt, &mut target.bitmaps, key, pixels)?
+    } else {
+        if target
+            .shield_bitmap
+            .as_ref()
+            .is_none_or(|(old, _)| !Arc::ptr_eq(old, pixels))
+        {
+            target.shield_bitmap = Some((pixels.clone(), create_app_bitmap(&target.rt, pixels)?));
+        }
+        &target.shield_bitmap.as_ref().unwrap().1
+    };
     unsafe {
         target.rt.DrawBitmap(
-            &target.bitmaps[key].1,
+            bitmap,
             Some(&area),
             opacity,
             D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
@@ -1157,9 +1162,14 @@ unsafe fn draw(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
                 text(&target.rt, &target.brush, &formats.search, "\u{E721}", icon_rect);
                 continue;
             };
-            let icon = icons
-                .get_key_value(&item.app.id)
-                .or_else(|| item.exe_icon.as_ref().and_then(|key| icons.get_key_value(key)));
+            let icon = if item.is_uac {
+                frame.shield.as_ref().map(|pixels| (None, pixels))
+            } else {
+                icons
+                    .get_key_value(&item.app.id)
+                    .or_else(|| item.exe_icon.as_ref().and_then(|key| icons.get_key_value(key)))
+                    .map(|(key, pixels)| (Some(key.as_str()), pixels))
+            };
             if let Some((key, pixels)) = icon {
                 draw_app_bitmap(target, key, pixels, icon_rect, opacity)?;
             } else {
@@ -1247,10 +1257,15 @@ unsafe fn draw(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
                 along + (slot + size) / 2.0,
                 top + size,
             );
-            if let Some((key, pixels)) = icons
-                .get_key_value(&exit.app.id)
-                .or_else(|| exit.exe_icon.as_ref().and_then(|key| icons.get_key_value(key)))
-            {
+            let icon = if exit.key.is_none() {
+                frame.shield.as_ref().map(|pixels| (None, pixels))
+            } else {
+                icons
+                    .get_key_value(&exit.app.id)
+                    .or_else(|| exit.exe_icon.as_ref().and_then(|key| icons.get_key_value(key)))
+                    .map(|(key, pixels)| (Some(key.as_str()), pixels))
+            };
+            if let Some((key, pixels)) = icon {
                 draw_app_bitmap(target, key, pixels, rect, opacity)?;
             } else {
                 let mut tile_color = p.tile;
