@@ -8,6 +8,7 @@ User-facing changes in each release. Each release on GitHub lists these notes an
 
 - Wisp checks for updates again after a failed check, waking from sleep or reconnecting. The update notification can appear again if Windows missed it, and Settings shows the last check result.
 - Updates replace a renamed portable Wisp executable in place, so existing shortcuts keep working.
+- After you switch virtual desktops, a dock that slides in because nothing covers it fits the new desktop's apps instead of keeping the previous desktop's length.
 
 ## 0.10.0 - 2026-12-08
 
