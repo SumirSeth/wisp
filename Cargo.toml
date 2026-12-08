@@ -25,7 +25,7 @@ nucleo-matcher = "0.3"
 sha2 = "0.10"
 serde = { version = "1", features = ["derive"] }
 toml = "1"
-toml_edit = "0.23"
+toml_edit = "0.25"
 tempfile = "3"
 windows-core = "0.62"
 windows-collections = "0.3"
@@ -101,3 +101,11 @@ lto = true
 codegen-units = 1
 panic = "abort"
 strip = true
+
+# Local Wisp Nightly installs: thin LTO and parallel codegen rebuild about
+# three times faster than release, for a slightly larger exe. Releases and
+# benchmarks keep the release profile.
+[profile.nightly]
+inherits = "release"
+lto = "thin"
+codegen-units = 16

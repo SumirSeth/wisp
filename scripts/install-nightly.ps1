@@ -9,7 +9,7 @@ $dir = Join-Path $env:LOCALAPPDATA 'Programs\Wisp Nightly'
 $data = Join-Path $env:APPDATA 'wisp-nightly'
 
 if (-not $NoBuild) {
-    cargo build --release --workspace --features 'wisp/nightly' `
+    cargo build --profile nightly --workspace --features 'wisp/nightly' `
         --manifest-path (Join-Path $repo 'Cargo.toml') --target-dir $target
     if ($LASTEXITCODE) { throw "cargo build failed ($LASTEXITCODE)" }
 }
@@ -27,7 +27,7 @@ if (Test-Path $exe) {
 }
 New-Item -ItemType Directory -Force $dir | Out-Null
 foreach ($file in 'wisp.exe') {
-    Copy-Item (Join-Path $target "release\$file") (Join-Path $dir $file) -Force
+    Copy-Item (Join-Path $target "nightly\$file") (Join-Path $dir $file) -Force
 }
 
 # First install only: start from the stable config and history, on a shortcut
