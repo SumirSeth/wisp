@@ -45,25 +45,27 @@ pub fn list() -> Vec<Window> {
 }
 
 unsafe extern "system" fn collect(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    if let Some(window) = dock_window(hwnd.0 as isize) {
+        unsafe { &mut *(lparam.0 as *mut Vec<Window>) }.push(window);
+    }
+    true.into()
+}
+
+/// Reads one window using the same eligibility rules as the dock's window scan.
+pub fn dock_window(hwnd: isize) -> Option<Window> {
+    let raw = HWND(hwnd as _);
     unsafe {
-        let windows = &mut *(lparam.0 as *mut Vec<Window>);
-        let Some(pid) = taskbar_window_pid(hwnd, false) else {
-            return true.into();
-        };
-        if is_cloaked(hwnd) {
-            return true.into();
+        let pid = taskbar_window_pid(raw, false)?;
+        if is_cloaked(raw) {
+            return None;
         }
         let mut title = [0u16; 512];
-        let len = GetWindowTextW(hwnd, &mut title);
-        if len <= 0 {
-            return true.into();
-        }
-        windows.push(Window {
-            hwnd: hwnd.0 as isize,
+        let len = GetWindowTextW(raw, &mut title);
+        (len > 0).then(|| Window {
+            hwnd,
             title: String::from_utf16_lossy(&title[..len as usize]),
             exe: process_path(pid),
-        });
-        true.into()
+        })
     }
 }
 
@@ -254,13 +256,6 @@ unsafe fn is_cloaked(hwnd: HWND) -> bool {
     let mut cloaked = 0u32;
     let _ = unsafe { DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, (&raw mut cloaked).cast(), 4) };
     cloaked != 0
-}
-
-/// True when `hwnd` is a visible, uncloaked top-level window that Alt+Tab and
-/// the dock show on the active desktop.
-pub fn is_alt_tab_window(hwnd: isize) -> bool {
-    let hwnd = HWND(hwnd as _);
-    unsafe { taskbar_window_pid(hwnd, false).is_some() && !is_cloaked(hwnd) && GetWindowTextLengthW(hwnd) > 0 }
 }
 
 /// True when `hwnd` (owned or unowned) is visible, non-toolwindow, and uncloaked.

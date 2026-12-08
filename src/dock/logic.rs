@@ -900,6 +900,13 @@ mod edge_tests {
     }
 }
 
+/// A window without a verified UAC prompt needs either an app ID or an executable.
+pub fn window_slot_id<'a>(exe: &'a str, aumid: Option<&'a str>) -> Option<&'a str> {
+    aumid
+        .filter(|id| !id.is_empty())
+        .or_else(|| (!exe.is_empty()).then_some(exe))
+}
+
 /// Duration of the two-beat arrival pulse on an attention slot before settling
 /// to a static amber highlight with zero frame-pacer activity.
 pub const ATTENTION_PULSE_MS: f32 = 900.0;

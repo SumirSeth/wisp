@@ -1698,7 +1698,8 @@ impl Dock {
             let restore_bounds = s.suspended && s.autohide;
             s.suspended = false;
             s.visible = true;
-            let active_attention = s.prune_and_check_active_attention();
+            s.prune_attention();
+            let active_attention = s.has_revealable_attention(None);
             // A dock that stays visible, or has an active-desktop prompt waiting, comes back in place.
             s.revealed = !s.autohide || active_attention;
             if s.revealed {
@@ -2188,15 +2189,10 @@ impl State {
                     true,
                 )
             } else {
-                let aumid = match self.window_ids.get(&window.hwnd) {
-                    Some(id) if id.exe == window.exe && now.duration_since(id.read) < WINDOW_ID_TTL => id.aumid.clone(),
-                    _ => {
-                        // A window that names no app may still belong to a packaged one,
-                        // whose process does.
-                        let aumid = window_aumid(HWND(window.hwnd as _)).or_else(|| {
-                            logic::package_family(&window.exe)
-                                .and_then(|_| open_windows::window_process_aumid(window.hwnd))
-                        });
+                let aumid = match self.cached_window_id(&window, now) {
+                    Some(id) => id.aumid.clone(),
+                    None => {
+                        let aumid = read_window_aumid(&window);
                         self.window_ids.insert(
                             window.hwnd,
                             WindowId {
@@ -2221,16 +2217,15 @@ impl State {
                 match matched {
                     Some(app) => (app, false),
                     None => {
-                        let id = aumid.filter(|s| !s.is_empty()).unwrap_or_else(|| window.exe.clone());
-                        if id.is_empty() {
+                        let Some(id) = logic::window_slot_id(&window.exe, aumid.as_deref()) else {
                             continue;
-                        }
+                        };
                         (
                             AppEntry {
                                 location: None,
                                 aliases: Vec::new(),
                                 name: open_windows::program_name(&window.exe).into(),
-                                id,
+                                id: id.to_owned(),
                                 path: (!window.exe.is_empty()).then(|| window.exe.clone()),
                             },
                             false,
@@ -2502,15 +2497,32 @@ impl State {
         is_fullscreen_on_monitor(self.reveal_target_monitor(cursor), self.hwnd)
     }
 
-    fn prune_and_check_active_attention(&mut self) -> bool {
-        self.prune_attention();
-        if self.attention.is_empty() || self.attention_blocked_by_fullscreen(None) {
+    fn cached_window_id(&self, window: &Window, now: Instant) -> Option<&WindowId> {
+        self.window_ids
+            .get(&window.hwnd)
+            .filter(|id| id.exe == window.exe && now.duration_since(id.read) < WINDOW_ID_TTL)
+    }
+
+    fn window_has_slot(&self, hwnd: isize) -> bool {
+        open_windows::dock_window(hwnd).is_some_and(|window| {
+            if !window.exe.is_empty() || open_windows::is_uac_window(hwnd, &window.exe) {
+                return true;
+            }
+            let aumid = match self.cached_window_id(&window, Instant::now()) {
+                Some(id) => id.aumid.clone(),
+                None => read_window_aumid(&window),
+            };
+            logic::window_slot_id(&window.exe, aumid.as_deref()).is_some()
+        })
+    }
+
+    fn has_revealable_attention(&self, cursor: Option<POINT>) -> bool {
+        if self.attention.is_empty() || self.attention_blocked_by_fullscreen(cursor) {
             return false;
         }
         let foreground = unsafe { GetForegroundWindow() }.0 as isize;
-        self.attention.any(|hwnd| {
-            !open_windows::is_attention_satisfied(foreground, hwnd) && open_windows::is_alt_tab_window(hwnd)
-        })
+        self.attention
+            .any(|hwnd| !open_windows::is_attention_satisfied(foreground, hwnd) && self.window_has_slot(hwnd))
     }
 
     fn has_visible_attention(&self) -> bool {
@@ -2614,7 +2626,7 @@ impl State {
             || target == self.hwnd.0 as isize
             || target == self.owner.0 as isize
             || open_windows::is_attention_satisfied(foreground, target)
-            || !open_windows::is_alt_tab_window(target)
+            || !self.window_has_slot(target)
         {
             return;
         }
@@ -2652,7 +2664,7 @@ impl State {
                     || target == self.owner.0 as isize
                     || open_windows::is_attention_satisfied(foreground, raw_hwnd)
                     || open_windows::is_attention_satisfied(foreground, target)
-                    || !open_windows::is_alt_tab_window(target)
+                    || !self.window_has_slot(target)
                 {
                     return;
                 }
@@ -2810,13 +2822,7 @@ impl State {
         }
         if !self.revealed {
             self.prune_attention();
-            let pending_attention =
-                !self.attention.is_empty() && !self.attention_blocked_by_fullscreen(Some(cursor)) && {
-                    let fg = unsafe { GetForegroundWindow() }.0 as isize;
-                    self.attention.any(|hwnd| {
-                        !open_windows::is_attention_satisfied(fg, hwnd) && open_windows::is_alt_tab_window(hwnd)
-                    })
-                };
+            let pending_attention = self.has_revealable_attention(Some(cursor));
             if ((!self.autohide || self.dodge_windows && !self.overlapped) && !fullscreen) || pending_attention {
                 // Back after a fullscreen app, after the launcher closed, or for a waiting prompt.
                 if pending_attention && self.autohide && self.fixed.is_none() && self.reveal_at.is_none() {
@@ -5469,6 +5475,12 @@ fn end_task_enabled() -> bool {
         .is_ok()
             && value == 1
     }
+}
+
+fn read_window_aumid(window: &Window) -> Option<String> {
+    // A window that names no app may still belong to a packaged one whose process does.
+    window_aumid(HWND(window.hwnd as _))
+        .or_else(|| logic::package_family(&window.exe).and_then(|_| open_windows::window_process_aumid(window.hwnd)))
 }
 
 fn window_aumid(hwnd: HWND) -> Option<String> {
