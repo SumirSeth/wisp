@@ -939,16 +939,11 @@ pub fn scroll_into_view(scroll: usize, capacity: usize, target: usize, len: usiz
     }
 }
 
-struct AttentionEntry {
-    started: std::time::Instant,
-    source: Option<isize>,
-}
-
 /// Tracks windows requesting user attention via `SHELLHOOK` (`HSHELL_FLASH`)
 /// or verified background UAC prompts until activated, hidden, or destroyed.
 #[derive(Default)]
 pub struct AttentionTracker {
-    entries: std::collections::HashMap<isize, AttentionEntry>,
+    entries: std::collections::HashMap<isize, Vec<(isize, std::time::Instant)>>,
 }
 
 impl AttentionTracker {
@@ -956,20 +951,21 @@ impl AttentionTracker {
         if hwnd == 0 {
             return false;
         }
-        let source = source.filter(|&src| src != 0 && src != hwnd);
-        if let Some(entry) = self.entries.get_mut(&hwnd) {
-            entry.source = source.or(entry.source);
+        let source = source.filter(|&src| src != 0).unwrap_or(hwnd);
+        let requests = self.entries.entry(hwnd).or_default();
+        if requests.iter().any(|&(request, _)| request == source) {
             return false;
         }
-        self.entries.insert(hwnd, AttentionEntry { started: now, source });
+        requests.push((source, now));
         true
     }
 
     pub fn clear(&mut self, hwnd: isize) -> bool {
-        if hwnd == 0 {
-            return false;
-        }
-        self.retain_entries(|key, entry| key != hwnd && entry.source != Some(hwnd))
+        self.entries.remove(&hwnd).is_some()
+    }
+
+    pub fn remove_window(&mut self, hwnd: isize) -> bool {
+        self.retain_live(|owner| owner != hwnd, |source| source != hwnd)
     }
 
     pub fn retain_live(
@@ -977,13 +973,18 @@ impl AttentionTracker {
         mut keep_window: impl FnMut(isize) -> bool,
         mut keep_source: impl FnMut(isize) -> bool,
     ) -> bool {
-        self.retain_entries(|hwnd, entry| keep_window(hwnd) && entry.source.is_none_or(&mut keep_source))
-    }
-
-    fn retain_entries(&mut self, mut keep: impl FnMut(isize, &AttentionEntry) -> bool) -> bool {
-        let before = self.entries.len();
-        self.entries.retain(|&hwnd, entry| keep(hwnd, entry));
-        self.entries.len() != before
+        let mut changed = false;
+        self.entries.retain(|&owner, requests| {
+            if !keep_window(owner) {
+                changed = true;
+                return false;
+            }
+            let before = requests.len();
+            requests.retain(|&(source, _)| source == owner || keep_source(source));
+            changed |= requests.len() != before;
+            !requests.is_empty()
+        });
+        changed
     }
 
     pub fn any(&self, mut predicate: impl FnMut(isize) -> bool) -> bool {
@@ -996,7 +997,11 @@ impl AttentionTracker {
 
     /// Returns the owned dialog/popup `HWND` that originated `hwnd`'s attention, if any.
     pub fn source(&self, hwnd: isize) -> Option<isize> {
-        self.entries.get(&hwnd).and_then(|entry| entry.source)
+        self.entries
+            .get(&hwnd)?
+            .iter()
+            .rev()
+            .find_map(|&(source, _)| (source != hwnd).then_some(source))
     }
 
     pub fn is_empty(&self) -> bool {
@@ -1013,7 +1018,7 @@ impl AttentionTracker {
     ) -> Option<f32> {
         let started = hwnds
             .into_iter()
-            .filter_map(|hwnd| self.entries.get(&hwnd).map(|entry| entry.started))
+            .filter_map(|hwnd| self.entries.get(&hwnd)?.last().map(|&(_, started)| started))
             .max()?;
         let t = now.saturating_duration_since(started).as_secs_f32() * 1000.0 / slowdown.max(0.01) / ATTENTION_PULSE_MS;
         Some(if t >= 1.0 {
@@ -1027,7 +1032,8 @@ impl AttentionTracker {
         let scale = 1000.0 / slowdown.max(0.01) / ATTENTION_PULSE_MS;
         self.entries
             .values()
-            .any(|entry| now.saturating_duration_since(entry.started).as_secs_f32() * scale < 1.0)
+            .filter_map(|requests| requests.last())
+            .any(|&(_, started)| now.saturating_duration_since(started).as_secs_f32() * scale < 1.0)
     }
 }
 
@@ -1071,9 +1077,28 @@ mod attention_tests {
         assert!(tracker.retain_live(|hwnd| hwnd == 505, |_| false));
         assert!(tracker.is_empty());
 
-        // Explicit `clear(909)` on the owned popup also clears its owner entry.
+        // Destroying the only requester also clears its owner entry.
         assert!(tracker.flash(505, Some(909), base));
-        assert!(tracker.clear(909));
+        assert!(tracker.remove_window(909));
+        assert!(tracker.is_empty());
+    }
+
+    #[test]
+    fn removing_a_requesting_dialog_keeps_other_requests_from_the_same_owner() {
+        let now = Instant::now();
+        let mut tracker = AttentionTracker::default();
+        assert!(tracker.flash(10, None, now));
+        assert!(tracker.flash(10, Some(20), now));
+        assert!(tracker.flash(10, Some(30), now));
+        assert!(!tracker.flash(10, Some(20), now));
+        assert_eq!(tracker.source(10), Some(30));
+
+        assert!(tracker.remove_window(30));
+        assert_eq!(tracker.source(10), Some(20));
+        assert!(tracker.retain_live(|owner| owner == 10, |_| false));
+        assert_eq!(tracker.source(10), None);
+        assert!(tracker.contains(10));
+        assert!(tracker.clear(10));
         assert!(tracker.is_empty());
     }
 

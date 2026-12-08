@@ -2559,11 +2559,15 @@ impl State {
         let mut changed = self.attention.clear(hwnd);
         changed |= self.attention.clear(open_windows::root_owner(hwnd));
         if changed {
-            self.attention_pulse = self.animations_enabled
-                && self.can_paint_dock()
-                && self.attention.animating(Instant::now(), crate::util::perf::slowdown());
-            self.invalidate_attention();
+            self.attention_cleared();
         }
+    }
+
+    fn attention_cleared(&mut self) {
+        self.attention_pulse = self.animations_enabled
+            && self.can_paint_dock()
+            && self.attention.animating(Instant::now(), crate::util::perf::slowdown());
+        self.invalidate_attention();
     }
 
     fn step_attention(&mut self) {
@@ -2640,8 +2644,8 @@ impl State {
         let raw_hwnd = lp.0;
         match wp.0 {
             HSHELL_WINDOWDESTROYED => {
-                if raw_hwnd != 0 {
-                    self.clear_attention(raw_hwnd);
+                if raw_hwnd != 0 && self.attention.remove_window(raw_hwnd) {
+                    self.attention_cleared();
                 }
             }
             HSHELL_WINDOWACTIVATED | HSHELL_RUDEAPPACTIVATED => {
