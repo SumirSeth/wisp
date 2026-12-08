@@ -325,6 +325,86 @@ mod tests {
     const R: u32 = VK_RWIN.0 as u32;
     const E: u32 = b'E' as u32;
 
+    fn chord(keys: &mut Keys, vk: u32, down: bool, slots: usize) -> KeyAction {
+        keys.key(vk, down, false, || slots)
+    }
+
+    fn number_keys() -> Keys {
+        Keys {
+            use_numbers: true,
+            use_tap: true,
+            ..Keys::default()
+        }
+    }
+
+    #[test]
+    fn number_keys_map_top_row_digits_to_one_through_ten() {
+        for (number, digit) in (1..=10).zip(b"1234567890") {
+            let mut keys = number_keys();
+            assert_eq!(chord(&mut keys, R, true, 10), KeyAction::Pass);
+            assert_eq!(
+                chord(&mut keys, (*digit).into(), true, 10),
+                KeyAction::Slot {
+                    number,
+                    new_instance: false,
+                }
+            );
+        }
+        assert_eq!(digit_slot(VK_NUMPAD1.0.into()), None);
+    }
+
+    #[test]
+    fn shift_starts_an_instance_and_ctrl_or_alt_passes_through() {
+        for shift in [VK_LSHIFT, VK_RSHIFT] {
+            let mut keys = number_keys();
+            chord(&mut keys, L, true, 1);
+            chord(&mut keys, shift.0.into(), true, 1);
+            assert_eq!(
+                chord(&mut keys, 0x31, true, 1),
+                KeyAction::Slot {
+                    number: 1,
+                    new_instance: true,
+                }
+            );
+        }
+        for modifier in [VK_LCONTROL, VK_RCONTROL, VK_LMENU, VK_RMENU] {
+            let mut keys = number_keys();
+            chord(&mut keys, modifier.0.into(), true, 1);
+            chord(&mut keys, L, true, 1);
+            chord(&mut keys, VK_LSHIFT.0.into(), true, 1);
+            assert_eq!(chord(&mut keys, 0x31, true, 1), KeyAction::Pass);
+            assert_eq!(chord(&mut keys, 0x31, false, 1), KeyAction::Pass);
+            assert_eq!(chord(&mut keys, L, false, 1), KeyAction::Pass);
+        }
+    }
+
+    #[test]
+    fn consumed_number_repeats_and_release_stay_swallowed_without_a_tap() {
+        let mut keys = number_keys();
+        chord(&mut keys, L, true, 1);
+        assert!(matches!(chord(&mut keys, 0x31, true, 1), KeyAction::Slot { .. }));
+        assert_eq!(chord(&mut keys, 0x31, true, 1), KeyAction::Swallow);
+        assert_eq!(keys.key(0x31, false, true, || 1), KeyAction::Pass);
+        assert_eq!(chord(&mut keys, L, false, 1), KeyAction::Pass);
+        assert_eq!(chord(&mut keys, 0x31, true, 0), KeyAction::Swallow);
+        assert_eq!(chord(&mut keys, 0x31, false, 0), KeyAction::Swallow);
+        assert_eq!(chord(&mut keys, 0x31, true, 1), KeyAction::Pass);
+    }
+
+    #[test]
+    fn passed_number_never_becomes_a_shortcut_on_repeat() {
+        let mut keys = number_keys();
+        chord(&mut keys, L, true, 0);
+        assert_eq!(keys.key(0x31, true, true, || 1), KeyAction::Pass);
+        assert_eq!(chord(&mut keys, 0x31, true, 0), KeyAction::Pass);
+        assert_eq!(chord(&mut keys, 0x31, true, 1), KeyAction::Pass);
+        assert_eq!(chord(&mut keys, 0x31, false, 1), KeyAction::Pass);
+        assert_eq!(chord(&mut keys, L, false, 1), KeyAction::Pass);
+        keys.use_numbers = false;
+        chord(&mut keys, L, true, 1);
+        assert_eq!(chord(&mut keys, 0x31, true, 1), KeyAction::Pass);
+    }
+
     fn sequence(events: &[(u32, bool, bool)], expected: &[usize]) {
         let mut tap = Tap::default();
         let taps: Vec<_> = events

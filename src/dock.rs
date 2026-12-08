@@ -6850,6 +6850,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn number_shortcuts_count_full_app_order() {
+        let apps = logic::pinned_first([1, 2], (2..=10).collect(), |a, b| a == b);
+        let visible = &apps[2..5];
+        assert_eq!(app_slot(visible, 1), Some(&3));
+        assert_eq!(app_slot(&apps, 1), Some(&1));
+        assert_eq!(app_slot(&apps, 5), Some(&5));
+        assert_eq!(app_slot(&apps, 10), Some(&10));
+        assert_eq!(app_slot(&apps, 0), None);
+        assert_eq!(app_slot(&apps, 11), None);
+        assert_eq!(app_slot::<i32>(&[], 1), None);
+    }
+
+    #[test]
     fn uac_slot_has_no_app_id_key() {
         let app = super::AppEntry {
             id: "system:uac".into(),

@@ -3300,6 +3300,19 @@ mod tests {
     }
 
     #[test]
+    fn number_shortcuts_cycle_through_windows_and_stop_at_a_single_window() {
+        let mut focus = [0, 3, 2, 1];
+        let mut foreground = 1;
+        for (sequence, expected) in [3, 2, 1].into_iter().enumerate() {
+            let next = next_window(&[foreground, 2, 3, 1], foreground, |hwnd| focus[hwnd as usize]);
+            assert_eq!(next, Some(expected));
+            focus[expected as usize] = (sequence + 4) as u64;
+            foreground = expected;
+        }
+        assert_eq!(next_window(&[1], 1, |_| 0), None);
+    }
+
+    #[test]
     fn preferred_window_follows_recent_focus_and_falls_back_to_z_order() {
         assert_eq!(preferred_window(&[], |_| 0), None);
         // Before any focus change, the frontmost window in z-order wins, even
