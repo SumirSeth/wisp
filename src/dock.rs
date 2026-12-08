@@ -2163,14 +2163,12 @@ impl State {
         self.window_ids
             .retain(|hwnd, _| windows.iter().any(|w| w.hwnd == *hwnd));
         let mut items: Vec<Item> = Vec::new();
-        let mut new_uac_pulse = false;
         for window in windows {
             let (app, is_uac) = if open_windows::is_uac_window(window.hwnd, &window.exe) {
                 if !open_windows::is_attention_satisfied(foreground, window.hwnd)
                     && self.attention.flash(window.hwnd, None, now)
                 {
                     attention_changed = true;
-                    new_uac_pulse = true;
                     self.scroll_to_attention = true;
                 }
                 let name = if window.title.trim().is_empty() {
@@ -2320,7 +2318,7 @@ impl State {
             let shown = self.visible
                 && (self.revealed || self.slide.is_some())
                 && (!self.fullscreen || self.revealed_over_fullscreen());
-            if shown && (attention_changed || new_uac_pulse) {
+            if shown && attention_changed {
                 self.attention_pulse =
                     self.animations_enabled && self.attention.animating(now, crate::util::perf::slowdown());
                 if self.attention_pulse {
@@ -2556,6 +2554,9 @@ impl State {
     }
 
     fn clear_attention(&mut self, hwnd: isize) {
+        if self.attention.is_empty() {
+            return;
+        }
         let mut changed = self.attention.clear(hwnd);
         changed |= self.attention.clear(open_windows::root_owner(hwnd));
         if changed {
