@@ -26,6 +26,19 @@ thread_local! {
     static PENDING_PAGE: Cell<Option<usize>> = const { Cell::new(None) };
 }
 const UPDATE_DONE: u32 = WM_APP + 31;
+const BACKGROUND_UPDATE: usize = 1;
+
+pub fn post_update_notice() {
+    HANDLE.with(|handle| {
+        let hwnd = handle.get();
+        if !hwnd.is_invalid() {
+            unsafe {
+                let _ = PostMessageW(Some(hwnd), UPDATE_DONE, WPARAM(BACKGROUND_UPDATE), LPARAM(0));
+            }
+        }
+    });
+}
+
 #[derive(Default)]
 enum Updates {
     #[default]
@@ -82,6 +95,7 @@ struct Settings {
     focus_visible: bool,
     pressed: Option<usize>,
     updates: Updates,
+    update_notice: crate::update_notice::State,
     update_rx: Option<std::sync::mpsc::Receiver<UpdateEvent>>,
     formats: std::cell::OnceCell<Formats>,
 }
@@ -154,6 +168,7 @@ fn open_path(page: usize, path: PathBuf, preview: bool) -> Result<()> {
                 s.page = page.min(3);
                 s.welcome = (page == 4).then_some(0);
                 s.scroll = 0.;
+                s.load_available_release();
                 s.rebuild();
             }
         });
@@ -243,11 +258,15 @@ fn open_path(page: usize, path: PathBuf, preview: bool) -> Result<()> {
             focus_visible: false,
             pressed: None,
             updates: Updates::Idle,
+            update_notice: Default::default(),
             update_rx: None,
             formats: std::cell::OnceCell::new(),
         };
         state.renderer.set_dpi(GetDpiForWindow(hwnd));
-        if !preview || std::env::var_os("WISP_SETTINGS_FIXTURE").is_some() {
+        if !preview {
+            state.refresh_update_notice();
+            state.load_available_release();
+        } else if std::env::var_os("WISP_SETTINGS_FIXTURE").is_some() {
             state.check_updates();
         }
         state.rebuild();
@@ -291,6 +310,20 @@ impl Settings {
     }
     fn check_updates(&mut self) {
         if matches!(self.updates, Updates::Checking | Updates::Installing) {
+            return;
+        }
+        if !self.preview && !crate::channel::NIGHTLY {
+            use crate::update_notice::{CHECK_NOW, MESSAGE};
+            let sent = unsafe {
+                FindWindowW(crate::channel::LAUNCHER_CLASS, None)
+                    .and_then(|hwnd| PostMessageW(Some(hwnd), MESSAGE, WPARAM(CHECK_NOW), LPARAM(0)))
+            };
+            self.updates = if sent.is_ok() {
+                Updates::Checking
+            } else {
+                Updates::Failed("Couldn't check: launcher unavailable".into())
+            };
+            self.rebuild();
             return;
         }
         let (tx, rx) = std::sync::mpsc::channel();
@@ -340,6 +373,24 @@ impl Settings {
             };
             self.update_rx = None;
             self.rebuild();
+        }
+    }
+    fn refresh_update_notice(&mut self) {
+        if self.preview || matches!(self.updates, Updates::Installing) {
+            return;
+        }
+        self.update_notice = crate::app::update_state();
+        self.updates = match &self.update_notice.release {
+            Some(release) if self.update_notice.available() && release.version() == self.update_notice.version => {
+                Updates::Available(release.clone())
+            }
+            _ if self.update_notice.checked_at.is_some() && !self.update_notice.available() => Updates::Latest,
+            _ => Updates::Idle,
+        };
+    }
+    fn load_available_release(&mut self) {
+        if self.page == 3 && self.update_notice.available() && self.update_notice.release.is_none() {
+            self.check_updates();
         }
     }
     fn rebuild(&mut self) {
@@ -1903,6 +1954,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     );
                 }
             }
+            UPDATE_DONE if wp.0 == BACKGROUND_UPDATE => {
+                s.refresh_update_notice();
+                if s.page == 3 {
+                    s.rebuild();
+                }
+            }
             UPDATE_DONE => s.update_done(),
             WM_SETTINGCHANGE | WM_THEMECHANGED => s.style(),
             WM_ACTIVATE if wp.0 & 0xffff != WA_INACTIVE as usize => {
@@ -2072,6 +2129,7 @@ mod tests {
             focus_visible: false,
             pressed: None,
             updates: Updates::Idle,
+            update_notice: Default::default(),
             update_rx: None,
             formats: std::cell::OnceCell::new(),
         };

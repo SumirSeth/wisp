@@ -56,14 +56,15 @@ thread_local! {
     static UPDATE_BALLOON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-pub fn notify_update(hwnd: HWND, version: &str) {
-    notify(
+pub fn notify_update(hwnd: HWND, version: &str) -> bool {
+    let accepted = show_balloon(
         hwnd,
         "Wisp update",
         &format!("Wisp {version} is available. Click to see what's new and update."),
         false,
     );
-    UPDATE_BALLOON.set(true);
+    UPDATE_BALLOON.set(accepted);
+    accepted
 }
 
 pub fn notification_click(event: u32) -> bool {
@@ -78,14 +79,16 @@ pub fn notification_click(event: u32) -> bool {
 
 pub fn notify(hwnd: HWND, title: &str, message: &str, warning: bool) {
     UPDATE_BALLOON.set(false);
+    show_balloon(hwnd, title, message, warning);
+}
+
+fn show_balloon(hwnd: HWND, title: &str, message: &str, warning: bool) -> bool {
     let mut d = data(hwnd);
     d.uFlags = NIF_INFO;
     d.dwInfoFlags = if warning { NIIF_WARNING } else { NIIF_INFO };
     copy_wide(&mut d.szInfoTitle, title);
     copy_wide(&mut d.szInfo, message);
-    unsafe {
-        let _ = Shell_NotifyIconW(NIM_MODIFY, &d);
-    }
+    unsafe { Shell_NotifyIconW(NIM_MODIFY, &d).as_bool() }
 }
 
 /// Returns the selected command, or 0 if the user dismisses the tray menu.

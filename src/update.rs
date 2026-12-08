@@ -5,24 +5,27 @@
 //! file moves to `<name>.old` first. The next start deletes those files.
 
 use std::{
+    io::Write,
+    os::windows::process::CommandExt,
     path::{Path, PathBuf},
+    process::Command,
     time::Duration,
 };
 
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use windows::{
     Win32::{
-        Foundation::{CloseHandle, HANDLE, LPARAM, WAIT_ABANDONED, WAIT_OBJECT_0, WPARAM},
+        Foundation::{CloseHandle, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0},
         Networking::WinHttp::*,
         System::Threading::*,
-        UI::WindowsAndMessaging::*,
     },
     core::{PCWSTR, w},
 };
 
 const LATEST_URL: &str = "https://api.github.com/repos/SumirSeth/wisp/releases/latest";
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct Release {
     /// The tag, such as `v0.2.3`.
     pub tag: String,
@@ -70,34 +73,57 @@ pub fn check() -> Result<Option<Release>, String> {
     Ok(is_newer(release.version(), env!("CARGO_PKG_VERSION")).then_some(release))
 }
 
-/// Runs before the launcher starts. Errors leave the previous notice alone.
-pub fn check_hidden() {
-    if crate::channel::NIGHTLY {
-        return;
-    }
-    let config_path = crate::config::Config::path();
-    let Ok(config) = crate::settings_config::Store::new(config_path.clone()).load() else {
-        return;
-    };
-    if !config.check_for_updates || !unmetered() {
-        return;
-    }
-    let Ok(release) = check() else { return };
-    let path = config_path.with_file_name("update.toml");
-    let mut state = crate::update_notice::State::load(&path);
-    state.version = release.map(|r| r.version().to_owned()).unwrap_or_default();
-    debug_assert!(state.version.is_empty() || state.available());
-    if state.save(&path).is_err() {
-        return;
-    }
-    unsafe {
-        if let Ok(hwnd) = FindWindowW(crate::channel::LAUNCHER_CLASS, None) {
-            let _ = PostMessageW(Some(hwnd), crate::update_notice::MESSAGE, WPARAM(0), LPARAM(0));
+const DISABLED: i32 = 2;
+const METERED: i32 = 3;
+const UNAVAILABLE: i32 = 4;
+
+pub enum CheckOutcome {
+    Checked(Option<Release>),
+    Disabled,
+    Failed(&'static str),
+}
+
+/// Called on a worker thread. Only the launcher writes the shared notice cache.
+pub fn run_helper(manual: bool) -> CheckOutcome {
+    let output = std::env::current_exe().and_then(|exe| {
+        let mut command = Command::new(exe);
+        command.arg("--check-updates").creation_flags(CREATE_NO_WINDOW.0);
+        if manual {
+            command.arg("--manual");
         }
+        command.output()
+    });
+    let Ok(output) = output else {
+        return CheckOutcome::Failed("updater didn't start");
+    };
+    match output.status.code() {
+        Some(0) => match serde_json::from_slice(&output.stdout) {
+            Ok(release) => CheckOutcome::Checked(release),
+            Err(_) => CheckOutcome::Failed("invalid updater response"),
+        },
+        Some(DISABLED) => CheckOutcome::Disabled,
+        Some(METERED) => CheckOutcome::Failed("metered connection"),
+        Some(UNAVAILABLE) => CheckOutcome::Failed("network or GitHub unavailable"),
+        _ => CheckOutcome::Failed("updater stopped"),
     }
 }
 
-fn unmetered() -> bool {
+pub fn check_hidden(manual: bool) -> i32 {
+    if crate::channel::NIGHTLY || (!manual && !crate::config::Config::load().0.check_for_updates) {
+        return DISABLED;
+    }
+    if !manual && metered() {
+        return METERED;
+    }
+    let Ok(release) = check() else { return UNAVAILABLE };
+    let mut out = std::io::stdout().lock();
+    match serde_json::to_writer(&mut out, &release).is_ok() && out.flush().is_ok() {
+        true => 0,
+        false => 1,
+    }
+}
+
+fn metered() -> bool {
     use windows::Win32::{Networking::NetworkListManager::*, System::Com::*};
     unsafe {
         if CoInitializeEx(None, COINIT_MULTITHREADED).is_err() {
@@ -107,7 +133,7 @@ fn unmetered() -> bool {
             let manager: INetworkCostManager = CoCreateInstance(&NetworkListManager, None, CLSCTX_ALL).ok()?;
             let mut cost = 0;
             manager.GetCost(&mut cost, std::ptr::null()).ok()?;
-            Some(cost == NLM_CONNECTION_COST_UNRESTRICTED.0 as u32)
+            Some(cost != NLM_CONNECTION_COST_UNKNOWN.0 as u32 && cost != NLM_CONNECTION_COST_UNRESTRICTED.0 as u32)
         })()
         .unwrap_or(false);
         CoUninitialize();

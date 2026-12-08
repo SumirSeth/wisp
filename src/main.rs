@@ -67,8 +67,7 @@ fn main() {
         return;
     }
     if args.iter().any(|a| a == "--check-updates") {
-        update::check_hidden();
-        return;
+        std::process::exit(update::check_hidden(args.iter().any(|a| a == "--manual")));
     }
     update::remove_old_files();
     if taskbar::dispatch_watchdog() {

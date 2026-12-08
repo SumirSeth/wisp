@@ -134,11 +134,14 @@ impl Config {
     /// the file cannot be read or parsed. A warning comes with a config that
     /// is usable, where one value fell back to its default.
     pub fn read() -> Result<(Config, Option<String>), String> {
-        let path = Self::path();
-        let text = match std::fs::read_to_string(&path) {
+        Self::read_at(&Self::path())
+    }
+
+    fn read_at(path: &std::path::Path) -> Result<(Config, Option<String>), String> {
+        let text = match std::fs::read_to_string(path) {
             Ok(text) => text,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                let _ = std::fs::write(&path, DEFAULT_CONFIG);
+                let _ = std::fs::write(path, DEFAULT_CONFIG);
                 DEFAULT_CONFIG.to_string()
             }
             // Preserve unreadable files, including locked files and invalid UTF-8.
@@ -277,6 +280,22 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn update_flag_survives_an_unusable_dock_color() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        for enabled in [false, true] {
+            std::fs::write(
+                &path,
+                format!("dock_color = 'invalid'\ncheck_for_updates = {enabled}\n"),
+            )
+            .unwrap();
+            let (config, warning) = Config::read_at(&path).unwrap();
+            assert_eq!(config.check_for_updates, enabled);
+            assert!(warning.is_some());
+        }
+    }
 
     #[test]
     fn clearing_the_search_is_opt_in() {
