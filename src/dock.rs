@@ -87,7 +87,7 @@ pub use crate::messages::WM_SHOW_LAUNCHER;
 pub use crate::messages::WM_SHOW_NOW;
 /// The tray host's icons changed.
 use crate::messages::WM_TRAY_CHANGED;
-use crate::messages::{WM_DOCK_DODGE, WM_DOCK_STATUS};
+use crate::messages::{WM_DOCK_DODGE, WM_DOCK_NUMBER, WM_DOCK_STATUS};
 /// Shows a notification icon's tooltip after a short hover.
 const TIP_TIMER: usize = 104;
 const TIP_MS: u32 = 450;
@@ -649,6 +649,7 @@ impl TrayMotion {
 }
 
 struct State {
+    win_number_keys: bool,
     hwnd: HWND,
     owner: HWND,
     apps: Vec<AppEntry>,
@@ -885,9 +886,14 @@ impl StateCell {
                 lp
             };
             let lp_key = message_queue_lparam_key(msg, wp, lp);
-            self.messages
-                .borrow_mut()
-                .push((hwnd.0 as isize, msg, wp.0, lp_key), (hwnd, msg, wp, lp));
+            let key = (hwnd.0 as isize, msg, wp.0, lp_key);
+            let value = (hwnd, msg, wp, lp);
+            let mut messages = self.messages.borrow_mut();
+            if msg == WM_DOCK_NUMBER {
+                messages.append(key, value);
+            } else {
+                messages.push(key, value);
+            }
             unsafe {
                 let _ = PostMessageW(Some(hwnd), WM_DOCK_DRAIN, WPARAM(0), LPARAM(0));
             }
@@ -924,6 +930,7 @@ pub(crate) fn retain_message(msg: u32) -> bool {
             | WM_REFRESH
             | WM_ARTWORK
             | WM_DOCK_STATUS
+            | WM_DOCK_NUMBER
             | WM_TRAY_CHANGED
             | WM_RADIOS
             | WM_CLOSE_FLYOUT
@@ -981,6 +988,7 @@ pub fn chosen_screen() -> Option<RECT> {
 /// Dock settings prepared before entering the state mutation.
 #[derive(Clone)]
 pub struct DockConfig {
+    win_number_keys: bool,
     placement: logic::StatusPlacement,
     order: [logic::Section; 9],
     size: f32,
@@ -1006,6 +1014,7 @@ impl From<&crate::config::Config> for DockConfig {
         let margin = (config.dock_margin as f32).min(logic::MAX_MARGIN);
         let edge = logic::Edge::parse(&config.dock_edge);
         Self {
+            win_number_keys: config.win_number_keys,
             placement,
             order,
             size,
@@ -1055,6 +1064,7 @@ impl Dock {
         }
         RECENT_FOREGROUND.with(|recent| recent.borrow_mut().clear());
         let mut state = Box::new(StateCell::new(State {
+            win_number_keys: false,
             hwnd: HWND::default(),
             owner,
             apps: Vec::new(),
@@ -1545,6 +1555,7 @@ impl Dock {
 
     pub fn configure(&mut self, config: &DockConfig) {
         let DockConfig {
+            win_number_keys,
             placement,
             order,
             size,
@@ -1562,6 +1573,13 @@ impl Dock {
         self.margin.set(margin);
         self.edge.set(edge);
         self.update(Some("configure"), move |s| {
+            let numbers_changed = s.win_number_keys != win_number_keys;
+            if numbers_changed {
+                s.win_number_keys = win_number_keys;
+                if !win_number_keys {
+                    crate::win_key::DOCK_SLOTS.store(0, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
             if s.status_placement == placement
                 && s.order == order
                 && s.app_icon_size == size
@@ -1574,6 +1592,9 @@ impl Dock {
                 && s.margin == margin
                 && s.edge == edge
             {
+                if numbers_changed && win_number_keys {
+                    s.refresh();
+                }
                 return;
             }
             if s.edge != edge || s.screen != screen {
@@ -1793,6 +1814,9 @@ impl Drop for Dock {
         EVENT_TARGET.with(|target| target.set(HWND::default()));
         RECENT_FOREGROUND.with(|recent| recent.borrow_mut().clear());
         if let Ok(mut s) = self.state.try_borrow_mut() {
+            if s.win_number_keys {
+                crate::win_key::DOCK_SLOTS.store(0, std::sync::atomic::Ordering::Relaxed);
+            }
             s.finish_press(false);
             s.listen(false);
             s.hide_windows();
@@ -2132,21 +2156,26 @@ impl State {
         if self.dragging() {
             return;
         }
-        if self.suspended || !self.visible {
-            return;
-        }
-        let mut attention_changed = self.prune_attention();
-        // Other apps' windows change constantly. A hidden dock skips the window
-        // scan and catches up in `reveal`.
-        if self.visible && !self.revealed && self.slide.is_none() && !self.held {
+        let visible = self.visible && !self.suspended;
+        let attention_changed = visible && self.prune_attention();
+        let hidden = visible && !self.revealed && self.slide.is_none() && !self.held;
+        if hidden {
             unsafe {
                 if IsWindowVisible(self.hwnd).as_bool() {
                     let _ = ShowWindow(self.hwnd, SW_HIDE);
                 }
             }
-            return;
         }
-        let before = self.layout_unchanged_ok.then(|| items_key(&self.items));
+        // Hidden docks normally skip the scan and catch up on reveal. Dock
+        // shortcuts also use the app list while the surface is hidden.
+        let draw = visible && !hidden;
+        if draw || self.win_number_keys {
+            self.refresh_items(draw, attention_changed);
+        }
+    }
+
+    fn refresh_items(&mut self, draw: bool, mut attention_changed: bool) {
+        let before = (draw && self.layout_unchanged_ok).then(|| items_key(&self.items));
         let windows = open_windows::list();
         RECENT_FOREGROUND.with(|recent| {
             recent
@@ -2248,10 +2277,6 @@ impl State {
         }
         // A slot may now belong to another app, or contain different windows.
         let old_items = std::mem::take(&mut self.items);
-        let previous = self
-            .windows_slot
-            .and_then(|slot| slot.checked_sub(1))
-            .and_then(|index| old_items.get(index + self.scroll));
         self.items = logic::stable_order(&old_items, items, |old, new| old.key == new.key);
         // Preserve first-seen window order only for preview mode. The live
         // z-order was collected separately, before rearranging the columns.
@@ -2265,6 +2290,13 @@ impl State {
             }
         }
         self.order_pins();
+        if !draw {
+            return;
+        }
+        let previous = self
+            .windows_slot
+            .and_then(|slot| slot.checked_sub(1))
+            .and_then(|index| old_items.get(index + self.scroll));
         self.update_app_motion(&old_items);
         if attention_changed {
             unsafe {
@@ -2401,28 +2433,31 @@ impl State {
     fn order_pins(&mut self) {
         if self.pinned.is_empty() {
             self.items.retain(|item| !item.windows.is_empty());
-            return;
+        } else {
+            let running = std::mem::take(&mut self.items)
+                .into_iter()
+                .filter(|item| !item.windows.is_empty())
+                .collect();
+            self.items = logic::pinned_first(
+                self.pinned.iter().map(|pin| {
+                    Item::new(
+                        AppEntry {
+                            location: None,
+                            aliases: Vec::new(),
+                            id: pin.id.clone(),
+                            name: pin.name.clone(),
+                            path: pin.path.clone(),
+                        },
+                        false,
+                    )
+                }),
+                running,
+                |a, b| a.key == b.key,
+            );
         }
-        let running = std::mem::take(&mut self.items)
-            .into_iter()
-            .filter(|item| !item.windows.is_empty())
-            .collect();
-        self.items = logic::pinned_first(
-            self.pinned.iter().map(|pin| {
-                Item::new(
-                    AppEntry {
-                        location: None,
-                        aliases: Vec::new(),
-                        id: pin.id.clone(),
-                        name: pin.name.clone(),
-                        path: pin.path.clone(),
-                    },
-                    false,
-                )
-            }),
-            running,
-            |a, b| a.key == b.key,
-        );
+        if self.win_number_keys {
+            crate::win_key::DOCK_SLOTS.store(self.items.len(), std::sync::atomic::Ordering::Relaxed);
+        }
     }
 
     /// Moves pins made from a Store app's exe to the app's ID, once the index knows it.
@@ -5066,40 +5101,48 @@ impl State {
             unsafe {
                 let _ = PostMessageW(Some(self.owner), WM_SHOW_LAUNCHER, WPARAM(0), LPARAM(0));
             }
-        } else if let Some(item) = self.items.get(index - 1 + self.scroll) {
-            let is_uac = item.is_uac;
-            if !new_instance && !item.windows.is_empty() {
-                // Focus an awaiting attention window first; otherwise minimize only
-                // the focused window when one is in front, or restore the app's most
-                // recently active window.
-                let foreground = unsafe { GetForegroundWindow() }.0 as isize;
-                let attention_target = (!self.attention.is_empty())
-                    .then(|| {
-                        logic::first_attention_window(
-                            &item.z_order,
-                            |hwnd| open_windows::is_attention_satisfied(foreground, hwnd),
-                            |hwnd| self.attention.contains(hwnd),
-                        )
-                    })
-                    .flatten();
-                if let Some(target) = attention_target {
-                    record_window_focus(target);
-                    if let Err(error) = self.activate_window(target, is_uac) {
-                        eprintln!("Dock activation: {error}");
-                    }
-                } else if let Some(focused) = item.windows.iter().find(|w| open_windows::is_foreground(w.hwnd)) {
-                    record_window_focus(focused.hwnd);
-                    if let Err(error) = open_windows::minimize(focused.hwnd) {
-                        eprintln!("Dock minimize: {error}");
-                    }
-                } else if let Some(hwnd) = logic::preferred_window(&item.z_order, window_focus_seq) {
-                    record_window_focus(hwnd);
-                    if let Err(error) = self.activate_window(hwnd, is_uac) {
-                        eprintln!("Dock activation: {error}");
-                    }
+            return None;
+        }
+        let item = app_slot(self.items.get(self.scroll..)?, index)?;
+        self.click_app(item, new_instance, false)
+    }
+
+    fn click_app(&self, item: &Item, new_instance: bool, cycle: bool) -> Option<Outside> {
+        if new_instance || item.windows.is_empty() {
+            return (!item.is_uac).then(|| Outside::Launch(self.launch(&item.app, false)));
+        }
+        let foreground = unsafe { GetForegroundWindow() }.0 as isize;
+        let attention_target = (!self.attention.is_empty())
+            .then(|| {
+                logic::first_attention_window(
+                    &item.z_order,
+                    |hwnd| open_windows::is_attention_satisfied(foreground, hwnd),
+                    |hwnd| self.attention.contains(hwnd),
+                )
+            })
+            .flatten();
+        let target = if let Some(target) = attention_target {
+            Some(target)
+        } else if let Some(focused) = item.windows.iter().find(|w| open_windows::is_foreground(w.hwnd)) {
+            // Use the least recently focused window so repeated shortcuts visit
+            // every window even as Windows changes their z-order.
+            let next = cycle
+                .then(|| logic::next_window(&item.z_order, focused.hwnd, window_focus_seq))
+                .flatten();
+            if next.is_none() {
+                record_window_focus(focused.hwnd);
+                if let Err(error) = open_windows::minimize(focused.hwnd) {
+                    eprintln!("Dock minimize: {error}");
                 }
-            } else if !is_uac {
-                return Some(Outside::Launch(self.launch(&item.app, false)));
+            }
+            next
+        } else {
+            logic::preferred_window(&item.z_order, window_focus_seq)
+        };
+        if let Some(target) = target {
+            record_window_focus(target);
+            if let Err(error) = self.activate_window(target, item.is_uac) {
+                eprintln!("Dock activation: {error}");
             }
         }
         None
@@ -5509,6 +5552,10 @@ fn end_task_enabled() -> bool {
         .is_ok()
             && value == 1
     }
+}
+
+fn app_slot<T>(items: &[T], number: usize) -> Option<&T> {
+    items.get(number.checked_sub(1)?)
 }
 
 fn read_window_aumid(window: &Window) -> Option<String> {
@@ -6047,6 +6094,16 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
                         s.radios = radios;
                         s.refresh_status_tip();
                         let _ = InvalidateRect(Some(hwnd), None, false);
+                    }
+                    return LRESULT(0);
+                }
+                WM_DOCK_NUMBER => {
+                    if s.win_number_keys
+                        && let Some(item) = app_slot(&s.items, wp.0)
+                        && let Some(outside) = s.click_app(item, lp.0 != 0, true)
+                    {
+                        drop(s);
+                        (*pointer).run_outside(hwnd, outside);
                     }
                     return LRESULT(0);
                 }

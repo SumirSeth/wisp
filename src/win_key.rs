@@ -1,15 +1,21 @@
-//! Opt-in Windows-key taps. Hooks run on a thread of their own.
+//! Opt-in Windows-key taps and dock shortcuts. Hooks run on their own thread.
 //!
 //! Elevated foreground apps can block the hook or SendInput through UIPI;
-//! Start then opens as usual. Never swallow a physical key, including Win-down.
+//! Windows handles its shortcuts as usual. Always forward both Win-key edges.
 
 use std::cell::Cell;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::Result;
+
+use crate::messages::WM_DOCK_NUMBER;
+
+/// Published by the dock on the UI thread. Zero means there are no eligible slots.
+pub(crate) static DOCK_SLOTS: AtomicUsize = AtomicUsize::new(0);
 
 /// All physical keys participate, including modifiers held before Win-down.
 /// Two overlapping Win keys cancel the tap until both have been released.
@@ -20,6 +26,10 @@ struct Tap {
 }
 
 impl Tap {
+    fn held(&self, vk: u32) -> bool {
+        self.held[vk as usize / 64] & (1 << (vk % 64)) != 0
+    }
+
     fn key(&mut self, vk: u32, down: bool, injected: bool) -> bool {
         if injected || vk >= 256 {
             return false;
@@ -49,8 +59,69 @@ impl Tap {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum KeyAction {
+    Pass,
+    Tap,
+    Slot { number: usize, new_instance: bool },
+    Swallow,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Keys {
+    tap: Tap,
+    use_tap: bool,
+    use_numbers: bool,
+    swallowed: u16,
+}
+
+impl Keys {
+    fn key(&mut self, vk: u32, down: bool, injected: bool, slots: impl FnOnce() -> usize) -> KeyAction {
+        let digit = (self.use_numbers && !injected).then(|| digit_slot(vk)).flatten();
+        let was_down = digit.is_some() && self.tap.held(vk);
+        let tap = self.tap.key(vk, down, injected);
+        if let Some(number) = digit {
+            let bit = 1 << (number - 1);
+            if self.swallowed & bit != 0 {
+                if !down {
+                    self.swallowed &= !bit;
+                }
+                return KeyAction::Swallow;
+            }
+            let either =
+                |left: VIRTUAL_KEY, right: VIRTUAL_KEY| self.tap.held(left.0 as u32) || self.tap.held(right.0 as u32);
+            if down
+                && !was_down
+                && either(VK_LWIN, VK_RWIN)
+                && !either(VK_LCONTROL, VK_RCONTROL)
+                && !either(VK_LMENU, VK_RMENU)
+                && number <= slots()
+            {
+                self.swallowed |= bit;
+                return KeyAction::Slot {
+                    number,
+                    new_instance: either(VK_LSHIFT, VK_RSHIFT),
+                };
+            }
+        }
+        if self.use_tap && tap {
+            KeyAction::Tap
+        } else {
+            KeyAction::Pass
+        }
+    }
+}
+
+fn digit_slot(vk: u32) -> Option<usize> {
+    match vk {
+        0x30 => Some(10),
+        0x31..=0x39 => Some((vk - 0x30) as usize),
+        _ => None,
+    }
+}
+
 thread_local! {
-    static TAP: Cell<Tap> = Cell::new(Tap::default());
+    static KEYS: Cell<Keys> = Cell::new(Keys::default());
     static TARGET: Cell<(HWND, u32)> = const { Cell::new((HWND(std::ptr::null_mut()), 0)) };
 }
 
@@ -63,10 +134,12 @@ thread_local! {
 pub struct Hook {
     thread: u32,
     handle: Option<std::thread::JoinHandle<()>>,
+    pub options: (bool, bool),
 }
 
 impl Hook {
-    pub fn install(hwnd: HWND, message: u32) -> Result<Self> {
+    pub fn install(hwnd: HWND, message: u32, options: (bool, bool)) -> Result<Self> {
+        let (use_tap, use_numbers) = options;
         let target = hwnd.0 as isize;
         let (ready, started) = std::sync::mpsc::channel();
         let handle = std::thread::Builder::new()
@@ -75,6 +148,9 @@ impl Hook {
                 let installed = (|| -> Result<(HHOOK, HHOOK)> {
                     let module = GetModuleHandleW(None)?;
                     let keyboard = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_proc), Some(module.into()), 0)?;
+                    if !use_tap {
+                        return Ok((keyboard, HHOOK::default()));
+                    }
                     match SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), Some(module.into()), 0) {
                         Ok(mouse) => Ok((keyboard, mouse)),
                         Err(error) => {
@@ -100,7 +176,14 @@ impl Hook {
                     }
                 }
                 tap.candidate = None;
-                TAP.with(|state| state.set(tap));
+                KEYS.with(|state| {
+                    state.set(Keys {
+                        tap,
+                        use_tap,
+                        use_numbers,
+                        swallowed: 0,
+                    });
+                });
                 TARGET.with(|t| t.set((HWND(target as _), message)));
                 let _ = ready.send(Ok(windows::Win32::System::Threading::GetCurrentThreadId()));
                 let mut msg = MSG::default();
@@ -108,13 +191,16 @@ impl Hook {
                     DispatchMessageW(&msg);
                 }
                 let _ = UnhookWindowsHookEx(keyboard);
-                let _ = UnhookWindowsHookEx(mouse);
+                if !mouse.is_invalid() {
+                    let _ = UnhookWindowsHookEx(mouse);
+                }
             })
             .map_err(|error| windows::core::Error::new(windows::core::HRESULT(-1), error.to_string()))?;
         match started.recv() {
             Ok(Ok(thread)) => Ok(Self {
                 thread,
                 handle: Some(handle),
+                options,
             }),
             Ok(Err(error)) => {
                 let _ = handle.join();
@@ -147,45 +233,68 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
         let event = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
         let message = wparam.0 as u32;
         if matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP) {
-            let tap = TAP.with(|state| {
-                let mut tap = state.get();
-                let matched = tap.key(
+            let action = KEYS.with(|state| {
+                let mut keys = state.get();
+                let action = keys.key(
                     event.vkCode,
                     matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN),
                     event.flags.contains(LLKHF_INJECTED),
+                    || DOCK_SLOTS.load(Ordering::Relaxed),
                 );
-                state.set(tap);
-                matched
+                state.set(keys);
+                action
             });
-            if tap {
-                // The only synchronous work besides the state machine: send a
-                // fixed pair before forwarding Win-up, so Explorer sees a chord.
-                // 0xE8 is unassigned in Microsoft's virtual-key table and is
-                // AutoHotkey's recommended menu mask. No allocation or logging:
-                // Windows removes hooks that exceed LowLevelHooksTimeout.
-                let key = |flags| INPUT {
-                    r#type: INPUT_KEYBOARD,
-                    Anonymous: INPUT_0 {
-                        ki: KEYBDINPUT {
-                            wVk: VIRTUAL_KEY(0xE8),
-                            dwFlags: flags,
-                            ..Default::default()
-                        },
-                    },
-                };
-                let inputs = [key(Default::default()), key(KEYEVENTF_KEYUP)];
-                if unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) } == 2 {
+            match action {
+                KeyAction::Tap if mask_start() => {
                     TARGET.with(|target| {
                         let (hwnd, message) = target.get();
                         let _ = unsafe { PostMessageW(Some(hwnd), message, WPARAM(0), LPARAM(0)) };
                     });
                 }
+                KeyAction::Slot { number, new_instance } => {
+                    let posted = TARGET.with(|target| unsafe {
+                        PostMessageW(
+                            Some(target.get().0),
+                            WM_DOCK_NUMBER,
+                            WPARAM(number),
+                            LPARAM(isize::from(new_instance)),
+                        )
+                    });
+                    if posted.is_ok() {
+                        mask_start();
+                        return LRESULT(1);
+                    }
+                    KEYS.with(|state| {
+                        let mut keys = state.get();
+                        keys.swallowed &= !(1 << (number - 1));
+                        state.set(keys);
+                    });
+                }
+                KeyAction::Swallow => return LRESULT(1),
+                _ => {}
             }
         }
     }
     // Injected desktop-switch chords (dock/desktops.rs) pass through unchanged
     // and never change Tap, including their Win-down and Win-up events.
     unsafe { CallNextHookEx(None, code, wparam, lparam) }
+}
+
+/// A swallowed digit is invisible to Explorer. Send an unassigned key pair
+/// while Win is down so the next Win-up does not open Start.
+fn mask_start() -> bool {
+    let key = |flags| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: VIRTUAL_KEY(0xE8),
+                dwFlags: flags,
+                ..Default::default()
+            },
+        },
+    };
+    let inputs = [key(Default::default()), key(KEYEVENTF_KEYUP)];
+    unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) == 2 }
 }
 
 unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -197,10 +306,10 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
     {
         let event = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
         if event.flags & LLMHF_INJECTED == 0 {
-            TAP.with(|state| {
-                let mut tap = state.get();
-                tap.click();
-                state.set(tap);
+            KEYS.with(|state| {
+                let mut keys = state.get();
+                keys.tap.click();
+                state.set(keys);
             });
         }
     }

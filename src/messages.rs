@@ -23,6 +23,8 @@ pub const WM_APP_COMMANDS: u32 = WM_APP + 7;
 pub const WM_APP_FRAME: u32 = WM_APP + 8;
 /// Now's volume or brightness changed outside Wisp; WPARAM says which.
 pub const WM_APP_NOW_LEVEL: u32 = WM_APP + 11;
+/// A dock app shortcut, carrying the app number and Shift state.
+pub const WM_DOCK_NUMBER: u32 = WM_APP + 12;
 pub const NOW_VOLUME: usize = 0;
 pub const NOW_OUTPUT: usize = 1;
 pub const NOW_BRIGHTNESS: usize = 2;
@@ -68,6 +70,7 @@ mod tests {
             WM_APP_COMMANDS,
             WM_APP_FRAME,
             WM_APP_NOW_LEVEL,
+            WM_DOCK_NUMBER,
             crate::update_notice::MESSAGE,
             crate::channel::NATIVE_SETTINGS_MESSAGE,
             WM_SHOW_LAUNCHER,

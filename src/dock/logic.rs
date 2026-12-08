@@ -2323,6 +2323,15 @@ pub fn preferred_window(z_order: &[isize], mut focus_seq: impl FnMut(isize) -> u
         .map(|(_, hwnd)| hwnd)
 }
 
+/// Lets repeated shortcuts visit every window as their focus order changes.
+pub fn next_window(z_order: &[isize], foreground: isize, mut focus_seq: impl FnMut(isize) -> u64) -> Option<isize> {
+    z_order
+        .iter()
+        .copied()
+        .filter(|&hwnd| hwnd != foreground)
+        .min_by_key(|&hwnd| focus_seq(hwnd))
+}
+
 /// Orders an app's windows back to front with its preferred window last, so
 /// minimizing them all leaves the preferred one as the last focused window
 /// without briefly activating a window behind it.

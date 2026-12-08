@@ -42,7 +42,7 @@ use crate::messages::WM_APP_FRAME;
 use crate::messages::WM_APP_INDEX;
 use crate::messages::WM_APP_NOW_LEVEL;
 use crate::messages::WM_APP_QUIT;
-use crate::messages::{WM_APP_FILES, WM_DOCK_SPACE_PLACED};
+use crate::messages::{WM_APP_FILES, WM_DOCK_NUMBER, WM_DOCK_SPACE_PLACED};
 /// Settings posts this message after it changes the config.
 #[path = "app/capture.rs"]
 mod capture;
@@ -739,10 +739,12 @@ impl Launcher {
     }
 
     fn sync_win_key(&mut self) {
-        if !self.config.win_key {
+        let options = (self.config.win_key, self.config.win_number_keys);
+        if self.win_key_hook.as_ref().is_some_and(|hook| hook.options != options) {
             self.win_key_hook = None;
-        } else if self.win_key_hook.is_none() && !capture::active() {
-            match crate::win_key::Hook::install(self.hwnd, WM_HOTKEY) {
+        }
+        if (options.0 || options.1) && self.win_key_hook.is_none() && !capture::active() {
+            match crate::win_key::Hook::install(self.hwnd, WM_HOTKEY, options) {
                 Ok(hook) => self.win_key_hook = Some(hook),
                 Err(error) => tray::notify(self.hwnd, "Could not enable Win key", &error.to_string(), true),
             }
@@ -3271,7 +3273,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let lp_key = dock::message_queue_lparam_key(deferred_msg, wparam, lp);
             let key = (deferred_msg, wparam.0, lp_key);
             let value = (hwnd, deferred_msg, wparam, lp);
-            if msg == WM_HOTKEY {
+            if matches!(msg, WM_HOTKEY | WM_DOCK_NUMBER) {
                 q.append(key, value);
             } else {
                 q.push(key, value);
@@ -3350,6 +3352,15 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             if !crate::native_settings::record_hotkey(lparam) {
                 with_launcher(Launcher::toggle);
             }
+        }
+        WM_DOCK_NUMBER => {
+            with_launcher(|l| {
+                if l.config.win_number_keys
+                    && let Some(dock) = &l.dock
+                {
+                    dock.dispatch(msg, wparam, lparam);
+                }
+            });
         }
         crate::channel::NATIVE_SETTINGS_MESSAGE => {
             if let Err(error) = crate::native_settings::open(wparam.0) {
