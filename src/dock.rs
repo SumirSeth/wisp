@@ -59,7 +59,7 @@ use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, GetSystemMetricsForDpi, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetCapture, GetDoubleClickTime, GetKeyState, ReleaseCapture, SetCapture, TME_LEAVE,
-    TRACKMOUSEEVENT, TrackMouseEvent, VK_ESCAPE, VK_LBUTTON, VK_RBUTTON, VK_SHIFT,
+    TRACKMOUSEEVENT, TrackMouseEvent, VK_ESCAPE, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON, VK_SHIFT,
 };
 use windows::Win32::UI::Input::{RAWINPUTDEVICE, RIDEV_INPUTSINK, RIDEV_REMOVE, RegisterRawInputDevices};
 use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow};
@@ -2301,7 +2301,7 @@ impl State {
         let unchanged = before.is_some_and(|before| before == items_key(&self.items)) && status == self.status;
         self.status = status;
         let old_scroll = self.scroll;
-        if !unchanged || self.scroll_to_attention {
+        if !unchanged || self.attention_scroll_ready() {
             self.place();
         }
         let scrolled = self.scroll != old_scroll;
@@ -2587,7 +2587,7 @@ impl State {
             .any(|item| item.windows.iter().any(|window| window.hwnd == target));
         if !known {
             self.refresh();
-        } else if self.scroll_to_attention {
+        } else if self.attention_scroll_ready() {
             if self.items.len() > self.capacity {
                 self.place();
             } else {
@@ -3369,6 +3369,21 @@ impl State {
         crate::minimize::set(monitor, crate::minimize::target_rect(self.edge, dock, band));
     }
 
+    fn attention_scroll_ready(&self) -> bool {
+        self.scroll_to_attention
+            && self.press.is_none()
+            && [VK_LBUTTON, VK_MBUTTON, VK_RBUTTON]
+                .into_iter()
+                .all(|button| unsafe { GetKeyState(button.0 as i32) } >= 0)
+    }
+
+    fn finish_attention_scroll(&mut self) {
+        if self.revealed && self.attention_scroll_ready() {
+            self.place();
+            self.invalidate_attention();
+        }
+    }
+
     fn place(&mut self) {
         let previous = (self.dpi, self.left, self.top, self.width, self.scroll, self.capacity);
         if self.suspended {
@@ -3463,7 +3478,8 @@ impl State {
                 monitor_width
             };
             let (mut capacity, mut scroll, mut along, mut cross, mut inline) = self.dimensions(available, self.dpi);
-            if std::mem::take(&mut self.scroll_to_attention) {
+            if self.attention_scroll_ready() {
+                self.scroll_to_attention = false;
                 let foreground = GetForegroundWindow().0 as isize;
                 if let Some(target) = self.items.iter().position(|item| {
                     item.windows.iter().any(|w| {
@@ -6020,8 +6036,9 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
                     // A message held while the state was busy can arrive after
                     // a newer press took the capture again: only end a press
                     // that really lost it.
-                    if GetCapture() != hwnd {
+                    if GetCapture() != hwnd && s.press.is_some() {
                         s.finish_press(false);
+                        s.finish_attention_scroll();
                     }
                     return LRESULT(0);
                 }
@@ -6081,6 +6098,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
                         }
                         s.finish_press(true);
                         if std::mem::take(&mut s.suppress_click) {
+                            s.finish_attention_scroll();
                             return LRESULT(0);
                         }
                     }
@@ -6097,6 +6115,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
                     {
                         s.click_part(part);
                     }
+                    s.finish_attention_scroll();
                     let target = s.hwnd;
                     drop(s);
                     if let Some(outside) = outside {
@@ -6123,6 +6142,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
                             _ => {}
                         }
                     }
+                    s.finish_attention_scroll();
                     let target = s.hwnd;
                     drop(s);
                     if let Some(outside) = outside {
