@@ -4,13 +4,13 @@ User-facing changes in each release. Each release on GitHub lists these notes an
 
 ## Unreleased
 
+## 0.10.0 - 2026-12-08
+
 ### New
 
-- Win+1 through Win+0 open or switch to the first ten dock apps, as on the taskbar. Add Shift to start a new instance. Turn it off with **Use Win+number for dock apps** in Settings. (fixes #171)
-
-- Background UAC prompts and windows waiting for attention highlight in amber in the dock, show the Windows security shield icon for elevation prompts, and slide an auto-hidden dock into view until addressed. (#175, by @waylaidwanderer, fixes #164)
-  When space is limited, the dock waits for the current click to finish before scrolling to the latest request. Closing a dialog leaves other pending requests visible.
 - **Edge** in Settings, or `dock_edge` in the config, puts the dock along the bottom, left or right of the screen. Down a side it becomes a column with a compact clock, the launcher opens beside it, and windows on that screen animate to and from the dock when minimized or restored. (#142, by @frypan05, fixes #85)
+- Win+1 through Win+0 open or switch to the first ten dock apps, as on the taskbar, and Win+Shift+number starts a new instance. To turn it off, use **Use Win+number for dock apps** in Settings. (#178, fixes #171)
+- A background UAC prompt, or a window asking for attention, lights up its app in the dock and slides an auto-hidden dock into view until you get to it. UAC prompts show the Windows security shield. (#175, by @waylaidwanderer, fixes #164)
 - Right-click an app in the dock for **Minimize window** or **Minimize all windows**. (#162, by @waylaidwanderer)
 - **Clear search after opening** in Settings starts the launcher with an empty search box after you open a result. It's off by default. (#144)
 - **Show over fullscreen apps** in Settings. It's off by default, so the dock no longer comes up over fullscreen games and videos. (#155)
