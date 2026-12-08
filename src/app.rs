@@ -36,6 +36,7 @@ use crate::surface::quick::Slot;
 use crate::surface::{self, Input, Library, Widget};
 use crate::taskbar::{self, Outcome, TaskbarWorker};
 use crate::theme::Palette;
+use crate::update_notice;
 use crate::{hotkey, launch, system, tray, util};
 
 use crate::messages::WM_APP_FRAME;
@@ -54,7 +55,6 @@ const CLASS_NAME: PCWSTR = crate::channel::LAUNCHER_CLASS;
 const HOTKEY_ID: i32 = 1;
 /// How far left of a slider's track, in DIPs, a press still grabs it.
 const SLIDER_GRAB: f32 = 8.0;
-const UPDATE_TIMER: usize = 5;
 const CARET_TIMER: usize = 1;
 /// Reads the state again while a surface is open, so it stays live.
 const SURFACE_TIMER: usize = 2;
@@ -160,6 +160,15 @@ fn with_launcher<R>(f: impl FnOnce(&mut Launcher) -> R) -> Option<R> {
         replay_pending_messages();
     }
     result
+}
+
+pub fn update_state() -> update_notice::State {
+    LAUNCHER.with(|cell| {
+        cell.try_borrow()
+            .ok()
+            .and_then(|l| l.as_ref().map(|l| l.updates.state.clone()))
+            .unwrap_or_default()
+    })
 }
 
 /// Runs `f`, or posts the message again once the launcher is free.
@@ -327,7 +336,7 @@ pub fn run() -> Result<()> {
             visible: false,
             editor: crate::editor::Editor::default(),
             searcher: Searcher::new(),
-            update_version: None,
+            updates: update_notice::Checks::new(util::data_dir().join("update.toml")),
             results: Vec::new(),
             base_results: Vec::new(),
             file_results: Vec::new(),
@@ -377,14 +386,12 @@ pub fn run() -> Result<()> {
                 let _span = util::perf::Span::new("start");
                 l.start();
             }
-            if !crate::channel::NIGHTLY {
-                SetTimer(Some(l.hwnd), UPDATE_TIMER, 120_000, None);
-                l.read_update_notice();
-            }
+            l.updates.configure(l.hwnd, l.config.check_for_updates);
             capture::start(l);
             if let Some(error) = config_error {
                 tray::notify(l.hwnd, "Wisp config", &error, true);
             }
+            l.updates.notify(l.hwnd);
             if flag("--settings") || flag("--welcome") || flag("--page") {
                 let _ = PostMessageW(
                     Some(l.hwnd),
@@ -478,7 +485,7 @@ struct Launcher {
 
     editor: crate::editor::Editor,
     searcher: Searcher,
-    update_version: Option<String>,
+    updates: update_notice::Checks,
     /// What the launcher shows: `base_results` with `file_results` inserted
     /// before the web search result.
     results: Vec<ResultItem>,
@@ -783,6 +790,7 @@ impl Launcher {
             || config.file_search_everything != self.config.file_search_everything
             || config.file_search_exclude != self.config.file_search_exclude;
         self.config = config;
+        self.updates.configure(self.hwnd, self.config.check_for_updates);
         self.taskbar_failures = 0;
         self.sync_shell();
         self.apply_theme();
@@ -1574,20 +1582,7 @@ impl Launcher {
     }
 
     fn read_update_notice(&mut self) {
-        self.update_version = None;
-        if !crate::channel::NIGHTLY && self.config.check_for_updates {
-            let path = util::data_dir().join("update.toml");
-            let mut state = crate::update_notice::State::load(&path);
-            if state.available() {
-                self.update_version = Some(state.version.clone());
-                if state.last_notified != state.version {
-                    state.last_notified = state.version.clone();
-                    if state.save(&path).is_ok() {
-                        tray::notify_update(self.hwnd, &state.version);
-                    }
-                }
-            }
-        }
+        self.updates.notify(self.hwnd);
         if self.visible {
             self.update_results();
         }
@@ -1637,10 +1632,12 @@ impl Launcher {
                     .search(self.editor.text(), &self.apps, &self.history, &self.config),
             );
         }
-        if self.config.check_for_updates
+        if !crate::channel::NIGHTLY
+            && self.config.check_for_updates
             && self.editor.text().is_empty()
-            && let Some(version) = &self.update_version
+            && self.updates.state.available()
         {
+            let version = &self.updates.state.version;
             self.base_results.insert(
                 0,
                 ResultItem::new(
@@ -3189,6 +3186,18 @@ fn replay_pending_messages() {
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if msg == WM_POWERBROADCAST && wparam.0 == PBT_APMRESUMEAUTOMATIC as usize {
+        // The theme filter below only passes battery-saver power broadcasts.
+        unsafe {
+            let _ = PostMessageW(
+                Some(hwnd),
+                update_notice::MESSAGE,
+                WPARAM(update_notice::CATCH_UP),
+                LPARAM(0),
+            );
+        }
+        return LRESULT(1);
+    }
     // The brightness payload is valid only during this call, before broadcast filtering or deferral.
     if msg == WM_POWERBROADCAST && wparam.0 == PBT_POWERSETTINGCHANGE as usize && lparam.0 != 0 {
         let setting = lparam.0 as *const POWERBROADCAST_SETTING;
@@ -3251,6 +3260,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     | WM_APP_COMMANDS
                     | WM_APP_NOW_LEVEL
                     | WM_APP_FRAME
+                    | update_notice::MESSAGE
+                    | crate::channel::NATIVE_SETTINGS_MESSAGE
                     | WM_CLOSE
                     | dock::WM_SHOW_NOW
                     | dock::WM_SHOW_LAUNCHER
@@ -3383,25 +3394,21 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                 }
             });
         }
-        crate::update_notice::MESSAGE => {
-            with_launcher(Launcher::read_update_notice);
-        }
-        WM_TIMER if wparam.0 == UPDATE_TIMER => {
-            unsafe {
-                SetTimer(Some(hwnd), UPDATE_TIMER, 86_400_000, None);
-            }
-            with_launcher(|l| {
-                if l.config.check_for_updates
-                    && !crate::channel::NIGHTLY
-                    && let Ok(exe) = std::env::current_exe()
-                {
-                    use std::os::windows::process::CommandExt;
-                    let _ = std::process::Command::new(exe)
-                        .arg("--check-updates")
-                        .creation_flags(0x08000000)
-                        .spawn();
+        update_notice::MESSAGE => {
+            with_launcher(|l| match wparam.0 {
+                update_notice::CHECK_DONE => {
+                    if l.updates.complete(hwnd) {
+                        l.read_update_notice();
+                        crate::native_settings::post_update_notice();
+                    }
                 }
+                update_notice::CATCH_UP => l.updates.catch_up(hwnd),
+                update_notice::CHECK_NOW => l.updates.start(hwnd, true),
+                _ => {}
             });
+        }
+        WM_TIMER if wparam.0 == update_notice::TIMER => {
+            with_launcher(|l| l.updates.start(hwnd, false));
         }
         WM_APP_FRAME => {
             PACER.with(|pacer| {
@@ -3731,6 +3738,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             // Explorer removes tray icons when it restarts.
             with_launcher(|l| {
                 tray::add(l.hwnd, l.tray_icon, &l.tooltip());
+                l.updates.notify(l.hwnd);
                 // The new Explorer shows its taskbar again.
                 l.on_taskbar_message(m);
             });

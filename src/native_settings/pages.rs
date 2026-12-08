@@ -250,12 +250,12 @@ impl Settings {
                 }
             }
             3 => {
-                add(
-                    "version",
-                    "Wisp",
-                    &format!("Version {}", env!("CARGO_PKG_VERSION")),
-                    Kind::Heading,
-                );
+                let mut version = format!("Version {}", env!("CARGO_PKG_VERSION"));
+                if let Some(check) = self.update_notice.status(crate::util::now_secs()) {
+                    version.push_str(" · ");
+                    version.push_str(&check);
+                }
+                add("version", "Wisp", &version, Kind::Heading);
                 let (status, label) = match &self.updates {
                     Updates::Idle => ("".into(), "Check for updates"),
                     Updates::Checking => ("Checking for updates...".into(), "Checking..."),
