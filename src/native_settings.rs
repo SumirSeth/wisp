@@ -403,6 +403,13 @@ impl Settings {
                 Kind::Toggle(c.win_key),
                 true,
             );
+            add(
+                "win_number_keys",
+                "Use Win+number for dock apps",
+                "Win+1 through Win+0 switch to or open dock apps. Add Shift to start a new instance.",
+                Kind::Toggle(c.win_number_keys),
+                c.dock,
+            );
             add("dock-group", "Dock", "", Kind::Heading, true);
             add("dock", "Show the dock", "", Kind::Toggle(c.dock), true);
             add(

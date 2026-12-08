@@ -84,6 +84,7 @@ pub struct Config {
     pub dock_edge: String,
     pub hotkey: String,
     pub win_key: bool,
+    pub win_number_keys: bool,
     pub max_results: usize,
     pub theme: Theme,
     pub backdrop: Backdrop,

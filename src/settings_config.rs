@@ -18,6 +18,7 @@ const MISSING_KEYS: &str = include_str!("config-0.3.toml");
 pub struct Config {
     pub hotkey: String,
     pub win_key: bool,
+    pub win_number_keys: bool,
     pub max_results: i64,
     pub theme: String,
     pub backdrop: String,
@@ -142,6 +143,7 @@ impl Config {
         Ok(Self {
             hotkey: string("hotkey")?,
             win_key: boolean("win_key")?,
+            win_number_keys: boolean("win_number_keys")?,
             max_results,
             theme,
             backdrop,
@@ -311,8 +313,8 @@ fn validate_edit(key: &str, value: &Value) -> Result<(), String> {
         "hotkey" => {
             crate::hotkey::parse(value.as_str().ok_or("Shortcut must be text.")?)?;
         }
-        "win_key" if !value.is_bool() => return Err("win_key must be true or false.".into()),
-        "win_key" => {}
+        "win_key" | "win_number_keys" if !value.is_bool() => return Err(format!("{key} must be true or false.")),
+        "win_key" | "win_number_keys" => {}
         "search_url" => validate_url(value.as_str().ok_or("Search URL must be text.")?)?,
         "max_results" if !value.as_integer().is_some_and(|value| (1..=20).contains(&value)) => {
             return Err("Choose between 1 and 20 results.".into());
