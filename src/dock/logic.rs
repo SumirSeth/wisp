@@ -902,9 +902,7 @@ mod edge_tests {
 
 /// A window without a verified UAC prompt needs either an app ID or an executable.
 pub fn window_slot_id<'a>(exe: &'a str, aumid: Option<&'a str>) -> Option<&'a str> {
-    aumid
-        .filter(|id| !id.is_empty())
-        .or_else(|| (!exe.is_empty()).then_some(exe))
+    aumid.filter(|id| !id.is_empty()).or((!exe.is_empty()).then_some(exe))
 }
 
 /// Duration of the two-beat arrival pulse on an attention slot before settling
@@ -939,11 +937,39 @@ pub fn scroll_into_view(scroll: usize, capacity: usize, target: usize, len: usiz
     }
 }
 
+/// Side docks can fit one extra slot when the pinned divider leaves the slice.
+pub fn scroll_side_into_view(
+    scroll: usize,
+    capacity: usize,
+    target: usize,
+    fit: impl Fn(usize) -> (usize, usize),
+) -> usize {
+    if capacity == 0 {
+        return scroll;
+    }
+    if target < scroll + capacity {
+        return target.min(scroll);
+    }
+    // The divider is shorter than one slot, so at most three offsets need testing.
+    let first = scroll.max(target - capacity);
+    (first..=target)
+        .map(fit)
+        .find(|&(start, count)| (start..start + count).contains(&target))
+        .map_or(scroll, |(start, _)| start)
+}
+
+struct AttentionRequest {
+    hwnd: isize,
+    started: std::time::Instant,
+    order: u64,
+}
+
 /// Tracks windows requesting user attention via `SHELLHOOK` (`HSHELL_FLASH`)
 /// or verified background UAC prompts until activated, hidden, or destroyed.
 #[derive(Default)]
 pub struct AttentionTracker {
-    entries: std::collections::HashMap<isize, Vec<(isize, std::time::Instant)>>,
+    entries: std::collections::HashMap<isize, Vec<AttentionRequest>>,
+    order: u64,
 }
 
 impl AttentionTracker {
@@ -953,10 +979,15 @@ impl AttentionTracker {
         }
         let source = source.filter(|&src| src != 0).unwrap_or(hwnd);
         let requests = self.entries.entry(hwnd).or_default();
-        if requests.iter().any(|&(request, _)| request == source) {
+        if requests.iter().any(|request| request.hwnd == source) {
             return false;
         }
-        requests.push((source, now));
+        self.order += 1;
+        requests.push(AttentionRequest {
+            hwnd: source,
+            started: now,
+            order: self.order,
+        });
         true
     }
 
@@ -980,7 +1011,7 @@ impl AttentionTracker {
                 return false;
             }
             let before = requests.len();
-            requests.retain(|&(source, _)| source == owner || keep_source(source));
+            requests.retain(|request| request.hwnd == owner || keep_source(request.hwnd));
             changed |= requests.len() != before;
             !requests.is_empty()
         });
@@ -995,13 +1026,28 @@ impl AttentionTracker {
         self.entries.contains_key(&hwnd)
     }
 
+    pub fn newest_slot(
+        &self,
+        windows: impl IntoIterator<Item = (usize, isize)>,
+        mut is_satisfied: impl FnMut(isize) -> bool,
+    ) -> Option<usize> {
+        windows
+            .into_iter()
+            .filter_map(|(slot, hwnd)| {
+                let request = self.entries.get(&hwnd)?.last()?;
+                (!is_satisfied(hwnd)).then_some((slot, request.order))
+            })
+            .max_by_key(|&(_, order)| order)
+            .map(|(slot, _)| slot)
+    }
+
     /// Returns the owned dialog/popup `HWND` that originated `hwnd`'s attention, if any.
     pub fn source(&self, hwnd: isize) -> Option<isize> {
         self.entries
             .get(&hwnd)?
             .iter()
             .rev()
-            .find_map(|&(source, _)| (source != hwnd).then_some(source))
+            .find_map(|request| (request.hwnd != hwnd).then_some(request.hwnd))
     }
 
     pub fn is_empty(&self) -> bool {
@@ -1018,7 +1064,7 @@ impl AttentionTracker {
     ) -> Option<f32> {
         let started = hwnds
             .into_iter()
-            .filter_map(|hwnd| self.entries.get(&hwnd)?.last().map(|&(_, started)| started))
+            .filter_map(|hwnd| self.entries.get(&hwnd)?.last().map(|request| request.started))
             .max()?;
         let t = now.saturating_duration_since(started).as_secs_f32() * 1000.0 / slowdown.max(0.01) / ATTENTION_PULSE_MS;
         Some(if t >= 1.0 {
@@ -1033,7 +1079,7 @@ impl AttentionTracker {
         self.entries
             .values()
             .filter_map(|requests| requests.last())
-            .any(|&(_, started)| now.saturating_duration_since(started).as_secs_f32() * scale < 1.0)
+            .any(|request| now.saturating_duration_since(request.started).as_secs_f32() * scale < 1.0)
     }
 }
 
@@ -1100,6 +1146,53 @@ mod attention_tests {
         assert!(tracker.contains(10));
         assert!(tracker.clear(10));
         assert!(tracker.is_empty());
+    }
+
+    #[test]
+    fn newest_pending_request_wins_even_when_arrivals_share_a_timestamp() {
+        let now = Instant::now();
+        let mut tracker = AttentionTracker::default();
+        tracker.flash(10, None, now);
+        tracker.flash(20, None, now);
+        tracker.flash(10, Some(30), now);
+        let slots = [(0, 20), (1, 10)];
+        assert_eq!(tracker.newest_slot(slots, |_| false), Some(1));
+        assert_eq!(tracker.newest_slot(slots, |hwnd| hwnd == 10), Some(0));
+        tracker.remove_window(30);
+        assert_eq!(tracker.newest_slot(slots, |_| false), Some(0));
+    }
+
+    #[test]
+    fn side_attention_scroll_accounts_for_a_divider_entering_or_leaving() {
+        use super::{AppLayout, DEFAULT_ORDER, Edge, RowLayout, scroll_side_into_view};
+        let row = RowLayout {
+            launcher: false,
+            apps: AppLayout {
+                count: 10,
+                pinned: 5,
+                edge: Edge::Left,
+            },
+            order: DEFAULT_ORDER,
+            tray: None,
+            status: super::StatusPlacement {
+                group: [false; 4],
+                icons: [false; 4],
+            },
+            percent_width: 0.0,
+            edge: Edge::Left,
+        };
+        let available = row.width(1.0) - 6.0 * super::height(1.0) - row.apps.gap();
+        let fit = |offset| {
+            let count = row.fit_side(available, 1.0, offset).apps.count;
+            (offset.min(row.apps.count - count), count)
+        };
+
+        assert_eq!(fit(0), (0, 4));
+        assert_eq!(fit(2), (2, 3));
+        assert_eq!(scroll_side_into_view(0, 4, 5, fit), 3);
+        assert_eq!(scroll_side_into_view(4, 3, 8, fit), 5);
+        assert_eq!(scroll_side_into_view(4, 3, 6, fit), 4);
+        assert_eq!(scroll_side_into_view(4, 3, 1, fit), 1);
     }
 
     #[test]

@@ -2781,7 +2781,7 @@ impl State {
         } else {
             monitor.right - monitor.left
         };
-        let (_, _, along, _, _) = self.dimensions(available, dpi);
+        let (_, _, along, _, _) = self.dimensions(available, dpi, self.scroll);
         let start = if self.edge.vertical() {
             monitor.top + (available - along) / 2
         } else {
@@ -3261,7 +3261,7 @@ impl State {
     }
 
     /// The same capacity and rounding for placement and a prospective edge hold.
-    fn dimensions(&self, available_px: i32, dpi: u32) -> (usize, usize, i32, i32, usize) {
+    fn dimensions(&self, available_px: i32, dpi: u32, scroll: usize) -> (usize, usize, i32, i32, usize) {
         let scale = dpi as f32 / 96.0;
         let layout_scale = logic::layout_scale(self.app_icon_size);
         let cross = (logic::height(layout_scale) * scale).round() as i32;
@@ -3272,9 +3272,10 @@ impl State {
                 layout_scale,
                 &self.tray,
                 tray::inline_indices(&self.tray).count(),
+                scroll,
             );
             let capacity = row.apps.count;
-            let scroll = self.scroll.min(self.items.len() - capacity);
+            let scroll = scroll.min(self.items.len() - capacity);
             let along = (row.width(layout_scale) * scale).ceil() as i32;
             return (capacity, scroll, along, cross, row.tray.map_or(0, |tray| tray.inline));
         }
@@ -3293,7 +3294,7 @@ impl State {
                 0.0
             };
         let capacity = ((available / slot_along) as usize).max(1);
-        let scroll = self.scroll.min(self.items.len().saturating_sub(capacity));
+        let scroll = scroll.min(self.items.len().saturating_sub(capacity));
         let mut row = self.row_layout();
         row.apps.count = self.items.len().saturating_sub(scroll).min(capacity);
         row.apps.pinned = self.pinned.len().saturating_sub(scroll).min(row.apps.count);
@@ -3301,7 +3302,14 @@ impl State {
         (capacity, scroll, along, cross, self.inline.len())
     }
 
-    fn fit_side(&self, available: f32, scale: f32, shown: &[tray::Shown], inline: usize) -> logic::RowLayout {
+    fn fit_side(
+        &self,
+        available: f32,
+        scale: f32,
+        shown: &[tray::Shown],
+        inline: usize,
+        scroll: usize,
+    ) -> logic::RowLayout {
         let mut row = self.row_layout();
         row.apps.count = self.items.len();
         row.apps.pinned = self.pinned.len().min(row.apps.count);
@@ -3309,7 +3317,7 @@ impl State {
             inline,
             overflow: inline < shown.len() || self.flyout_open,
         });
-        row.fit_side(available, scale, self.scroll)
+        row.fit_side(available, scale, scroll)
     }
 
     /// Keeps the flyout's opening bounce running until it settles.
@@ -3367,7 +3375,7 @@ impl State {
             let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut dpi_y);
             let dpi = self.held_dpi.unwrap_or(dpi).max(96);
             let bounds = info.rcMonitor;
-            let (_, _, along, cross, _) = self.dimensions(bounds.bottom - bounds.top, dpi);
+            let (_, _, along, cross, _) = self.dimensions(bounds.bottom - bounds.top, dpi, self.scroll);
             let margin = (logic::margin(self.margin, logic::layout_scale(self.app_icon_size)) * dpi as f32 / 96.0)
                 .round() as i32;
             self.publish_minimize_target(monitor, self.side_rect(bounds, along, cross, margin), dpi);
@@ -3487,21 +3495,32 @@ impl State {
             } else {
                 monitor_width
             };
-            let (mut capacity, mut scroll, mut along, mut cross, mut inline) = self.dimensions(available, self.dpi);
+            let dimensions = |offset| self.dimensions(available, self.dpi, offset);
+            let (mut capacity, mut scroll, mut along, mut cross, mut inline) = dimensions(self.scroll);
             if self.attention_scroll_ready() {
-                self.scroll_to_attention = false;
                 let foreground = GetForegroundWindow().0 as isize;
-                if let Some(target) = self.items.iter().position(|item| {
-                    item.windows.iter().any(|w| {
-                        !open_windows::is_attention_satisfied(foreground, w.hwnd) && self.attention.contains(w.hwnd)
-                    })
-                }) {
-                    let next_scroll = logic::scroll_into_view(scroll, capacity, target, self.items.len());
+                let windows = self
+                    .items
+                    .iter()
+                    .enumerate()
+                    .flat_map(|(slot, item)| item.windows.iter().map(move |window| (slot, window.hwnd)));
+                if let Some(target) = self
+                    .attention
+                    .newest_slot(windows, |hwnd| open_windows::is_attention_satisfied(foreground, hwnd))
+                {
+                    let next_scroll = if self.edge.vertical() {
+                        logic::scroll_side_into_view(scroll, capacity, target, |offset| {
+                            let (count, start, ..) = dimensions(offset);
+                            (start, count)
+                        })
+                    } else {
+                        logic::scroll_into_view(scroll, capacity, target, self.items.len())
+                    };
                     if next_scroll != scroll {
-                        self.scroll = next_scroll;
-                        (capacity, scroll, along, cross, inline) = self.dimensions(available, self.dpi);
+                        (capacity, scroll, along, cross, inline) = dimensions(next_scroll);
                     }
                 }
+                self.scroll_to_attention = false;
             }
             self.capacity = capacity;
             self.scroll = scroll;
@@ -3750,7 +3769,7 @@ impl State {
             let available =
                 (self.monitor_bounds.bottom - self.monitor_bounds.top) as f32 * 96.0 / self.dpi as f32 - 8.0 * scale;
             let inline = self
-                .fit_side(available, scale, &next_tray, next_inline.len())
+                .fit_side(available, scale, &next_tray, next_inline.len(), self.scroll)
                 .tray
                 .map_or(0, |tray| tray.inline);
             if inline < next_inline.len() {
