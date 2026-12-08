@@ -4,6 +4,11 @@ User-facing changes in each release. Each release on GitHub lists these notes an
 
 ## Unreleased
 
+### Fixes
+
+- Wisp checks for updates again after a failed check, waking from sleep or reconnecting. The update notification can appear again if Windows missed it, and Settings shows the last check result.
+- Updates replace a renamed portable Wisp executable in place, so existing shortcuts keep working.
+
 ## 0.10.0 - 2026-12-08
 
 ### New

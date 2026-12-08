@@ -149,23 +149,23 @@ pub fn install(release: &Release, ready: impl FnOnce(Result<(), String>)) {
             return Err(manager.instruction().into());
         }
         let lock = UpdateLock::acquire().ok_or("Another update is running. Try again when it is done.")?;
-        let dir = install_dir()?;
-        install_files(release, &dir, get)?;
-        Ok((lock, dir))
+        let target = std::env::current_exe().map_err(|e| format!("Cannot find the Wisp executable: {e}"))?;
+        install_files(release, &target, get)?;
+        Ok((lock, target))
     })();
     match result {
         Err(error) => ready(Err(error)),
-        Ok((_lock, dir)) => {
+        Ok((_lock, target)) => {
             let (send, recv) = std::sync::mpsc::channel();
             *SHUTDOWN.lock().unwrap_or_else(|e| e.into_inner()) = Some(send);
             ready(Ok(()));
             if !EXITING.load(std::sync::atomic::Ordering::Acquire) && recv.recv().is_err() {
-                rollback(&dir);
+                rollback(&target);
                 return;
             }
-            if let Err(error) = restart(&dir) {
-                rollback(&dir);
-                let _ = restart(&dir);
+            if let Err(error) = restart(&target) {
+                rollback(&target);
+                let _ = restart(&target);
                 crate::util::error_box(&format!(
                     "Cannot start the update; the previous Wisp was restored: {error}"
                 ));
@@ -189,23 +189,19 @@ pub fn finish_restart() {
         let _ = worker.join();
     }
 }
-fn restart(dir: &Path) -> Result<(), String> {
-    std::process::Command::new(dir.join("wisp.exe"))
-        .spawn()
-        .map(|_| ())
-        .map_err(|e| e.to_string())
+fn restart(target: &Path) -> Result<(), String> {
+    Command::new(target).spawn().map(|_| ()).map_err(|e| e.to_string())
 }
-fn rollback(dir: &Path) {
-    let target = dir.join("wisp.exe");
-    let old = old_path(&target);
+fn rollback(target: &Path) {
+    let old = old_path(target);
     if old.is_file() {
-        let _ = std::fs::remove_file(&target);
+        let _ = std::fs::remove_file(target);
         let _ = std::fs::rename(old, target);
     }
 }
 fn install_files(
     release: &Release,
-    dir: &Path,
+    target: &Path,
     mut download: impl FnMut(&str) -> Result<Vec<u8>, String>,
 ) -> Result<(), String> {
     let name = format!("wisp-{}-x86_64.exe", release.tag);
@@ -215,13 +211,12 @@ fn install_files(
     let sums = String::from_utf8(sums).map_err(|e| e.to_string())?;
     let bytes = download(url)?;
     verify(&name, &bytes, &parse_sums(&sums))?;
-    let target = dir.join("wisp.exe");
-    let new = dir.join("wisp.exe.new");
+    let new = with_suffix(target, ".new");
     if let Err(error) = std::fs::write(&new, bytes) {
         let _ = std::fs::remove_file(&new);
         return Err(format!("Cannot save the update: {error}"));
     }
-    if let Err(error) = swap(&target, &new) {
+    if let Err(error) = swap(target, &new) {
         let _ = std::fs::remove_file(new);
         return Err(error);
     }
@@ -238,15 +233,15 @@ fn verify(asset: &str, bytes: &[u8], sums: &[(&str, &str)]) -> Result<(), String
     }
     Ok(())
 }
-/// Only exact legacy filenames beside the running executable are eligible.
-fn cleanup(dir: &Path) -> bool {
+/// Cleans this executable's backup and the exact legacy update filenames.
+fn cleanup(target: &Path) -> bool {
+    let Some(dir) = target.parent() else { return false };
     if crate::migration::settings_running(dir) {
         return false;
     }
-    ["wisp.exe.old", "wisp-settings.exe", "wisp-settings.exe.old"]
-        .iter()
-        .all(|name| {
-            let path = dir.join(name);
+    std::iter::once(old_path(target))
+        .chain(["wisp.exe.old", "wisp-settings.exe", "wisp-settings.exe.old"].map(|name| dir.join(name)))
+        .all(|path| {
             // Never follow a directory or symlink into another installation.
             match std::fs::symlink_metadata(&path) {
                 Ok(meta) if meta.file_type().is_file() => std::fs::remove_file(path).is_ok(),
@@ -259,13 +254,13 @@ pub fn remove_old_files() {
     if crate::install::current_manager().is_some() {
         return;
     }
-    let Ok(dir) = install_dir() else {
+    let Ok(target) = std::env::current_exe() else {
         return;
     };
     std::thread::spawn(move || {
         for _ in 0..20 {
             if let Some(_lock) = UpdateLock::acquire()
-                && cleanup(&dir)
+                && cleanup(&target)
             {
                 return;
             }
@@ -302,16 +297,13 @@ impl Drop for UpdateLock {
     }
 }
 
-fn install_dir() -> Result<PathBuf, String> {
-    std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(Path::to_path_buf))
-        .ok_or_else(|| "Cannot find the Wisp folder.".into())
+fn old_path(target: &Path) -> PathBuf {
+    with_suffix(target, ".old")
 }
 
-fn old_path(target: &Path) -> PathBuf {
+fn with_suffix(target: &Path, suffix: &str) -> PathBuf {
     let mut name = target.as_os_str().to_owned();
-    name.push(".old");
+    name.push(suffix);
     PathBuf::from(name)
 }
 
@@ -502,7 +494,7 @@ mod tests {
             std::fs::write(dir.path().join("wisp.exe"), b"old").unwrap();
             let mut release = release();
             release.assets.retain(|(_, url)| url != missing);
-            let result = install_files(&release, dir.path(), |url| {
+            let result = install_files(&release, &dir.path().join("wisp.exe"), |url| {
                 Ok(if url == "sums" {
                     b"wrong  wisp-v0.9.1-x86_64.exe".to_vec()
                 } else {
@@ -523,12 +515,14 @@ mod tests {
     #[test]
     fn fixture_install_swaps_an_open_executable_and_restart_failure_restores_it() {
         let dir = tempfile::tempdir().unwrap();
-        let target = dir.path().join("wisp.exe");
+        let target = dir.path().join("wisp-v0.9.0-x86_64.exe");
+        let sibling = dir.path().join("wisp.exe");
+        std::fs::write(&sibling, b"separate install").unwrap();
         std::fs::write(&target, b"old 0.9.0").unwrap();
         let _running = std::fs::File::open(&target).unwrap();
         let bytes = b"new 0.9.1";
         let hash = sha256_hex(bytes);
-        install_files(&release(), dir.path(), |url| {
+        install_files(&release(), &target, |url| {
             Ok(if url == "sums" {
                 format!("{hash}  wisp-v0.9.1-x86_64.exe\r\n").into_bytes()
             } else {
@@ -538,9 +532,11 @@ mod tests {
         .unwrap();
         assert_eq!(std::fs::read(&target).unwrap(), bytes);
         assert_eq!(std::fs::read(old_path(&target)).unwrap(), b"old 0.9.0");
-        assert!(restart(dir.path()).is_err()); // Fixture bytes are deliberately not a PE image.
-        rollback(dir.path());
+        assert!(!sibling.with_extension("exe.old").exists());
+        assert!(restart(&target).is_err()); // Fixture bytes are deliberately not a PE image.
+        rollback(&target);
         assert_eq!(std::fs::read(target).unwrap(), b"old 0.9.0");
+        assert_eq!(std::fs::read(sibling).unwrap(), b"separate install");
     }
     #[test]
     fn rename_failures_restore_old_executable_and_keep_blocked_backups() {
@@ -575,11 +571,12 @@ mod tests {
     fn staging_write_failure_and_cleanup_stay_inside_install_folder() {
         let root = tempfile::tempdir().unwrap();
         let install = root.path().join("install");
+        let target = install.join("wisp-portable.exe");
         std::fs::create_dir(&install).unwrap();
-        std::fs::create_dir(install.join("wisp.exe.new")).unwrap();
+        std::fs::create_dir(with_suffix(&target, ".new")).unwrap();
         let hash = sha256_hex(b"new");
         assert!(
-            install_files(&release(), &install, |url| Ok(if url == "sums" {
+            install_files(&release(), &target, |url| Ok(if url == "sums" {
                 format!("{hash}  wisp-v0.9.1-x86_64.exe").into_bytes()
             } else {
                 b"new".to_vec()
@@ -590,12 +587,14 @@ mod tests {
             std::fs::write(root.path().join(name), b"outside").unwrap();
             std::fs::write(install.join(name), b"inside").unwrap();
         }
-        std::fs::write(install.join("wisp.exe"), b"keep").unwrap();
-        assert!(cleanup(&install));
+        std::fs::write(&target, b"keep").unwrap();
+        std::fs::write(old_path(&target), b"backup").unwrap();
+        assert!(cleanup(&target));
         for name in ["wisp.exe.old", "wisp-settings.exe", "wisp-settings.exe.old"] {
             assert!(root.path().join(name).exists());
             assert!(!install.join(name).exists());
         }
-        assert!(install.join("wisp.exe").exists());
+        assert!(!old_path(&target).exists());
+        assert!(target.exists());
     }
 }
