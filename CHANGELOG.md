@@ -7,6 +7,7 @@ User-facing changes in each release. Each release on GitHub lists these notes an
 ### New
 
 - Background UAC prompts and windows waiting for attention highlight in amber in the dock, show the Windows security shield icon for elevation prompts, and slide an auto-hidden dock into view until addressed. (#175, by @waylaidwanderer, fixes #164)
+  When space is limited, the dock waits for the current click to finish before scrolling to the latest request. Closing a dialog leaves other pending requests visible.
 - **Edge** in Settings, or `dock_edge` in the config, puts the dock along the bottom, left or right of the screen. Down a side it becomes a column with a compact clock, the launcher opens beside it, and windows on that screen animate to and from the dock when minimized or restored. (#142, by @frypan05, fixes #85)
 - Right-click an app in the dock for **Minimize window** or **Minimize all windows**. (#162, by @waylaidwanderer)
 - **Clear search after opening** in Settings starts the launcher with an empty search box after you open a result. It's off by default. (#144)
