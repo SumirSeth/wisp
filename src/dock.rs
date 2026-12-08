@@ -820,6 +820,8 @@ struct State {
     /// Set while a window-change refresh runs: it may skip layout and redraw
     /// when no app, window or status changed.
     layout_unchanged_ok: bool,
+    /// A hidden scan changed the apps without laying the dock out for them.
+    layout_stale: bool,
     windows_hover: Option<usize>,
     /// The preview close target beneath the pointer.
     windows_close_hover: Option<usize>,
@@ -1186,6 +1188,7 @@ impl Dock {
             matched_pins: 0,
             relayout: false,
             layout_unchanged_ok: false,
+            layout_stale: false,
             windows_hover: None,
             windows_close_hover: None,
             tray_click: None,
@@ -2175,7 +2178,7 @@ impl State {
     }
 
     fn refresh_items(&mut self, draw: bool, mut attention_changed: bool) {
-        let before = (draw && self.layout_unchanged_ok).then(|| items_key(&self.items));
+        let before = (draw && self.layout_unchanged_ok && !self.layout_stale).then(|| items_key(&self.items));
         let windows = open_windows::list();
         RECENT_FOREGROUND.with(|recent| {
             recent
@@ -2291,6 +2294,8 @@ impl State {
         }
         self.order_pins();
         if !draw {
+            // The dock keeps its old length until it is laid out again.
+            self.layout_stale = true;
             return;
         }
         let previous = self
@@ -2750,9 +2755,10 @@ impl State {
         self.items.len().saturating_sub(self.scroll).min(self.capacity)
     }
 
-    fn update_dodge(&mut self) {
+    /// Slides the dock in once no window covers it. True when it revealed.
+    fn update_dodge(&mut self) -> bool {
         if !self.dodge_windows || self.suspended || !self.visible {
-            return;
+            return false;
         }
         let rect = self.resting_rect();
         self.overlapped = self.dodge_watch.as_ref().is_some_and(|watch| watch.overlaps(rect));
@@ -2771,7 +2777,9 @@ impl State {
                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
                 );
             }
+            return true;
         }
+        false
     }
 
     fn revealed_over_fullscreen(&self) -> bool {
@@ -3453,6 +3461,7 @@ impl State {
         if self.suspended {
             return;
         }
+        self.layout_stale = false;
         match self.renderer.percent_width(logic::layout_scale(self.app_icon_size)) {
             Ok(width) => self.percent_width = width,
             Err(error) => eprintln!("Dock percentage width: {error}"),
@@ -5984,7 +5993,10 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
                 WM_TIMER if wp.0 == DODGE_TIMER => {
                     let _ = KillTimer(Some(hwnd), DODGE_TIMER);
                     dodge::ready();
-                    s.update_dodge();
+                    // A hidden dock may hold another desktop's apps and length.
+                    if s.update_dodge() {
+                        s.refresh();
+                    }
                     return LRESULT(0);
                 }
                 WM_DOCK_STATUS => {
