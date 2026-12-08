@@ -384,7 +384,12 @@ impl Settings {
             Some(release) if self.update_notice.available() && release.version() == self.update_notice.version => {
                 Updates::Available(release.clone())
             }
-            _ if self.update_notice.checked_at.is_some() && !self.update_notice.available() => Updates::Latest,
+            _ if self.update_notice.failure.is_none()
+                && self.update_notice.checked_at.is_some()
+                && !self.update_notice.available() =>
+            {
+                Updates::Latest
+            }
             _ => Updates::Idle,
         };
     }
