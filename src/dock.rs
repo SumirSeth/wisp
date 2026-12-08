@@ -2582,14 +2582,23 @@ impl State {
     }
 
     fn reveal_for_attention(&mut self, target: isize) {
-        if !self.visible || self.suspended || self.attention_blocked_by_fullscreen(None) {
+        if !self.visible || self.suspended {
+            self.attention_pulse = false;
+            return;
+        }
+        let cursor = (!self.revealed && self.autohide && self.fixed.is_none()).then(|| {
+            let mut cursor = POINT::default();
+            let _ = unsafe { GetCursorPos(&mut cursor) };
+            cursor
+        });
+        if self.attention_blocked_by_fullscreen(cursor) {
             self.attention_pulse = false;
             return;
         }
         self.attention_pulse = self.animations_enabled;
         if !self.revealed {
             self.listen(false);
-            self.anchor_reveal_screen();
+            self.reveal_at = cursor;
             self.reveal();
             self.start_poll(POLL_MS);
             if self.attention_pulse {
@@ -2955,6 +2964,7 @@ impl State {
                 self.hide_tip();
                 self.hide_windows();
                 self.revealed = false;
+                self.reveal_at = None;
                 self.radio_worker.hide();
                 self.start_slide(1.0);
                 return;
