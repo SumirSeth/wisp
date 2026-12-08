@@ -343,7 +343,8 @@ fn system32_dirs() -> &'static (String, Option<String>) {
             String::new()
         };
         let nt = (win32.len() >= 2 && win32.as_bytes()[1] == b':').then(|| {
-            let drive = [sys[0], sys[1], 0];
+            // A local drive mapping can shadow the system drive for ordinary lookups.
+            let drive: Vec<_> = "Global\\".encode_utf16().chain([sys[0], sys[1], 0]).collect();
             let mut dev = [0u16; 512];
             let dev_len = QueryDosDeviceW(PCWSTR(drive.as_ptr()), Some(&mut dev)) as usize;
             if dev_len == 0 {
