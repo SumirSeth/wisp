@@ -6,7 +6,7 @@ User-facing changes in each release. Each release on GitHub lists these notes an
 
 ### New
 
-- **Use Win+number for dock apps** in Settings opens or switches to the first ten dock apps. Add Shift to start a new instance. (fixes #171)
+- Win+1 through Win+0 open or switch to the first ten dock apps, as on the taskbar. Add Shift to start a new instance. Turn it off with **Use Win+number for dock apps** in Settings. (fixes #171)
 
 - Background UAC prompts and windows waiting for attention highlight in amber in the dock, show the Windows security shield icon for elevation prompts, and slide an auto-hidden dock into view until addressed. (#175, by @waylaidwanderer, fixes #164)
   When space is limited, the dock waits for the current click to finish before scrolling to the latest request. Closing a dialog leaves other pending requests visible.

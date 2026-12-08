@@ -154,7 +154,7 @@ Open **Settings** by typing `settings` in the launcher or from Wisp's tray icon,
 | --- | --- | --- |
 | `hotkey` | `"Alt+Space"` | Shows or hides the launcher |
 | `win_key` | `false` | Tap either Windows key alone to show or hide Wisp instead of Start. Replaces `hotkey` while on. |
-| `win_number_keys` | `false` | Use Win+1 through Win+0 for the first ten dock apps, starting with pins. Add Shift to start a new instance. |
+| `win_number_keys` | `true` | Use Win+1 through Win+0 for the first ten dock apps, starting with pins. Add Shift to start a new instance. |
 | `max_results` | `8` | Results visible at once |
 | `theme` | `"system"` | `"system"`, `"dark"` or `"light"` |
 | `backdrop` | `"acrylic"` | `"acrylic"`, `"mica"` or `"solid"` |

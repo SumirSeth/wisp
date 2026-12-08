@@ -9,7 +9,7 @@ hotkey = "Alt+Space"
 win_key = false
 
 # Use Win+1 through Win+0 for dock apps. Add Shift to start a new instance.
-win_number_keys = false
+win_number_keys = true
 
 # Results visible at once.
 max_results = 8

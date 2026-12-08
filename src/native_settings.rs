@@ -2223,7 +2223,7 @@ mod tests {
         activate(&mut s, "win_key", 1);
         assert!(s.store.load().unwrap().win_key);
         activate(&mut s, "win_number_keys", 1);
-        assert!(s.store.load().unwrap().win_number_keys);
+        assert!(!s.store.load().unwrap().win_number_keys);
         assert!(!s.controls.iter().find(|c| c.id == "hotkey").unwrap().focusable());
         activate(&mut s, "win_key", 1);
         activate(&mut s, "dock_autohide", 1);

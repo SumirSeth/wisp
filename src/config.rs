@@ -494,6 +494,14 @@ window_list = \"multiple\" # titles
     }
 
     #[test]
+    fn win_number_keys_are_on_unless_turned_off() {
+        assert!(Config::default().win_number_keys);
+        // Configs written before the setting existed get it on too.
+        assert!(Config::parse("hotkey = \"Alt+Space\"").unwrap().win_number_keys);
+        assert!(!Config::parse("win_number_keys = false").unwrap().win_number_keys);
+    }
+
+    #[test]
     fn an_unknown_dock_edge_warns_and_preserves_other_settings() {
         let mut config = Config::parse("dock_edge = 'top'\nmax_results = 5").unwrap();
         assert!(config.drop_unusable_edge().unwrap().contains("top"));
