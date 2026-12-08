@@ -133,7 +133,12 @@ fn metered() -> bool {
             let manager: INetworkCostManager = CoCreateInstance(&NetworkListManager, None, CLSCTX_ALL).ok()?;
             let mut cost = 0;
             manager.GetCost(&mut cost, std::ptr::null()).ok()?;
-            Some(cost != NLM_CONNECTION_COST_UNKNOWN.0 as u32 && cost != NLM_CONNECTION_COST_UNRESTRICTED.0 as u32)
+            // The cost is a set of flags; only these mean the user pays for data.
+            let paid = NLM_CONNECTION_COST_FIXED.0
+                | NLM_CONNECTION_COST_VARIABLE.0
+                | NLM_CONNECTION_COST_OVERDATALIMIT.0
+                | NLM_CONNECTION_COST_ROAMING.0;
+            Some(cost & paid as u32 != 0)
         })()
         .unwrap_or(false);
         CoUninitialize();
