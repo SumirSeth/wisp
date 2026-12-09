@@ -78,6 +78,10 @@ dock_screen = "pointer"
 # to and restore from it.
 dock_edge = "bottom"
 
+# Cities whose time shows when you rest the pointer on the clock, under this
+# month, such as ["New York", "Tokyo"].
+clock_zones = []
+
 # Show the search button at the start of the dock.
 dock_search_button = true
 

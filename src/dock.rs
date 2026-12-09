@@ -5,6 +5,8 @@ mod dodge;
 
 #[path = "dock/artwork.rs"]
 mod artwork;
+#[path = "dock/calendar.rs"]
+mod calendar;
 #[path = "dock/desktops.rs"]
 mod desktops;
 #[path = "dock/jump_lists.rs"]
@@ -108,8 +110,13 @@ const TIP_MAX: f32 = 320.0;
 const WINDOWS_TIMER: usize = 107;
 const WINDOWS_HIDE_TIMER: usize = 108;
 const WINDOWS_HIDE_MS: u32 = 220;
+/// Ticks each second while a focus timer runs, and clears the lit clock a
+/// moment after one ends.
+const FOCUS_TIMER: usize = 112;
+const FOCUS_DONE_TIMER: usize = 113;
+const FOCUS_DONE_MS: u32 = 6000;
 /// The last timer ID handled by the dock's wndproc.
-const LAST_TIMER: usize = thumbnails::TIMER;
+const LAST_TIMER: usize = FOCUS_DONE_TIMER;
 const REFRESH_TIMER: usize = 101;
 /// WM_REFRESH's wParam when only other apps' windows changed.
 const REFRESH_WINDOWS: usize = 1;
@@ -519,6 +526,25 @@ enum Popup {
     Windows = 3,
 }
 
+/// A countdown set by scrolling on the clock.
+struct FocusTimer {
+    end: Instant,
+    total: std::time::Duration,
+    /// When it ends on the wall clock, for the card.
+    ends_at: windows::Win32::Foundation::SYSTEMTIME,
+}
+
+impl FocusTimer {
+    fn left(&self) -> std::time::Duration {
+        self.end.saturating_duration_since(Instant::now())
+    }
+
+    /// Whole seconds left, rounded up, so the last second shows as 00:01.
+    fn left_secs(&self) -> u64 {
+        self.left().as_millis().div_ceil(1000) as u64
+    }
+}
+
 struct WindowId {
     exe: String,
     aumid: Option<String>,
@@ -528,6 +554,29 @@ struct WindowId {
 /// How long a window's app ID is trusted. Some apps, such as browsers for
 /// their web apps, set it after their window appears.
 const WINDOW_ID_TTL: Duration = Duration::from_secs(2);
+
+/// The local wall-clock time `secs` from now.
+fn local_time_in(secs: u64) -> windows::Win32::Foundation::SYSTEMTIME {
+    use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
+    use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToFileTime};
+    unsafe {
+        let now = windows::Win32::System::SystemInformation::GetLocalTime();
+        let mut file = FILETIME::default();
+        if SystemTimeToFileTime(&now, &mut file).is_err() {
+            return now;
+        }
+        let ticks = ((file.dwHighDateTime as u64) << 32 | file.dwLowDateTime as u64) + secs * 10_000_000;
+        let later = FILETIME {
+            dwLowDateTime: ticks as u32,
+            dwHighDateTime: (ticks >> 32) as u32,
+        };
+        let mut time = SYSTEMTIME::default();
+        if FileTimeToSystemTime(&later, &mut time).is_err() {
+            return now;
+        }
+        time
+    }
+}
 
 /// Fires [`CLOCK_TIMER`] just after the next minute starts.
 fn arm_clock(hwnd: HWND) {
@@ -790,6 +839,15 @@ struct State {
     /// What the pointer rests on, and the text the tooltip shows for it.
     tip_target: Option<tray::Tip>,
     tip_text: String,
+    /// The clock's card while its tooltip shows it.
+    card: Option<calendar::Card>,
+    /// Cities the clock's card shows the time in.
+    clock_zones: Vec<String>,
+    focus: Option<FocusTimer>,
+    /// The last focus timer ended a moment ago.
+    focus_done: bool,
+    /// Wheel travel on the clock short of a whole notch.
+    focus_wheel: i32,
     /// The window list above the hovered app icon: which slot it belongs to,
     /// its rows and their windows, and the row under the pointer.
     windows: HWND,
@@ -991,6 +1049,7 @@ pub fn chosen_screen() -> Option<RECT> {
 #[derive(Clone)]
 pub struct DockConfig {
     win_number_keys: bool,
+    clock_zones: Vec<String>,
     placement: logic::StatusPlacement,
     order: [logic::Section; 9],
     size: f32,
@@ -1017,6 +1076,7 @@ impl From<&crate::config::Config> for DockConfig {
         let edge = logic::Edge::parse(&config.dock_edge);
         Self {
             win_number_keys: config.win_number_keys,
+            clock_zones: config.clock_zones.clone(),
             placement,
             order,
             size,
@@ -1171,6 +1231,11 @@ impl Dock {
             tip_renderer: render::Renderer::new()?,
             tip_target: None,
             tip_text: String::new(),
+            card: None,
+            clock_zones: Vec::new(),
+            focus: None,
+            focus_done: false,
+            focus_wheel: 0,
             windows: HWND::default(),
             windows_renderer: render::Renderer::new()?,
             name_hook: HWINEVENTHOOK::default(),
@@ -1559,6 +1624,7 @@ impl Dock {
     pub fn configure(&mut self, config: &DockConfig) {
         let DockConfig {
             win_number_keys,
+            clock_zones,
             placement,
             order,
             size,
@@ -1576,6 +1642,7 @@ impl Dock {
         self.margin.set(margin);
         self.edge.set(edge);
         self.update(Some("configure"), move |s| {
+            s.clock_zones = clock_zones;
             let numbers_changed = s.win_number_keys != win_number_keys;
             if numbers_changed {
                 s.win_number_keys = win_number_keys;
@@ -1756,7 +1823,7 @@ impl Dock {
             s.animate_hover();
             s.hover_part = match hover_part {
                 Some("volume" | "battery" | "status") => Some(logic::Part::Status),
-                Some("clock") => Some(logic::Part::Clock),
+                Some("clock" | "clock-timer" | "clock-done") => Some(logic::Part::Clock),
                 Some("chevron") => Some(logic::Part::Chevron),
                 Some(part) => part
                     .strip_prefix("tray")
@@ -1768,6 +1835,21 @@ impl Dock {
             s.held_flyout = hover_part
                 .and_then(|part| part.strip_prefix("flyout"))
                 .map(|rest| rest.parse().ok());
+            // Captures fill the clock card without a config of their own.
+            if let Some(zones) = crate::util::perf::hook("WISP_CAPTURE_ZONES") {
+                s.clock_zones = zones.split(',').map(str::to_owned).collect();
+            }
+            match hover_part {
+                // A 30 minute timer, a little under six minutes in.
+                Some("clock-timer") => {
+                    s.set_focus(24 * 60 + 12);
+                    if let Some(focus) = &mut s.focus {
+                        focus.total = std::time::Duration::from_secs(30 * 60);
+                    }
+                }
+                Some("clock-done") => s.focus_done = true,
+                _ => {}
+            }
             s.reveal();
             s.stop_slide();
             s.place();
@@ -2071,6 +2153,18 @@ impl State {
 
     fn paint(&mut self, rt: Option<&windows::Win32::Graphics::Direct2D::ID2D1HwndRenderTarget>) -> Result<()> {
         let _span = crate::util::perf::Span::new("dock_paint");
+        let focus = match &self.focus {
+            Some(focus) => Some(render::Focus {
+                left: calendar::countdown(focus.left_secs()),
+                fraction: focus.left().as_secs_f32() / focus.total.as_secs_f32().max(1.0),
+                done: false,
+            }),
+            None => self.focus_done.then(|| render::Focus {
+                left: String::new(),
+                fraction: 0.0,
+                done: true,
+            }),
+        };
         let hwnd = self.hwnd;
         let now = self.motion_sample;
         let parts = self.parts();
@@ -2129,6 +2223,7 @@ impl State {
             tray_exits,
             inline,
             flyout_open: *flyout_open,
+            focus,
         };
         match rt {
             Some(rt) => renderer.draw_on(rt, frame),
@@ -3852,6 +3947,7 @@ impl State {
             Some(tray::Tip::Inline(i)) => i >= self.inline.len(),
             Some(tray::Tip::Flyout(i)) => i >= self.hidden.len(),
             Some(tray::Tip::Chevron) => self.tray_host.is_none() || self.hidden.is_empty(),
+            Some(tray::Tip::Clock) => false,
             Some(tray::Tip::Status(_)) => false,
             // The desktop pill has nothing to do with the tray.
             None => false,
@@ -3873,7 +3969,12 @@ impl State {
 
     /// Shows the demo's held flyout or tooltip once the icons are known.
     fn apply_hold(&mut self) {
-        if self.tray_host.is_none() && !matches!(self.hover_part, Some(logic::Part::Status | logic::Part::Icon(_))) {
+        if self.tray_host.is_none()
+            && !matches!(
+                self.hover_part,
+                Some(logic::Part::Status | logic::Part::Icon(_) | logic::Part::Clock)
+            )
+        {
             return;
         }
         if let Some(hover) = self.held_flyout {
@@ -3886,6 +3987,7 @@ impl State {
             self.tip_target = match self.hover_part {
                 Some(part @ (logic::Part::Status | logic::Part::Icon(_))) => Some(tray::Tip::Status(part)),
                 Some(logic::Part::Chevron) => Some(tray::Tip::Chevron),
+                Some(logic::Part::Clock) => Some(tray::Tip::Clock),
                 Some(logic::Part::Tray(i)) if i < self.inline.len() => Some(tray::Tip::Inline(i)),
                 _ => None,
             };
@@ -4497,6 +4599,7 @@ impl State {
         match part {
             Some(part @ (logic::Part::Status | logic::Part::Icon(_))) => Some(tray::Tip::Status(part)),
             Some(logic::Part::Chevron) => Some(tray::Tip::Chevron),
+            Some(logic::Part::Clock) => Some(tray::Tip::Clock),
             Some(logic::Part::Tray(i)) => Some(tray::Tip::Inline(i)),
             _ => None,
         }
@@ -4750,6 +4853,7 @@ impl State {
 
     fn hide_tip(&mut self) {
         self.tip_target = None;
+        self.card = None;
         self.desktop_pill = None;
         unsafe {
             let _ = KillTimer(Some(self.hwnd), DESKTOP_TIMER);
@@ -4772,12 +4876,18 @@ impl State {
         unsafe {
             let _ = KillTimer(Some(self.hwnd), TIP_TIMER);
         }
+        if self.tip_target == Some(tray::Tip::Clock) {
+            self.show_card();
+            return;
+        }
+        self.card = None;
         let (text, anchor) = match self.tip_target {
             Some(tray::Tip::Status(part)) => (
                 self.status.tooltip_for(&self.radios, &self.status_items(part)),
                 self.part_rect(part),
             ),
             Some(tray::Tip::Chevron) => ("Show hidden icons".to_string(), self.part_rect(logic::Part::Chevron)),
+            Some(tray::Tip::Clock) => return,
             Some(tray::Tip::Inline(i)) => (
                 self.inline
                     .get(i)
@@ -4863,6 +4973,127 @@ impl State {
             self.popup_origin(anchor, width, height, gap, bounds)
         };
         self.tip_text = text;
+        unsafe {
+            let _ = SetWindowPos(
+                self.tip,
+                Some(HWND_TOPMOST),
+                x,
+                y,
+                width,
+                height,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+            let _ = InvalidateRect(Some(self.tip), None, false);
+        }
+    }
+
+    /// Each notch up adds five minutes to the focus timer, each notch down
+    /// takes five away; at zero it stops.
+    fn wheel_focus(&mut self, delta: i32) {
+        self.focus_wheel += delta;
+        let notches = self.focus_wheel / WHEEL_DELTA as i32;
+        if notches == 0 {
+            return;
+        }
+        self.focus_wheel -= notches * WHEEL_DELTA as i32;
+        let left = self.focus.as_ref().map_or(0, FocusTimer::left_secs);
+        self.set_focus(calendar::step_timer(left, notches));
+    }
+
+    fn set_focus(&mut self, secs: u64) {
+        self.focus_done = false;
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), FOCUS_DONE_TIMER);
+        }
+        if secs == 0 {
+            self.focus = None;
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), FOCUS_TIMER);
+            }
+        } else {
+            let total = std::time::Duration::from_secs(secs);
+            self.focus = Some(FocusTimer {
+                end: Instant::now() + total,
+                total,
+                ends_at: local_time_in(secs),
+            });
+            self.arm_focus();
+        }
+        self.focus_changed();
+    }
+
+    /// Wakes just after the shown second changes.
+    fn arm_focus(&self) {
+        if let Some(focus) = &self.focus {
+            let into_second = (focus.left().as_millis() % 1000) as u32;
+            unsafe {
+                SetTimer(Some(self.hwnd), FOCUS_TIMER, into_second.max(1) + 5, None);
+            }
+        }
+    }
+
+    fn focus_tick(&mut self) {
+        match &self.focus {
+            Some(focus) if focus.left().is_zero() => {
+                self.focus = None;
+                self.focus_done = true;
+                unsafe {
+                    let _ = KillTimer(Some(self.hwnd), FOCUS_TIMER);
+                    SetTimer(Some(self.hwnd), FOCUS_DONE_TIMER, FOCUS_DONE_MS, None);
+                }
+                self.focus_changed();
+            }
+            Some(_) => {
+                self.arm_focus();
+                unsafe {
+                    let _ = InvalidateRect(Some(self.hwnd), None, false);
+                }
+            }
+            None => unsafe {
+                let _ = KillTimer(Some(self.hwnd), FOCUS_TIMER);
+            },
+        }
+    }
+
+    /// Redraws the clock, and its card if it shows.
+    fn focus_changed(&mut self) {
+        if self.card.is_some() {
+            self.show_card();
+        }
+        unsafe {
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
+        }
+    }
+
+    /// The clock's card: this month, the time in the configured cities, and
+    /// when a running timer ends.
+    fn show_card(&mut self) {
+        let Some(anchor) = self.part_rect(logic::Part::Clock) else {
+            return;
+        };
+        let ends_at = self.focus.as_ref().map(|focus| focus.ends_at);
+        let card = calendar::card(&self.clock_zones, ends_at);
+        let scale = self.dpi as f32 / 96.0;
+        let (width, height) = render::Renderer::measure_card(&card);
+        let (width, height) = ((width * scale).ceil() as i32, (height * scale).ceil() as i32);
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        unsafe {
+            let _ = GetMonitorInfoW(MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST), &mut info);
+        }
+        let gap = (6.0 * scale).round() as i32;
+        let (x, y) = if self.edge.vertical() {
+            self.popup_origin(anchor, width, height, gap, info.rcWork)
+        } else {
+            let bounds = info.rcMonitor;
+            let x = ((anchor.left + anchor.right - width) / 2)
+                .min(bounds.right - gap - width)
+                .max(bounds.left + gap);
+            (x, anchor.top - gap - height)
+        };
+        self.card = Some(card);
         unsafe {
             let _ = SetWindowPos(
                 self.tip,
@@ -6010,6 +6241,16 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
                     s.update_status();
                     return LRESULT(0);
                 }
+                WM_TIMER if wp.0 == FOCUS_TIMER => {
+                    s.focus_tick();
+                    return LRESULT(0);
+                }
+                WM_TIMER if wp.0 == FOCUS_DONE_TIMER => {
+                    s.focus_done = false;
+                    let _ = KillTimer(Some(hwnd), FOCUS_DONE_TIMER);
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                    return LRESULT(0);
+                }
                 WM_TIMER if wp.0 == CLOCK_TIMER => {
                     s.update_status();
                     arm_clock(hwnd);
@@ -6282,6 +6523,10 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
                     };
                     let _ = ScreenToClient(hwnd, &mut point);
                     let client = LPARAM(((point.y as u16 as isize) << 16) | point.x as u16 as isize);
+                    if s.hit_part(client) == Some(logic::Part::Clock) {
+                        s.wheel_focus(delta.into());
+                        return LRESULT(0);
+                    }
                     if logic::wheel_changes_volume(s.hit_part(client), s.status_placement) {
                         s.wheel_volume(delta.into());
                         return LRESULT(0);
@@ -6575,6 +6820,7 @@ unsafe fn popup_wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
                     tip_renderer,
                     tip_text,
                     desktop_pill,
+                    card,
                     ..
                 } = &mut *s;
                 let result = if let Some(pill) = desktop_pill.as_ref().filter(|_| tip) {
@@ -6585,6 +6831,8 @@ unsafe fn popup_wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
                         (pill.current, pill.names.len()),
                         &pill.names[pill.current],
                     )
+                } else if let Some(card) = card.as_ref().filter(|_| tip) {
+                    tip_renderer.draw_card(hwnd, *dpi, palette, card)
                 } else if tip {
                     tip_renderer.draw_tip(hwnd, *dpi, palette, tip_text)
                 } else {

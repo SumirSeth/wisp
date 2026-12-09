@@ -82,6 +82,8 @@ pub struct Config {
     pub transparency: u32,
     /// `"bottom"`, `"left"`, or `"right"`: the screen edge the dock sits on.
     pub dock_edge: String,
+    /// Cities whose time the clock's card shows, such as "Tokyo".
+    pub clock_zones: Vec<String>,
     pub hotkey: String,
     pub win_key: bool,
     pub win_number_keys: bool,

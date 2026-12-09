@@ -27,6 +27,8 @@ pub enum Tip {
     Inline(usize),
     /// An icon in the flyout, by its position there.
     Flyout(usize),
+    /// The clock: a month, the time in other cities, and a running timer.
+    Clock,
 }
 
 /// Explorer's own icons without a callback, such as its volume icon, belong

@@ -1,5 +1,6 @@
 //! Small Direct2D renderer, separate from the launcher's renderer.
 
+use super::calendar::Card;
 use super::logic::Part;
 use super::status::Status;
 use super::tray::Shown;
@@ -66,6 +67,10 @@ struct Formats {
     row: IDWriteTextFormat,
     /// Thumbnail titles, shortened with an ellipsis when they overrun.
     thumb_row: IDWriteTextFormat,
+    /// The clock card's month, its weekday headings and its right-hand column.
+    card_title: IDWriteTextFormat,
+    card_head: IDWriteTextFormat,
+    card_right: IDWriteTextFormat,
 }
 
 /// Taskbar-style chevron: up/down on the bottom dock, left/right on a side dock.
@@ -180,6 +185,19 @@ pub struct Frame<'a> {
     pub(super) tray_exits: &'a [TrayExit],
     pub inline: &'a [usize],
     pub flyout_open: bool,
+    /// A running focus timer, which the clock shows in place of the time.
+    pub focus: Option<Focus>,
+}
+
+/// The focus timer as the clock shows it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Focus {
+    /// "24:12".
+    pub left: String,
+    /// How much of the timer is left, 1 to 0.
+    pub fraction: f32,
+    /// The timer just ended: the clock lights up for a moment.
+    pub done: bool,
 }
 
 /// The notification-area flyout's grid.
@@ -276,7 +294,25 @@ fn create_formats(dw: &IDWriteFactory, text: PCWSTR, display: PCWSTR, icons: PCW
         };
         let ellipsis = dw.CreateEllipsisTrimmingSign(&thumb_row)?;
         thumb_row.SetTrimming(&trimming, &ellipsis)?;
+        let line = |weight, size: f32, alignment| -> Result<IDWriteTextFormat> {
+            let format = dw.CreateTextFormat(
+                text,
+                None,
+                weight,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                size,
+                w!("en-us"),
+            )?;
+            format.SetTextAlignment(alignment)?;
+            format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+            format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+            Ok(format)
+        };
         Ok(Formats {
+            card_title: line(DWRITE_FONT_WEIGHT_SEMI_BOLD, 12.5, DWRITE_TEXT_ALIGNMENT_LEADING)?,
+            card_head: line(DWRITE_FONT_WEIGHT_NORMAL, 10.0, DWRITE_TEXT_ALIGNMENT_CENTER)?,
+            card_right: line(DWRITE_FONT_WEIGHT_NORMAL, 11.5, DWRITE_TEXT_ALIGNMENT_TRAILING)?,
             letter: format(display, DWRITE_FONT_WEIGHT_SEMI_BOLD, 15.0)?,
             time: format(text, DWRITE_FONT_WEIGHT_SEMI_BOLD, 14.0)?,
             side_time: Default::default(),
@@ -445,6 +481,101 @@ impl Renderer {
                 metrics.height.ceil() + 2.0 * TIP_PAD.1,
             ))
         }
+    }
+
+    /// The clock card's window size in DIPs.
+    pub fn measure_card(card: &Card) -> (f32, f32) {
+        let rows = card.days.len().div_ceil(7) as f32;
+        let mut height = CARD_PAD + CARD_TITLE + CARD_GAP + CARD_HEAD + rows * CARD_CELL.1;
+        let lines = card.zones.len() + usize::from(card.timer.is_some());
+        if lines > 0 {
+            height += 2.0 * CARD_RULE_GAP - 2.0 + lines as f32 * CARD_LINE;
+        }
+        (7.0 * CARD_CELL.0 + 2.0 * CARD_PAD, height + CARD_PAD - 2.0)
+    }
+
+    pub fn draw_card(&mut self, hwnd: HWND, dpi: u32, palette: &Palette, card: &Card) -> Result<()> {
+        self.paint(hwnd, dpi, palette, |target, formats| {
+            background(target, palette, 1.0);
+            let size = unsafe { target.rt.GetSize() };
+            let (rt, brush) = (&target.rt, &target.brush);
+            let (left, right) = (CARD_PAD, size.width - CARD_PAD);
+            let mut y = CARD_PAD;
+            unsafe {
+                brush.SetColor(&palette.text);
+                text(
+                    rt,
+                    brush,
+                    &formats.card_title,
+                    &card.title,
+                    rect(left, y, right, y + CARD_TITLE),
+                );
+                brush.SetColor(&palette.subtext);
+                text(
+                    rt,
+                    brush,
+                    &formats.card_right,
+                    &card.week,
+                    rect(left, y, right, y + CARD_TITLE),
+                );
+                y += CARD_TITLE + CARD_GAP;
+                for (column, name) in card.weekdays.iter().enumerate() {
+                    let x = left + column as f32 * CARD_CELL.0;
+                    text(
+                        rt,
+                        brush,
+                        &formats.card_head,
+                        name,
+                        rect(x, y, x + CARD_CELL.0, y + CARD_HEAD),
+                    );
+                }
+                y += CARD_HEAD;
+                for (index, day) in card.days.iter().enumerate() {
+                    let x = left + (index % 7) as f32 * CARD_CELL.0;
+                    let top = y + (index / 7) as f32 * CARD_CELL.1;
+                    let cell = rect(x, top, x + CARD_CELL.0, top + CARD_CELL.1);
+                    let color = if day.today {
+                        brush.SetColor(&palette.accent);
+                        rt.FillRoundedRectangle(
+                            &rounded(
+                                rect(cell.left + 2.0, cell.top + 2.0, cell.right - 2.0, cell.bottom - 2.0),
+                                6.0,
+                            ),
+                            brush,
+                        );
+                        palette.background_solid
+                    } else if day.current {
+                        palette.text
+                    } else {
+                        D2D1_COLOR_F { a: 0.3, ..palette.text }
+                    };
+                    brush.SetColor(&color);
+                    text(rt, brush, &formats.value, &day.day.to_string(), cell);
+                }
+                y += card.days.len().div_ceil(7) as f32 * CARD_CELL.1;
+                let lines: Vec<(&str, String)> = card
+                    .zones
+                    .iter()
+                    .map(|(city, time, offset)| (city.as_str(), format!("{time}  {offset}")))
+                    .chain(card.timer.iter().map(|(name, end)| (name.as_str(), end.to_string())))
+                    .collect();
+                if !lines.is_empty() {
+                    y += CARD_RULE_GAP;
+                    brush.SetColor(&palette.divider);
+                    rt.FillRectangle(&rect(left, y, right, y + 96.0 / dpi as f32), brush);
+                    y += CARD_RULE_GAP - 2.0;
+                    for (name, value) in lines {
+                        let line = rect(left, y, right, y + CARD_LINE);
+                        brush.SetColor(&palette.subtext);
+                        text(rt, brush, &formats.row, name, line);
+                        brush.SetColor(&palette.text);
+                        text(rt, brush, &formats.card_right, &value, line);
+                        y += CARD_LINE;
+                    }
+                }
+            }
+            Ok(())
+        })
     }
 
     /// Paints the tile chrome beneath the popup's DWM thumbnails.
@@ -813,6 +944,15 @@ impl Renderer {
 
 /// A tooltip's text inset, in DIPs.
 pub(super) const TIP_PAD: (f32, f32) = (8.0, 5.0);
+/// The clock card: its padding, title row, gap, weekday row, day cells
+/// (width, height), the space either side of its rule, and a zone's line.
+const CARD_PAD: f32 = 12.0;
+const CARD_TITLE: f32 = 20.0;
+const CARD_GAP: f32 = 4.0;
+const CARD_HEAD: f32 = 18.0;
+const CARD_CELL: (f32, f32) = (28.0, 24.0);
+const CARD_RULE_GAP: f32 = 8.0;
+const CARD_LINE: f32 = 20.0;
 /// The desktop pill's dots and spacing, in DIPs.
 const DESKTOP_PAD: f32 = 10.0;
 const DESKTOP_DOT: f32 = 6.0;
@@ -1563,18 +1703,46 @@ fn draw_status(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
                     }
                 }
                 Part::Clock => {
-                    brush.SetColor(&p.text);
+                    let focus = frame.focus.as_ref();
+                    if focus.is_some_and(|focus| focus.done) {
+                        tile(target, frame, left, right, &attention_tile_color(p, 1.0, 1.0));
+                    }
+                    let shown = focus.filter(|focus| !focus.done);
+                    brush.SetColor(if shown.is_some() { &p.accent } else { &p.text });
+                    let time = shown.map_or(status.time.as_str(), |focus| focus.left.as_str());
                     if frame.edge.vertical()
                         && let Some(side_time) = formats.side_time.get()
                     {
                         // The side dock keeps only the time, centered in its
                         // thin band; clicking it opens Notifications instead.
                         let area = rect(left, 14.0 * frame.layout_scale, right, 42.0 * frame.layout_scale);
-                        text(rt, brush, side_time, &status.time, area);
+                        text(rt, brush, side_time, time, area);
+                    } else if let Some(focus) = shown {
+                        text(rt, brush, &formats.time, time, upper);
+                        // A line under the countdown that shrinks to nothing.
+                        let scale = frame.layout_scale;
+                        let middle = (left + right) / 2.0;
+                        let half = 23.0 * scale;
+                        let thick = frame.snap(2.0 * scale).max(frame.hairline());
+                        let top = frame.snap((lower.top + lower.bottom) / 2.0 - thick / 2.0);
+                        let track = rect(frame.snap(middle - half), top, frame.snap(middle + half), top + thick);
+                        brush.SetColor(&D2D1_COLOR_F { a: 0.16, ..p.text });
+                        rt.FillRoundedRectangle(&rounded(track, thick / 2.0), brush);
+                        let end = track.left + (track.right - track.left) * focus.fraction.clamp(0.0, 1.0);
+                        brush.SetColor(&p.accent);
+                        rt.FillRoundedRectangle(
+                            &rounded(rect(track.left, track.top, end, track.bottom), thick / 2.0),
+                            brush,
+                        );
                     } else {
-                        text(rt, brush, &formats.time, &status.time, upper);
+                        text(rt, brush, &formats.time, time, upper);
                         brush.SetColor(&p.subtext);
-                        text(rt, brush, &formats.value, &status.date, lower);
+                        let date = if focus.is_some() {
+                            "Time's up"
+                        } else {
+                            status.date.as_str()
+                        };
+                        text(rt, brush, &formats.value, date, lower);
                     }
                 }
                 Part::Chevron | Part::Tray(_) => {}

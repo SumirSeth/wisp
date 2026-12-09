@@ -7,6 +7,8 @@ User-facing changes in each release. Each release on GitHub lists these notes an
 ### New
 
 - A more compact dock. Apps sit closer together, with shorter dividers and a tighter status group. Side docks keep their spacing. The dock and launcher have a thin light border, brightest along the top.
+- A focus timer on the dock clock. Scroll over the clock to add or remove 5 minutes. The countdown replaces the time, and the clock lights up when it ends.
+- Rest the pointer on the clock to see this month's calendar and when the timer ends. Add cities to `clock_zones` to show their time there too.
 
 ### Fixes
 
