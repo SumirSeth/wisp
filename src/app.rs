@@ -1449,6 +1449,22 @@ impl Launcher {
     fn place_bounds(&mut self, rect: RECT, raise: bool) {
         let _span = util::perf::Span::new("bounds");
         let (width, height) = (rect.right - rect.left, rect.bottom - rect.top);
+        // Windows resizes the window and the compositor redraws it on their
+        // own clocks. Pinning the surface to the edge that stays put keeps a
+        // frame that lands late from jumping along the growing side.
+        let mut old = RECT::default();
+        if unsafe { GetWindowRect(self.hwnd, &mut old) }.is_ok() {
+            let pin = |start: bool, end: bool| match (start, end) {
+                (true, _) => 0.0,
+                (false, true) => 1.0,
+                (false, false) => 0.5,
+            };
+            crate::glass::set_anchor(
+                self.hwnd,
+                pin(old.left == rect.left, old.right == rect.right),
+                pin(old.top == rect.top, old.bottom == rect.bottom),
+            );
+        }
         unsafe {
             let _ = SetWindowPos(
                 self.hwnd,
@@ -3182,7 +3198,7 @@ fn replay_pending_messages() {
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if msg == WM_WINDOWPOSCHANGED {
-        crate::glass::window_moved(hwnd);
+        crate::glass::window_moved(hwnd, lparam);
     }
 
     if msg == WM_POWERBROADCAST && wparam.0 == PBT_APMRESUMEAUTOMATIC as usize {

@@ -5966,7 +5966,7 @@ unsafe extern "system" fn foreground_moved(
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if msg == WM_WINDOWPOSCHANGED {
-        crate::glass::window_moved(hwnd);
+        crate::glass::window_moved(hwnd, lp);
     }
 
     unsafe {
@@ -6429,7 +6429,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
 /// The flyout and the tooltip, which share the dock's state.
 unsafe extern "system" fn popup_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
-        WM_WINDOWPOSCHANGED => crate::glass::window_moved(hwnd),
+        WM_WINDOWPOSCHANGED => crate::glass::window_moved(hwnd, lp),
         WM_NCDESTROY => crate::glass::clear(hwnd),
         WM_NCHITTEST => {
             if unsafe { GetWindowLongPtrW(hwnd, WINDOW_LONG_PTR_INDEX(0)) } == Popup::Tip as isize {
@@ -7157,7 +7157,7 @@ mod tests {
     fn flyout_stays_below_menu_after_its_owner_is_raised() {
         unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             if msg == WM_WINDOWPOSCHANGED {
-                crate::glass::window_moved(hwnd);
+                crate::glass::window_moved(hwnd, lp);
             }
 
             unsafe { DefWindowProcW(hwnd, msg, wp, lp) }

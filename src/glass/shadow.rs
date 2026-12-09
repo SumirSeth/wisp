@@ -14,6 +14,7 @@ pub(super) struct Shadow {
     sprite: SpriteVisual,
     shadow: DropShadow,
     spread: i32,
+    anchor: Vector2,
 }
 
 impl Shadow {
@@ -68,7 +69,12 @@ impl Shadow {
         shadow.SetMask(&mask_brush)?;
         shadow.SetOpacity(0.2)?;
         sprite.SetShadow(&shadow)?;
-        target.SetRoot(&sprite)?;
+        // Like the plate, the caster is pinned to the edge that stays put
+        // while the window resizes.
+        let root = c.CreateContainerVisual()?;
+        root.SetRelativeSizeAdjustment(xy(1.0, 1.0))?;
+        root.Children()?.InsertAtTop(&sprite)?;
+        target.SetRoot(&root)?;
         Ok(Self {
             hwnd,
             target,
@@ -78,24 +84,20 @@ impl Shadow {
             sprite,
             shadow,
             spread: 0,
+            anchor: xy(0.0, 0.0),
         })
     }
 
     pub fn resize(&mut self, size: D2D_SIZE_U, radius: f32, dpi: u32) -> Result<()> {
         let scale = dpi as f32 / 96.0;
         self.spread = (28.0 * scale).ceil() as i32;
-        let spread = self.spread as f32;
         let shape = xy(size.width as f32, size.height as f32);
         self.caster.SetSize(shape)?;
         self.mask.SetSourceSize(shape)?;
         self.geometry.SetSize(shape)?;
         self.geometry.SetCornerRadius(xy(radius, radius))?;
         self.sprite.SetSize(shape)?;
-        self.sprite.SetOffset(Vector3 {
-            X: spread,
-            Y: spread,
-            Z: 0.0,
-        })?;
+        self.place()?;
         self.shadow.SetBlurRadius(16.0 * scale)?;
         self.shadow.SetOffset(Vector3 {
             X: 0.0,
@@ -127,6 +129,23 @@ impl Shadow {
             }
         }
         Ok(())
+    }
+
+    pub fn anchor(&mut self, anchor: Vector2) -> Result<()> {
+        self.anchor = anchor;
+        self.place()
+    }
+
+    fn place(&self) -> Result<()> {
+        let spread = self.spread as f32;
+        let Vector2 { X: x, Y: y } = self.anchor;
+        self.sprite.SetAnchorPoint(self.anchor)?;
+        self.sprite.SetRelativeOffsetAdjustment(Vector3 { X: x, Y: y, Z: 0.0 })?;
+        self.sprite.SetOffset(Vector3 {
+            X: spread * (1.0 - 2.0 * x),
+            Y: spread * (1.0 - 2.0 * y),
+            Z: 0.0,
+        })
     }
 
     pub fn follow(&self, owner: HWND) -> Result<()> {

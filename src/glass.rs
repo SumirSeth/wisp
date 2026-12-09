@@ -105,6 +105,9 @@ struct GlassWindow {
     hwnd: HWND,
     target: Desktop::DesktopWindowTarget,
     root: ContainerVisual,
+    /// The plate and its rim, sized to the window and pinned to `anchor`.
+    body: ContainerVisual,
+    border: ShapeVisual,
     backdrop: SpriteVisual,
     acrylic_tint: SpriteVisual,
     tint: CompositionColorBrush,
@@ -115,6 +118,9 @@ struct GlassWindow {
     rt: ID2D1DeviceContext,
     bitmap: Option<ID2D1Bitmap1>,
     size: D2D_SIZE_U,
+    /// The drawing surface only grows, so a resizing window doesn't
+    /// reallocate it every frame. Only its top-left `size` is shown.
+    capacity: D2D_SIZE_U,
     radius_px: f32,
     dpi: u32,
     saved_style: isize,
@@ -129,6 +135,10 @@ impl GlassWindow {
                 .CreateDesktopWindowTarget(hwnd, true)?
         };
         let root = c.CreateContainerVisual()?;
+        // The root follows the window's size as Windows composes it, so the
+        // anchored plate stays put even when a resize and its frame arrive
+        // in different compositor frames.
+        root.SetRelativeSizeAdjustment(Vector2 { X: 1.0, Y: 1.0 })?;
         let body = c.CreateContainerVisual()?;
         let clip = c.CreateRoundedRectangleGeometry()?;
         body.SetClip(&c.CreateGeometricClipWithGeometry(&clip)?)?;
@@ -158,7 +168,9 @@ impl GlassWindow {
         let content = c.CreateSpriteVisual()?;
         content.SetRelativeSizeAdjustment(Vector2 { X: 1.0, Y: 1.0 })?;
         let brush = c.CreateSurfaceBrushWithSurface(&buffer)?;
-        brush.SetStretch(CompositionStretch::Fill)?;
+        brush.SetStretch(CompositionStretch::None)?;
+        brush.SetHorizontalAlignmentRatio(0.0)?;
+        brush.SetVerticalAlignmentRatio(0.0)?;
         content.SetBrush(&brush)?;
 
         let outline = c.CreateRoundedRectangleGeometry()?;
@@ -167,7 +179,6 @@ impl GlassWindow {
         shape.SetStrokeThickness(1.0)?;
         shape.SetStrokeBrush(&rim)?;
         let border = c.CreateShapeVisual()?;
-        border.SetRelativeSizeAdjustment(Vector2 { X: 1.0, Y: 1.0 })?;
         border.Shapes()?.Append(&shape)?;
 
         let layers = body.Children()?;
@@ -180,7 +191,6 @@ impl GlassWindow {
         // Rim and clip share physical-pixel bounds. Keeping the inset stroke
         // outside the clip's subtree avoids applying corner coverage twice.
         scene.InsertAtTop(&border)?;
-        body.SetRelativeSizeAdjustment(Vector2 { X: 1.0, Y: 1.0 })?;
         let surface = buffer.cast()?;
         let saved_style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
         target.SetRoot(&root)?;
@@ -188,6 +198,8 @@ impl GlassWindow {
             hwnd,
             target,
             root,
+            body,
+            border,
             backdrop,
             acrylic_tint,
             tint,
@@ -198,6 +210,7 @@ impl GlassWindow {
             rt: cx.rt.clone(),
             bitmap: None,
             size: D2D_SIZE_U::default(),
+            capacity: D2D_SIZE_U::default(),
             radius_px: 0.0,
             dpi: 0,
             saved_style,
@@ -250,17 +263,24 @@ impl GlassWindow {
                         ..Default::default()
                     },
                 )?;
-                self.surface.Resize(SIZE {
-                    cx: width as i32,
-                    cy: height as i32,
-                })?;
+                if width > self.capacity.width || height > self.capacity.height {
+                    self.capacity = D2D_SIZE_U {
+                        width: width.max(self.capacity.width),
+                        height: height.max(self.capacity.height),
+                    };
+                    self.surface.Resize(SIZE {
+                        cx: self.capacity.width as i32,
+                        cy: self.capacity.height as i32,
+                    })?;
+                }
                 self.bitmap = Some(bitmap);
             }
             self.size = size;
         }
         if shape_changed {
             let (width, height) = (width as f32, height as f32);
-            self.root.SetSize(xy(width, height))?;
+            self.body.SetSize(xy(width, height))?;
+            self.border.SetSize(xy(width, height))?;
             self.clip.SetSize(xy(width, height))?;
             self.clip.SetCornerRadius(xy(radius, radius))?;
             // The DesktopWindowTarget's units are physical pixels. The
@@ -291,7 +311,13 @@ impl GlassWindow {
         // The compositor's temporary atlas context is used only for this copy.
         unsafe {
             let mut offset = POINT::default();
-            let dc: ID2D1DeviceContext = self.surface.BeginDraw(None, &mut offset)?;
+            let shown = RECT {
+                left: 0,
+                top: 0,
+                right: self.size.width as i32,
+                bottom: self.size.height as i32,
+            };
+            let dc: ID2D1DeviceContext = self.surface.BeginDraw(Some(&shown), &mut offset)?;
             dc.SetDpi(96.0, 96.0);
             dc.SetTransform(&Matrix3x2::translation(offset.x as f32, offset.y as f32));
             let bounds = D2D_RECT_F {
@@ -311,8 +337,27 @@ impl GlassWindow {
                 None,
             );
             dc.PopAxisAlignedClip();
-            self.surface.EndDraw()
+            self.surface.EndDraw()?;
         }
+        self.root.SetIsVisible(true)
+    }
+
+    /// Pins the plate to a point of the window, from (0, 0) at its top left to
+    /// (1, 1) at its bottom right: the edge that stays put while it resizes.
+    fn anchor(&mut self, anchor: Vector2) -> Result<()> {
+        let relative = Vector3 {
+            X: anchor.X,
+            Y: anchor.Y,
+            Z: 0.0,
+        };
+        for visual in [self.body.cast::<Visual>()?, self.border.cast()?] {
+            visual.SetAnchorPoint(anchor)?;
+            visual.SetRelativeOffsetAdjustment(relative)?;
+        }
+        if let Some(shadow) = &mut self.shadow {
+            shadow.anchor(anchor)?;
+        }
+        Ok(())
     }
 }
 
@@ -501,14 +546,35 @@ pub fn present(hwnd: HWND) -> Result<()> {
     })
 }
 
-pub fn window_moved(hwnd: HWND) {
+/// Follows `WM_WINDOWPOSCHANGED`. A hidden window drops its picture, so when
+/// it is shown again it shows nothing until its next frame, never the last
+/// one it had: that frame reaches the compositor after the window does.
+pub fn window_moved(hwnd: HWND, position: LPARAM) {
+    // SAFETY: WM_WINDOWPOSCHANGED's lParam points at a WINDOWPOS (or is null
+    // where a caller has none).
+    let flags = unsafe { (position.0 as *const WINDOWPOS).as_ref() }
+        .map_or(SET_WINDOW_POS_FLAGS(0), |position| position.flags);
     WINDOWS.with(|windows| {
         if let Ok(windows) = windows.try_borrow()
-            && let Some(shadow) = windows
-                .get(&(hwnd.0 as isize))
-                .and_then(|window| window.shadow.as_ref())
+            && let Some(window) = windows.get(&(hwnd.0 as isize))
         {
-            let _ = shadow.follow(hwnd);
+            if flags.contains(SWP_HIDEWINDOW) {
+                let _ = window.root.SetIsVisible(false);
+            }
+            if let Some(shadow) = &window.shadow {
+                let _ = shadow.follow(hwnd);
+            }
+        }
+    });
+}
+
+/// See [`GlassWindow::anchor`].
+pub fn set_anchor(hwnd: HWND, x: f32, y: f32) {
+    WINDOWS.with(|windows| {
+        if let Ok(mut windows) = windows.try_borrow_mut()
+            && let Some(window) = windows.get_mut(&(hwnd.0 as isize))
+        {
+            let _ = window.anchor(Vector2 { X: x, Y: y });
         }
     });
 }
