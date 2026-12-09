@@ -28,6 +28,7 @@ toml = "1"
 toml_edit = "0.25"
 tempfile = "3"
 windows-core = "0.62"
+windows-future = "0.3"
 windows-collections = "0.3"
 windows-numerics = "0.3"
 
@@ -42,7 +43,11 @@ features = [
     "Devices_Radios",
     "Foundation",
     "Foundation_Collections",
+    "Graphics_DirectX",
+    "Graphics_Effects",
     "Media_Control",
+    "System",
+    "UI_Composition_Desktop",
     "Win32_Devices_DeviceAndDriverInstallation",
     "Win32_Devices_Display",
     "Win32_Devices_FunctionDiscovery",
@@ -51,8 +56,11 @@ features = [
     "Win32_Globalization",
     "Win32_Graphics_Direct2D",
     "Win32_Graphics_Direct2D_Common",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
     "Win32_Graphics_DirectWrite",
     "Win32_Graphics_Dwm",
+    "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
     "Win32_Media_Audio",
@@ -84,6 +92,8 @@ features = [
     "Win32_System_Time",
     "Win32_System_Variant",
     "Win32_System_WinRT",
+    "Win32_System_WinRT_Composition",
+    "Win32_System_WinRT_Graphics_Direct2D",
     "Win32_UI_Accessibility",
     "Win32_UI_Controls",
     "Win32_UI_HiDpi",

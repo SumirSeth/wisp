@@ -1367,7 +1367,7 @@ impl Dock {
         true
     }
 
-    pub fn draw_on(&mut self, rt: &windows::Win32::Graphics::Direct2D::ID2D1HwndRenderTarget) -> Result<()> {
+    pub fn draw_on(&mut self, rt: &windows::Win32::Graphics::Direct2D::ID2D1RenderTarget) -> Result<()> {
         // A render target belongs to this frame: skip it while busy and invalidate for a later paint.
         let result = if let Ok(mut s) = self.state.try_borrow_mut() {
             s.paint(Some(rt))
@@ -1853,6 +1853,7 @@ impl Drop for Dock {
                     let _ = DestroyWindow(*hwnd);
                 }
             } else {
+                crate::glass::clear(self.hwnd);
                 let _ = DestroyWindow(self.hwnd);
             }
         }
@@ -2069,7 +2070,7 @@ impl State {
             || !self.tray_exits.is_empty()
     }
 
-    fn paint(&mut self, rt: Option<&windows::Win32::Graphics::Direct2D::ID2D1HwndRenderTarget>) -> Result<()> {
+    fn paint(&mut self, rt: Option<&windows::Win32::Graphics::Direct2D::ID2D1RenderTarget>) -> Result<()> {
         let _span = crate::util::perf::Span::new("dock_paint");
         let hwnd = self.hwnd;
         let now = self.motion_sample;
@@ -2145,7 +2146,7 @@ impl State {
         self.backdrop = backdrop;
         self.tint = tint;
         self.dark = dark;
-        self.palette = crate::theme::apply_backdrop(self.hwnd, dark, backdrop, true, tint);
+        self.palette = crate::theme::apply_rounded_backdrop(self.hwnd, dark, backdrop, tint);
         // Popups over the dock (flyouts, tooltips, window lists) wear the same color.
         for hwnd in [self.flyout, self.tip, self.windows] {
             crate::theme::apply_backdrop(hwnd, dark, backdrop, true, tint);
@@ -5876,6 +5877,10 @@ unsafe extern "system" fn foreground_moved(
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if msg == WM_WINDOWPOSCHANGED {
+        crate::glass::window_moved(hwnd);
+    }
+
     unsafe {
         let Some(filtered) = crate::theme::filter_broadcast(msg, wp, lp) else {
             return DefWindowProcW(hwnd, msg, wp, lp);
@@ -5893,7 +5898,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             return LRESULT(0);
         }
         if msg == WM_NCHITTEST {
-            return LRESULT(HTCLIENT as isize);
+            return crate::glass::hit_test(hwnd, lp);
         }
         if msg == WM_ERASEBKGND {
             return LRESULT(1);
@@ -7056,6 +7061,10 @@ mod tests {
     #[test]
     fn flyout_stays_below_menu_after_its_owner_is_raised() {
         unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+            if msg == WM_WINDOWPOSCHANGED {
+                crate::glass::window_moved(hwnd);
+            }
+
             unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
         }
         unsafe {

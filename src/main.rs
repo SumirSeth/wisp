@@ -16,6 +16,7 @@ mod drag;
 mod ease;
 mod editor;
 mod files;
+mod glass;
 mod history;
 mod hotkey;
 mod indexer;

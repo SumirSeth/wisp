@@ -4,7 +4,7 @@
 # the times in times.txt by -Slowdown to play it at real speed.
 # Run from the repository root after:
 #   cargo build --release --example launcher_demo --features perf-trace
-param([string]$Prefix = 'shot', [string]$Demo = 'target\release\examples\launcher_demo.exe', [string]$Phase = 'now', [string[]]$Themes = @('dark','light'), [int[]]$Dpis = @(96,120), [string[]]$States = @('dock','launcher'), [ValidateSet('pattern','wallpaper')][string]$Backdrop = 'pattern', [string]$Query = '', [int]$WaitSeconds = 3, [int]$Slowdown = 4)
+param([string]$Prefix = 'shot', [string]$Demo = 'target\release\examples\launcher_demo.exe', [string]$Phase = 'now', [string[]]$Themes = @('dark','light'), [int[]]$Dpis = @(96,120), [string[]]$States = @('dock','launcher'), [ValidateSet('pattern','wallpaper')][string]$Backdrop = 'pattern', [ValidateSet('bottom','left','right')][string]$Edge = 'bottom', [string]$Query = '', [int]$WaitSeconds = 3, [int]$Slowdown = 4)
 $ErrorActionPreference = 'Stop'
 New-Item -ItemType Directory -Force 'target\shots' | Out-Null
 Add-Type -AssemblyName System.Windows.Forms,System.Drawing
@@ -44,12 +44,14 @@ $form = New-Object CaptureBackdrop
 $form.FormBorderStyle = 'None'
 $form.StartPosition = 'Manual'
 $screen = [Windows.Forms.Screen]::PrimaryScreen.Bounds
-$form.Bounds = New-Object Drawing.Rectangle($screen.Left,($screen.Bottom-700),$screen.Width,700)
+$captureHeight = if ($Edge -eq 'bottom') { [Math]::Min(700,$screen.Height) } else { $screen.Height }
+$captureTop = $screen.Bottom - $captureHeight
+$form.Bounds = New-Object Drawing.Rectangle($screen.Left,$captureTop,$screen.Width,$captureHeight)
 $form.TopMost = $true
 $form.add_Paint({param($sender,$e)
  if ($Backdrop -eq 'wallpaper') {
   # Soft diagonal gradients, as on a desktop wallpaper, for README images.
-  $area = New-Object Drawing.Rectangle(0,0,$sender.Width,700)
+  $area = New-Object Drawing.Rectangle(0,0,$sender.Width,$sender.Height)
   $b = New-Object Drawing.Drawing2D.LinearGradientBrush($area,[Drawing.ColorTranslator]::FromHtml('#1b2a6b'),[Drawing.ColorTranslator]::FromHtml('#c2577a'),20.0)
   $blend = New-Object Drawing.Drawing2D.ColorBlend(3)
   $blend.Colors = @([Drawing.ColorTranslator]::FromHtml('#14204f'),[Drawing.ColorTranslator]::FromHtml('#5b3f9e'),[Drawing.ColorTranslator]::FromHtml('#e08a6b'))
@@ -60,7 +62,7 @@ $form.add_Paint({param($sender,$e)
  }
  # A bright pattern shows how much the acrylic blur lets through.
  $colors = @('#ff345c','#ffd731','#25dfbe','#35a8ff','#ae67ff')
- for($x=0;$x -lt $sender.Width;$x+=80) { for($y=0;$y -lt 700;$y+=80) {
+ for($x=0;$x -lt $sender.Width;$x+=80) { for($y=0;$y -lt $sender.Height;$y+=80) {
   $b=New-Object Drawing.SolidBrush([Drawing.ColorTranslator]::FromHtml($colors[(($x/80)+($y/80))%5])); $e.Graphics.FillRectangle($b,$x,$y,80,80); $b.Dispose()
  } }
 })
@@ -71,7 +73,7 @@ try {
  foreach($theme in $Themes) { foreach($dpi in $Dpis) { foreach($state in $States) {
   $env:APPDATA=Join-Path $PWD 'target\capture-data'
   New-Item -ItemType Directory -Force "$env:APPDATA\wisp-demo" | Out-Null
-  "theme = `"$theme`"`nposition = `"bottom`"`ndock = true`ndock_autohide = false`nhide_taskbar = false`nfile_search = false" | Set-Content "$env:APPDATA\wisp-demo\config.toml"
+  "theme = `"$theme`"`nposition = `"bottom`"`ndock_edge = `"$Edge`"`ndock = true`ndock_autohide = false`nhide_taskbar = false`nfile_search = false" | Set-Content "$env:APPDATA\wisp-demo\config.toml"
   $env:WISP_CAPTURE='1'; $env:DOCK_DEMO_DPI="$dpi"; $env:WISP_CAPTURE_QUERY=if($Query) {$Query} elseif($state -eq 'results8') {'e'} elseif($state -eq 'results1') {'zzzzzzzz'} else {'time'}; $env:WISP_FRAME_TIMING='1'; $env:WISP_CAPTURE_ROWS=if($state.StartsWith('results')) {$state.Substring(7)} else {'3'}
   if ($state.StartsWith('morph')) { $env:WISP_CAPTURE_MORPH=([int]$state.Substring(5)/100.0).ToString([Globalization.CultureInfo]::InvariantCulture) } else { Remove-Item Env:\WISP_CAPTURE_MORPH -ErrorAction SilentlyContinue }
   if ($state -eq 'reel') {
@@ -97,12 +99,12 @@ try {
   $p=Start-Process $Demo -ArgumentList $arg -PassThru -WindowStyle Hidden -RedirectStandardError (Join-Path $PWD "target\shots\$Prefix-$Phase-$state-$theme-$dpi.log")
   $until=[DateTime]::UtcNow.AddSeconds($WaitSeconds)
   while([DateTime]::UtcNow -lt $until) { [Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 30 }
-  $bmp=New-Object Drawing.Bitmap($screen.Width,700)
+  $bmp=New-Object Drawing.Bitmap($screen.Width,$captureHeight)
   $g=[Drawing.Graphics]::FromImage($bmp)
-  $g.CopyFromScreen($screen.Left,($screen.Bottom-700),0,0,$bmp.Size)
+  $g.CopyFromScreen($screen.Left,$captureTop,0,0,$bmp.Size)
   $path=Join-Path $PWD "target\shots\$Prefix-$Phase-$state-$theme-$dpi.png"
   $bmp.Save($path,[Drawing.Imaging.ImageFormat]::Png); $g.Dispose(); $bmp.Dispose()
-  $p.WaitForExit()
+  if (!$p.WaitForExit(10000)) { throw "Capture PID $($p.Id) did not exit" }
   Write-Output $path
  } } }
 } finally { $env:APPDATA=$originalAppData; $form.Close(); $form.Dispose(); Remove-Item Env:\WISP_CAPTURE,Env:\WISP_CAPTURE_SCENARIO,Env:\WISP_CAPTURE_DURATION_MS,Env:\WISP_CAPTURE_QUERY,Env:\DOCK_DEMO_DPI,Env:\WISP_CAPTURE_MORPH,Env:\WISP_CAPTURE_ROWS,Env:\WISP_FRAME_TIMING -ErrorAction SilentlyContinue }

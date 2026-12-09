@@ -541,6 +541,33 @@ pub fn apply_backdrop(
     palette
 }
 
+pub fn apply_rounded_backdrop(
+    hwnd: windows::Win32::Foundation::HWND,
+    dark: bool,
+    backdrop: crate::config::Backdrop,
+    tint: Option<Tint>,
+) -> Palette {
+    use crate::config::Backdrop;
+    let transparent = backdrop != Backdrop::Solid && transparency_available();
+    let palette = Palette::with_tint_on(
+        dark,
+        transparent,
+        backdrop == Backdrop::Mica,
+        tint.map(|tint| tint.on(backdrop)),
+    );
+    if !crate::glass::active(hwnd) {
+        apply_backdrop(hwnd, dark, Backdrop::Solid, true, tint);
+    }
+    match crate::glass::configure(hwnd, &palette, transparent) {
+        Ok(()) => palette,
+        Err(error) => {
+            eprintln!("Rounded backdrop: {error}");
+            crate::glass::clear(hwnd);
+            apply_backdrop(hwnd, dark, backdrop, true, tint)
+        }
+    }
+}
+
 /// Whether the call a surface's blur relies on succeeded. Persistent surfaces
 /// blur through composition and set no system backdrop, which Windows 10
 /// rejects, so a failed system call must not turn them opaque.
@@ -550,7 +577,7 @@ fn backdrop_call_succeeded(accent: bool, system: bool, composition: bool) -> boo
 
 /// The shared tint and hairline, in device-independent coordinates.
 pub fn paint_background(
-    rt: &windows::Win32::Graphics::Direct2D::ID2D1HwndRenderTarget,
+    rt: &windows::Win32::Graphics::Direct2D::ID2D1RenderTarget,
     brush: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
     palette: &Palette,
     _radius: f32,

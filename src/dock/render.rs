@@ -15,7 +15,7 @@ use windows::Win32::Graphics::Direct2D::{Common::*, *};
 use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, GetForegroundWindow};
-use windows::core::{PCWSTR, Result, w};
+use windows::core::{Interface, PCWSTR, Result, w};
 use windows_numerics::Matrix3x2;
 
 /// Vertical layout, in DIPs, shared by the app slots and the status parts.
@@ -35,7 +35,8 @@ pub enum WindowRows<'a> {
 }
 
 struct Target {
-    rt: ID2D1HwndRenderTarget,
+    rt: ID2D1RenderTarget,
+    composited: bool,
     brush: ID2D1SolidColorBrush,
     bitmaps: HashMap<String, (Arc<IconPixels>, ID2D1Bitmap)>,
     shield_bitmap: Option<(Arc<IconPixels>, ID2D1Bitmap)>,
@@ -110,7 +111,7 @@ impl Shared {
                 return Ok(shared.clone());
             }
             let shared = unsafe {
-                let factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
+                let factory = crate::glass::factory()?.cast()?;
                 let dw: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
                 let fonts = crate::render::Fonts::installed(&dw);
                 std::rc::Rc::new(Shared {
@@ -373,16 +374,23 @@ impl Renderer {
         self.update_formats(frame.layout_scale)?;
         self.ensure_side_time(frame)?;
         self.paint(hwnd, frame.dpi, frame.palette, |target, formats| {
-            background(target, frame.palette, frame.layout_scale);
+            if target.composited {
+                unsafe {
+                    target.rt.Clear(None);
+                }
+            } else {
+                background(target, frame.palette, frame.layout_scale);
+            }
             unsafe { draw(target, formats, frame) }.and_then(|()| draw_status(target, formats, frame))
         })
     }
 
-    pub fn draw_on(&mut self, rt: &ID2D1HwndRenderTarget, frame: &Frame) -> Result<()> {
+    pub fn draw_on(&mut self, rt: &ID2D1RenderTarget, frame: &Frame) -> Result<()> {
         self.update_formats(frame.layout_scale)?;
         if self.shared_target.as_ref().is_none_or(|t| t.rt != *rt) {
             self.shared_target = Some(Target {
                 rt: rt.clone(),
+                composited: false,
                 brush: unsafe { rt.CreateSolidColorBrush(&frame.palette.text, None)? },
                 bitmaps: HashMap::new(),
                 shield_bitmap: None,
@@ -770,7 +778,19 @@ impl Renderer {
                 width: client.right.max(1) as u32,
                 height: client.bottom.max(1) as u32,
             };
-            if self.target.is_none() {
+            if let Some(rt) = crate::glass::render_target(hwnd, dpi, None)? {
+                if self.target.as_ref().is_none_or(|target| target.rt != rt) {
+                    self.target = Some(Target {
+                        brush: rt.CreateSolidColorBrush(&palette.text, None)?,
+                        rt,
+                        composited: true,
+                        bitmaps: HashMap::new(),
+                        shield_bitmap: None,
+                        tray: HashMap::new(),
+                        size,
+                    });
+                }
+            } else if self.target.as_ref().is_none_or(|target| target.composited) {
                 let rt = self.shared.factory.CreateHwndRenderTarget(
                     &D2D1_RENDER_TARGET_PROPERTIES {
                         r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
@@ -789,7 +809,8 @@ impl Renderer {
                 rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
                 self.target = Some(Target {
                     brush: rt.CreateSolidColorBrush(&palette.text, None)?,
-                    rt,
+                    rt: rt.cast()?,
+                    composited: false,
                     bitmaps: HashMap::new(),
                     shield_bitmap: None,
                     tray: HashMap::new(),
@@ -797,14 +818,20 @@ impl Renderer {
                 });
             }
             let target = self.target.as_mut().unwrap();
-            if target.size.width != size.width || target.size.height != size.height {
-                target.rt.Resize(&size)?;
+            if !target.composited && (target.size.width != size.width || target.size.height != size.height) {
+                target.rt.cast::<ID2D1HwndRenderTarget>()?.Resize(&size)?;
                 target.size = size;
             }
             target.rt.SetDpi(dpi as f32, dpi as f32);
             target.rt.BeginDraw();
             let drawn = f(target, &self.formats);
-            let ended = target.rt.EndDraw(None, None);
+            let ended = target.rt.EndDraw(None, None).and_then(|()| {
+                if target.composited {
+                    crate::glass::present(hwnd)
+                } else {
+                    Ok(())
+                }
+            });
             let result = drawn.and(ended);
             if result.as_ref().is_err_and(|e| e.code() == D2DERR_RECREATE_TARGET) {
                 self.target = None;
@@ -830,7 +857,7 @@ fn app_bitmap(target: &mut Target, key: &str, pixels: &Arc<IconPixels>) -> Resul
 }
 
 fn cached_app_bitmap<'a>(
-    rt: &ID2D1HwndRenderTarget,
+    rt: &ID2D1RenderTarget,
     bitmaps: &'a mut HashMap<String, (Arc<IconPixels>, ID2D1Bitmap)>,
     key: &str,
     pixels: &Arc<IconPixels>,
@@ -841,7 +868,7 @@ fn cached_app_bitmap<'a>(
     Ok(&bitmaps[key].1)
 }
 
-fn create_app_bitmap(rt: &ID2D1HwndRenderTarget, pixels: &IconPixels) -> Result<ID2D1Bitmap> {
+fn create_app_bitmap(rt: &ID2D1RenderTarget, pixels: &IconPixels) -> Result<ID2D1Bitmap> {
     unsafe {
         rt.CreateBitmap(
             D2D_SIZE_U {
@@ -1285,7 +1312,7 @@ unsafe fn draw(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
 }
 
 fn text(
-    rt: &ID2D1HwndRenderTarget,
+    rt: &ID2D1RenderTarget,
     brush: &ID2D1SolidColorBrush,
     format: &IDWriteTextFormat,
     text: &str,

@@ -455,6 +455,8 @@ pub fn run() -> Result<()> {
             let _span = util::perf::Span::new("quit_launcher");
             LAUNCHER.with(|cell| cell.borrow_mut().take());
         }
+        let _span = util::perf::Span::new("quit_composition");
+        crate::glass::shutdown()?;
         util::perf::event("quit_com");
     }
     // After COM and OLE are released, which can wait as well.
@@ -472,7 +474,7 @@ struct Launcher {
     tray_icon: HICON,
     palette: Palette,
     dark: bool,
-    material: Option<crate::theme::MaterialKey>,
+    material: Option<(crate::theme::MaterialKey, bool)>,
     renderer: Renderer,
     dpi: u32,
     /// Screen coordinates of the launcher's left edge and its top edge, or its
@@ -1072,7 +1074,10 @@ impl Launcher {
         crate::theme::set_highlight(self.config.highlight());
         crate::theme::set_transparency(self.config.transparency);
         let tint = self.config.dock_tint();
-        let key = crate::theme::MaterialKey::new(dark, self.config.backdrop, tint);
+        let key = (
+            crate::theme::MaterialKey::new(dark, self.config.backdrop, tint),
+            self.unified(),
+        );
         if let Some(dock) = &mut self.dock {
             dock.apply_theme(dark, self.config.backdrop, tint);
         }
@@ -1081,7 +1086,12 @@ impl Launcher {
         }
         self.material = Some(key);
         // Use the dock's persistent material and color in either launcher placement.
-        self.palette = crate::theme::apply_backdrop(self.hwnd, dark, self.config.backdrop, true, tint);
+        self.palette = if self.unified() {
+            crate::theme::apply_rounded_backdrop(self.hwnd, dark, self.config.backdrop, tint)
+        } else {
+            crate::glass::clear(self.hwnd);
+            crate::theme::apply_backdrop(self.hwnd, dark, self.config.backdrop, true, tint)
+        };
         self.invalidate();
     }
 
@@ -2427,7 +2437,13 @@ impl Launcher {
             opacity: crate::morph::fades(opacity).1,
             dock_opacity: crate::morph::fades(opacity).0,
             content_size,
-            radius: crate::morph::radius(opacity),
+            radius: self.dock.as_ref().filter(|dock| dock.shared()).map_or(8.0, |dock| {
+                let rect = dock.resting_rect();
+                let short = (rect.right - rect.left).min(rect.bottom - rect.top) as f32;
+                let dock_radius = short * crate::glass::RADIUS_RATIO * 96.0 / self.dpi as f32;
+                dock_radius + (8.0 - dock_radius) * opacity
+            }),
+            expanded: opacity,
         };
         if let Err(e) = self.renderer.draw(self.hwnd, &frame, |rt| {
             if crate::morph::fades(opacity).0 > 0.0
@@ -3186,6 +3202,10 @@ fn replay_pending_messages() {
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if msg == WM_WINDOWPOSCHANGED {
+        crate::glass::window_moved(hwnd);
+    }
+
     if msg == WM_POWERBROADCAST && wparam.0 == PBT_APMRESUMEAUTOMATIC as usize {
         // The theme filter below only passes battery-saver power broadcasts.
         unsafe {
@@ -3357,7 +3377,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
         // This also covers the dock's menus: while one is open the launcher is
         // borrowed, so the dock's own handler above never sees the message.
         WM_NCACTIVATE => return unsafe { DefWindowProcW(hwnd, msg, wparam, LPARAM(-1)) },
-        WM_NCHITTEST => return LRESULT(HTCLIENT as isize),
+        WM_NCHITTEST => return crate::glass::hit_test(hwnd, lparam),
         WM_HOTKEY => {
             util::perf::input("hotkey_to_content");
             if !crate::native_settings::record_hotkey(lparam) {
@@ -3731,6 +3751,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             return LRESULT(0);
         }
         WM_DESTROY => unsafe {
+            crate::glass::clear(hwnd);
             with_launcher(Launcher::shutdown);
             PostQuitMessage(0);
         },
