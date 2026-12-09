@@ -68,6 +68,7 @@ Apps you opened recently rank higher. With the box empty, the launcher shows the
 | `cmd` · `taskmgr` · `regedit` | Find Windows tools by program name, in any Windows language |
 | `?invoice` | Find files only |
 | `^vis` · `term$` · `'note` · `!edge` | Match the start · the end · exactly · exclude |
+| `!yt cats` · `cats !w` | Search a site with a bang, anywhere in the query. `!yt` alone opens the site. |
 | `w code` | Switch to an open window |
 | `sqrt(2) * 10` | Calculate. <kbd>Enter</kbd> copies the result. |
 | `> ipconfig` | Run a command in Command Prompt |
@@ -165,7 +166,6 @@ Type `settings` in the launcher, or edit `%APPDATA%\wisp\config.toml`. Wisp's tr
 | `clear_search` | `false` | Starts with an empty box after you open a result |
 | `search_url` | Google | Web search URL. `{query}` is replaced by your search. |
 | `[[bangs]]` | none | Your own bangs, in the format of [Kagi's list](https://github.com/kagisearch/bangs): `t` is the trigger, `ts` more triggers, `s` the site's name and `u` the URL with `{{{s}}}` for your search. They win over the built-in ones, 57 common sites from Kagi's list. |
-| `[[bangs]]` | none | Your own bangs, in the format of [Kagi's list](https://github.com/kagisearch/bangs): `t` is the trigger, `ts` more triggers, `s` the site's name and `u` the URL with `{{{s}}}` for your search. They win over the built-in ones, which are about 60 common sites from Kagi's list. |
 | `file_search` | `true` | Searches file names |
 | `file_search_everything` | `true` | Uses [Everything](https://www.voidtools.com/) when it's running, on every drive. Otherwise the Windows Search index. |
 | `file_search_exclude` | `["node_modules", …]` | Folder names file search skips. Names that start with a dot are always skipped. |

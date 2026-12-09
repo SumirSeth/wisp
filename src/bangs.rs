@@ -62,7 +62,7 @@ impl Bang {
     pub fn url(&self, query: &str) -> String {
         if query.is_empty() {
             if self.flag("open_snap_domain")
-                && let Some(domain) = self.ad.as_deref().filter(|d| !d.is_empty())
+                && let Some(domain) = self.ad.as_deref().filter(|d| is_host(d))
             {
                 return format!("https://{domain}");
             }
@@ -87,19 +87,33 @@ impl Bang {
             Some("needs a trigger, t")
         } else if self.triggers().any(|t| t.is_empty() || t.contains(char::is_whitespace)) {
             Some("has a trigger with a space")
-        } else if !self.u.starts_with("http://") && !self.u.starts_with("https://") {
-            Some("needs a URL, u, that starts with https://")
+        } else if base(&self.u).is_none() {
+            Some("needs a URL, u, that starts with https:// and a host")
+        } else if self.ad.as_deref().is_some_and(|ad| !is_host(ad)) {
+            Some("needs a domain, ad, such as example.com")
         } else {
             None
         }
     }
 }
 
-/// `scheme://host/` of a URL template.
+/// `scheme://host/` of an http(s) URL template with a host.
 fn base(url: &str) -> Option<String> {
     let (scheme, rest) = url.split_once("://")?;
-    let host = rest.split(['/', '?', '#']).next().filter(|h| !h.is_empty())?;
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return None;
+    }
+    let host = rest.split(['/', '?', '#']).next().filter(|h| is_host(h))?;
     Some(format!("{scheme}://{host}/"))
+}
+
+/// A host name, with an optional port: no spaces, no placeholder, and at least
+/// one character that isn't a dot or a colon.
+fn is_host(host: &str) -> bool {
+    !host.contains("{{{")
+        && !host.contains(['/', '?', '#', '@', '\\'])
+        && !host.contains(char::is_whitespace)
+        && host.chars().any(|c| c != '.' && c != ':')
 }
 
 /// Percent-encodes `s` for a URL, with spaces as `+` or `%20`.
@@ -135,6 +149,12 @@ fn lookup<'a>(trigger: &str, custom: &'a [Bang]) -> Option<&'a Bang> {
     custom.iter().chain(built_in()).find(|bang| bang.has_trigger(&trigger))
 }
 
+/// Whether `trigger` (lowercase) leads to `bang`, and not to a config bang
+/// that took it over.
+fn owns(bang: &Bang, trigger: &str, custom: &[Bang]) -> bool {
+    lookup(trigger, custom).is_some_and(|owner| std::ptr::eq(owner, bang))
+}
+
 /// A bang found in a query.
 #[derive(Debug, PartialEq)]
 pub struct Found<'a> {
@@ -145,43 +165,56 @@ pub struct Found<'a> {
     pub query: String,
 }
 
-/// The first word that is `!` and a known trigger, anywhere in the query.
+/// The first word that is `!` and a known trigger, anywhere in the query: at
+/// the start or after whitespace. The query keeps its other text as typed,
+/// without the bang and the space after it.
 pub fn find<'a>(query: &str, custom: &'a [Bang]) -> Option<Found<'a>> {
-    let words: Vec<&str> = query.split_whitespace().collect();
-    words.iter().enumerate().find_map(|(index, word)| {
-        let trigger = word.strip_prefix('!').filter(|t| !t.is_empty())?;
-        let bang = lookup(trigger, custom)?;
-        let rest: Vec<&str> = words
-            .iter()
-            .enumerate()
-            .filter(|&(i, _)| i != index)
-            .map(|(_, w)| *w)
-            .collect();
-        Some(Found {
-            bang,
-            trigger: trigger.to_lowercase(),
-            query: rest.join(" "),
-        })
-    })
+    let mut from = 0;
+    while let Some(offset) = query[from..].find('!') {
+        let start = from + offset;
+        let after = start + 1;
+        let end = query[after..]
+            .find(char::is_whitespace)
+            .map_or(query.len(), |i| after + i);
+        let at_word_start = query[..start].chars().next_back().is_none_or(char::is_whitespace);
+        if at_word_start
+            && end > after
+            && let Some(bang) = lookup(&query[after..end], custom)
+        {
+            let before = query[..start].trim();
+            let rest = query[end..].trim();
+            let text = match (before.is_empty(), rest.is_empty()) {
+                (true, _) => rest.to_owned(),
+                (_, true) => before.to_owned(),
+                _ => format!("{before} {rest}"),
+            };
+            return Some(Found {
+                bang,
+                trigger: query[after..end].to_lowercase(),
+                query: text,
+            });
+        }
+        from = end.max(after);
+    }
+    None
 }
 
 /// Bangs with a trigger that starts with `prefix`, for a query that is only a
-/// bang being typed. Each comes with its best matching trigger: exact matches
-/// first, then shorter triggers. A built-in bang whose trigger the config
-/// took over is left out.
+/// bang being typed. Each site comes with its best trigger that still leads to
+/// it: exact matches first, then shorter triggers. A trigger the config took
+/// over counts for the config's bang, and the built-in site keeps its others.
 pub fn suggest<'a>(prefix: &str, custom: &'a [Bang], limit: usize) -> Vec<(&'a str, &'a Bang)> {
     let prefix = prefix.to_lowercase();
     let mut found: Vec<(&str, &Bang)> = Vec::new();
     for bang in custom.iter().chain(built_in()) {
         let best = bang
             .triggers()
-            .filter(|t| t.to_lowercase().starts_with(&prefix))
+            .filter(|t| {
+                let t = t.to_lowercase();
+                t.starts_with(&prefix) && owns(bang, &t, custom)
+            })
             .min_by_key(|t| (t.to_lowercase() != prefix, t.chars().count()));
-        let Some(trigger) = best else { continue };
-        let taken = found
-            .iter()
-            .any(|(_, other)| bang.triggers().any(|t| other.has_trigger(&t.to_lowercase())));
-        if !taken {
+        if let Some(trigger) = best {
             found.push((trigger, bang));
         }
     }
@@ -226,6 +259,12 @@ mod tests {
             assert_eq!(found.trigger, "yt");
         }
         assert_eq!(find("funny !yt cats", &[]).unwrap().query, "funny cats");
+        // The rest of the query stays as typed, double spaces included.
+        assert_eq!(find("  a  b !yt c  d ", &[]).unwrap().query, "a  b c  d");
+        assert_eq!(find("!yt\tcats", &[]).unwrap().query, "cats");
+        // No `!` at all, or a bang inside a word later on.
+        assert_eq!(find("plain words", &[]), None);
+        assert_eq!(find("wow! !yt cats", &[]).unwrap().query, "wow! cats");
         // Another trigger of the same bang.
         assert_eq!(find("!youtube cats", &[]).unwrap().bang.s, "YouTube");
         // Not a bang: unknown, a bare `!`, or `!` inside a word.
@@ -272,9 +311,18 @@ mod tests {
         assert_eq!(found.bang.url(&found.query), "https://invidious.example/search?q=cats");
         // YouTube's other triggers still work.
         assert_eq!(find("!youtube cats", &custom).unwrap().bang.s, "YouTube");
+        // The override is per trigger: `yt` suggests the config's bang, and
+        // YouTube is still suggested by the triggers it kept, such as `ytb`.
         let suggested = suggest("yt", &custom, 8);
         assert_eq!(suggested[0], ("yt", &custom[0]));
-        assert!(suggested.iter().all(|(_, b)| b.s != "YouTube"));
+        assert!(
+            suggested.iter().any(|&(t, b)| b.s == "YouTube" && t == "ytb"),
+            "{suggested:?}"
+        );
+        let suggested = suggest("y", &custom, 8);
+        assert!(suggested.contains(&("yt", &custom[0])), "{suggested:?}");
+        let youtube = suggested.iter().find(|(_, b)| b.s == "YouTube").expect("YouTube");
+        assert_eq!(youtube.0, "you");
     }
 
     #[test]
@@ -295,12 +343,31 @@ mod tests {
             bang("two words", "https://example.com/?q={{{s}}}"),
             bang("nourl", ""),
             bang("ftp", "ftp://example.com/{{{s}}}"),
+            bang("nohost", "https://"),
+            bang("slash", "https:///search?q={{{s}}}"),
+            bang("placeholder", "https://{{{s}}}"),
+            bang("dots", "https://./?q={{{s}}}"),
+            Bang {
+                ad: Some("https://bad.example".into()),
+                ..bang("badsnap", "https://example.com/?q={{{s}}}")
+            },
+            Bang {
+                ad: Some("snap.example.com".into()),
+                ..bang("snap", "HTTPS://example.com:8080/?q={{{s}}}")
+            },
         ];
         let warning = drop_unusable(&mut custom).unwrap();
-        assert_eq!(custom.len(), 1);
-        assert_eq!(warning.lines().count(), 4, "{warning}");
+        let kept: Vec<&str> = custom.iter().map(|b| b.t.as_str()).collect();
+        assert_eq!(kept, ["ok", "snap"]);
+        assert_eq!(warning.lines().count(), 9, "{warning}");
         assert!(warning.contains("\"nourl\" needs a URL"), "{warning}");
+        assert!(warning.contains("\"nohost\" needs a URL"), "{warning}");
+        assert!(warning.contains("\"badsnap\" needs a domain"), "{warning}");
         assert_eq!(drop_unusable(&mut custom), None);
+        // A broken URL never shadows a built-in trigger.
+        let mut custom = vec![bang("yt", "https://")];
+        drop_unusable(&mut custom);
+        assert_eq!(find("!yt cats", &custom).unwrap().bang.s, "YouTube");
     }
 
     #[test]
