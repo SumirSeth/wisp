@@ -96,6 +96,9 @@ pub struct Config {
     pub file_search_exclude: Vec<String>,
     pub file_search_everything: bool,
     pub window_list: WindowListMode,
+    /// Your own bangs, in Kagi's format. They win over the built-in ones.
+    #[serde(default)]
+    pub bangs: Vec<crate::bangs::Bang>,
 }
 
 impl Default for Config {
@@ -150,10 +153,15 @@ impl Config {
         let mut config = Self::parse(&text).map_err(|e| format!("config.toml: {}", e.message()))?;
         config.max_results = config.max_results.clamp(1, 20);
         config.dock_icon_size = config.dock_icon_size.clamp(24, 40);
-        let warning = match (config.drop_unusable_color(), config.drop_unusable_edge()) {
-            (Some(color), Some(edge)) => Some(format!("{color}\n{edge}")),
-            (color, edge) => color.or(edge),
-        };
+        let warnings: Vec<String> = [
+            config.drop_unusable_color(),
+            config.drop_unusable_edge(),
+            crate::bangs::drop_unusable(&mut config.bangs),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        let warning = (!warnings.is_empty()).then(|| warnings.join("\n"));
         Ok((config, warning))
     }
 
@@ -526,6 +534,20 @@ window_list = \"multiple\" # titles
         assert!(config.drop_unusable_edge().unwrap().contains("top"));
         assert_eq!(config.dock_edge, "bottom");
         assert_eq!(config.max_results, 5);
+    }
+
+    #[test]
+    fn bangs_from_the_config_load_in_kagis_format() {
+        assert!(Config::parse("").unwrap().bangs.is_empty());
+        let config = Config::parse(
+            "max_results = 5\n\n[[bangs]]\nt = \"rs\"\nts = [\"rust\"]\ns = \"Docs.rs\"\nd = \"docs.rs\"\nu = \"https://docs.rs/releases/search?query={{{s}}}\"\nfmt = [\"url_encode_placeholder\"]\n\n[[bangs]]\nt = \"x\"\n",
+        )
+        .unwrap();
+        assert_eq!(config.max_results, 5);
+        assert_eq!(config.bangs.len(), 2);
+        assert_eq!(config.bangs[0].ts, ["rust"]);
+        assert_eq!(config.bangs[1].u, "");
+        assert!(Config::parse("bangs = 3").is_err());
     }
 
     #[test]

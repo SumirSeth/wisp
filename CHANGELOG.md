@@ -4,6 +4,10 @@ User-facing changes in each release. Each release on GitHub lists these notes an
 
 ## Unreleased
 
+### New
+
+- Bangs search a site from the launcher: type `!yt cats` or `cats !yt`. `!yt` alone opens YouTube, and typing `!g` lists the bangs that start with it. 57 common sites from Kagi's open list are built in, with Kagi's triggers. Add your own with `[[bangs]]` in the config, in Kagi's format; they win over the built-in ones. (#176, by @RayTrunk, fixes #95)
+
 ### Fixes
 
 - Wisp checks for updates again after a failed check, waking from sleep or reconnecting. The update notification can appear again if Windows missed it, and Settings shows the last check result.
