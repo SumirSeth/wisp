@@ -301,9 +301,6 @@ impl Frame<'_> {
         self.items.len().saturating_sub(self.scroll).min(self.capacity)
     }
 
-    /// Down a side each part keeps its horizontal drawing, but moves to its
-    /// own band: the along coordinate becomes the band's top, and the cross
-    /// origin centers the part in the column. Across the bottom nothing moves.
     /// Down a side, draws a compact part (the chevron or a tray icon) that
     /// runs `run` DIPs from `along`: its bottom-dock tile centre lands on the
     /// part's centre, `left` lands on `cross`.
@@ -312,10 +309,9 @@ impl Frame<'_> {
         base * Matrix3x2::translation(self.snap(cross - left), self.snap(along + run / 2.0 - middle))
     }
 
-    /// Centers the full-height drawing in a shorter side band.
-    fn band(&self, base: Matrix3x2, along: f32, cross: f32, run: f32) -> Matrix3x2 {
-        let shift = (run - logic::height(self.layout_scale)) / 2.0;
-        base * Matrix3x2::translation(self.snap(cross - along), self.snap(along + shift))
+    /// Places the drawing in its band down a side.
+    fn band(&self, base: Matrix3x2, along: f32, cross: f32) -> Matrix3x2 {
+        base * Matrix3x2::translation(self.snap(cross - along), self.snap(along))
     }
 
     /// Rounds a DIP coordinate to the nearest physical pixel, for crisp edges.
@@ -1120,13 +1116,17 @@ unsafe fn draw(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
         let cross = frame
             .layout
             .cross_left(frame.layout.apps.cross(frame.layout_scale), frame.layout_scale);
-        let slot = frame.layout.apps.step(frame.layout_scale);
+        let slot = if frame.edge.vertical() {
+            frame.layout.apps.cross(frame.layout_scale)
+        } else {
+            frame.layout.apps.step(frame.layout_scale)
+        };
         for index in usize::from(!frame.layout.launcher)..=running {
             let item = index.checked_sub(1).and_then(|i| items.get(i + scroll));
             let transition = item.and_then(|item| frame.app_motion.get(&item.key));
             let (draw_x, opacity) = motion::app_slot(frame.layout, index, *scroll, frame.layout_scale, transition, now);
             if frame.edge.vertical() {
-                target.rt.SetTransform(&frame.band(base, draw_x, cross, slot));
+                target.rt.SetTransform(&frame.band(base, draw_x, cross));
             }
             let active = item.is_some_and(|item| item.windows.iter().any(|window| window.hwnd == foreground));
             let attention = if has_attention {
@@ -1158,16 +1158,13 @@ unsafe fn draw(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
             if progress > 0.0 {
                 let mut color = p.row_selected;
                 color.a *= crate::ease::smoothstep(progress) * opacity;
-                let inset = 2.0 * frame.layout_scale;
-                let left = draw_x + inset;
-                let right = draw_x + slot - inset;
-                if frame.edge.vertical() {
-                    let middle = logic::height(frame.layout_scale) / 2.0;
-                    let half = slot / 2.0 - inset;
-                    tile_span(target, frame, (left, middle - half), (right, middle + half), &color);
-                } else {
-                    tile(target, frame, left, right, &color);
-                }
+                tile(
+                    target,
+                    frame,
+                    draw_x + 2.0 * frame.layout_scale,
+                    draw_x + slot - 2.0 * frame.layout_scale,
+                    &color,
+                );
             }
             let lift = if item.is_some() {
                 2.0 * crate::ease::smoothstep(progress)
@@ -1272,7 +1269,7 @@ unsafe fn draw(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
             }
             let along = frame.layout.app_exit_left(position, *scroll, frame.layout_scale);
             if frame.edge.vertical() {
-                target.rt.SetTransform(&frame.band(base, along, cross, slot));
+                target.rt.SetTransform(&frame.band(base, along, cross));
             }
             let size = *app_icon_size * motion::zoom(opacity);
             let top = ICON_CENTER_Y * frame.layout_scale - size / 2.0;
@@ -1368,7 +1365,7 @@ fn draw_status(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
     }
     let mut previous_right = None;
     for (_, left, width) in frame.layout.sections(frame.layout_scale) {
-        if previous_right.is_some_and(|right| left - right > logic::OWN_INNER_GAP * frame.layout_scale + 0.01) {
+        if previous_right.is_some_and(|right| left - right > frame.layout.own_inner_gap(frame.layout_scale) + 0.01) {
             separator(target, frame, left - logic::separator_width(frame.layout_scale) / 2.0);
         }
         previous_right = Some(left + width);
@@ -1385,7 +1382,7 @@ fn draw_status(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
                     .and_then(|motion| motion.inline);
                 (
                     shown,
-                    motion::inline_slot(left, index, frame.layout_scale, transition, frame.now),
+                    motion::inline_slot(left, index, frame.edge, frame.layout_scale, transition, frame.now),
                 )
             })
         } else {
@@ -1408,12 +1405,7 @@ fn draw_status(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
             let transform = if compact {
                 frame.compact(base_transform, left, along, run, cross)
             } else {
-                frame.band(
-                    base_transform,
-                    along,
-                    cross,
-                    frame.layout.part_along(part, frame.layout_scale),
-                )
+                frame.band(base_transform, along, cross)
             };
             unsafe { target.rt.SetTransform(&transform) };
         }
@@ -1495,7 +1487,7 @@ fn draw_status(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
                         Part::Icon(item) => logic::STATUS_ITEMS.map(|candidate| candidate == item),
                         _ => frame.layout.status.group,
                     };
-                    for (item, mut x, y, size) in logic::status_cells(group) {
+                    for (item, mut x, y, size) in logic::status_cells(group, frame.edge) {
                         let own = matches!(part, Part::Icon(_));
                         if own {
                             x = ((right - left) / frame.layout_scale - size) / 2.0;
@@ -1525,7 +1517,7 @@ fn draw_status(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
                             continue;
                         }
                         let (glyph, present, low) = cells[i];
-                        let full = size > logic::STATUS_CELL;
+                        let full = size > logic::status_cell_size(frame.edge);
                         let detail = size / 20.0;
                         let scale = frame.layout_scale;
                         let mut color = if low { p.warning } else { p.icon };
@@ -1617,15 +1609,15 @@ fn draw_status(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
         }
     }
     if let Some(base) = frame.layout.section_left(logic::Section::Tray, frame.layout_scale) {
-        let chevron = frame.layout.tray.map_or(0.0, |tray| tray.chevron_width());
+        let chevron = frame.layout.tray.map_or(0.0, |tray| tray.chevron_width(frame.edge));
+        let tray_width = Part::Tray(0).width(frame.edge);
         for exit in frame.tray_exits {
             let Some(inline) = exit.motion.inline else { continue };
             let (position, opacity, _) = inline.value(frame.now);
-            let along = base + (chevron + (position + 0.5) * logic::TRAY_W) * frame.layout_scale;
+            let along = base + (chevron + (position + 0.5) * tray_width) * frame.layout_scale;
             let mut x = along;
             if frame.edge.vertical() {
-                let width = frame.layout.part_width(Part::Tray(0), frame.layout_scale);
-                let cross = frame.layout.cross_left(width, frame.layout_scale) + width / 2.0;
+                let cross = frame.layout.cross(frame.layout_scale) / 2.0;
                 // `along` is the icon's centre here, so it runs no further.
                 unsafe {
                     target

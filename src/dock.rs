@@ -1788,7 +1788,7 @@ impl Dock {
         let scale = logic::layout_scale(self.app_icon_size.get());
         let margin = self.margin.get();
         // On the edge, the dock needs no room below it, and none above.
-        logic::height(scale)
+        logic::dock_cross(self.edge.get(), scale)
             + if margin > 0.0 {
                 2.0 * logic::margin(margin, scale)
             } else {
@@ -3312,14 +3312,14 @@ impl State {
     /// bottom, the column's width down a side.
     fn cross_px(&self) -> i32 {
         let scale = self.dpi as f32 / 96.0;
-        (logic::height(logic::layout_scale(self.app_icon_size)) * scale).round() as i32
+        (logic::dock_cross(self.edge, logic::layout_scale(self.app_icon_size)) * scale).round() as i32
     }
 
     /// The same capacity and rounding for placement and a prospective edge hold.
     fn dimensions(&self, available_px: i32, dpi: u32, scroll: usize) -> (usize, usize, i32, i32, usize) {
         let scale = dpi as f32 / 96.0;
         let layout_scale = logic::layout_scale(self.app_icon_size);
-        let cross = (logic::height(layout_scale) * scale).round() as i32;
+        let cross = (logic::dock_cross(self.edge, layout_scale) * scale).round() as i32;
         let available = available_px as f32 / scale - 8.0 * layout_scale;
         if self.edge.vertical() {
             let row = self.fit_side(
@@ -3438,7 +3438,13 @@ impl State {
     }
 
     fn publish_minimize_target(&self, monitor: HMONITOR, dock: RECT, dpi: u32) {
-        let band = (logic::slot(logic::layout_scale(self.app_icon_size)) * dpi as f32 / 96.0).round() as i32;
+        let layout_scale = logic::layout_scale(self.app_icon_size);
+        let band = if self.edge.vertical() {
+            logic::dock_cross(self.edge, layout_scale)
+        } else {
+            logic::slot(layout_scale)
+        };
+        let band = (band * dpi as f32 / 96.0).round() as i32;
         crate::minimize::set(monitor, crate::minimize::target_rect(self.edge, dock, band));
     }
 
@@ -3665,6 +3671,7 @@ impl State {
         Some(motion::inline_slot(
             left,
             position,
+            row.edge,
             scale,
             transition,
             self.motion_sample,

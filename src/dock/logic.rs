@@ -1272,16 +1272,16 @@ pub const MARGIN: f32 = 9.0;
 /// The largest gap below the dock `dock_margin` allows, in DIPs.
 pub const MAX_MARGIN: f32 = 24.0;
 pub const SLOT: f32 = 44.0;
+pub const SIDE_SLOT: f32 = 48.0;
 pub const OWN_ICON_W: f32 = 28.0;
-pub const OWN_INNER_GAP: f32 = 2.0;
-const CONTROL_BAND: f32 = 50.0;
 
 /// Reserve the widest percentage at every value, including missing hardware.
-pub fn own_icon_width(item: StatusItem, percent_width: f32) -> f32 {
+pub fn own_icon_width(item: StatusItem, percent_width: f32, edge: Edge) -> f32 {
+    let extra = if edge.vertical() { 4.0 } else { 2.0 };
     match item {
-        StatusItem::Sound => (17.0f32.max(percent_width) + 2.0).min(44.0),
-        StatusItem::Battery => (17.0f32.max(percent_width) + 2.0).min(48.0),
-        _ => OWN_ICON_W,
+        StatusItem::Sound => (17.0f32.max(percent_width) + extra).min(42.0 + extra),
+        StatusItem::Battery => (17.0f32.max(percent_width) + extra).min(46.0 + extra),
+        _ => Part::Icon(item).width(edge),
     }
 }
 
@@ -1311,6 +1311,14 @@ pub fn margin(margin: f32, scale: f32) -> f32 {
 pub fn slot(scale: f32) -> f32 {
     SLOT * scale
 }
+
+pub fn dock_cross(edge: Edge, scale: f32) -> f32 {
+    if edge.vertical() {
+        SIDE_SLOT * scale
+    } else {
+        height(scale)
+    }
+}
 pub fn pad(scale: f32) -> f32 {
     PAD * scale
 }
@@ -1333,14 +1341,18 @@ impl AppLayout {
     pub fn gap(self) -> f32 {
         if self.divider() { SEPARATOR } else { 0.0 }
     }
-    /// The slot pitch along any dock edge.
+    /// The slot pitch along the dock.
     pub fn step(self, scale: f32) -> f32 {
-        slot(scale)
+        if self.edge.vertical() {
+            height(scale)
+        } else {
+            slot(scale)
+        }
     }
     /// What a slot spans across the dock.
     pub fn cross(self, scale: f32) -> f32 {
         if self.edge.vertical() {
-            slot(scale)
+            SIDE_SLOT * scale
         } else {
             height(scale)
         }
@@ -1511,52 +1523,33 @@ pub struct RowLayout {
 }
 
 impl RowLayout {
+    pub fn own_inner_gap(self, scale: f32) -> f32 {
+        if self.edge.vertical() { 4.0 * scale } else { 2.0 * scale }
+    }
+
     /// Blocks along the dock, in DIPs from its start: left to right across
     /// the bottom, top to bottom down a side.
     pub fn sections(self, scale: f32) -> impl Iterator<Item = (Section, f32, f32)> {
         let mut x = pad(scale);
         let mut previous = None;
         self.order.into_iter().filter_map(move |section| {
-            let width = {
-                let along = match section {
-                    Section::Launcher if self.launcher => self.apps.step(1.0),
-                    Section::Launcher => 0.0,
-                    Section::Apps => self.apps.count as f32 * self.apps.step(1.0) + self.apps.gap(),
-                    Section::Tray => self.tray.map_or(0.0, |tray| {
-                        tray.chevron_width() + tray.inline.min(MAX_INLINE) as f32 * TRAY_W
-                    }),
-                    Section::Status => {
-                        if self.status.group.contains(&true) {
-                            STATUS_W
-                        } else {
-                            0.0
-                        }
-                    }
-                    Section::Icon(item) => {
-                        if self.status.icons[item as usize] {
-                            own_icon_width(item, self.percent_width)
-                        } else {
-                            0.0
-                        }
-                    }
-                    Section::Clock => CLOCK_W,
-                };
-                // Side status and clock controls share a band height.
-                if along > 0.0
-                    && self.edge.vertical()
-                    && matches!(section, Section::Status | Section::Icon(_) | Section::Clock)
-                {
-                    CONTROL_BAND
-                } else {
-                    along
-                }
+            let width = match section {
+                Section::Launcher if self.launcher => self.apps.step(1.0),
+                Section::Apps => self.apps.count as f32 * self.apps.step(1.0) + self.apps.gap(),
+                Section::Tray => self.tray.map_or(0.0, |tray| {
+                    tray.chevron_width(self.edge) + tray.inline.min(MAX_INLINE) as f32 * Part::Tray(0).width(self.edge)
+                }),
+                Section::Status if self.status.group.contains(&true) => self.part_along(Part::Status, 1.0),
+                Section::Icon(item) if self.status.icons[item as usize] => self.part_along(Part::Icon(item), 1.0),
+                Section::Clock => self.part_along(Part::Clock, 1.0),
+                _ => 0.0,
             } * scale;
             if width == 0.0 {
                 return None;
             }
             if previous.is_some() {
                 x += if matches!((previous, section), (Some(Section::Icon(_)), Section::Icon(_))) {
-                    OWN_INNER_GAP * scale
+                    self.own_inner_gap(scale)
                 } else {
                     separator_width(scale)
                 };
@@ -1605,11 +1598,9 @@ impl RowLayout {
         }
     }
 
-    /// What the dock spans across its own direction: the bottom bar's height,
-    /// and the same thickness down a side so the column never grows to fit the
-    /// clock.
+    /// The bar's height across the bottom or its thickness down a side.
     pub fn cross(self, scale: f32) -> f32 {
-        height(scale)
+        dock_cross(self.edge, scale)
     }
 
     /// Where a block `width` DIPs wide starts across the dock.
@@ -1662,7 +1653,10 @@ impl RowLayout {
             Part::Chevron => return None,
             Part::Tray(index) if self.tray.is_some_and(|tray| index < tray.inline.min(MAX_INLINE)) => {
                 let tray = self.tray.unwrap();
-                (Section::Tray, tray.chevron_width() + index as f32 * TRAY_W)
+                (
+                    Section::Tray,
+                    tray.chevron_width(self.edge) + index as f32 * part.width(self.edge),
+                )
             }
             Part::Tray(_) => return None,
             Part::Status => (Section::Status, 0.0),
@@ -1676,11 +1670,8 @@ impl RowLayout {
     /// it is how far the block runs.
     pub fn part_width(self, part: Part, scale: f32) -> f32 {
         match part {
-            Part::Icon(item) => own_icon_width(item, self.percent_width) * scale,
-            // The side clock keeps only the time, so it fills the bar's
-            // thickness instead of the bottom clock's two-line width.
-            Part::Clock if self.edge.vertical() => height(scale),
-            _ => part.width_scaled(scale),
+            Part::Icon(item) => own_icon_width(item, self.percent_width, self.edge) * scale,
+            _ => part.width(self.edge) * scale,
         }
     }
 
@@ -1698,7 +1689,7 @@ impl RowLayout {
     /// and for the tray down a side, one band for the other side parts.
     pub fn part_along(self, part: Part, scale: f32) -> f32 {
         if self.edge.vertical() && !matches!(part, Part::Chevron | Part::Tray(_)) {
-            CONTROL_BAND * scale
+            height(scale)
         } else {
             self.part_width(part, scale)
         }
@@ -1779,27 +1770,38 @@ pub const TRAY_W: f32 = 27.0;
 pub const STATUS_W: f32 = 42.0;
 pub const STATUS_CELL: f32 = 18.0;
 
+pub fn status_cell_size(edge: Edge) -> f32 {
+    if edge.vertical() { 20.0 } else { STATUS_CELL }
+}
+
 /// Top-left of a matrix cell, relative to its slot, in DIPs.
-pub fn status_cell(index: usize) -> (f32, f32) {
+pub fn status_cell(index: usize, edge: Edge) -> (f32, f32) {
+    let size = status_cell_size(edge);
     (
-        3.0 + (index % 2) as f32 * STATUS_CELL,
-        10.0 + (index / 2) as f32 * STATUS_CELL,
+        Part::Status.width(edge) / 2.0 - size + (index % 2) as f32 * size,
+        HEIGHT / 2.0 - size + (index / 2) as f32 * size,
     )
 }
 /// Visible matrix cells in home order.
-pub fn status_cells(group: [bool; 4]) -> Vec<(StatusItem, f32, f32, f32)> {
+pub fn status_cells(group: [bool; 4], edge: Edge) -> Vec<(StatusItem, f32, f32, f32)> {
     let count = group.iter().filter(|&&shown| shown).count();
+    let width = Part::Status.width(edge);
+    let cell = status_cell_size(edge);
     let mut cells = Vec::new();
     for (i, item) in STATUS_ITEMS.into_iter().enumerate() {
         if !group[i] {
             continue;
         }
         let (x, y, size) = match count {
-            1 => (7.0, 14.0, 28.0),
-            2 => (3.0 + cells.len() as f32 * STATUS_CELL, 19.0, STATUS_CELL),
+            1 => ((width - 28.0) / 2.0, 14.0, 28.0),
+            2 => (
+                width / 2.0 - cell + cells.len() as f32 * cell,
+                (HEIGHT - cell) / 2.0,
+                cell,
+            ),
             _ => {
-                let (x, y) = status_cell(i);
-                (x, y, STATUS_CELL)
+                let (x, y) = status_cell(i, edge);
+                (x, y, cell)
             }
         };
         cells.push((item, x, y, size));
@@ -2036,7 +2038,14 @@ pub enum Part {
 }
 
 impl Part {
-    pub fn width(self) -> f32 {
+    pub fn width(self, edge: Edge) -> f32 {
+        if edge.vertical() {
+            return match self {
+                Part::Chevron => 28.0,
+                Part::Tray(_) | Part::Icon(_) => 32.0,
+                Part::Status | Part::Clock => SIDE_SLOT,
+            };
+        }
         match self {
             Part::Chevron => CHEVRON_W,
             Part::Tray(_) => TRAY_W,
@@ -2044,10 +2053,6 @@ impl Part {
             Part::Icon(_) => OWN_ICON_W,
             Part::Clock => CLOCK_W,
         }
-    }
-
-    pub fn width_scaled(self, scale: f32) -> f32 {
-        self.width() * scale
     }
 }
 
@@ -2059,8 +2064,8 @@ pub struct TrayLayout {
 }
 
 impl TrayLayout {
-    pub(super) fn chevron_width(self) -> f32 {
-        if self.overflow { CHEVRON_W } else { 0.0 }
+    pub(super) fn chevron_width(self, edge: Edge) -> f32 {
+        if self.overflow { Part::Chevron.width(edge) } else { 0.0 }
     }
 }
 
@@ -2366,12 +2371,12 @@ mod tests {
             percent_width: 34.0,
             edge: Edge::Left,
         };
-        // The tray keeps its compact bottom-dock run down a side.
+        // The side tray keeps a shorter run than the full-height bands.
         let (_, _, run) = row
             .sections(1.0)
             .find(|&(section, _, _)| section == Section::Tray)
             .unwrap();
-        assert_eq!(run, 5.0 * TRAY_W);
+        assert_eq!(run, 5.0 * 32.0);
         let available = row.width(1.0) - 1.0;
         let fitted = row.fit_side(available, 1.0, 0);
         assert_eq!(fitted.apps.count, 1);
@@ -2380,11 +2385,11 @@ mod tests {
         assert!(tray.overflow);
         assert!(fitted.width(1.0) <= available);
 
-        let shorter = row.fit_side(219.0, 1.0, 0);
+        let shorter = row.fit_side(270.0, 1.0, 0);
         assert_eq!(shorter.apps.count, 0);
         assert_eq!(shorter.tray.unwrap().inline, 0);
         assert!(shorter.tray.unwrap().overflow);
-        assert!(shorter.width(1.0) <= 219.0);
+        assert!(shorter.width(1.0) <= 270.0);
     }
 
     #[test]
@@ -2406,17 +2411,15 @@ mod tests {
             edge: Edge::Left,
         };
         let scale = 1.0;
-        assert_eq!(row.apps.step(scale), 44.0);
-        assert_eq!(row.apps.cross(scale), 44.0);
-        // The side dock is as thin as the bottom bar, not padded out to fit
-        // the clock's two-line date.
-        assert_eq!(row.cross(scale), height(scale));
-        assert_eq!(row.part_width(Part::Clock, scale), height(scale));
-        assert_eq!(row.part_along(Part::Clock, scale), 50.0);
+        assert_eq!(row.apps.step(scale), HEIGHT);
+        assert_eq!(row.apps.cross(scale), SIDE_SLOT);
+        assert_eq!(row.cross(scale), SIDE_SLOT);
+        assert_eq!(row.part_width(Part::Clock, scale), SIDE_SLOT);
+        assert_eq!(row.part_along(Part::Clock, scale), HEIGHT);
         assert!(row.width(scale) > row.apps.step(scale) * 3.0);
         let cross = row.cross_left(row.apps.cross(scale), scale);
         assert_eq!(row.hit(row.left(1, scale) + 1.0, cross + 1.0, scale), Some(1));
-        assert_eq!(row.hit(row.left(1, scale) + 1.0, 0.0, scale), None);
+        assert_eq!(row.hit(row.left(1, scale) + 1.0, SIDE_SLOT, scale), None);
         let without_search = RowLayout {
             launcher: false,
             order: section_order(["clock", "apps"]),
@@ -2554,10 +2557,10 @@ mod tests {
             for item in STATUS_ITEMS {
                 let part = Part::Icon(item);
                 let left = row.part_left(part, scale).unwrap();
-                let width = own_icon_width(item, row.percent_width) * scale;
+                let width = own_icon_width(item, row.percent_width, row.edge) * scale;
                 assert_eq!(row.part_width(part, scale), width);
                 if let Some(previous) = end {
-                    assert_eq!(left, previous + OWN_INNER_GAP * scale);
+                    assert_eq!(left, previous + 2.0 * scale);
                     assert_eq!(row.part_hit(left - scale, 28.0 * scale, &[part], scale), None);
                 }
                 assert_eq!(
@@ -2578,15 +2581,16 @@ mod tests {
             assert_eq!(row.cross(scale), height(scale));
             assert_eq!(row.part_width(Part::Clock, scale), CLOCK_W * scale);
         }
-        assert_eq!(own_icon_width(StatusItem::Sound, 0.0), 19.0);
-        assert_eq!(own_icon_width(StatusItem::Sound, 34.0), 36.0);
-        assert_eq!(own_icon_width(StatusItem::Battery, 34.0), 36.0);
-        assert_eq!(own_icon_width(StatusItem::Sound, 80.0), 44.0);
-        assert_eq!(own_icon_width(StatusItem::Battery, 80.0), 48.0);
+        let edge = Edge::Bottom;
+        assert_eq!(own_icon_width(StatusItem::Sound, 0.0, edge), 19.0);
+        assert_eq!(own_icon_width(StatusItem::Sound, 34.0, edge), 36.0);
+        assert_eq!(own_icon_width(StatusItem::Battery, 34.0, edge), 36.0);
+        assert_eq!(own_icon_width(StatusItem::Sound, 80.0, edge), 44.0);
+        assert_eq!(own_icon_width(StatusItem::Battery, 80.0, edge), 48.0);
         for measured in [0.0, 28.0, 80.0] {
-            assert!(own_icon_width(StatusItem::Sound, measured) <= 44.0);
-            assert!(own_icon_width(StatusItem::Battery, measured) <= 48.0);
-            assert_eq!(own_icon_width(StatusItem::Wifi, measured), 28.0);
+            assert!(own_icon_width(StatusItem::Sound, measured, edge) <= 44.0);
+            assert!(own_icon_width(StatusItem::Battery, measured, edge) <= 48.0);
+            assert_eq!(own_icon_width(StatusItem::Wifi, measured, edge), 28.0);
         }
     }
 
@@ -2633,7 +2637,7 @@ mod tests {
             let sections: Vec<_> = row.sections(scale).collect();
             for pair in sections.windows(2) {
                 let gap = if matches!((pair[0].0, pair[1].0), (Section::Icon(_), Section::Icon(_))) {
-                    OWN_INNER_GAP
+                    2.0
                 } else {
                     SEPARATOR
                 };
@@ -2643,15 +2647,13 @@ mod tests {
                 let section = Section::Icon(item);
                 let part = Part::Icon(item);
                 let left = row.part_left(part, scale).unwrap();
-                assert_eq!(part.width_scaled(scale), 28.0 * scale);
+                assert_eq!(part.width(row.edge), 28.0);
                 assert_eq!(row.section_at(left, scale), section);
                 assert_eq!(row.section_at(left + 14.0 * scale, scale), section);
                 assert_eq!(
                     row.part_hit(left + 27.0 * scale, 28.0 * scale, &[part], scale),
                     Some(part)
                 );
-                // 20-DIP glyph in a centered 28-DIP cell stays within the slot.
-                assert!(28.0 * scale <= part.width_scaled(scale));
             }
             let bt = row.section_left(Section::Icon(StatusItem::Bluetooth), scale).unwrap();
             assert_eq!(
@@ -2696,7 +2698,7 @@ mod tests {
         }
         for mask in 0u8..16 {
             let group = std::array::from_fn(|i| mask & (1 << i) != 0);
-            let cells = status_cells(group);
+            let cells = status_cells(group, Edge::Bottom);
             assert_eq!(cells.len(), mask.count_ones() as usize);
             for (at, &(item, x, y, size)) in cells.iter().enumerate() {
                 assert!(group[item as usize]);
@@ -2853,7 +2855,7 @@ mod tests {
                             assert_eq!(row.part_hit(x, 10.0, &parts, scale), None);
                         }
                         for part in &parts {
-                            let x = row.part_left(*part, scale).unwrap() + part.width_scaled(scale) / 2.0;
+                            let x = row.part_left(*part, scale).unwrap() + part.width(row.edge) * scale / 2.0;
                             assert_eq!(row.part_hit(x, 10.0, &parts, scale), Some(*part));
                             assert_eq!(row.hit(x, 10.0, scale), None);
                         }
@@ -2924,7 +2926,7 @@ mod tests {
                 .into_iter()
                 .enumerate()
             {
-                let (x, y) = status_cell(i);
+                let (x, y) = status_cell(i, row.edge);
                 assert_eq!((x, y), expected);
                 assert!(x + STATUS_CELL <= STATUS_W && y + STATUS_CELL <= HEIGHT);
                 assert_eq!(
@@ -3385,7 +3387,8 @@ mod tests {
                 assert_eq!(row.width(scale), row.width(1.0) * scale);
                 let first = row.left(1, scale);
                 let second = row.left(2, scale);
-                assert_eq!(second - first, 49.0 * scale);
+                let pitch = if edge.vertical() { 61.0 } else { 49.0 };
+                assert_eq!(second - first, pitch * scale);
                 assert_eq!(row.app_exit_left(4.0, 3, scale), second);
                 let cross = row.cross(scale) / 2.0;
                 let half_step = row.apps.step(scale) / 2.0;
