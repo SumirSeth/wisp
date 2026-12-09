@@ -6,7 +6,7 @@ User-facing changes in each release. Each release on GitHub lists these notes an
 
 ### New
 
-- A more compact dock. Apps sit closer together, with shorter dividers and a tighter status group. Side docks keep their spacing.
+- A more compact dock. Apps sit closer together, with shorter dividers and a tighter status group. Side docks keep their spacing. The dock and launcher have a thin light border, brightest along the top.
 
 ### Fixes
 

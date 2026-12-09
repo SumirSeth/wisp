@@ -569,25 +569,73 @@ pub fn paint_background(
         let pixel = 96.0 / dpi;
         // DWMWCP_ROUND uses the native 8-DIP corner for every surface.
         let radius = 8.0;
-        brush.SetColor(&D2D1_COLOR_F {
-            a: if palette.text.r > 0.5 { 0.14 } else { 0.12 },
-            ..palette.text
-        });
-        rt.DrawRoundedRectangle(
-            &D2D1_ROUNDED_RECT {
-                rect: D2D_RECT_F {
-                    left: pixel / 2.0,
-                    top: pixel / 2.0,
-                    right: width - pixel / 2.0,
-                    bottom: height - pixel / 2.0,
-                },
-                radiusX: (radius - pixel / 2.0).max(0.0),
-                radiusY: (radius - pixel / 2.0).max(0.0),
+        let rect = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: pixel / 2.0,
+                top: pixel / 2.0,
+                right: width - pixel / 2.0,
+                bottom: height - pixel / 2.0,
             },
-            brush,
-            pixel,
+            radiusX: (radius - pixel / 2.0).max(0.0),
+            radiusY: (radius - pixel / 2.0).max(0.0),
+        };
+        // A light rim, brightest along the top edge, as if lit from above.
+        match rim(rt, palette, height) {
+            Some(rim) => rt.DrawRoundedRectangle(&rect, &rim, pixel, None),
+            None => {
+                brush.SetColor(&D2D1_COLOR_F {
+                    a: if palette.text.r > 0.5 { 0.14 } else { 0.12 },
+                    ..palette.text
+                });
+                rt.DrawRoundedRectangle(&rect, brush, pixel, None);
+            }
+        }
+    }
+}
+
+/// White, fading from the top edge to the bottom one. Lighter surfaces need
+/// more of it to show.
+fn rim(
+    rt: &windows::Win32::Graphics::Direct2D::ID2D1HwndRenderTarget,
+    palette: &Palette,
+    height: f32,
+) -> Option<windows::Win32::Graphics::Direct2D::ID2D1LinearGradientBrush> {
+    use windows::Win32::Graphics::Direct2D::Common::*;
+    use windows::Win32::Graphics::Direct2D::*;
+    let (top, bottom) = if palette.text.r > 0.5 {
+        (0.21, 0.07)
+    } else {
+        (0.58, 0.24)
+    };
+    let white = |a| D2D1_COLOR_F {
+        r: 1.0,
+        g: 1.0,
+        b: 1.0,
+        a,
+    };
+    let stops = [
+        D2D1_GRADIENT_STOP {
+            position: 0.0,
+            color: white(top),
+        },
+        D2D1_GRADIENT_STOP {
+            position: 1.0,
+            color: white(bottom),
+        },
+    ];
+    unsafe {
+        let stops = rt
+            .CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
+            .ok()?;
+        rt.CreateLinearGradientBrush(
+            &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                startPoint: Default::default(),
+                endPoint: windows_numerics::Vector2 { X: 0.0, Y: height },
+            },
             None,
-        );
+            &stops,
+        )
+        .ok()
     }
 }
 
