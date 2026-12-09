@@ -13,6 +13,8 @@ if (-not $NoBuild) {
         --manifest-path (Join-Path $repo 'Cargo.toml') --target-dir $target
     if ($LASTEXITCODE) { throw "cargo build failed ($LASTEXITCODE)" }
 }
+$built = Join-Path $target 'nightly\wisp.exe'
+if (-not (Test-Path $built)) { throw "No Nightly build at $built; run without -NoBuild." }
 
 $exe = Join-Path $dir 'wisp.exe'
 if (Test-Path $exe) {
@@ -26,9 +28,7 @@ if (Test-Path $exe) {
     } while ($true)
 }
 New-Item -ItemType Directory -Force $dir | Out-Null
-foreach ($file in 'wisp.exe') {
-    Copy-Item (Join-Path $target "nightly\$file") (Join-Path $dir $file) -Force
-}
+Copy-Item $built $exe -Force
 
 # First install only: start from the stable config and history, on a shortcut
 # that does not clash with stable's, with the dock features turned on.
