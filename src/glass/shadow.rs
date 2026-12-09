@@ -66,7 +66,7 @@ impl Shadow {
         let mask_brush = c.CreateSurfaceBrushWithSurface(&mask)?;
         let shadow = c.CreateDropShadow()?;
         shadow.SetMask(&mask_brush)?;
-        shadow.SetOpacity(0.16)?;
+        shadow.SetOpacity(0.2)?;
         sprite.SetShadow(&shadow)?;
         target.SetRoot(&sprite)?;
         Ok(Self {

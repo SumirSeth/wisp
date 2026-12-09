@@ -1060,7 +1060,7 @@ fn separator(target: &Target, frame: &Frame, x: f32) {
     let hairline = frame.hairline();
     let x = frame.snap(x - hairline / 2.0);
     let center = frame.layout.cross(frame.layout_scale) / 2.0;
-    let half = 7.0 * frame.layout_scale;
+    let half = 6.0 * frame.layout_scale;
     unsafe {
         target.brush.SetColor(&D2D1_COLOR_F {
             a: if frame.palette.text.r > 0.5 { 0.14 } else { 0.12 },

@@ -27,7 +27,8 @@ use windows_numerics::{Matrix3x2, Vector2, Vector3};
 
 use crate::theme::Palette;
 
-pub const RADIUS_RATIO: f32 = 0.28;
+/// A 12-DIP corner on the 56-DIP dock, scaling with its size.
+pub const RADIUS_RATIO: f32 = 12.0 / 56.0;
 
 thread_local! {
     static FACTORY: OnceCell<ID2D1Factory1> = const { OnceCell::new() };
