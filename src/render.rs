@@ -229,8 +229,6 @@ pub struct Frame<'a> {
     pub edge: Edge,
     pub opacity: f32,
     pub dock_opacity: f32,
-    pub radius: f32,
-    pub expanded: f32,
     pub content_size: Option<(f32, f32)>,
 }
 
@@ -577,7 +575,7 @@ impl Renderer {
         frame: &Frame,
         dock: impl FnOnce(&ID2D1RenderTarget) -> Result<()>,
     ) -> Result<()> {
-        if let Some(rt) = crate::glass::render_target(hwnd, self.dpi as u32, Some((frame.radius, frame.expanded)))? {
+        if let Some(rt) = crate::glass::render_target(hwnd, self.dpi as u32)? {
             if self.target.as_ref().is_none_or(|target| target.rt != rt) {
                 self.target = Some(Target::new(rt, true)?);
             }
@@ -590,11 +588,7 @@ impl Renderer {
         let result = unsafe {
             rt.BeginDraw();
             self.stops.clear();
-            if target.composited {
-                rt.Clear(None);
-            } else {
-                crate::theme::paint_background(&rt, &target.brush, frame.palette, frame.radius);
-            }
+            crate::theme::paint_background(&rt, frame.palette, target.composited);
             let size = rt.GetSize();
             let (width, height) = frame.content_size.unwrap_or((size.width, size.height));
             let (x, y) = crate::morph::content_offset_on(frame.edge, size.width, size.height, width, height);

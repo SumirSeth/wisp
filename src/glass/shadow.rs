@@ -22,7 +22,7 @@ impl Shadow {
             CreateWindowExW(
                 WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_NOREDIRECTIONBITMAP,
                 windows::core::w!("Static"),
-                windows::core::w!("Wisp dock shadow"),
+                windows::core::w!("Wisp surface shadow"),
                 WS_POPUP | WS_DISABLED,
                 0,
                 0,
@@ -150,6 +150,10 @@ impl Shadow {
                 SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOOWNERZORDER,
             )
         }
+    }
+
+    pub fn set_opacity(&self, amount: f32) {
+        let _ = self.sprite.SetOpacity(amount);
     }
 }
 

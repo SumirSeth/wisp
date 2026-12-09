@@ -1,7 +1,5 @@
-//! Rounded dock material and Direct2D content in a Win32 composition target.
+//! Rounded surface material and Direct2D content in a Win32 composition target.
 
-#[path = "glass/effects.rs"]
-mod effects;
 #[path = "glass/shadow.rs"]
 mod shadow;
 
@@ -11,7 +9,7 @@ use windows::Graphics::{DirectX::*, SizeInt32};
 use windows::System::{DispatcherQueue, DispatcherQueueController};
 use windows::UI::{Color, Composition::*};
 use windows::Win32::Foundation::*;
-use windows::Win32::Graphics::Gdi::ScreenToClient;
+use windows::Win32::Graphics::Gdi::{CreateRoundRectRgn, DeleteObject, ScreenToClient, SetWindowRgn};
 use windows::Win32::Graphics::{
     Direct2D::{Common::*, *},
     Direct3D::*,
@@ -27,14 +25,14 @@ use windows_numerics::{Matrix3x2, Vector2, Vector3};
 
 use crate::theme::Palette;
 
-/// A 12-DIP corner on the 56-DIP dock, scaling with its size.
-pub const RADIUS_RATIO: f32 = 12.0 / 56.0;
+pub const RADIUS: f32 = 12.0;
 
 thread_local! {
     static FACTORY: OnceCell<ID2D1Factory1> = const { OnceCell::new() };
     static CONTEXT: RefCell<Option<Result<Context>>> = const { RefCell::new(None) };
     static QUEUE: RefCell<Option<DispatcherQueueController>> = const { RefCell::new(None) };
     static WINDOWS: RefCell<HashMap<isize, GlassWindow>> = RefCell::new(HashMap::new());
+    static REGIONS: RefCell<HashMap<isize, (i32, i32, i32)>> = RefCell::new(HashMap::new());
 }
 
 pub fn factory() -> Result<ID2D1Factory1> {
@@ -50,6 +48,7 @@ pub fn factory() -> Result<ID2D1Factory1> {
 struct Context {
     compositor: Compositor,
     d2d: ID2D1Device,
+    rt: ID2D1DeviceContext,
     graphics: CompositionGraphicsDevice,
     host: Option<CompositionBrush>,
 }
@@ -81,16 +80,21 @@ impl Context {
                 None,
             )
         };
-        if create(D3D_DRIVER_TYPE_HARDWARE, &mut device).is_err() {
-            create(D3D_DRIVER_TYPE_WARP, &mut device)?;
+        // Like the software render targets elsewhere: a GPU device would map
+        // the driver's working memory into Wisp for a few small surfaces.
+        if create(D3D_DRIVER_TYPE_WARP, &mut device).is_err() {
+            create(D3D_DRIVER_TYPE_HARDWARE, &mut device)?;
         }
         let dxgi = device.ok_or_else(|| Error::from(E_FAIL))?.cast::<IDXGIDevice>()?;
         let d2d = unsafe { factory()?.CreateDevice(&dxgi)? };
+        let rt = unsafe { d2d.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)? };
+        unsafe { rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE) };
         let graphics = unsafe { compositor.cast::<ICompositorInterop>()?.CreateGraphicsDevice(&d2d)? };
-        let host = effects::frost(&compositor).ok();
+        let host = compositor.CreateHostBackdropBrush().and_then(|brush| brush.cast()).ok();
         Ok(Self {
             compositor,
             d2d,
+            rt,
             graphics,
             host,
         })
@@ -102,6 +106,7 @@ struct GlassWindow {
     target: Desktop::DesktopWindowTarget,
     root: ContainerVisual,
     backdrop: SpriteVisual,
+    acrylic_tint: SpriteVisual,
     tint: CompositionColorBrush,
     clip: CompositionRoundedRectangleGeometry,
     outline: CompositionRoundedRectangleGeometry,
@@ -110,10 +115,8 @@ struct GlassWindow {
     rt: ID2D1DeviceContext,
     bitmap: Option<ID2D1Bitmap1>,
     size: D2D_SIZE_U,
-    expanded: f32,
     radius_px: f32,
     dpi: u32,
-    dark: bool,
     saved_style: isize,
     shadow: Option<shadow::Shadow>,
 }
@@ -132,6 +135,16 @@ impl GlassWindow {
 
         let backdrop = c.CreateSpriteVisual()?;
         backdrop.SetRelativeSizeAdjustment(Vector2 { X: 1.0, Y: 1.0 })?;
+        let acrylic_tint = c.CreateSpriteVisual()?;
+        acrylic_tint.SetRelativeSizeAdjustment(Vector2 { X: 1.0, Y: 1.0 })?;
+        // The legacy blur-behind used flags=0, so Windows ignored its
+        // GradientColor. Match its effective neutral shading over the host blur.
+        acrylic_tint.SetBrush(&c.CreateColorBrushWithColor(Color {
+            A: 22,
+            R: 0,
+            G: 0,
+            B: 0,
+        })?)?;
         let tint_visual = c.CreateSpriteVisual()?;
         tint_visual.SetRelativeSizeAdjustment(Vector2 { X: 1.0, Y: 1.0 })?;
         let tint = c.CreateColorBrush()?;
@@ -159,6 +172,7 @@ impl GlassWindow {
 
         let layers = body.Children()?;
         layers.InsertAtTop(&backdrop)?;
+        layers.InsertAtTop(&acrylic_tint)?;
         layers.InsertAtTop(&tint_visual)?;
         layers.InsertAtTop(&content)?;
         let scene = root.Children()?;
@@ -167,10 +181,6 @@ impl GlassWindow {
         // outside the clip's subtree avoids applying corner coverage twice.
         scene.InsertAtTop(&border)?;
         body.SetRelativeSizeAdjustment(Vector2 { X: 1.0, Y: 1.0 })?;
-        let rt = unsafe { cx.d2d.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)? };
-        unsafe {
-            rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-        }
         let surface = buffer.cast()?;
         let saved_style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
         target.SetRoot(&root)?;
@@ -179,33 +189,31 @@ impl GlassWindow {
             target,
             root,
             backdrop,
+            acrylic_tint,
             tint,
             clip,
             outline,
             rim_stops,
             surface,
-            rt,
+            rt: cx.rt.clone(),
             bitmap: None,
             size: D2D_SIZE_U::default(),
-            expanded: -1.0,
             radius_px: 0.0,
             dpi: 0,
-            dark: false,
             saved_style,
             shadow: shadow::Shadow::new(c).ok(),
         })
     }
 
     fn material(&mut self, cx: &Context, palette: &Palette, translucency: bool) -> Result<()> {
-        let dark = palette.text.r > 0.5;
-        if self.dark != dark {
-            self.dark = dark;
-            self.expanded = -1.0;
+        for (stop, alpha) in self.rim_stops.iter().zip(rim_alpha(palette)) {
+            stop.SetColor(rim_white(alpha))?;
         }
         let enabled = i32::from(translucency && cx.host.is_some());
         let available = unsafe { set_attribute(self.hwnd, DWMWA_USE_HOSTBACKDROPBRUSH, enabled).is_ok() };
         let host = cx.host.as_ref().filter(|_| enabled != 0 && available);
         self.backdrop.SetIsVisible(host.is_some())?;
+        self.acrylic_tint.SetIsVisible(host.is_some())?;
         if let Some(brush) = host {
             self.backdrop.SetBrush(brush)?;
         }
@@ -219,26 +227,9 @@ impl GlassWindow {
         Ok(())
     }
 
-    fn resize(&mut self, width: u32, height: u32, dpi: u32, morph: Option<(f32, f32)>) -> Result<()> {
+    fn resize(&mut self, width: u32, height: u32, dpi: u32) -> Result<()> {
         let short = width.min(height) as f32;
-        let (radius, expanded) = morph.map_or((short * RADIUS_RATIO, 0.0), |(dip, expanded)| {
-            (dip * dpi as f32 / 96.0, expanded)
-        });
-        let radius = radius.min(short / 2.0);
-        if self.expanded != expanded {
-            let dock_alpha = if self.dark { [53.0, 18.0] } else { [148.0, 62.0] };
-            for (stop, alpha) in self.rim_stops.iter().zip(dock_alpha) {
-                let rgba = |dock: f32, launcher: f32| (dock + (launcher - dock) * expanded) as u8;
-                let channel = rgba(255.0, if self.dark { 255.0 } else { 0.0 });
-                stop.SetColor(Color {
-                    A: rgba(alpha, if self.dark { 36.0 } else { 31.0 }),
-                    R: channel,
-                    G: channel,
-                    B: channel,
-                })?;
-            }
-            self.expanded = expanded;
-        }
+        let radius = (RADIUS * dpi as f32 / 96.0).min(short / 2.0);
         let size_changed = self.size.width != width || self.size.height != height || self.bitmap.is_none();
         let shape_changed = size_changed || self.radius_px != radius || self.dpi != dpi;
         if size_changed {
@@ -263,7 +254,6 @@ impl GlassWindow {
                     cx: width as i32,
                     cy: height as i32,
                 })?;
-                self.rt.SetTarget(&bitmap);
                 self.bitmap = Some(bitmap);
             }
             self.size = size;
@@ -291,12 +281,7 @@ impl GlassWindow {
         {
             self.shadow = None;
         }
-        if self.dpi != dpi {
-            unsafe {
-                self.rt.SetDpi(dpi as f32, dpi as f32);
-            }
-            self.dpi = dpi;
-        }
+        self.dpi = dpi;
         Ok(())
     }
 
@@ -331,6 +316,12 @@ impl GlassWindow {
     }
 }
 
+impl Drop for GlassWindow {
+    fn drop(&mut self) {
+        let _ = self.target.SetRoot(None::<&Visual>);
+    }
+}
+
 fn xy(x: f32, y: f32) -> Vector2 {
     Vector2 { X: x, Y: y }
 }
@@ -346,6 +337,10 @@ fn rim_white(alpha: u8) -> Color {
         G: 255,
         B: 255,
     }
+}
+
+pub fn rim_alpha(palette: &Palette) -> [u8; 2] {
+    if palette.text.r > 0.5 { [53, 18] } else { [148, 62] }
 }
 
 fn rim_gradient(c: &Compositor) -> Result<(CompositionLinearGradientBrush, [CompositionColorGradientStop; 2])> {
@@ -386,9 +381,9 @@ pub fn configure(hwnd: HWND, palette: &Palette, translucency: bool) -> Result<()
             Ok(Some(saved_style))
         })
     })?;
-    unsafe {
-        let _ = set_attribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND.0);
-        if let Some(style) = saved {
+    if let Some(style) = saved {
+        unsafe {
+            clear_region(hwnd);
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style | WS_EX_NOREDIRECTIONBITMAP.0 as isize);
             let _ = SetWindowPos(
                 hwnd,
@@ -405,9 +400,9 @@ pub fn configure(hwnd: HWND, palette: &Palette, translucency: bool) -> Result<()
 }
 
 pub fn clear(hwnd: HWND) {
+    clear_region(hwnd);
     let window = WINDOWS.with(|windows| windows.borrow_mut().remove(&(hwnd.0 as isize)));
     if let Some(window) = window {
-        let _ = window.target.SetRoot(None::<&Visual>);
         unsafe {
             let disabled = 0i32;
             let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_HOSTBACKDROPBRUSH, (&raw const disabled).cast(), 4);
@@ -422,31 +417,87 @@ pub fn clear(hwnd: HWND) {
     }
 }
 
-pub fn active(hwnd: HWND) -> bool {
-    WINDOWS.with(|windows| windows.borrow().contains_key(&(hwnd.0 as isize)))
+pub fn disable_system_outline(hwnd: HWND) {
+    unsafe {
+        let _ = set_attribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND.0);
+        let _ = set_attribute(hwnd, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE as i32);
+    }
 }
 
-pub fn render_target(hwnd: HWND, dpi: u32, morph: Option<(f32, f32)>) -> Result<Option<ID2D1RenderTarget>> {
-    WINDOWS.with(|windows| {
+pub fn render_target(hwnd: HWND, dpi: u32) -> Result<Option<ID2D1RenderTarget>> {
+    let mut rect = RECT::default();
+    unsafe { GetClientRect(hwnd, &mut rect)? };
+    let width = rect.right.max(1);
+    let height = rect.bottom.max(1);
+    let target = WINDOWS.with(|windows| -> Result<_> {
         let mut windows = windows.borrow_mut();
         let Some(window) = windows.get_mut(&(hwnd.0 as isize)) else {
             return Ok(None);
         };
-        let mut rect = RECT::default();
+        window.resize(width as u32, height as u32, dpi)?;
         unsafe {
-            GetClientRect(hwnd, &mut rect)?;
+            window.rt.SetTarget(window.bitmap.as_ref().unwrap());
+            window.rt.SetDpi(dpi as f32, dpi as f32);
         }
-        window.resize(rect.right.max(1) as u32, rect.bottom.max(1) as u32, dpi, morph)?;
         Ok(Some(window.rt.cast()?))
+    })?;
+    if target.is_none() {
+        round_region(hwnd, width, height, dpi);
+    }
+    Ok(target)
+}
+
+fn clear_region(hwnd: HWND) {
+    if REGIONS.with(|regions| regions.borrow_mut().remove(&(hwnd.0 as isize)).is_some()) {
+        unsafe { SetWindowRgn(hwnd, None, false) };
+    }
+}
+
+fn round_region(hwnd: HWND, width: i32, height: i32, dpi: u32) {
+    let diameter = ((2.0 * RADIUS * dpi as f32 / 96.0).round() as i32).min(width.min(height));
+    let shape = (width, height, diameter);
+    let key = hwnd.0 as isize;
+    if REGIONS.with(|regions| regions.borrow().get(&key) == Some(&shape)) {
+        return;
+    }
+    unsafe {
+        let region = CreateRoundRectRgn(0, 0, width, height, diameter, diameter);
+        if !region.is_invalid() {
+            // Cache first because SetWindowRgn sends synchronous position messages.
+            REGIONS.with(|regions| regions.borrow_mut().insert(key, shape));
+            if SetWindowRgn(hwnd, Some(region), false) == 0 {
+                let _ = DeleteObject(region.into());
+                REGIONS.with(|regions| regions.borrow_mut().remove(&key));
+            }
+        }
+    }
+}
+
+/// Fades the plate and its separate shadow together for thumbnail popups.
+pub fn set_opacity(hwnd: HWND, amount: f32) -> bool {
+    WINDOWS.with(|windows| {
+        let windows = windows.borrow();
+        let Some(window) = windows.get(&(hwnd.0 as isize)) else {
+            return false;
+        };
+        let _ = window.root.SetOpacity(amount);
+        if let Some(shadow) = &window.shadow {
+            shadow.set_opacity(amount);
+        }
+        true
     })
+}
+
+pub fn active(hwnd: HWND) -> bool {
+    WINDOWS.with(|windows| windows.borrow().contains_key(&(hwnd.0 as isize)))
 }
 
 pub fn present(hwnd: HWND) -> Result<()> {
     WINDOWS.with(|windows| {
-        windows
-            .borrow()
-            .get(&(hwnd.0 as isize))
-            .map_or(Ok(()), GlassWindow::present)
+        windows.borrow().get(&(hwnd.0 as isize)).map_or(Ok(()), |window| {
+            unsafe { window.rt.SetTarget(None::<&ID2D1Image>) };
+            window.present()
+        })
     })
 }
 
@@ -500,11 +551,12 @@ pub fn shutdown() -> Result<()> {
     if let Some(Ok(Context {
         compositor,
         d2d,
+        rt,
         graphics,
         host,
     })) = CONTEXT.with(|context| context.borrow_mut().take())
     {
-        drop((d2d, graphics, host));
+        drop((rt, d2d, graphics, host));
         let _ = compositor.Close();
     }
     let Some(queue) = QUEUE.with(|queue| queue.borrow_mut().take()) else {

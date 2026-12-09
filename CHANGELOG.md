@@ -4,6 +4,10 @@ User-facing changes in each release. Each release on GitHub lists these notes an
 
 ## Unreleased
 
+### New
+
+- A rounder, more compact look. The dock, launcher, Now and the dock's popups share 12px corners, a thin light border and a soft shadow, with the same blur and tint as before. Dock apps sit closer together, with shorter dividers and a tighter status group. Side docks keep their spacing.
+
 ### Fixes
 
 - Wisp checks for updates again after a failed check, waking from sleep or reconnecting. The update notification can appear again if Windows missed it, and Settings shows the last check result.

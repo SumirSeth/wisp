@@ -285,7 +285,7 @@ pub fn run() -> Result<()> {
             WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
             CLASS_NAME,
             &HSTRING::from(crate::channel::NAME),
-            WS_POPUP | WS_CAPTION,
+            WS_POPUP,
             0,
             0,
             100,
@@ -474,7 +474,7 @@ struct Launcher {
     tray_icon: HICON,
     palette: Palette,
     dark: bool,
-    material: Option<(crate::theme::MaterialKey, bool)>,
+    material: Option<crate::theme::MaterialKey>,
     renderer: Renderer,
     dpi: u32,
     /// Screen coordinates of the launcher's left edge and its top edge, or its
@@ -1074,10 +1074,7 @@ impl Launcher {
         crate::theme::set_highlight(self.config.highlight());
         crate::theme::set_transparency(self.config.transparency);
         let tint = self.config.dock_tint();
-        let key = (
-            crate::theme::MaterialKey::new(dark, self.config.backdrop, tint),
-            self.unified(),
-        );
+        let key = crate::theme::MaterialKey::new(dark, self.config.backdrop, tint);
         if let Some(dock) = &mut self.dock {
             dock.apply_theme(dark, self.config.backdrop, tint);
         }
@@ -1086,12 +1083,7 @@ impl Launcher {
         }
         self.material = Some(key);
         // Use the dock's persistent material and color in either launcher placement.
-        self.palette = if self.unified() {
-            crate::theme::apply_rounded_backdrop(self.hwnd, dark, self.config.backdrop, tint)
-        } else {
-            crate::glass::clear(self.hwnd);
-            crate::theme::apply_backdrop(self.hwnd, dark, self.config.backdrop, true, tint)
-        };
+        self.palette = crate::theme::apply_rounded_backdrop(self.hwnd, dark, self.config.backdrop, tint);
         self.invalidate();
     }
 
@@ -1167,10 +1159,6 @@ impl Launcher {
             if !capture::active() {
                 let _ = SetForegroundWindow(self.hwnd);
                 let _ = SetFocus(Some(self.hwnd));
-            }
-            // DWM acrylic uses non-client activation as well as foreground state.
-            if GetForegroundWindow() == self.hwnd {
-                SendMessageW(self.hwnd, WM_NCACTIVATE, Some(WPARAM(1)), Some(LPARAM(-1)));
             }
         }
         self.restart_caret();
@@ -1523,13 +1511,11 @@ impl Launcher {
         self.set_bounds(from);
     }
 
-    /// Ends the morph: the live material comes back, and after a closing one
-    /// the window is the dock's again, at its resting place.
+    /// Finishes placing the shared surface and hands a closing launcher back to the dock.
     fn finish_morph(&mut self) {
         let Some(morph) = self.morph.take() else {
             return;
         };
-        self.apply_theme();
         if morph.opening {
             if let Some(rect) = self.outline
                 && let Some(dock) = &mut self.dock
@@ -2437,13 +2423,6 @@ impl Launcher {
             opacity: crate::morph::fades(opacity).1,
             dock_opacity: crate::morph::fades(opacity).0,
             content_size,
-            radius: self.dock.as_ref().filter(|dock| dock.shared()).map_or(8.0, |dock| {
-                let rect = dock.resting_rect();
-                let short = (rect.right - rect.left).min(rect.bottom - rect.top) as f32;
-                let dock_radius = short * crate::glass::RADIUS_RATIO * 96.0 / self.dpi as f32;
-                dock_radius + (8.0 - dock_radius) * opacity
-            }),
-            expanded: opacity,
         };
         if let Err(e) = self.renderer.draw(self.hwnd, &frame, |rt| {
             if crate::morph::fades(opacity).0 > 0.0

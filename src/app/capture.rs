@@ -74,10 +74,9 @@ pub(super) fn start(l: &mut Launcher) {
             SetTimer(
                 Some(l.hwnd),
                 SCENARIO_TIMER,
-                if util::perf::hook("WISP_CAPTURE_SCENARIO").as_deref() == Some("now") {
-                    400
-                } else {
-                    45
+                match util::perf::hook("WISP_CAPTURE_SCENARIO").as_deref() {
+                    Some("now" | "sound" | "windows" | "thumbnails" | "flyout" | "quit-popup") => 700,
+                    _ => 45,
                 },
                 None,
             );
@@ -182,10 +181,22 @@ fn scenario_end() {
             l.morph.is_some(),
             l.morphed
         );
-        if scenario == "now" {
+        if matches!(scenario.as_str(), "now" | "sound") {
             l.load_surfaces();
             if let Some(index) = l.surfaces.specs.iter().position(|s| s.title == "Now") {
                 l.open_surface(index);
+            }
+            if scenario == "sound"
+                && let Some(index) = l.surfaces.specs.iter().position(|s| s.title == "Sound")
+            {
+                l.open_surface(index);
+            }
+        } else if matches!(scenario.as_str(), "windows" | "thumbnails" | "flyout" | "quit-popup") {
+            if let Some(dock) = &mut l.dock {
+                dock.capture_popup(
+                    scenario,
+                    util::perf::hook("WISP_CAPTURE_SOURCE").and_then(|s| s.parse().ok()),
+                );
             }
         } else if scenario == "slide" {
             if let Some(dock) = &mut l.dock {

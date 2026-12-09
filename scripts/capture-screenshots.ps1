@@ -4,13 +4,40 @@
 # the times in times.txt by -Slowdown to play it at real speed.
 # Run from the repository root after:
 #   cargo build --release --example launcher_demo --features perf-trace
-param([string]$Prefix = 'shot', [string]$Demo = 'target\release\examples\launcher_demo.exe', [string]$Phase = 'now', [string[]]$Themes = @('dark','light'), [int[]]$Dpis = @(96,120), [string[]]$States = @('dock','launcher'), [ValidateSet('pattern','wallpaper')][string]$Backdrop = 'pattern', [ValidateSet('bottom','left','right')][string]$Edge = 'bottom', [string]$Query = '', [int]$WaitSeconds = 3, [int]$Slowdown = 4)
+param([string]$Prefix = 'shot', [string]$Demo = 'target\release\examples\launcher_demo.exe', [string]$Phase = 'now', [string[]]$Themes = @('dark','light'), [int[]]$Dpis = @(96,120), [string[]]$States = @('dock','launcher'), [ValidateSet('pattern','wallpaper')][string]$Backdrop = 'pattern', [ValidateSet('bottom','left','right')][string]$Edge = 'bottom', [string]$Query = '', [int]$WaitSeconds = 3, [int]$Slowdown = 4, [switch]$PanelBounds)
 $ErrorActionPreference = 'Stop'
 New-Item -ItemType Directory -Force 'target\shots' | Out-Null
 Add-Type -AssemblyName System.Windows.Forms,System.Drawing
 Add-Type -ReferencedAssemblies System.Windows.Forms,System.Drawing @'
 using System;
+using System.Drawing;
+using System.Runtime.InteropServices;
 using System.Windows.Forms;
+public static class CaptureBounds {
+ [StructLayout(LayoutKind.Sequential)] struct Rect { public int X, Y, R, B; }
+ delegate bool WindowCallback(IntPtr window, IntPtr data);
+ [DllImport("user32.dll")] static extern bool EnumWindows(WindowCallback callback, IntPtr data);
+ [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr window);
+ [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr window, out Rect rect);
+ [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr window, out uint pid);
+ [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowText(IntPtr window, System.Text.StringBuilder text, int count);
+ [DllImport("user32.dll")] public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
+ public static Rectangle Find(uint pid, string title) {
+  Rectangle found = Rectangle.Empty;
+  EnumWindows((window, data) => {
+   uint owner;
+   GetWindowThreadProcessId(window, out owner);
+   if (owner != pid || !IsWindowVisible(window)) return true;
+   var text = new System.Text.StringBuilder(256);
+   GetWindowText(window, text, text.Capacity);
+   Rect rect;
+   if (text.ToString() != title || !GetWindowRect(window, out rect)) return true;
+   found = Rectangle.FromLTRB(rect.X, rect.Y, rect.R, rect.B);
+   return false;
+  }, IntPtr.Zero);
+  return found;
+ }
+}
 public static class ReelRecorder {
  public static int Record(int x, int y, int w, int h, int ms, int interval, string dir) {
   var frames = new System.Collections.Generic.List<System.Drawing.Bitmap>();
@@ -40,6 +67,7 @@ public class CaptureBackdrop : Form {
  protected override CreateParams CreateParams { get { var p=base.CreateParams; p.ExStyle |= 0x08000000; return p; } }
 }
 '@
+$previousDpiContext = [CaptureBounds]::SetThreadDpiAwarenessContext([IntPtr](-4))
 $form = New-Object CaptureBackdrop
 $form.FormBorderStyle = 'None'
 $form.StartPosition = 'Manual'
@@ -69,11 +97,13 @@ $form.add_Paint({param($sender,$e)
 $form.Show()
 [Windows.Forms.Application]::DoEvents()
 $originalAppData=$env:APPDATA
+$originalScenario=$env:WISP_CAPTURE_SCENARIO
+$originalDockPart=$env:WISP_CAPTURE_DOCK_PART
 try {
  foreach($theme in $Themes) { foreach($dpi in $Dpis) { foreach($state in $States) {
   $env:APPDATA=Join-Path $PWD 'target\capture-data'
   New-Item -ItemType Directory -Force "$env:APPDATA\wisp-demo" | Out-Null
-  "theme = `"$theme`"`nposition = `"bottom`"`ndock_edge = `"$Edge`"`ndock = true`ndock_autohide = false`nhide_taskbar = false`nfile_search = false" | Set-Content "$env:APPDATA\wisp-demo\config.toml"
+  "theme = `"$theme`"`nposition = `"bottom`"`ndock_edge = `"$Edge`"`ndock = true`ndock_autohide = false`nhide_taskbar = false`nfile_search = false`ncheck_for_updates = false" | Set-Content "$env:APPDATA\wisp-demo\config.toml"
   $env:WISP_CAPTURE='1'; $env:DOCK_DEMO_DPI="$dpi"; $env:WISP_CAPTURE_QUERY=if($Query) {$Query} elseif($state -eq 'results8') {'e'} elseif($state -eq 'results1') {'zzzzzzzz'} else {'time'}; $env:WISP_FRAME_TIMING='1'; $env:WISP_CAPTURE_ROWS=if($state.StartsWith('results')) {$state.Substring(7)} else {'3'}
   if ($state.StartsWith('morph')) { $env:WISP_CAPTURE_MORPH=([int]$state.Substring(5)/100.0).ToString([Globalization.CultureInfo]::InvariantCulture) } else { Remove-Item Env:\WISP_CAPTURE_MORPH -ErrorAction SilentlyContinue }
   if ($state -eq 'reel') {
@@ -94,7 +124,10 @@ try {
    Write-Output "$dir ($count frames)"
    continue
   }
-  $arg = if($state.StartsWith('results') -or $state -eq 'launcher' -or $state.StartsWith('morph')) { '--show' } else { '--capture' }
+  $env:WISP_CAPTURE_SCENARIO = if ($state -in 'now','sound','windows','thumbnails','flyout') { $state } else { $originalScenario }
+  $env:WISP_CAPTURE_DOCK_PART = if ($state -eq 'tooltip') { 'status' } elseif ($state -eq 'desktops') { 'desktops' } else { $originalDockPart }
+  $env:WISP_CAPTURE_SOURCE = $form.Handle.ToInt64().ToString()
+  $arg = if($state.StartsWith('results') -or $state -in 'launcher','now','sound' -or $state.StartsWith('morph')) { '--show' } else { '--capture' }
   $env:WISP_CAPTURE_DURATION_MS="$($WaitSeconds * 1000 + 1500)"
   $p=Start-Process $Demo -ArgumentList $arg -PassThru -WindowStyle Hidden -RedirectStandardError (Join-Path $PWD "target\shots\$Prefix-$Phase-$state-$theme-$dpi.log")
   $until=[DateTime]::UtcNow.AddSeconds($WaitSeconds)
@@ -104,9 +137,30 @@ try {
   $g.CopyFromScreen($screen.Left,$captureTop,0,0,$bmp.Size)
   $path=Join-Path $PWD "target\shots\$Prefix-$Phase-$state-$theme-$dpi.png"
   $bmp.Save($path,[Drawing.Imaging.ImageFormat]::Png); $g.Dispose(); $bmp.Dispose()
+  $bounds = if ($PanelBounds) {
+   $title = switch ($state) {
+    { $_ -in 'windows','thumbnails' } { 'Wisp Dock windows' }
+    'flyout' { 'Notification area' }
+    { $_ -in 'tooltip','desktops' } { 'Wisp Dock tooltip' }
+    default { 'Wisp capture' }
+   }
+   [CaptureBounds]::Find($p.Id, $title)
+  }
   if (!$p.WaitForExit(10000)) { throw "Capture PID $($p.Id) did not exit" }
+  if ($PanelBounds) {
+   if ($bounds.Width -le 1 -or $bounds.Height -le 1) { throw "Missing $state surface in PID $($p.Id)" }
+   "$($bounds.Left - $screen.Left),$($bounds.Top - $captureTop),$($bounds.Width),$($bounds.Height)" | Set-Content "$path.bounds"
+  }
   Write-Output $path
  } } }
-} finally { $env:APPDATA=$originalAppData; $form.Close(); $form.Dispose(); Remove-Item Env:\WISP_CAPTURE,Env:\WISP_CAPTURE_SCENARIO,Env:\WISP_CAPTURE_DURATION_MS,Env:\WISP_CAPTURE_QUERY,Env:\DOCK_DEMO_DPI,Env:\WISP_CAPTURE_MORPH,Env:\WISP_CAPTURE_ROWS,Env:\WISP_FRAME_TIMING -ErrorAction SilentlyContinue }
+} finally {
+ $env:APPDATA=$originalAppData
+ $env:WISP_CAPTURE_SCENARIO=$originalScenario
+ $env:WISP_CAPTURE_DOCK_PART=$originalDockPart
+ $form.Close()
+ $form.Dispose()
+ [void][CaptureBounds]::SetThreadDpiAwarenessContext($previousDpiContext)
+ Remove-Item Env:\WISP_CAPTURE,Env:\WISP_CAPTURE_SOURCE,Env:\WISP_CAPTURE_DURATION_MS,Env:\WISP_CAPTURE_QUERY,Env:\DOCK_DEMO_DPI,Env:\WISP_CAPTURE_MORPH,Env:\WISP_CAPTURE_ROWS,Env:\WISP_FRAME_TIMING -ErrorAction SilentlyContinue
+}
 
 

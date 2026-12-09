@@ -370,13 +370,6 @@ impl Renderer {
         self.update_formats(frame.layout_scale)?;
         self.ensure_side_time(frame)?;
         self.paint(hwnd, frame.dpi, frame.palette, |target, formats| {
-            if target.composited {
-                unsafe {
-                    target.rt.Clear(None);
-                }
-            } else {
-                background(target, frame.palette, frame.layout_scale);
-            }
             unsafe { draw(target, formats, frame) }.and_then(|()| draw_status(target, formats, frame))
         })
     }
@@ -427,7 +420,6 @@ impl Renderer {
 
     pub fn draw_tip(&mut self, hwnd: HWND, dpi: u32, palette: &Palette, tip: &str) -> Result<()> {
         self.paint(hwnd, dpi, palette, |target, formats| {
-            background(target, palette, 1.0);
             let size = unsafe { target.rt.GetSize() };
             unsafe { target.brush.SetColor(&palette.text) };
             text(
@@ -471,7 +463,6 @@ impl Renderer {
         attention: &logic::AttentionTracker,
     ) -> Result<()> {
         self.paint(hwnd, dpi, palette, |target, formats| {
-            background(target, palette, 1.0);
             let size = unsafe { target.rt.GetSize() };
             let (previews, list, closable) = match style {
                 WindowRows::Previews { thumbnails, closable } => {
@@ -710,7 +701,6 @@ impl Renderer {
         name: &str,
     ) -> Result<()> {
         self.paint(hwnd, dpi, palette, |target, formats| {
-            background(target, palette, 1.0);
             let size = unsafe { target.rt.GetSize() };
             let middle = size.height / 2.0;
             let mut x = DESKTOP_PAD;
@@ -774,7 +764,7 @@ impl Renderer {
                 width: client.right.max(1) as u32,
                 height: client.bottom.max(1) as u32,
             };
-            if let Some(rt) = crate::glass::render_target(hwnd, dpi, None)? {
+            if let Some(rt) = crate::glass::render_target(hwnd, dpi)? {
                 if self.target.as_ref().is_none_or(|target| target.rt != rt) {
                     self.target = Some(Target {
                         brush: rt.CreateSolidColorBrush(&palette.text, None)?,
@@ -820,6 +810,7 @@ impl Renderer {
             }
             target.rt.SetDpi(dpi as f32, dpi as f32);
             target.rt.BeginDraw();
+            crate::theme::paint_background(&target.rt, palette, target.composited);
             let drawn = f(target, &self.formats);
             let ended = target.rt.EndDraw(None, None).and_then(|()| {
                 if target.composited {
@@ -931,11 +922,6 @@ fn tile_span(
     }
 }
 
-/// DWM rounds the corners and draws the backdrop; this only tints it.
-fn background(target: &Target, palette: &Palette, layout_scale: f32) {
-    crate::theme::paint_background(&target.rt, &target.brush, palette, 8.0 * layout_scale);
-}
-
 /// Draws a notification icon centered on (`x`, `y`). Its pixels are made
 /// for this DPI, so they map one to one onto the screen.
 fn tray_icon(target: &mut Target, dpi: u32, shown: &Shown, x: f32, y: f32, opacity: f32, zoom: f32) -> Result<()> {
@@ -1012,7 +998,6 @@ fn draw_app_bitmap(
 }
 
 fn draw_flyout(target: &mut Target, frame: &FlyoutFrame) -> Result<()> {
-    background(target, frame.palette, 1.0);
     let shown: Vec<_> = frame.hidden.iter().filter_map(|&index| frame.tray.get(index)).collect();
     target.tray.retain(|key, _| {
         shown.iter().any(|shown| shown.icon.key() == *key)

@@ -222,17 +222,13 @@ impl Thumbnails {
         changed
     }
 
-    /// Positions live images; the popup's layered alpha alone controls fading.
+    /// Positions live images and fades them with the popup.
     pub fn place(&mut self, popup: HWND, dpi: u32, amount: f32) {
-        // Fade the existing popup surface and its DWM images on the same tick.
-        if !self.targets.is_empty() {
+        let alpha = (255.0 * amount).round().clamp(0.0, 255.0) as u8;
+        let composited = crate::glass::set_opacity(popup, amount);
+        if !composited && !self.targets.is_empty() {
             unsafe {
-                let _ = SetLayeredWindowAttributes(
-                    popup,
-                    COLORREF(0),
-                    (255.0 * amount).round().clamp(0.0, 255.0) as u8,
-                    LWA_ALPHA,
-                );
+                let _ = SetLayeredWindowAttributes(popup, COLORREF(0), alpha, LWA_ALPHA);
             }
         }
         let scale = dpi as f32 / 96.0;
@@ -252,7 +248,7 @@ impl Thumbnails {
                     right: x + w as i32,
                     bottom: y + h as i32,
                 },
-                opacity: 255,
+                opacity: if composited { alpha } else { 255 },
                 fVisible: BOOL::from(column < self.visible && w > 0 && h > 0),
                 fSourceClientAreaOnly: BOOL(0),
                 ..Default::default()

@@ -306,7 +306,7 @@ impl Settings {
             "light" => false,
             _ => !crate::system::system_uses_light_theme(),
         };
-        crate::theme::apply_backdrop(self.hwnd, dark, crate::config::Backdrop::Mica, false, None);
+        crate::theme::apply_settings_backdrop(self.hwnd, dark);
     }
     fn check_updates(&mut self) {
         if matches!(self.updates, Updates::Checking | Updates::Installing) {
