@@ -3340,7 +3340,7 @@ impl State {
             pinned: 0,
             edge: self.edge,
         };
-        let slot_along = logic::slot(layout_scale);
+        let slot_along = fixed.apps.step(layout_scale);
         let available = available - fixed.width(layout_scale) + slot_along
             - if !self.pinned.is_empty() && self.items.len() > self.pinned.len() {
                 logic::separator_width(layout_scale)

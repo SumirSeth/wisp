@@ -22,7 +22,7 @@ pub fn zoom(opacity: f32) -> f32 {
     ENTER_SCALE + (1.0 - ENTER_SCALE) * opacity.clamp(0.0, 1.0)
 }
 
-/// Samples an app's horizontal position and opacity in the dock row.
+/// Samples an app's along-axis position and opacity in the dock row.
 pub(super) fn app_slot(
     row: super::logic::RowLayout,
     slot: usize,
@@ -35,12 +35,7 @@ pub(super) fn app_slot(
     transition.map_or((left, 1.0), |transition| {
         let (position, opacity, _) = transition.value(now);
         let destination = (slot - 1 + scroll) as f32;
-        // Bottom keeps main's arithmetic, so its rounding and hit edges match.
-        let offset = if row.apps.edge.vertical() {
-            (position - destination) * row.apps.step(scale)
-        } else {
-            (position - destination) * super::logic::SLOT * scale
-        };
+        let offset = (position - destination) * row.apps.step(scale);
         (left + offset, opacity)
     })
 }

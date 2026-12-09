@@ -311,12 +311,10 @@ impl Frame<'_> {
         base * Matrix3x2::translation(self.snap(cross - left), self.snap(along + run / 2.0 - middle))
     }
 
-    fn band(&self, base: Matrix3x2, along: f32, cross: f32) -> Matrix3x2 {
-        if self.edge.vertical() {
-            base * Matrix3x2::translation(self.snap(cross - along), self.snap(along))
-        } else {
-            base
-        }
+    /// Centers the full-height drawing in a shorter side band.
+    fn band(&self, base: Matrix3x2, along: f32, cross: f32, run: f32) -> Matrix3x2 {
+        let shift = (run - logic::height(self.layout_scale)) / 2.0;
+        base * Matrix3x2::translation(self.snap(cross - along), self.snap(along + shift))
     }
 
     /// Rounds a DIP coordinate to the nearest physical pixel, for crisp edges.
@@ -1036,21 +1034,19 @@ fn draw_flyout(target: &mut Target, frame: &FlyoutFrame) -> Result<()> {
 
 /// A one-pixel rule across the row at `x`, turning with the dock's edge.
 fn separator(target: &Target, frame: &Frame, x: f32) {
-    let x = frame.snap(x);
+    let hairline = frame.hairline();
+    let x = frame.snap(x - hairline / 2.0);
+    let center = frame.layout.cross(frame.layout_scale) / 2.0;
+    let half = 7.0 * frame.layout_scale;
     unsafe {
         target.brush.SetColor(&D2D1_COLOR_F {
             a: if frame.palette.text.r > 0.5 { 0.14 } else { 0.12 },
             ..frame.palette.text
         });
         let area = if frame.edge.vertical() {
-            frame.snap_rect(0.0, x, frame.layout.cross(frame.layout_scale), x + frame.hairline())
+            frame.snap_rect(center - half, x, center + half, x + hairline)
         } else {
-            frame.snap_rect(
-                x,
-                17.0 * frame.layout_scale,
-                x + frame.hairline(),
-                39.0 * frame.layout_scale,
-            )
+            frame.snap_rect(x, center - half, x + hairline, center + half)
         };
         target.rt.FillRectangle(&area, &target.brush);
     }
@@ -1097,13 +1093,13 @@ unsafe fn draw(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
         let cross = frame
             .layout
             .cross_left(frame.layout.apps.cross(frame.layout_scale), frame.layout_scale);
+        let slot = frame.layout.apps.step(frame.layout_scale);
         for index in usize::from(!frame.layout.launcher)..=running {
-            let slot = logic::slot(frame.layout_scale);
             let item = index.checked_sub(1).and_then(|i| items.get(i + scroll));
             let transition = item.and_then(|item| frame.app_motion.get(&item.key));
             let (draw_x, opacity) = motion::app_slot(frame.layout, index, *scroll, frame.layout_scale, transition, now);
             if frame.edge.vertical() {
-                target.rt.SetTransform(&frame.band(base, draw_x, cross));
+                target.rt.SetTransform(&frame.band(base, draw_x, cross, slot));
             }
             let active = item.is_some_and(|item| item.windows.iter().any(|window| window.hwnd == foreground));
             let attention = if has_attention {
@@ -1135,13 +1131,16 @@ unsafe fn draw(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
             if progress > 0.0 {
                 let mut color = p.row_selected;
                 color.a *= crate::ease::smoothstep(progress) * opacity;
-                tile(
-                    target,
-                    frame,
-                    draw_x + 2.0 * frame.layout_scale,
-                    draw_x + slot - 2.0 * frame.layout_scale,
-                    &color,
-                );
+                let inset = 2.0 * frame.layout_scale;
+                let left = draw_x + inset;
+                let right = draw_x + slot - inset;
+                if frame.edge.vertical() {
+                    let middle = logic::height(frame.layout_scale) / 2.0;
+                    let half = slot / 2.0 - inset;
+                    tile_span(target, frame, (left, middle - half), (right, middle + half), &color);
+                } else {
+                    tile(target, frame, left, right, &color);
+                }
             }
             let lift = if item.is_some() {
                 2.0 * crate::ease::smoothstep(progress)
@@ -1244,10 +1243,9 @@ unsafe fn draw(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
             if opacity <= 0.0 || position - (*scroll as f32) < -1.0 || position - *scroll as f32 > running as f32 {
                 continue;
             }
-            let slot = logic::slot(frame.layout_scale);
             let along = frame.layout.app_exit_left(position, *scroll, frame.layout_scale);
             if frame.edge.vertical() {
-                target.rt.SetTransform(&frame.band(base, along, cross));
+                target.rt.SetTransform(&frame.band(base, along, cross, slot));
             }
             let size = *app_icon_size * motion::zoom(opacity);
             let top = ICON_CENTER_Y * frame.layout_scale - size / 2.0;
@@ -1383,7 +1381,12 @@ fn draw_status(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
             let transform = if compact {
                 frame.compact(base_transform, left, along, run, cross)
             } else {
-                frame.band(base_transform, along, cross)
+                frame.band(
+                    base_transform,
+                    along,
+                    cross,
+                    frame.layout.part_along(part, frame.layout_scale),
+                )
             };
             unsafe { target.rt.SetTransform(&transform) };
         }
@@ -1496,7 +1499,7 @@ fn draw_status(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
                         }
                         let (glyph, present, low) = cells[i];
                         let full = size > logic::STATUS_CELL;
-                        let detail = size / logic::STATUS_CELL;
+                        let detail = size / 20.0;
                         let scale = frame.layout_scale;
                         let mut color = if low { p.warning } else { p.icon };
                         let radio = match i {
