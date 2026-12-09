@@ -282,10 +282,10 @@ pub fn run() -> Result<()> {
         TASKBAR_CREATED.store(RegisterWindowMessageW(w!("TaskbarCreated")), Ordering::Relaxed);
 
         let hwnd = CreateWindowExW(
-            WS_EX_TOOLWINDOW | WS_EX_TOPMOST | crate::glass::window_style(),
+            WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
             CLASS_NAME,
             &HSTRING::from(crate::channel::NAME),
-            WS_POPUP,
+            WS_POPUP | WS_CAPTION,
             0,
             0,
             100,
@@ -377,7 +377,6 @@ pub fn run() -> Result<()> {
             morph: None,
             morphed: false,
             outline: None,
-            stage: None,
             previous_foreground: HWND::default(),
             previous_target: None,
         };
@@ -456,8 +455,6 @@ pub fn run() -> Result<()> {
             let _span = util::perf::Span::new("quit_launcher");
             LAUNCHER.with(|cell| cell.borrow_mut().take());
         }
-        let _span = util::perf::Span::new("quit_composition");
-        crate::glass::shutdown()?;
         util::perf::event("quit_com");
     }
     // After COM and OLE are released, which can wait as well.
@@ -550,9 +547,6 @@ struct Launcher {
     morph: Option<Morph>,
     morphed: bool,
     outline: Option<RECT>,
-    /// While a rounded surface morphs: the window, which holds both ends, and
-    /// the anchor the body is placed from. See [`crate::glass::set_layout`].
-    stage: Option<(RECT, (f32, f32))>,
     previous_foreground: HWND,
     previous_target: Option<commands::open_windows::Target>,
 }
@@ -1087,7 +1081,7 @@ impl Launcher {
         }
         self.material = Some(key);
         // Use the dock's persistent material and color in either launcher placement.
-        self.palette = crate::theme::apply_rounded_backdrop(self.hwnd, dark, self.config.backdrop, tint);
+        self.palette = crate::theme::apply_backdrop(self.hwnd, dark, self.config.backdrop, true, tint);
         self.invalidate();
     }
 
@@ -1164,6 +1158,10 @@ impl Launcher {
                 let _ = SetForegroundWindow(self.hwnd);
                 let _ = SetFocus(Some(self.hwnd));
             }
+            // DWM acrylic uses non-client activation as well as foreground state.
+            if GetForegroundWindow() == self.hwnd {
+                SendMessageW(self.hwnd, WM_NCACTIVATE, Some(WPARAM(1)), Some(LPARAM(-1)));
+            }
         }
         self.restart_caret();
         self.paint();
@@ -1207,9 +1205,6 @@ impl Launcher {
         }
         self.morph = None;
         self.outline = None;
-        if self.stage.take().is_some() {
-            crate::glass::set_layout(self.hwnd, (0.0, 0.0), (0.0, 0.0), None);
-        }
         self.apply_theme();
         self.set_collapsed_style(true);
         if let Some(dock) = &mut self.dock
@@ -1455,68 +1450,15 @@ impl Launcher {
     /// a morph skip that: its first frame did it.
     fn place_bounds(&mut self, rect: RECT, raise: bool) {
         let _span = util::perf::Span::new("bounds");
-        if !raise
-            && self.morph.is_some()
-            && let Some((mut window, anchor)) = self.stage
-        {
-            // A rounded surface morphs inside a window that stays put, so the
-            // body's size, place and picture reach the screen together.
-            if union(window, rect) != window {
-                window = union(window, rect);
-                self.stage = Some((window, anchor));
-                self.move_window(window, false);
-            }
-            let free = |outer: i32, inner: i32| (outer - inner) as f32;
-            let offset = (
-                (rect.left - window.left) as f32 - anchor.0 * free(width(window), width(rect)),
-                (rect.top - window.top) as f32 - anchor.1 * free(height(window), height(rect)),
-            );
-            crate::glass::set_layout(
-                self.hwnd,
-                anchor,
-                offset,
-                Some((width(rect).max(1) as u32, height(rect).max(1) as u32)),
-            );
-        } else {
-            // Windows resizes the window and the compositor redraws it on
-            // their own clocks. Pinning the surface to the edge that stays put
-            // keeps a frame that lands late from jumping along the moving side.
-            let mut old = RECT::default();
-            if unsafe { GetWindowRect(self.hwnd, &mut old) }.is_ok() {
-                let pin = |start: bool, end: bool| match (start, end) {
-                    (true, _) => 0.0,
-                    (false, true) => 1.0,
-                    (false, false) => 0.5,
-                };
-                crate::glass::set_layout(
-                    self.hwnd,
-                    (
-                        pin(old.left == rect.left, old.right == rect.right),
-                        pin(old.top == rect.top, old.bottom == rect.bottom),
-                    ),
-                    (0.0, 0.0),
-                    None,
-                );
-            }
-            self.move_window(rect, raise);
-        }
-        // The dock tells other apps where its icons are once the morph ends.
-        if self.morph.is_some()
-            && let Some(dock) = &mut self.dock
-        {
-            dock.surface_rect(rect, false);
-        }
-    }
-
-    fn move_window(&mut self, rect: RECT, raise: bool) {
+        let (width, height) = (rect.right - rect.left, rect.bottom - rect.top);
         unsafe {
             let _ = SetWindowPos(
                 self.hwnd,
                 Some(HWND_TOPMOST),
                 rect.left,
                 rect.top,
-                width(rect),
-                height(rect),
+                width,
+                height,
                 if raise {
                     SWP_NOACTIVATE
                 } else {
@@ -1526,18 +1468,13 @@ impl Launcher {
                 },
             );
         }
-        self.renderer
-            .resize(width(rect).max(1) as u32, height(rect).max(1) as u32);
-    }
-
-    /// Ends a morph at `rect`: the window shrinks to the body, which stays where it is.
-    fn settle(&mut self, rect: RECT) {
-        let Some((window, _)) = self.stage.take() else {
-            self.set_bounds(rect);
-            return;
-        };
-        crate::glass::set_layout(self.hwnd, fixed_point(rect, window), (0.0, 0.0), None);
-        self.move_window(rect, true);
+        self.renderer.resize(width.max(1) as u32, height.max(1) as u32);
+        // The dock tells other apps where its icons are once the morph ends.
+        if self.morph.is_some()
+            && let Some(dock) = &mut self.dock
+        {
+            dock.surface_rect(rect, false);
+        }
     }
 
     fn set_collapsed_style(&self, collapsed: bool) {
@@ -1570,50 +1507,29 @@ impl Launcher {
         // composition blur keeps up with the resize, so the surface looks the
         // same in motion as at rest.
         // The clock starts once the backdrop is set, which can take a moment.
-        let running = self.stage.map(|(window, _)| window);
         self.morph = Some(Morph::new(from, to, opening, from_opacity));
         request_frames();
         self.outline = Some(from);
-        if !crate::glass::active(self.hwnd) {
-            self.set_bounds(from);
-            return;
-        }
-        // The window takes in both ends at once. The body starts where the
-        // window was, which is at the same place in the larger window.
-        let current = running.unwrap_or(from);
-        let window = union(union(current, from), to);
-        let anchor = fixed_point(from, window);
-        self.stage = Some((window, anchor));
-        crate::glass::set_layout(
-            self.hwnd,
-            anchor,
-            (0.0, 0.0),
-            Some((width(from).max(1) as u32, height(from).max(1) as u32)),
-        );
-        self.move_window(window, true);
-        if let Some(dock) = &mut self.dock {
-            dock.surface_rect(from, false);
-        }
+        self.set_bounds(from);
     }
 
-    /// Finishes placing the shared surface and hands a closing launcher back to the dock.
+    /// Ends the morph: the live material comes back, and after a closing one
+    /// the window is the dock's again, at its resting place.
     fn finish_morph(&mut self) {
         let Some(morph) = self.morph.take() else {
             return;
         };
+        self.apply_theme();
         if morph.opening {
-            if let Some(rect) = self.outline {
-                if self.stage.is_some() {
-                    self.settle(rect);
-                }
-                if let Some(dock) = &mut self.dock {
-                    dock.surface_rect(rect, true);
-                }
+            if let Some(rect) = self.outline
+                && let Some(dock) = &mut self.dock
+            {
+                dock.surface_rect(rect, true);
             }
         } else {
             self.outline = None;
             if let Some(rect) = self.dock.as_ref().map(Dock::resting_rect) {
-                self.settle(rect);
+                self.set_bounds(rect);
             }
             if let Some(dock) = &mut self.dock {
                 dock.resume();
@@ -2511,6 +2427,7 @@ impl Launcher {
             opacity: crate::morph::fades(opacity).1,
             dock_opacity: crate::morph::fades(opacity).0,
             content_size,
+            radius: crate::morph::radius(opacity),
         };
         if let Err(e) = self.renderer.draw(self.hwnd, &frame, |rt| {
             if crate::morph::fades(opacity).0 > 0.0
@@ -3268,44 +3185,7 @@ fn replay_pending_messages() {
     }
 }
 
-fn width(rect: RECT) -> i32 {
-    rect.right - rect.left
-}
-
-fn height(rect: RECT) -> i32 {
-    rect.bottom - rect.top
-}
-
-fn union(a: RECT, b: RECT) -> RECT {
-    RECT {
-        left: a.left.min(b.left),
-        top: a.top.min(b.top),
-        right: a.right.max(b.right),
-        bottom: a.bottom.max(b.bottom),
-    }
-}
-
-/// The point, from (0, 0) at the top left to (1, 1) at the bottom right, that
-/// is at the same place in `inner` and in `outer`, which holds it.
-fn fixed_point(inner: RECT, outer: RECT) -> (f32, f32) {
-    let axis = |near: i32, outer_near: i32, free: i32| {
-        if free <= 0 {
-            0.0
-        } else {
-            ((near - outer_near) as f32 / free as f32).clamp(0.0, 1.0)
-        }
-    };
-    (
-        axis(inner.left, outer.left, width(outer) - width(inner)),
-        axis(inner.top, outer.top, height(outer) - height(inner)),
-    )
-}
-
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    if msg == WM_WINDOWPOSCHANGED {
-        crate::glass::window_moved(hwnd, lparam);
-    }
-
     if msg == WM_POWERBROADCAST && wparam.0 == PBT_APMRESUMEAUTOMATIC as usize {
         // The theme filter below only passes battery-saver power broadcasts.
         unsafe {
@@ -3477,7 +3357,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
         // This also covers the dock's menus: while one is open the launcher is
         // borrowed, so the dock's own handler above never sees the message.
         WM_NCACTIVATE => return unsafe { DefWindowProcW(hwnd, msg, wparam, LPARAM(-1)) },
-        WM_NCHITTEST => return crate::glass::hit_test(hwnd, lparam),
+        WM_NCHITTEST => return LRESULT(HTCLIENT as isize),
         WM_HOTKEY => {
             util::perf::input("hotkey_to_content");
             if !crate::native_settings::record_hotkey(lparam) {
@@ -3851,7 +3731,6 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             return LRESULT(0);
         }
         WM_DESTROY => unsafe {
-            crate::glass::clear(hwnd);
             with_launcher(Launcher::shutdown);
             PostQuitMessage(0);
         },

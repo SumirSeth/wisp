@@ -49,6 +49,10 @@ pub fn can_morph(visible: bool, hidden_fraction: f32) -> bool {
     visible && hidden_fraction <= 0.4
 }
 
+pub fn radius(expanded: f32) -> f32 {
+    8.0 + 4.0 * expanded.clamp(0.0, 1.0)
+}
+
 /// The window `travel` of the way from `from` to `to`, kept centred and on
 /// the same bottom edge.
 pub fn bounds(from: RECT, to: RECT, travel: f32) -> RECT {

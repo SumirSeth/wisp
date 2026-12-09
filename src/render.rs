@@ -229,6 +229,7 @@ pub struct Frame<'a> {
     pub edge: Edge,
     pub opacity: f32,
     pub dock_opacity: f32,
+    pub radius: f32,
     pub content_size: Option<(f32, f32)>,
 }
 
@@ -318,8 +319,7 @@ fn cached_layout(
 }
 
 struct Target {
-    rt: ID2D1RenderTarget,
-    composited: bool,
+    rt: ID2D1HwndRenderTarget,
     brush: ID2D1SolidColorBrush,
     accent: ID2D1SolidColorBrush,
     match_text: ID2D1SolidColorBrush,
@@ -443,7 +443,7 @@ pub struct Renderer {
 impl Renderer {
     pub fn new() -> Result<Self> {
         unsafe {
-            let d2d: ID2D1Factory = crate::glass::factory()?.cast()?;
+            let d2d: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
             let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
             let fonts = Fonts::installed(&dwrite);
             let (ui, icons) = (fonts.text, fonts.icons);
@@ -509,12 +509,11 @@ impl Renderer {
         }
         let Some(target) = &mut self.target else { return Ok(()) };
         let rt = target.rt.clone();
-        let hwnd_rt = rt.cast::<ID2D1HwndRenderTarget>()?;
         unsafe {
             rt.BeginDraw();
         }
         let result = draw(
-            &hwnd_rt,
+            &rt,
             &self.dwrite,
             &self.formats.settings_title,
             &self.formats.subtitle,
@@ -555,15 +554,11 @@ impl Renderer {
     }
 
     pub fn resize(&mut self, width: u32, height: u32) {
-        if let Some(t) = &self.target
-            && !t.composited
-        {
+        if let Some(t) = &self.target {
             unsafe {
                 let size = t.rt.GetPixelSize();
-                if (size.width != width || size.height != height)
-                    && let Ok(hwnd_rt) = t.rt.cast::<ID2D1HwndRenderTarget>()
-                {
-                    let _ = hwnd_rt.Resize(&D2D_SIZE_U { width, height });
+                if size.width != width || size.height != height {
+                    let _ = t.rt.Resize(&D2D_SIZE_U { width, height });
                 }
             }
         }
@@ -573,13 +568,9 @@ impl Renderer {
         &mut self,
         hwnd: HWND,
         frame: &Frame,
-        dock: impl FnOnce(&ID2D1RenderTarget) -> Result<()>,
+        dock: impl FnOnce(&ID2D1HwndRenderTarget) -> Result<()>,
     ) -> Result<()> {
-        if let Some(rt) = crate::glass::render_target(hwnd, self.dpi as u32)? {
-            if self.target.as_ref().is_none_or(|target| target.rt != rt) {
-                self.target = Some(Target::new(rt, true)?);
-            }
-        } else if self.target.as_ref().is_none_or(|target| target.composited) {
+        if self.target.is_none() {
             self.target = Some(self.create_target(hwnd)?);
         }
         let target = self.target.as_mut().unwrap();
@@ -588,7 +579,7 @@ impl Renderer {
         let result = unsafe {
             rt.BeginDraw();
             self.stops.clear();
-            crate::theme::paint_background(&rt, frame.palette, target.composited);
+            crate::theme::paint_background(&rt, &target.brush, frame.palette, frame.radius);
             let size = rt.GetSize();
             let (width, height) = frame.content_size.unwrap_or((size.width, size.height));
             let (x, y) = crate::morph::content_offset_on(frame.edge, size.width, size.height, width, height);
@@ -631,13 +622,7 @@ impl Renderer {
             }
             let ended = {
                 let _span = crate::util::perf::Span::new("present");
-                rt.EndDraw(None, None).and_then(|()| {
-                    if target.composited {
-                        crate::glass::present(hwnd)
-                    } else {
-                        Ok(())
-                    }
-                })
+                rt.EndDraw(None, None)
             };
             if ended.is_ok() && drawn.is_ok() && frame.opacity > 0.0 {
                 crate::util::perf::present();
@@ -687,21 +672,13 @@ impl Renderer {
             rt.SetDpi(self.dpi, self.dpi);
             // Use grayscale text antialiasing because ClearType needs an opaque background.
             rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-            Target::new(rt.cast()?, false)
-        }
-    }
-}
-
-impl Target {
-    fn new(rt: ID2D1RenderTarget, composited: bool) -> Result<Self> {
-        let white = D2D1_COLOR_F {
-            r: 1.0,
-            g: 1.0,
-            b: 1.0,
-            a: 1.0,
-        };
-        unsafe {
-            Ok(Self {
+            let white = D2D1_COLOR_F {
+                r: 1.0,
+                g: 1.0,
+                b: 1.0,
+                a: 1.0,
+            };
+            Ok(Target {
                 brush: rt.CreateSolidColorBrush(&white, None)?,
                 accent: rt.CreateSolidColorBrush(&white, None)?,
                 match_text: rt.CreateSolidColorBrush(&white, None)?,
@@ -712,7 +689,6 @@ impl Target {
                 titles: Vec::new(),
                 quick_text: HashMap::new(),
                 rt,
-                composited,
             })
         }
     }

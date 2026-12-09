@@ -30,8 +30,6 @@ mod ease;
 mod editor;
 #[path = "../src/files.rs"]
 mod files;
-#[path = "../src/glass.rs"]
-mod glass;
 #[path = "../src/history.rs"]
 mod history;
 #[path = "../src/hotkey.rs"]

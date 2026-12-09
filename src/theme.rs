@@ -141,6 +141,8 @@ impl Tint {
     }
 }
 
+/// How strongly composition acrylic tints its blur without a dock color.
+const ACCENT_ALPHA: f32 = 0x70 as f32 / 255.0;
 /// How opaque the surface's own fill is over the plain blur at the default
 /// transparency, for `dark` and `mica`: close to the look Windows' acrylic
 /// and mica gave. Mica is the more solid of the two.
@@ -169,6 +171,14 @@ fn over(below: D2D1_COLOR_F, rgb: u32, alpha: f32) -> D2D1_COLOR_F {
     }
 }
 
+/// What composition draws behind a surface.
+#[derive(Clone, Copy, PartialEq)]
+enum Accent {
+    Off,
+    /// A plain blur of what is behind the surface; its fill does the rest.
+    Blur,
+}
+
 pub struct Palette {
     pub background: D2D1_COLOR_F,
     pub text: D2D1_COLOR_F,
@@ -189,6 +199,8 @@ pub struct Palette {
     pub warning: D2D1_COLOR_F,
     /// An opaque background color, for marks on the accent color.
     pub background_solid: D2D1_COLOR_F,
+    /// The color composition acrylic lays over its blur, behind the surface.
+    pub acrylic_tint: D2D1_COLOR_F,
 }
 
 impl Palette {
@@ -218,8 +230,7 @@ impl Palette {
     /// full strength it is the color alone. Text is light or dark for the
     /// color's brightness, or the theme's while the color is too faint to set
     /// the surface's look.
-    #[cfg(test)]
-    fn with_tint(dark: bool, translucent: bool, tint: Option<Tint>) -> Self {
+    pub fn with_tint(dark: bool, translucent: bool, tint: Option<Tint>) -> Self {
         Self::with_tint_on(dark, translucent, false, tint)
     }
 
@@ -232,7 +243,12 @@ impl Palette {
         let text_dark = if alpha < Tint::TEXT_ALPHA { dark } else { tint.is_dark() };
         let theme = Self::new_on(dark, translucent, mica);
         let mut palette = Self::new_on(text_dark, translucent, mica);
-        palette.background = over(theme.background, tint.rgb, alpha);
+        if translucent {
+            palette.background = over(theme.background, tint.rgb, alpha);
+            palette.acrylic_tint = theme.acrylic_tint;
+        } else {
+            palette.background = over(theme.background, tint.rgb, alpha);
+        }
         palette.update_match_text();
         palette
     }
@@ -269,6 +285,7 @@ impl Palette {
                 indicator: rgba(0xE6E3F0, 0.55),
                 warning: rgba(0xF59A62, 1.0),
                 background_solid: rgba(0x1F1E24, 1.0),
+                acrylic_tint: rgba(0x1C1B21, ACCENT_ALPHA),
             }
         } else {
             Self {
@@ -294,6 +311,7 @@ impl Palette {
                 indicator: rgba(0x6A6A76, 1.0),
                 warning: rgba(0xA8430A, 1.0),
                 background_solid: rgba(0xFFFFFF, 1.0),
+                acrylic_tint: rgba(0xFFFFFF, ACCENT_ALPHA),
             }
         };
         palette.update_match_text();
@@ -392,124 +410,204 @@ pub fn transparency_available() -> bool {
     }
 }
 
-/// The native Settings window uses its system caption and Mica.
-pub fn apply_settings_backdrop(hwnd: windows::Win32::Foundation::HWND, dark: bool) {
-    use windows::Win32::Graphics::Dwm::*;
-    use windows::Win32::UI::Controls::MARGINS;
+/// Nonactivating surfaces blur through the composition accent: DWM draws its
+/// own backdrop only behind an active window.
+fn composition_accent(hwnd: windows::Win32::Foundation::HWND, accent: Accent, palette: &Palette) -> bool {
+    use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+    use windows::core::{BOOL, s, w};
+    #[repr(C)]
+    struct Policy {
+        state: u32,
+        flags: u32,
+        tint: u32,
+        animation: u32,
+    }
+    #[repr(C)]
+    struct Attribute {
+        attribute: u32,
+        data: *mut Policy,
+        size: usize,
+    }
     unsafe {
-        let set = |attr, value: i32| DwmSetWindowAttribute(hwnd, attr, (&raw const value).cast(), 4);
-        let _ = set(DWMWA_USE_IMMERSIVE_DARK_MODE, i32::from(dark));
-        let _ = set(DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND.0);
-        let _ = set(DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE as i32);
-        let material = if transparency_available() {
-            DWMSBT_MAINWINDOW
-        } else {
-            DWMSBT_NONE
+        let Ok(module) = GetModuleHandleW(w!("user32.dll")) else {
+            return false;
         };
-        let _ = set(DWMWA_SYSTEMBACKDROP_TYPE, material.0);
-        let _ = DwmExtendFrameIntoClientArea(
-            hwnd,
-            &MARGINS {
-                cxLeftWidth: -1,
-                cxRightWidth: -1,
-                cyTopHeight: -1,
-                cyBottomHeight: -1,
+        let Some(proc) = GetProcAddress(module, s!("SetWindowCompositionAttribute")) else {
+            return false;
+        };
+        let set: unsafe extern "system" fn(windows::Win32::Foundation::HWND, *mut Attribute) -> BOOL =
+            std::mem::transmute(proc);
+        let alpha = (palette.acrylic_tint.a * 255.0).round() as u32;
+        let mut accent = Policy {
+            state: match accent {
+                Accent::Off => 0,
+                // Plain blur: acrylic's own layer pulls everything behind it
+                // toward the tint's brightness, so a white window turned grey.
+                Accent::Blur => 3,
             },
-        );
+            flags: 0,
+            tint: alpha << 24
+                | ((palette.acrylic_tint.b * 255.0) as u32) << 16
+                | ((palette.acrylic_tint.g * 255.0) as u32) << 8
+                | (palette.acrylic_tint.r * 255.0) as u32,
+            animation: 0,
+        };
+        let mut attribute = Attribute {
+            attribute: 19,
+            data: &mut accent,
+            size: size_of::<Policy>(),
+        };
+        set(hwnd, &mut attribute).as_bool()
     }
 }
 
-pub fn apply_rounded_backdrop(
+/// One material policy for launcher, dock and its owned popups. Persistent
+/// acrylic uses composition blur because DWM's system material falls back
+/// to solid when the nonactivating dock is inactive.
+pub fn apply_backdrop(
     hwnd: windows::Win32::Foundation::HWND,
     dark: bool,
     backdrop: crate::config::Backdrop,
+    persistent: bool,
     tint: Option<Tint>,
 ) -> Palette {
     use crate::config::Backdrop;
-    let transparent = backdrop != Backdrop::Solid && transparency_available();
+    use windows::Win32::Graphics::Dwm::*;
+    use windows::Win32::UI::Controls::MARGINS;
     let tint = tint.map(|tint| tint.on(backdrop));
-    let palette = Palette::with_tint_on(dark, transparent, backdrop == Backdrop::Mica, tint);
-    if !crate::glass::active(hwnd) {
-        crate::glass::disable_system_outline(hwnd);
-    }
-    match crate::glass::configure(hwnd, &palette, transparent) {
-        Ok(()) => palette,
-        Err(error) => {
-            eprintln!("Rounded backdrop: {error}");
-            crate::glass::clear(hwnd);
-            Palette::with_tint_on(dark, false, false, tint)
+    let translucent = backdrop != Backdrop::Solid && transparency_available();
+    let mica = backdrop == Backdrop::Mica;
+    let mut palette = Palette::with_tint_on(dark, translucent, mica, tint);
+    // DWM's caption and dark-mode flags follow the text the tint chose.
+    let caption_dark = palette.text.r > 0.5;
+    unsafe {
+        let set = |attr, value: i32| DwmSetWindowAttribute(hwnd, attr, (&value as *const i32).cast(), 4);
+        let _ = set(DWMWA_USE_IMMERSIVE_DARK_MODE, i32::from(caption_dark));
+        let _ = set(DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND.0);
+        let _ = set(DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE as i32);
+        // Persistent surfaces are rarely active, and DWM draws its acrylic and
+        // mica only behind an active window. Both use composition blur there,
+        // with the surface's fill setting how much shows through.
+        let accent = persistent && translucent;
+        let material = if !translucent || accent {
+            DWMSBT_NONE
+        } else {
+            match backdrop {
+                Backdrop::Acrylic => DWMSBT_TRANSIENTWINDOW,
+                Backdrop::Mica => DWMSBT_MAINWINDOW,
+                Backdrop::Solid => DWMSBT_NONE,
+            }
+        };
+        {
+            use windows::Win32::UI::WindowsAndMessaging::*;
+            let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+            SetWindowLongPtrW(
+                hwnd,
+                GWL_STYLE,
+                if persistent {
+                    style & !(WS_CAPTION.0 as isize)
+                } else {
+                    style | WS_CAPTION.0 as isize
+                },
+            );
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+        }
+        let system = set(DWMWA_SYSTEMBACKDROP_TYPE, material.0).is_ok();
+        let _ = DwmExtendFrameIntoClientArea(
+            hwnd,
+            &MARGINS {
+                cxLeftWidth: if persistent { 0 } else { -1 },
+                cxRightWidth: if persistent { 0 } else { -1 },
+                cyTopHeight: if persistent { 0 } else { -1 },
+                cyBottomHeight: if persistent { 0 } else { -1 },
+            },
+        );
+        if !persistent {
+            let _ = windows::Win32::Graphics::Gdi::SetWindowRgn(hwnd, None, false);
+        }
+        let composition = composition_accent(hwnd, if accent { Accent::Blur } else { Accent::Off }, &palette);
+        if !backdrop_call_succeeded(accent, system, composition) {
+            palette = Palette::with_tint(dark, false, tint);
         }
     }
+    palette
 }
 
-/// Clears the content layer or paints the opaque plate inside the window region.
+/// Whether the call a surface's blur relies on succeeded. Persistent surfaces
+/// blur through composition and set no system backdrop, which Windows 10
+/// rejects, so a failed system call must not turn them opaque.
+fn backdrop_call_succeeded(accent: bool, system: bool, composition: bool) -> bool {
+    if accent { composition } else { system }
+}
+
+/// The shared tint and hairline, in device-independent coordinates.
 pub fn paint_background(
-    rt: &windows::Win32::Graphics::Direct2D::ID2D1RenderTarget,
+    rt: &windows::Win32::Graphics::Direct2D::ID2D1HwndRenderTarget,
+    brush: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
     palette: &Palette,
-    composited: bool,
+    _radius: f32,
 ) {
-    use windows::Win32::Graphics::Direct2D::{Common::*, *};
+    let size = unsafe { rt.GetSize() };
+    let (width, height) = (size.width, size.height);
+    use windows::Win32::Graphics::Direct2D::Common::*;
+    use windows::Win32::Graphics::Direct2D::D2D1_ROUNDED_RECT;
     unsafe {
-        if composited {
-            rt.Clear(None);
-            return;
-        }
-        rt.Clear(Some(&D2D1_COLOR_F {
-            a: 1.0,
-            ..palette.background
-        }));
-        let size = rt.GetSize();
+        // DWM owns the antialiased outer silhouette. Fill through that edge:
+        // a second rounded alpha mask exposes the theme acrylic between the
+        // independently rasterized curves, especially with an opaque tint.
+        rt.Clear(Some(&palette.background));
         let (mut dpi, mut dpi_y) = (96.0, 96.0);
         rt.GetDpi(&mut dpi, &mut dpi_y);
         let pixel = 96.0 / dpi;
-        let inset = pixel / 2.0;
-        let radius = (crate::glass::RADIUS.min(size.width.min(size.height) / 2.0) - inset).max(0.0);
-        let [top, bottom] = crate::glass::rim_alpha(palette);
-        let stops = [
-            D2D1_GRADIENT_STOP {
-                position: 0.0,
-                color: rgba(0xFFFFFF, f32::from(top) / 255.0),
-            },
-            D2D1_GRADIENT_STOP {
-                position: 1.0,
-                color: rgba(0xFFFFFF, f32::from(bottom) / 255.0),
-            },
-        ];
-        let rim = rt
-            .CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
-            .and_then(|stops| {
-                rt.CreateLinearGradientBrush(
-                    &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-                        startPoint: windows_numerics::Vector2 { X: 0.0, Y: 0.0 },
-                        endPoint: windows_numerics::Vector2 { X: 0.0, Y: size.height },
-                    },
-                    None,
-                    &stops,
-                )
-            });
-        if let Ok(rim) = rim {
-            rt.DrawRoundedRectangle(
-                &D2D1_ROUNDED_RECT {
-                    rect: D2D_RECT_F {
-                        left: inset,
-                        top: inset,
-                        right: size.width - inset,
-                        bottom: size.height - inset,
-                    },
-                    radiusX: radius,
-                    radiusY: radius,
+        // DWMWCP_ROUND uses the native 8-DIP corner for every surface.
+        let radius = 8.0;
+        brush.SetColor(&D2D1_COLOR_F {
+            a: if palette.text.r > 0.5 { 0.14 } else { 0.12 },
+            ..palette.text
+        });
+        rt.DrawRoundedRectangle(
+            &D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: pixel / 2.0,
+                    top: pixel / 2.0,
+                    right: width - pixel / 2.0,
+                    bottom: height - pixel / 2.0,
                 },
-                &rim,
-                pixel,
-                None,
-            );
-        }
+                radiusX: (radius - pixel / 2.0).max(0.0),
+                radiusY: (radius - pixel / 2.0).max(0.0),
+            },
+            brush,
+            pixel,
+            None,
+        );
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_surface_falls_back_only_when_its_own_blur_fails() {
+        // Windows 10: no system backdrop, composition blur still works.
+        assert!(backdrop_call_succeeded(true, false, true));
+        assert!(!backdrop_call_succeeded(true, false, false));
+        assert!(backdrop_call_succeeded(true, true, true));
+        assert!(!backdrop_call_succeeded(true, true, false));
+        assert!(backdrop_call_succeeded(false, true, false));
+        assert!(!backdrop_call_succeeded(false, false, false));
+        // Turning the accent off succeeding doesn't make Mica work.
+        assert!(!backdrop_call_succeeded(false, false, true));
+        assert!(backdrop_call_succeeded(false, true, true));
+    }
 
     #[test]
     fn extreme_accents_stay_readable_as_match_text() {
@@ -630,7 +728,7 @@ mod tests {
             let theme = Palette::new(dark, true);
             // No strength: the theme's own acrylic, accent and fill.
             let none = Palette::with_tint(dark, true, Tint::parse("#1E3A8A00"));
-            assert!(close(none.background, theme.background));
+            assert!(close(none.background, theme.background) && close(none.acrylic_tint, theme.acrylic_tint));
             // Full strength: the color alone.
             let full = Palette::with_tint(dark, true, Tint::parse("#1E3A8AFF"));
             assert!(close(full.background, rgba(0x1E3A8A, 1.0)));
@@ -640,6 +738,7 @@ mod tests {
             assert!(theme.background.a < low.a && low.a < high.a && high.a < 1.0);
         }
         // The accent keeps the theme's usual strength.
+        assert_eq!((Palette::new(true, true).acrylic_tint.a * 255.0).round(), 112.0);
     }
     #[test]
     fn opaque_fallback_preserves_tint_strength_and_theme() {

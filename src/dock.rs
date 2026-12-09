@@ -1214,10 +1214,10 @@ impl Dock {
         } else {
             unsafe {
                 CreateWindowExW(
-                    WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | crate::glass::window_style(),
+                    WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
                     class.lpszClassName,
                     w!("Wisp Dock"),
-                    WS_POPUP,
+                    WS_POPUP | WS_CAPTION,
                     0,
                     0,
                     64,
@@ -1278,7 +1278,7 @@ impl Dock {
                     style,
                     popup.lpszClassName,
                     title,
-                    WS_POPUP,
+                    WS_POPUP | WS_CAPTION,
                     0,
                     0,
                     1,
@@ -1367,7 +1367,7 @@ impl Dock {
         true
     }
 
-    pub fn draw_on(&mut self, rt: &windows::Win32::Graphics::Direct2D::ID2D1RenderTarget) -> Result<()> {
+    pub fn draw_on(&mut self, rt: &windows::Win32::Graphics::Direct2D::ID2D1HwndRenderTarget) -> Result<()> {
         // A render target belongs to this frame: skip it while busy and invalidate for a later paint.
         let result = if let Ok(mut s) = self.state.try_borrow_mut() {
             s.paint(Some(rt))
@@ -1425,73 +1425,6 @@ impl Dock {
         self.update(Some("capture_reveal"), move |s| {
             s.held = true;
             s.reveal();
-        });
-    }
-
-    /// Shows a popup against controlled inputs without hosting the system tray.
-    pub fn capture_popup(&mut self, scenario: String, source: Option<isize>) {
-        self.update(None, move |s| {
-            if scenario == "flyout" {
-                s.tray = [IDI_INFORMATION, IDI_WARNING, IDI_SHIELD, IDI_QUESTION]
-                    .into_iter()
-                    .enumerate()
-                    .filter_map(|(uid, resource)| {
-                        let image = unsafe { CopyIcon(LoadIconW(None, resource).ok()?).ok()? };
-                        Some(tray_host::Icon {
-                            hwnd: 0,
-                            uid: uid as u32,
-                            guid: None,
-                            callback: 0,
-                            version: 0,
-                            state: 0,
-                            tip: String::new(),
-                            image: Some(Arc::new(tray_host::OwnedIcon(image))),
-                            revision: 0,
-                            pid: 0,
-                            exes: Vec::new(),
-                            promoted: None,
-                            order: None,
-                            accepted: true,
-                        })
-                    })
-                    .map(|icon| tray::Shown {
-                        pixels: icon
-                            .image
-                            .as_ref()
-                            .and_then(|image| tray::icon_pixels(image.0, tray::icon_size(s.dpi)).map(Arc::new)),
-                        icon,
-                    })
-                    .collect();
-                s.hidden = (0..s.tray.len()).collect();
-                s.flyout_open = true;
-                let (width, height) = s.flyout_size();
-                let scale = s.dpi as f32 / 96.0;
-                let (width, height) = ((width * scale).round() as i32, (height * scale).round() as i32);
-                let anchor = s.resting_rect();
-                let gap = (logic::FLYOUT_GAP * scale).round() as i32;
-                let (x, y) = s.popup_origin(anchor, width, height, gap, s.monitor_bounds);
-                s.prepare_popup(s.flyout);
-                unsafe {
-                    let _ = SetWindowPos(
-                        s.flyout,
-                        Some(HWND_TOPMOST),
-                        x,
-                        y,
-                        width,
-                        height,
-                        SWP_NOACTIVATE | SWP_SHOWWINDOW,
-                    );
-                }
-            } else if let Some(source) = source {
-                s.window_list_mode = if scenario == "thumbnails" {
-                    WindowListMode::Thumbnails
-                } else {
-                    WindowListMode::Always
-                };
-                s.layout_windows(1, vec!["Desktop preview".into()], vec![source]);
-            } else if scenario == "quit-popup" {
-                s.show_desktops(desktops::read());
-            }
         });
     }
 
@@ -1920,7 +1853,6 @@ impl Drop for Dock {
                     let _ = DestroyWindow(*hwnd);
                 }
             } else {
-                crate::glass::clear(self.hwnd);
                 let _ = DestroyWindow(self.hwnd);
             }
         }
@@ -2137,7 +2069,7 @@ impl State {
             || !self.tray_exits.is_empty()
     }
 
-    fn paint(&mut self, rt: Option<&windows::Win32::Graphics::Direct2D::ID2D1RenderTarget>) -> Result<()> {
+    fn paint(&mut self, rt: Option<&windows::Win32::Graphics::Direct2D::ID2D1HwndRenderTarget>) -> Result<()> {
         let _span = crate::util::perf::Span::new("dock_paint");
         let hwnd = self.hwnd;
         let now = self.motion_sample;
@@ -2213,20 +2145,13 @@ impl State {
         self.backdrop = backdrop;
         self.tint = tint;
         self.dark = dark;
-        self.palette = crate::theme::apply_rounded_backdrop(self.hwnd, dark, backdrop, tint);
+        self.palette = crate::theme::apply_backdrop(self.hwnd, dark, backdrop, true, tint);
+        // Popups over the dock (flyouts, tooltips, window lists) wear the same color.
         for hwnd in [self.flyout, self.tip, self.windows] {
-            if crate::glass::active(hwnd) || unsafe { IsWindowVisible(hwnd) }.as_bool() {
-                crate::theme::apply_rounded_backdrop(hwnd, dark, backdrop, tint);
-                unsafe {
-                    let _ = InvalidateRect(Some(hwnd), None, false);
-                }
+            crate::theme::apply_backdrop(hwnd, dark, backdrop, true, tint);
+            unsafe {
+                let _ = InvalidateRect(Some(hwnd), None, false);
             }
-        }
-    }
-
-    fn prepare_popup(&self, hwnd: HWND) {
-        if !crate::glass::active(hwnd) && !unsafe { IsWindowVisible(hwnd) }.as_bool() {
-            crate::theme::apply_rounded_backdrop(hwnd, self.dark, self.backdrop, self.tint);
         }
     }
 
@@ -4129,7 +4054,6 @@ impl State {
             return;
         };
         let (x, y) = self.popup_origin(chevron, width, height, margin, bounds);
-        self.prepare_popup(self.flyout);
         unsafe {
             // Tray updates can relayout an open flyout while an app's menu
             // sits above it. Preserve that order until the flyout opens again.
@@ -4424,7 +4348,6 @@ impl State {
     /// Drops every live preview when the popup closes or its windows change.
     fn clear_thumbnails(&mut self) {
         self.thumbnails.close();
-        crate::glass::set_opacity(self.windows, 1.0);
         unsafe {
             let style = GetWindowLongPtrW(self.windows, GWL_EXSTYLE);
             if style & WS_EX_LAYERED.0 as isize != 0 {
@@ -4678,13 +4601,10 @@ impl State {
             self.hide_windows();
             return;
         }
-        self.prepare_popup(self.windows);
         if thumbnails {
-            if !crate::glass::active(self.windows) {
-                unsafe {
-                    let style = GetWindowLongPtrW(self.windows, GWL_EXSTYLE);
-                    SetWindowLongPtrW(self.windows, GWL_EXSTYLE, style | WS_EX_LAYERED.0 as isize);
-                }
+            unsafe {
+                let style = GetWindowLongPtrW(self.windows, GWL_EXSTYLE);
+                SetWindowLongPtrW(self.windows, GWL_EXSTYLE, style | WS_EX_LAYERED.0 as isize);
             }
             self.thumbnails.sync(self.windows, &targets, self.dpi);
         } else {
@@ -4943,7 +4863,6 @@ impl State {
             self.popup_origin(anchor, width, height, gap, bounds)
         };
         self.tip_text = text;
-        self.prepare_popup(self.tip);
         unsafe {
             let _ = SetWindowPos(
                 self.tip,
@@ -5094,7 +5013,6 @@ impl State {
         let (width, height) = ((width * scale).ceil() as i32, (height * scale).ceil() as i32);
         let gap = (6.0 * scale).round() as i32;
         self.desktop_pill = Some(desktops);
-        self.prepare_popup(self.tip);
         unsafe {
             let _ = KillTimer(Some(self.hwnd), TIP_TIMER);
             let (x, y) = if self.edge.vertical() {
@@ -5965,10 +5883,6 @@ unsafe extern "system" fn foreground_moved(
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    if msg == WM_WINDOWPOSCHANGED {
-        crate::glass::window_moved(hwnd, lp);
-    }
-
     unsafe {
         let Some(filtered) = crate::theme::filter_broadcast(msg, wp, lp) else {
             return DefWindowProcW(hwnd, msg, wp, lp);
@@ -5986,7 +5900,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             return LRESULT(0);
         }
         if msg == WM_NCHITTEST {
-            return crate::glass::hit_test(hwnd, lp);
+            return LRESULT(HTCLIENT as isize);
         }
         if msg == WM_ERASEBKGND {
             return LRESULT(1);
@@ -6428,17 +6342,6 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
 
 /// The flyout and the tooltip, which share the dock's state.
 unsafe extern "system" fn popup_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    match msg {
-        WM_WINDOWPOSCHANGED => crate::glass::window_moved(hwnd, lp),
-        WM_NCDESTROY => crate::glass::clear(hwnd),
-        WM_NCHITTEST => {
-            if unsafe { GetWindowLongPtrW(hwnd, WINDOW_LONG_PTR_INDEX(0)) } == Popup::Tip as isize {
-                return LRESULT(HTTRANSPARENT as isize);
-            }
-            return crate::glass::hit_test(hwnd, lp);
-        }
-        _ => {}
-    }
     unsafe {
         let pointer = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const StateCell;
         if let Some(cell) = pointer.as_ref() {
@@ -6485,9 +6388,13 @@ unsafe fn popup_wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
         let tip = kind == Popup::Tip as isize;
         if tip {
             // The tooltip never takes the pointer or the focus.
-            if msg == WM_MOUSEACTIVATE {
-                return LRESULT(MA_NOACTIVATE as isize);
+            match msg {
+                WM_NCHITTEST => return LRESULT(HTTRANSPARENT as isize),
+                WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
+                _ => {}
             }
+        } else if msg == WM_NCHITTEST {
+            return LRESULT(HTCLIENT as isize);
         }
         let windows = kind == Popup::Windows as isize;
         if windows {
@@ -7156,10 +7063,6 @@ mod tests {
     #[test]
     fn flyout_stays_below_menu_after_its_owner_is_raised() {
         unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-            if msg == WM_WINDOWPOSCHANGED {
-                crate::glass::window_moved(hwnd, lp);
-            }
-
             unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
         }
         unsafe {

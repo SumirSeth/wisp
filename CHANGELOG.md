@@ -6,7 +6,7 @@ User-facing changes in each release. Each release on GitHub lists these notes an
 
 ### New
 
-- A rounder, more compact look. The dock, launcher, Now and the dock's popups share 12px corners, a thin light border and a soft shadow, with the same blur and tint as before. Dock apps sit closer together, with shorter dividers and a tighter status group. Side docks keep their spacing.
+- A more compact dock. Apps sit closer together, with shorter dividers and a tighter status group. Side docks keep their spacing.
 
 ### Fixes
 
