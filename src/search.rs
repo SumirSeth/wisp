@@ -15,6 +15,8 @@ use crate::util;
 const MAX_APP_RESULTS: usize = 40;
 /// Shortest query that also searches files when it has no `?` prefix.
 const MIN_MIXED_FILE_QUERY: usize = 3;
+/// Bangs suggested next to the usual results while one is being typed.
+const BANG_SUGGESTIONS: usize = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -278,8 +280,9 @@ pub enum FileScope<'a> {
 
 impl<'a> FileScope<'a> {
     /// `results` are the query's results without files. A query that already
-    /// produced a calculator, URL, command or bang result does not search files.
-    pub fn of(query: &'a str, results: &[ResultItem]) -> FileScope<'a> {
+    /// produced a calculator, URL or command result does not search files, nor
+    /// does one with a bang. A bang still being typed, such as `!gith`, does.
+    pub fn of(query: &'a str, results: &[ResultItem], custom: &[Bang]) -> FileScope<'a> {
         let query = query.trim();
         if let Some(rest) = query.strip_prefix('?') {
             let rest = rest.trim();
@@ -291,8 +294,8 @@ impl<'a> FileScope<'a> {
         }
         let special = results
             .iter()
-            .any(|r| matches!(r.kind, Kind::Calc | Kind::Url | Kind::Shell | Kind::Bang));
-        if special || query.chars().count() < MIN_MIXED_FILE_QUERY {
+            .any(|r| matches!(r.kind, Kind::Calc | Kind::Url | Kind::Shell));
+        if special || query.chars().count() < MIN_MIXED_FILE_QUERY || bangs::find(query, custom).is_some() {
             FileScope::None
         } else {
             FileScope::Mixed(query)
@@ -406,20 +409,18 @@ impl Searcher {
             }
             return results;
         }
-        if let Some(prefix) = query
+        // A bang still being typed, such as `!gith`, only suggests: the bangs
+        // it could become go next to the web search, below the usual results.
+        let suggested: Vec<ResultItem> = query
             .strip_prefix('!')
             .filter(|p| !p.is_empty() && !p.contains(char::is_whitespace))
-        {
-            let suggested = bangs::suggest(prefix, &config.bangs, config.max_results);
-            if !suggested.is_empty() {
-                results.extend(
-                    suggested
-                        .into_iter()
-                        .map(|(trigger, bang)| bang_result(bang, trigger, "")),
-                );
-                return results;
-            }
-        }
+            .map(|prefix| {
+                bangs::suggest(prefix, &config.bangs, BANG_SUGGESTIONS)
+                    .into_iter()
+                    .map(|(trigger, bang)| bang_result(bang, trigger, ""))
+                    .collect()
+            })
+            .unwrap_or_default();
 
         if let Some(value) = calc::evaluate(query) {
             let text = calc::format(value);
@@ -478,6 +479,7 @@ impl Searcher {
             results.push(app_result(app, highlights));
         }
 
+        results.extend(suggested);
         results.push(ResultItem::new(
             Kind::Web,
             format!("Search the web for \u{201C}{query}\u{201D}"),
@@ -758,7 +760,7 @@ mod tests {
         let (h, c) = (History::default(), Config::default());
         let scope = |q: &'static str, s: &mut Searcher| {
             let results = s.search(q, &[], &h, &c);
-            match FileScope::of(q, &results) {
+            match FileScope::of(q, &results, &[]) {
                 FileScope::None => "none".to_string(),
                 FileScope::Mixed(f) => format!("mixed:{f}"),
                 FileScope::Only(f) => format!("only:{f}"),
@@ -838,7 +840,7 @@ mod tests {
                 results[0].action,
                 Action::Open("https://www.youtube.com/results?search_query=cats".into())
             );
-            assert_eq!(FileScope::of(query, &results), FileScope::None);
+            assert_eq!(FileScope::of(query, &results, &[]), FileScope::None);
         }
         // A bang alone opens the site, and lists the bangs that start with it.
         let results = searcher.search("!g", &[], &h, &c);
@@ -849,6 +851,15 @@ mod tests {
         // While a trigger is typed, matching bangs show.
         let results = searcher.search("!gm", &[], &h, &c);
         assert!(results.iter().any(|r| r.title == "Open Google Maps"));
+        // A bang still being typed only suggests, below the usual results,
+        // and keeps the file search.
+        // `!gith` is still the matcher's "not gith" for apps, as before bangs.
+        let results = searcher.search("!gith", &[app("GitHub Desktop"), app("Notepad")], &h, &c);
+        let titles: Vec<&str> = results.iter().map(|r| r.title.as_str()).collect();
+        assert_eq!(titles.first(), Some(&"Notepad"), "{titles:?}");
+        assert!(titles.contains(&"Open GitHub"), "{titles:?}");
+        assert_eq!(results.last().unwrap().kind, Kind::Web);
+        assert_eq!(FileScope::of("!gith", &results, &[]), FileScope::Mixed("!gith"));
         // An unknown bang keeps the matcher's "not" and the web search.
         let results = searcher.search("cat !music", &apps, &h, &c);
         assert_eq!(results[0].title, "Catalog");

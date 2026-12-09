@@ -658,6 +658,12 @@ struct Scope {
 }
 
 /// The release notes of a version on GitHub.
+/// A known bang wins over the `w ` window prefix: `w !yt cats` searches
+/// YouTube. Everything else that starts with `w ` lists windows.
+fn bang_beats_window_prefix(query: &str, bangs: &[crate::bangs::Bang]) -> bool {
+    commands::is_window_query(query) && crate::bangs::find(query, bangs).is_some()
+}
+
 fn release_notes(version: &str) -> String {
     format!("https://github.com/SumirSeth/wisp/releases/tag/v{version}")
 }
@@ -1620,12 +1626,18 @@ impl Launcher {
             self.invalidate();
             return;
         }
-        self.base_results = commands::search(self.editor.text(), &self.command_state);
+        let windows = commands::is_window_query(self.editor.text());
+        let bang_wins = bang_beats_window_prefix(self.editor.text(), &self.config.bangs);
+        self.base_results = if bang_wins {
+            Vec::new()
+        } else {
+            commands::search(self.editor.text(), &self.command_state)
+        };
         self.base_results.extend(commands::open_windows::target_items(
             self.editor.text(),
             self.previous_target.as_ref(),
         ));
-        if !commands::is_window_query(self.editor.text()) {
+        if !windows || bang_wins {
             self.base_results.extend(self.surfaces.search(self.editor.text()));
             self.base_results.extend(
                 self.searcher
@@ -1673,7 +1685,7 @@ impl Launcher {
         }
 
         let scope = if self.config.file_search {
-            FileScope::of(self.editor.text(), &self.base_results)
+            FileScope::of(self.editor.text(), &self.base_results, &self.config.bangs)
         } else {
             FileScope::None
         };
@@ -3762,12 +3774,23 @@ fn group_by_section(results: &mut [ResultItem]) {
 #[cfg(test)]
 mod tests {
     use super::{
-        Instant, SLIDE_TIME, Slide, fit_rows, group_by_section, mouse_moved, outside_updates, side_launcher_rect,
+        Instant, SLIDE_TIME, Slide, bang_beats_window_prefix, fit_rows, group_by_section, mouse_moved, outside_updates,
+        side_launcher_rect,
     };
     use crate::dock::logic::Edge;
     use crate::render::layout;
     use crate::search::{Action, Kind, ResultItem};
     use windows::Win32::Foundation::RECT;
+
+    #[test]
+    fn a_bang_beats_the_window_prefix() {
+        assert!(bang_beats_window_prefix("w !yt cats", &[]));
+        assert!(bang_beats_window_prefix("W cats !yt", &[]));
+        // Without a known bang, `w ` lists windows; without `w `, nothing to beat.
+        assert!(!bang_beats_window_prefix("w code", &[]));
+        assert!(!bang_beats_window_prefix("w !nosuchbang", &[]));
+        assert!(!bang_beats_window_prefix("!yt w", &[]));
+    }
 
     #[test]
     fn slide_eases_and_retargets_from_its_current_position() {
