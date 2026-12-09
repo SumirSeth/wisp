@@ -3072,7 +3072,10 @@ impl State {
                 && cursor.y < windows_rect.bottom
                 || self.aiming_at_windows(now));
         // The dock stays under its own menu, wherever the pointer goes in it.
-        let near = (!self.autohide || self.dodge_windows && !self.overlapped || self.has_visible_attention())
+        let near = (!self.autohide
+            || self.dodge_windows && !self.overlapped
+            || self.has_visible_attention()
+            || self.focus_done)
             && !fullscreen
             || waiting
             || self.held
@@ -5056,6 +5059,7 @@ impl State {
                     SetTimer(Some(self.hwnd), FOCUS_DONE_TIMER, FOCUS_DONE_MS, None);
                 }
                 self.focus_changed();
+                self.reveal_for_timer();
             }
             Some(_) => {
                 self.arm_focus();
@@ -5067,6 +5071,26 @@ impl State {
                 let _ = KillTimer(Some(self.hwnd), FOCUS_TIMER);
             },
         }
+    }
+
+    /// Slides a hidden dock in to show the ended timer, unless a fullscreen
+    /// app is in front. It stays while the clock is lit.
+    fn reveal_for_timer(&mut self) {
+        if !self.visible || self.suspended || self.revealed {
+            return;
+        }
+        let cursor = (self.autohide && self.fixed.is_none()).then(|| {
+            let mut cursor = POINT::default();
+            let _ = unsafe { GetCursorPos(&mut cursor) };
+            cursor
+        });
+        if self.attention_blocked_by_fullscreen(cursor) {
+            return;
+        }
+        self.listen(false);
+        self.reveal_at = cursor;
+        self.reveal();
+        self.start_poll(POLL_MS);
     }
 
     /// Redraws the clock, and its card if it shows.
