@@ -1214,7 +1214,7 @@ impl Dock {
         } else {
             unsafe {
                 CreateWindowExW(
-                    WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+                    WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | crate::glass::window_style(),
                     class.lpszClassName,
                     w!("Wisp Dock"),
                     WS_POPUP,

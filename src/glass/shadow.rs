@@ -15,6 +15,7 @@ pub(super) struct Shadow {
     shadow: DropShadow,
     spread: i32,
     anchor: Vector2,
+    offset: Vector3,
 }
 
 impl Shadow {
@@ -85,10 +86,19 @@ impl Shadow {
             shadow,
             spread: 0,
             anchor: xy(0.0, 0.0),
+            offset: Vector3::default(),
         })
     }
 
-    pub fn resize(&mut self, size: D2D_SIZE_U, radius: f32, dpi: u32) -> Result<()> {
+    /// `origin` is where the body sits in its window, which is `window` big.
+    pub fn resize(
+        &mut self,
+        size: D2D_SIZE_U,
+        origin: (i32, i32),
+        window: D2D_SIZE_U,
+        radius: f32,
+        dpi: u32,
+    ) -> Result<()> {
         let scale = dpi as f32 / 96.0;
         self.spread = (28.0 * scale).ceil() as i32;
         let shape = xy(size.width as f32, size.height as f32);
@@ -97,7 +107,7 @@ impl Shadow {
         self.geometry.SetSize(shape)?;
         self.geometry.SetCornerRadius(xy(radius, radius))?;
         self.sprite.SetSize(shape)?;
-        self.place()?;
+        self.place(self.anchor, self.offset)?;
         self.shadow.SetBlurRadius(16.0 * scale)?;
         self.shadow.SetOffset(Vector3 {
             X: 0.0,
@@ -108,12 +118,19 @@ impl Shadow {
         // glass. A small overlap hides the binary region edge behind the
         // antialiased plate. The dock's own HWND never has a window region.
         unsafe {
-            let width = size.width as i32 + 2 * self.spread;
-            let height = size.height as i32 + 2 * self.spread;
-            let outside = CreateRectRgn(0, 0, width, height);
-            let inset = self.spread + 1;
+            let outside = CreateRectRgn(
+                0,
+                0,
+                window.width as i32 + 2 * self.spread,
+                window.height as i32 + 2 * self.spread,
+            );
+            let (left, top) = (origin.0 + self.spread + 1, origin.1 + self.spread + 1);
+            let (right, bottom) = (
+                origin.0 + self.spread + size.width as i32 - 1,
+                origin.1 + self.spread + size.height as i32 - 1,
+            );
             let diameter = (2.0 * (radius - 1.0).max(1.0)).round() as i32;
-            let body = CreateRoundRectRgn(inset, inset, width - inset, height - inset, diameter, diameter);
+            let body = CreateRoundRectRgn(left, top, right, bottom, diameter, diameter);
             let applied = !outside.is_invalid()
                 && !body.is_invalid()
                 && CombineRgn(Some(outside), Some(outside), Some(body), RGN_DIFF).0 != ERROR
@@ -131,21 +148,25 @@ impl Shadow {
         Ok(())
     }
 
-    pub fn anchor(&mut self, anchor: Vector2) -> Result<()> {
+    /// Mirrors the body's placement; the shadow's window is `spread` larger
+    /// on every side.
+    pub fn place(&mut self, anchor: Vector2, offset: Vector3) -> Result<()> {
         self.anchor = anchor;
-        self.place()
-    }
-
-    fn place(&self) -> Result<()> {
+        self.offset = offset;
         let spread = self.spread as f32;
-        let Vector2 { X: x, Y: y } = self.anchor;
-        self.sprite.SetAnchorPoint(self.anchor)?;
-        self.sprite.SetRelativeOffsetAdjustment(Vector3 { X: x, Y: y, Z: 0.0 })?;
+        let Vector2 { X: x, Y: y } = anchor;
+        self.sprite.SetAnchorPoint(anchor)?;
+        self.sprite
+            .SetRelativeOffsetAdjustment(Vector3 { X: x, Y: y, Z: 0.0 })?;
         self.sprite.SetOffset(Vector3 {
-            X: spread * (1.0 - 2.0 * x),
-            Y: spread * (1.0 - 2.0 * y),
+            X: spread * (1.0 - 2.0 * x) + offset.X,
+            Y: spread * (1.0 - 2.0 * y) + offset.Y,
             Z: 0.0,
         })
+    }
+
+    pub fn show(&self, shown: bool) -> Result<()> {
+        self.sprite.SetIsVisible(shown)
     }
 
     pub fn follow(&self, owner: HWND) -> Result<()> {

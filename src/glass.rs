@@ -3,7 +3,7 @@
 #[path = "glass/shadow.rs"]
 mod shadow;
 
-use std::cell::{OnceCell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashMap;
 use windows::Graphics::{DirectX::*, SizeInt32};
 use windows::System::{DispatcherQueue, DispatcherQueueController};
@@ -105,7 +105,9 @@ struct GlassWindow {
     hwnd: HWND,
     target: Desktop::DesktopWindowTarget,
     root: ContainerVisual,
-    /// The plate and its rim, sized to the window and pinned to `anchor`.
+    /// The plate and its rim. At rest they fill the window. During a morph the
+    /// window stays put around both ends and only these move, in step with
+    /// what they show; see [`set_layout`].
     body: ContainerVisual,
     border: ShapeVisual,
     backdrop: SpriteVisual,
@@ -118,6 +120,15 @@ struct GlassWindow {
     rt: ID2D1DeviceContext,
     bitmap: Option<ID2D1Bitmap1>,
     size: D2D_SIZE_U,
+    /// Set during a morph: the body's own size, smaller than the window.
+    frame: Option<D2D_SIZE_U>,
+    anchor: Vector2,
+    offset: Vector2,
+    /// The body's top-left corner in the window, in pixels.
+    origin: (i32, i32),
+    window: D2D_SIZE_U,
+    /// The window size the last picture was drawn for.
+    presented: Cell<D2D_SIZE_U>,
     /// The drawing surface only grows, so a resizing window doesn't
     /// reallocate it every frame. Only its top-left `size` is shown.
     capacity: D2D_SIZE_U,
@@ -210,6 +221,12 @@ impl GlassWindow {
             rt: cx.rt.clone(),
             bitmap: None,
             size: D2D_SIZE_U::default(),
+            frame: None,
+            anchor: xy(0.0, 0.0),
+            offset: xy(0.0, 0.0),
+            origin: (0, 0),
+            window: D2D_SIZE_U::default(),
+            presented: Cell::new(D2D_SIZE_U::default()),
             capacity: D2D_SIZE_U::default(),
             radius_px: 0.0,
             dpi: 0,
@@ -240,11 +257,19 @@ impl GlassWindow {
         Ok(())
     }
 
-    fn resize(&mut self, width: u32, height: u32, dpi: u32) -> Result<()> {
+    fn resize(&mut self, window: D2D_SIZE_U, dpi: u32) -> Result<()> {
+        let D2D_SIZE_U { width, height } = self.frame.unwrap_or(window);
         let short = width.min(height) as f32;
         let radius = (RADIUS * dpi as f32 / 96.0).min(short / 2.0);
+        let origin = (
+            (self.anchor.X * (window.width as f32 - width as f32) + self.offset.X).round() as i32,
+            (self.anchor.Y * (window.height as f32 - height as f32) + self.offset.Y).round() as i32,
+        );
         let size_changed = self.size.width != width || self.size.height != height || self.bitmap.is_none();
         let shape_changed = size_changed || self.radius_px != radius || self.dpi != dpi;
+        let placed = shape_changed || self.origin != origin || self.window != window;
+        self.origin = origin;
+        self.window = window;
         if size_changed {
             let size = D2D_SIZE_U { width, height };
             unsafe {
@@ -292,10 +317,10 @@ impl GlassWindow {
             self.outline.SetCornerRadius(xy(centerline_radius, centerline_radius))?;
             self.radius_px = radius;
         }
-        if shape_changed
+        if placed
             && let Some(shadow) = &mut self.shadow
             && shadow
-                .resize(self.size, radius, dpi)
+                .resize(self.size, origin, window, radius, dpi)
                 .and_then(|()| shadow.follow(self.hwnd))
                 .is_err()
         {
@@ -339,23 +364,42 @@ impl GlassWindow {
             dc.PopAxisAlignedClip();
             self.surface.EndDraw()?;
         }
-        self.root.SetIsVisible(true)
+        self.presented.set(self.window);
+        // A hidden window shows its new picture once it is shown.
+        if unsafe { IsWindowVisible(self.hwnd) }.as_bool() {
+            self.show(true)?;
+        }
+        Ok(())
     }
 
-    /// Pins the plate to a point of the window, from (0, 0) at its top left to
-    /// (1, 1) at its bottom right: the edge that stays put while it resizes.
-    fn anchor(&mut self, anchor: Vector2) -> Result<()> {
+    fn show(&self, shown: bool) -> Result<()> {
+        if let Some(shadow) = &self.shadow {
+            shadow.show(shown)?;
+        }
+        self.root.SetIsVisible(shown)
+    }
+
+    fn layout(&mut self, anchor: Vector2, offset: Vector2, frame: Option<D2D_SIZE_U>) -> Result<()> {
+        self.anchor = anchor;
+        self.offset = offset;
+        self.frame = frame;
         let relative = Vector3 {
             X: anchor.X,
             Y: anchor.Y,
             Z: 0.0,
         };
+        let offset = Vector3 {
+            X: offset.X,
+            Y: offset.Y,
+            Z: 0.0,
+        };
         for visual in [self.body.cast::<Visual>()?, self.border.cast()?] {
             visual.SetAnchorPoint(anchor)?;
             visual.SetRelativeOffsetAdjustment(relative)?;
+            visual.SetOffset(offset)?;
         }
         if let Some(shadow) = &mut self.shadow {
-            shadow.anchor(anchor)?;
+            shadow.place(anchor, offset)?;
         }
         Ok(())
     }
@@ -406,6 +450,19 @@ fn rim_gradient(c: &Compositor) -> Result<(CompositionLinearGradientBrush, [Comp
 
 unsafe fn set_attribute(hwnd: HWND, attribute: DWMWINDOWATTRIBUTE, value: i32) -> Result<()> {
     unsafe { DwmSetWindowAttribute(hwnd, attribute, (&raw const value).cast(), 4) }
+}
+
+/// The extended style a window that will hold a rounded surface is created
+/// with. Windows only drops a window's own bitmap at creation: added later,
+/// the bitmap stays behind the surface, and shows wherever the surface
+/// doesn't cover the window, such as around a morph.
+pub fn window_style() -> WINDOW_EX_STYLE {
+    let available = CONTEXT.with(|once| once.borrow_mut().get_or_insert_with(Context::new).is_ok());
+    if available {
+        WS_EX_NOREDIRECTIONBITMAP
+    } else {
+        WINDOW_EX_STYLE(0)
+    }
 }
 
 pub fn configure(hwnd: HWND, palette: &Palette, translucency: bool) -> Result<()> {
@@ -479,7 +536,13 @@ pub fn render_target(hwnd: HWND, dpi: u32) -> Result<Option<ID2D1RenderTarget>> 
         let Some(window) = windows.get_mut(&(hwnd.0 as isize)) else {
             return Ok(None);
         };
-        window.resize(width as u32, height as u32, dpi)?;
+        window.resize(
+            D2D_SIZE_U {
+                width: width as u32,
+                height: height as u32,
+            },
+            dpi,
+        )?;
         unsafe {
             window.rt.SetTarget(window.bitmap.as_ref().unwrap());
             window.rt.SetDpi(dpi as f32, dpi as f32);
@@ -552,14 +615,28 @@ pub fn present(hwnd: HWND) -> Result<()> {
 pub fn window_moved(hwnd: HWND, position: LPARAM) {
     // SAFETY: WM_WINDOWPOSCHANGED's lParam points at a WINDOWPOS (or is null
     // where a caller has none).
-    let flags = unsafe { (position.0 as *const WINDOWPOS).as_ref() }
-        .map_or(SET_WINDOW_POS_FLAGS(0), |position| position.flags);
+    let flags =
+        unsafe { (position.0 as *const WINDOWPOS).as_ref() }.map_or(SET_WINDOW_POS_FLAGS(0), |position| position.flags);
     WINDOWS.with(|windows| {
         if let Ok(windows) = windows.try_borrow()
             && let Some(window) = windows.get(&(hwnd.0 as isize))
         {
             if flags.contains(SWP_HIDEWINDOW) {
-                let _ = window.root.SetIsVisible(false);
+                let _ = window.show(false);
+            }
+            // The last picture still fits a window shown at the same size,
+            // like the dock sliding back in. Resized while hidden, it waits
+            // for its next frame rather than show the old one.
+            if flags.contains(SWP_SHOWWINDOW) {
+                let mut rect = RECT::default();
+                let _ = unsafe { GetClientRect(hwnd, &mut rect) };
+                let size = D2D_SIZE_U {
+                    width: rect.right.max(1) as u32,
+                    height: rect.bottom.max(1) as u32,
+                };
+                if window.frame.is_none() && window.presented.get() == size {
+                    let _ = window.show(true);
+                }
             }
             if let Some(shadow) = &window.shadow {
                 let _ = shadow.follow(hwnd);
@@ -568,13 +645,22 @@ pub fn window_moved(hwnd: HWND, position: LPARAM) {
     });
 }
 
-/// See [`GlassWindow::anchor`].
-pub fn set_anchor(hwnd: HWND, x: f32, y: f32) {
+/// Places the body in its window. `anchor` is the point of both, from (0, 0)
+/// at the top left to (1, 1) at the bottom right, that coincide, moved by
+/// `offset` pixels. Windows can resize the window a frame before or after the
+/// compositor shows the body, so the caller picks an anchor that is at the
+/// same place in the old window and the new one. `size` is the body's own
+/// size during a morph; `None` fills the window.
+pub fn set_layout(hwnd: HWND, anchor: (f32, f32), offset: (f32, f32), size: Option<(u32, u32)>) {
     WINDOWS.with(|windows| {
         if let Ok(mut windows) = windows.try_borrow_mut()
             && let Some(window) = windows.get_mut(&(hwnd.0 as isize))
         {
-            let _ = window.anchor(Vector2 { X: x, Y: y });
+            let _ = window.layout(
+                xy(anchor.0, anchor.1),
+                xy(offset.0, offset.1),
+                size.map(|(width, height)| D2D_SIZE_U { width, height }),
+            );
         }
     });
 }
@@ -595,8 +681,11 @@ fn hit_corner(hwnd: HWND, coord: LPARAM) -> bool {
             return false;
         }
         let radius = window.radius_px;
-        let x = point.x as f32 + 0.5;
-        let y = point.y as f32 + 0.5;
+        let x = (point.x - window.origin.0) as f32 + 0.5;
+        let y = (point.y - window.origin.1) as f32 + 0.5;
+        if x < 0.0 || y < 0.0 || x > window.size.width as f32 || y > window.size.height as f32 {
+            return true;
+        }
         let dx = (radius - x).max(x - (window.size.width as f32 - radius)).max(0.0);
         let dy = (radius - y).max(y - (window.size.height as f32 - radius)).max(0.0);
         dx * dx + dy * dy > radius * radius
