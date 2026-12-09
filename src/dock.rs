@@ -4997,7 +4997,21 @@ impl State {
         }
         self.focus_wheel -= notches * WHEEL_DELTA as i32;
         let left = self.focus.as_ref().map_or(0, FocusTimer::left_secs);
-        self.set_focus(calendar::step_timer(left, notches));
+        let secs = calendar::step_timer(left, notches);
+        match &mut self.focus {
+            // Moves the end, so the time done and the line's progress stay.
+            Some(focus) if secs > 0 => {
+                let left = focus.left();
+                let to = std::time::Duration::from_secs(secs);
+                let done = focus.total.saturating_sub(left);
+                focus.end = Instant::now() + to;
+                focus.total = done + to;
+                focus.ends_at = local_time_in(secs);
+                self.arm_focus();
+                self.focus_changed();
+            }
+            _ => self.set_focus(secs),
+        }
     }
 
     fn set_focus(&mut self, secs: u64) {

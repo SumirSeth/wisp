@@ -135,13 +135,12 @@ pub fn offset(ahead: i64) -> String {
     format!("{sign}{}:{:02}", minutes / 60, minutes % 60)
 }
 
-/// The timer after `notches` of the wheel: the time left rounds up to the next
-/// step, then moves a step per notch. Zero ends it.
+/// The time left after `notches` of the wheel: each moves the end by one
+/// step, so a running timer keeps the time already done. Zero ends it.
 pub fn step_timer(remaining_secs: u64, notches: i32) -> u64 {
-    let step = TIMER_STEP_MINUTES * 60;
-    let steps = remaining_secs.div_ceil(step) as i64 + notches as i64;
-    let max = (TIMER_MAX_MINUTES / TIMER_STEP_MINUTES) as i64;
-    steps.clamp(0, max) as u64 * step
+    let step = (TIMER_STEP_MINUTES * 60) as i64;
+    let max = (TIMER_MAX_MINUTES * 60) as i64;
+    (remaining_secs as i64 + notches as i64 * step).clamp(0, max) as u64
 }
 
 /// "24:12", or "1:05:00" from an hour up.
@@ -281,12 +280,12 @@ mod tests {
     }
 
     #[test]
-    fn steps_the_timer_in_five_minutes() {
+    fn moves_the_timer_in_five_minutes() {
         assert_eq!(step_timer(0, 1), 300);
         assert_eq!(step_timer(0, 5), 1500);
-        // 24:12 left rounds up to 25 minutes before stepping.
-        assert_eq!(step_timer(24 * 60 + 12, 1), 1800);
-        assert_eq!(step_timer(24 * 60 + 12, -1), 1200);
+        // A running timer moves by whole steps and keeps its seconds.
+        assert_eq!(step_timer(24 * 60 + 12, 1), 29 * 60 + 12);
+        assert_eq!(step_timer(24 * 60 + 12, -1), 19 * 60 + 12);
         assert_eq!(step_timer(200, -1), 0);
         assert_eq!(step_timer(0, -3), 0);
         assert_eq!(step_timer(0, 100), TIMER_MAX_MINUTES * 60);
