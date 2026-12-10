@@ -6,15 +6,17 @@ User-facing changes in each release. Each release on GitHub lists these notes an
 
 ### New
 
-- A more compact dock. Apps sit closer together, with shorter dividers and a tighter status group. Side docks keep their spacing. The dock and launcher have a thin light border, brightest along the top.
-- A focus timer on the dock clock. Scroll over the clock to add or remove 5 minutes. The countdown replaces the time, and the clock lights up when it ends.
-- Rest the pointer on the clock to see this month's calendar and when the timer ends. Add cities to `clock_zones` to show their time there too.
+- A more compact dock. Apps sit closer together, with shorter dividers and a tighter status group. Side docks keep their spacing. The dock and launcher have a thin light border, brightest along the top. (#184)
+- A focus timer on the dock clock. Scroll over the clock to add or remove 5 minutes. The countdown replaces the time, and the clock lights up when it ends. (#185)
+- Rest the pointer on the clock to see this month's calendar and when the timer ends. Add cities to `clock_zones` to show their time there too. (#185)
+
+## 0.10.1 - 2026-12-10
 
 ### Fixes
 
-- Wisp checks for updates again after a failed check, waking from sleep or reconnecting. The update notification can appear again if Windows missed it, and Settings shows the last check result.
-- Updates replace a renamed portable Wisp executable in place, so existing shortcuts keep working.
-- After you switch virtual desktops, a dock that slides in because nothing covers it fits the new desktop's apps instead of keeping the previous desktop's length.
+- A dock that slides back in by itself, after you close or minimize a maximized app or switch virtual desktops, fits the apps it shows instead of keeping its old length. (#181, fixes #187)
+- Wisp checks for updates again after a failed check, waking from sleep or reconnecting. The update notification can appear again if Windows missed it, and Settings shows the last check result. (#180)
+- Updates replace a renamed portable Wisp executable in place, so existing shortcuts keep working. (#180)
 
 ## 0.10.0 - 2026-12-08
 
