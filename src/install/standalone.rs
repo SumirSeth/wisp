@@ -183,13 +183,14 @@ impl Locations {
         set_string(&self.uninstall_key, w!("DisplayName"), "Wisp").map_err(registration_error)
     }
 
-    fn repoint_run(&self, source: &Path) -> Result<(), String> {
+    fn repoint_run(&self) -> Result<(), String> {
         if let Some(command) = read_string(&self.run_key, channel::RUN_VALUE).map_err(registration_error)? {
             let path = command
                 .strip_prefix('"')
                 .and_then(|s| s.strip_suffix('"'))
                 .unwrap_or(&command);
-            if same_path(Path::new(path), source) {
+            // Any copy that started with Windows is replaced by the installed one.
+            if !same_path(Path::new(path), &self.exe) {
                 set_string(
                     &self.run_key,
                     channel::RUN_VALUE,
@@ -471,21 +472,18 @@ fn install(paths: &Locations, source: &Path, version: Option<Version>, replacing
     let folder = paths.exe.parent().unwrap();
     fs::create_dir_all(folder).map_err(|e| format!("Cannot create the Wisp folder: {e}"))?;
     let mut source_file = fs::File::open(source).map_err(|e| format!("Cannot open the Wisp download: {e}"))?;
-    let running = if paths.test_root.is_some() {
-        false
-    } else {
-        quit(if replacing { &paths.exe } else { source })?
-    };
+    // Whichever copy is running, even one in another folder, makes way for the installed one.
+    let running = if paths.test_root.is_some() { None } else { quit(None)? };
     let result = update::stage_and_swap(&paths.exe, |staged| io::copy(&mut source_file, staged).map(|_| ()));
     if let Err(e) = result {
-        if running {
-            let _ = update::restart(if replacing { &paths.exe } else { source });
+        if let Some(exe) = &running {
+            let _ = update::restart(exe);
         }
         return Err(e);
     }
     let registered = paths.register(version).and_then(|()| {
         if !replacing {
-            paths.repoint_run(source)?;
+            paths.repoint_run()?;
         }
         Ok(())
     });
@@ -498,7 +496,7 @@ fn install(paths: &Locations, source: &Path, version: Option<Version>, replacing
     if result.is_err() && replacing {
         update::rollback(&paths.exe);
         let _ = paths.register(file_version(&paths.exe));
-        if running {
+        if running.is_some() {
             let _ = update::restart(&paths.exe);
         }
     }
@@ -524,13 +522,16 @@ fn launcher() -> Result<Option<(HWND, Owned<HANDLE>, PathBuf)>, String> {
     }
 }
 
-fn quit(exe: &Path) -> Result<bool, String> {
-    let Some((hwnd, process, path)) = launcher()?.filter(|(_, _, path)| same_path(path, exe)) else {
-        return Ok(false);
+/// Asks the running Wisp to quit, only if it runs from `exe` when given, and
+/// returns the path it ran from.
+fn quit(exe: Option<&Path>) -> Result<Option<PathBuf>, String> {
+    let Some((hwnd, process, path)) = launcher()?.filter(|(_, _, path)| exe.is_none_or(|exe| same_path(path, exe)))
+    else {
+        return Ok(None);
     };
     // An uninstall may have been opened while the running copy is exiting.
     if unsafe { WaitForSingleObject(*process, 0) } == WAIT_OBJECT_0 {
-        return Ok(false);
+        return Ok(None);
     }
     unsafe {
         PostMessageW(Some(hwnd), crate::messages::WM_APP_QUIT, WPARAM(0), LPARAM(0))
@@ -539,7 +540,7 @@ fn quit(exe: &Path) -> Result<bool, String> {
             return Err("Wisp is still running. Quit Wisp and try again.".into());
         }
     }
-    Ok(true)
+    Ok(Some(path))
 }
 
 fn check_installed(paths: &Locations) -> Result<(), String> {
@@ -587,7 +588,7 @@ fn check_installed(paths: &Locations) -> Result<(), String> {
 
 fn uninstall_copy(paths: &Locations, remove_settings: bool) -> Result<(), String> {
     if paths.test_root.is_none() {
-        quit(&paths.exe)?;
+        quit(Some(&paths.exe))?;
     }
     let pending = paths
         .exe
@@ -647,7 +648,7 @@ fn confirm_install(paths: &Locations) -> Result<bool, String> {
     }
     dialog(
         w!("Install Wisp"),
-        w!(r"Wisp installs for your account in %LOCALAPPDATA%\Programs\Wisp. No admin rights needed."),
+        w!("Wisp installs for your account. No admin rights needed."),
         w!("Install"),
         PCWSTR::null(),
     )
