@@ -194,8 +194,13 @@ pub fn finish_restart() {
         let _ = worker.join();
     }
 }
+/// Starts Wisp in its own folder, not one the previous process happened to be in.
 pub(crate) fn restart(target: &Path) -> Result<(), String> {
-    Command::new(target).spawn().map(|_| ()).map_err(|e| e.to_string())
+    let mut command = Command::new(target);
+    if let Some(folder) = target.parent().filter(|folder| folder.is_dir()) {
+        command.current_dir(folder);
+    }
+    command.spawn().map(|_| ()).map_err(|e| e.to_string())
 }
 pub(crate) fn rollback(target: &Path) {
     let old = old_path(target);
