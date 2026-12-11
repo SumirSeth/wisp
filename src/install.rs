@@ -59,7 +59,9 @@ pub fn current_manager() -> Option<Manager> {
     let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
     let program_files = std::env::var_os("ProgramFiles").map(PathBuf::from);
     let scoop = std::env::var_os("SCOOP").map(PathBuf::from);
-    manager(&exe, local.as_deref(), program_files.as_deref(), scoop.as_deref())
+    let detect = |path: &Path| manager(path, local.as_deref(), program_files.as_deref(), scoop.as_deref());
+    // winget starts Wisp through a symlink in its Links folder, outside the package.
+    detect(&exe).or_else(|| detect(&std::fs::canonicalize(&exe).ok()?))
 }
 
 /// Use Scoop's junction for Wisp autostart so upgrades can remove old versions.

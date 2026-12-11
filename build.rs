@@ -3,6 +3,11 @@
 fn main() {
     println!("cargo:rerun-if-changed=assets/wisp.ico");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+            // Wisp runs from Downloads before it is installed. The DLLs it
+            // imports come from System32 only, never from beside the exe.
+            println!("cargo:rustc-link-arg-bins=/DEPENDENTLOADFLAG:0x800");
+        }
         let mut res = winresource::WindowsResource::new();
         let nightly = std::env::var_os("CARGO_FEATURE_NIGHTLY").is_some();
         // Wisp loads resource ID 1 for the tray and launcher icons.
