@@ -45,11 +45,14 @@ mod util;
 mod win_key;
 
 fn main() {
-    // Before anything loads a DLL by name: those come from System32, not
-    // from the folder Wisp was downloaded to or started in.
-    unsafe {
-        use windows::Win32::System::LibraryLoader::{LOAD_LIBRARY_SEARCH_SYSTEM32, SetDefaultDllDirectories};
-        let _ = SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
+    // A copy outside an install folder, say in Downloads, loads DLLs by name
+    // from System32 only, never from the folder beside it. Installed copies
+    // keep Windows' usual search so shell extensions find their own DLLs.
+    if !install::standalone::installed_location() {
+        unsafe {
+            use windows::Win32::System::LibraryLoader::{LOAD_LIBRARY_SEARCH_SYSTEM32, SetDefaultDllDirectories};
+            let _ = SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
+        }
     }
     let args: Vec<String> = std::env::args().collect();
     if !install::standalone::isolated() {
