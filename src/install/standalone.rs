@@ -1,6 +1,7 @@
 //! The standalone release's per-user install, before any desktop integration starts.
 
 use std::{
+    ffi::OsString,
     fs,
     io::{self, Write},
     os::windows::process::CommandExt,
@@ -18,7 +19,7 @@ use windows::{
         },
         UI::{Controls::*, Shell::*, WindowsAndMessaging::*},
     },
-    core::{BOOL, HSTRING, Interface, Owned, PCWSTR, w},
+    core::{BOOL, GUID, HSTRING, Interface, Owned, PCWSTR, w},
 };
 
 use crate::{
@@ -40,32 +41,51 @@ enum Launch {
     Run,
     Repair,
     OfferInstall,
+    Migrate,
     Replace,
     CheckForUpdates,
     Uninstall,
     IgnoreUninstall,
 }
 
-fn decide(
-    bypass: bool,
-    uninstall: bool,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct State {
     installed: Installed,
     registered: bool,
     own_version: Option<Version>,
-) -> Launch {
-    match (bypass, uninstall, installed) {
-        (true, false, _) => Launch::Run,
-        (false, true, Installed::Here) => Launch::Uninstall,
-        (_, true, _) => Launch::IgnoreUninstall,
-        (false, false, Installed::Here) if registered => Launch::Run,
-        (false, false, Installed::Here) => Launch::Repair,
-        (false, false, Installed::Missing) => Launch::OfferInstall,
-        (false, false, Installed::Elsewhere(Some(version))) if own_version.is_some_and(|own| own > version) => {
+    /// This copy already ran as someone's Wisp, so it moves without asking.
+    existing_user: bool,
+}
+
+fn decide(uninstall: bool, state: State) -> Launch {
+    match (uninstall, state.installed) {
+        (true, Installed::Here) => Launch::Uninstall,
+        (true, _) => Launch::IgnoreUninstall,
+        (false, Installed::Here) if state.registered => Launch::Run,
+        (false, Installed::Here) => Launch::Repair,
+        (false, Installed::Missing) if state.existing_user => Launch::Migrate,
+        (false, Installed::Missing) => Launch::OfferInstall,
+        // An installed copy with no readable version is replaced by one that has it.
+        (false, Installed::Elsewhere(installed))
+            if state
+                .own_version
+                .is_some_and(|own| installed.is_none_or(|installed| own > installed)) =>
+        {
             Launch::Replace
         }
-        (false, false, Installed::Elsewhere(_)) => Launch::CheckForUpdates,
+        (false, Installed::Elsewhere(_)) => Launch::CheckForUpdates,
     }
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Fresh,
+    Migrate,
+    Replace,
+}
+
+/// Long enough to outlast a Wisp that is exiting after its own update.
+const LOCK_WAIT_MS: u32 = 2_000;
 
 struct Locations {
     exe: PathBuf,
@@ -78,19 +98,16 @@ struct Locations {
 
 impl Locations {
     fn per_user() -> Result<Self, String> {
-        let local = std::env::var_os("LOCALAPPDATA").ok_or("Cannot find your local app data folder.")?;
-        let roaming = std::env::var_os("APPDATA").ok_or("Cannot find your roaming app data folder.")?;
-        let programs = unsafe {
-            let path = SHGetKnownFolderPath(&FOLDERID_Programs, KF_FLAG_DONT_VERIFY, None)
-                .map_err(|e| format!("Cannot find your Start menu folder: {e}"))?;
-            crate::util::take_co_string(path).ok_or("Cannot read your Start menu folder.")?
-        };
+        // Windows' own absolute paths, whatever the environment says.
+        let local = known_folder(&FOLDERID_LocalAppData, "local app data")?;
+        let roaming = known_folder(&FOLDERID_RoamingAppData, "roaming app data")?;
+        let programs = known_folder(&FOLDERID_Programs, "Start menu")?;
         Ok(Self {
-            exe: PathBuf::from(local).join(r"Programs\Wisp\wisp.exe"),
-            shortcut: PathBuf::from(programs).join("Wisp.lnk"),
+            exe: local.join(r"Programs\Wisp\wisp.exe"),
+            shortcut: programs.join("Wisp.lnk"),
             uninstall_key: HSTRING::from(r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Wisp"),
             run_key: unsafe { HSTRING::from_wide(crate::system::RUN_KEY.as_wide()) },
-            settings: PathBuf::from(roaming).join(channel::DATA_DIR),
+            settings: roaming.join(channel::DATA_DIR),
             test_root: None,
         })
     }
@@ -119,7 +136,8 @@ impl Locations {
         })
     }
 
-    fn lock(&self) -> Result<UpdateLock, String> {
+    /// `None` while another install or update holds the lock.
+    fn lock(&self, wait_ms: u32) -> Option<UpdateLock> {
         let test_mutex = self.test_root.as_ref().map(|root| {
             HSTRING::from(format!(
                 r"Local\Wisp.InstallTest.{}",
@@ -129,18 +147,44 @@ impl Locations {
         let name = test_mutex
             .as_ref()
             .map_or(UpdateLock::NAME, |name| PCWSTR(name.as_ptr()));
-        UpdateLock::acquire_named(name, 10_000).ok_or("Another Wisp install or update is running.".into())
+        UpdateLock::acquire_named(name, wait_ms)
     }
 
+    fn state(&self, source: &Path, uninstall: bool) -> Result<State, String> {
+        let installed = if same_path(source, &self.exe) {
+            Installed::Here
+        } else {
+            match fs::metadata(&self.exe) {
+                Ok(_) => Installed::Elsewhere(file_version(&self.exe)),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Installed::Missing,
+                Err(e) => return Err(format!("Cannot open the installed Wisp: {e}")),
+            }
+        };
+        let own_version = if uninstall { None } else { file_version(source) };
+        Ok(State {
+            installed,
+            registered: !uninstall && installed == Installed::Here && self.registered(own_version),
+            existing_user: !uninstall
+                && installed == Installed::Missing
+                && (self.settings.join("config.toml").is_file()
+                    || self
+                        .run_target()
+                        .is_ok_and(|target| target.is_some_and(|target| same_path(&target, source)))),
+            own_version,
+        })
+    }
+
+    /// The Start menu shortcut is not part of this: once removed, it stays
+    /// removed until the next version registers.
     fn registered(&self, version: Option<Version>) -> bool {
-        self.shortcut.is_file()
-            && read_string(&self.uninstall_key, w!("DisplayName")).is_ok_and(|name| name.is_some())
+        read_string(&self.uninstall_key, w!("DisplayName")).is_ok_and(|name| name.is_some())
             && read_string(&self.uninstall_key, w!("DisplayVersion"))
                 .is_ok_and(|value| value.is_some_and(|value| value == display_version(version)))
     }
 
-    fn register(&self, version: Option<Version>) -> Result<(), String> {
-        if !self.shortcut.is_file() {
+    /// A repair keeps a shortcut that already opens the installed Wisp.
+    fn register(&self, version: Option<Version>, repair: bool) -> Result<(), String> {
+        if !repair || !shortcut_target(&self.shortcut).is_some_and(|target| same_path(&target, &self.exe)) {
             create_shortcut(&self.shortcut, &self.exe)
                 .map_err(|e| format!("Cannot create the Start menu shortcut: {e}"))?;
         }
@@ -183,33 +227,93 @@ impl Locations {
         set_string(&self.uninstall_key, w!("DisplayName"), "Wisp").map_err(registration_error)
     }
 
+    fn run_command(&self) -> Result<Option<String>, String> {
+        read_string(&self.run_key, channel::RUN_VALUE).map_err(registration_error)
+    }
+
+    /// The executable that starts with Windows under Wisp's name.
+    fn run_target(&self) -> Result<Option<PathBuf>, String> {
+        Ok(self.run_command()?.map(|command| {
+            let path = match command.strip_prefix('"') {
+                Some(quoted) => quoted.split('"').next().unwrap_or(quoted),
+                None => &command,
+            };
+            PathBuf::from(path)
+        }))
+    }
+
+    fn set_run_command(&self, command: &str) -> Result<(), String> {
+        set_string(&self.run_key, channel::RUN_VALUE, command).map_err(registration_error)
+    }
+
     fn repoint_run(&self) -> Result<(), String> {
-        if let Some(command) = read_string(&self.run_key, channel::RUN_VALUE).map_err(registration_error)? {
-            let path = command
-                .strip_prefix('"')
-                .and_then(|s| s.strip_suffix('"'))
-                .unwrap_or(&command);
-            // Any copy that started with Windows is replaced by the installed one.
-            if !same_path(Path::new(path), &self.exe) {
-                set_string(
-                    &self.run_key,
-                    channel::RUN_VALUE,
-                    &format!("\"{}\"", self.exe.display()),
-                )
-                .map_err(registration_error)?;
-            }
+        // Any copy that started with Windows is replaced by the installed one.
+        if self.run_target()?.is_some_and(|target| !same_path(&target, &self.exe)) {
+            self.set_run_command(&format!("\"{}\"", self.exe.display()))?;
         }
         Ok(())
     }
 
     fn unregister(&self) -> Result<(), String> {
-        registry_remove(unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, &self.run_key, channel::RUN_VALUE) })?;
+        // Another copy that starts with Windows keeps doing so.
+        if self.run_target()?.is_some_and(|target| same_path(&target, &self.exe)) {
+            registry_remove(unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, &self.run_key, channel::RUN_VALUE) })?;
+        }
         self.remove_registration()
     }
 
     fn remove_registration(&self) -> Result<(), String> {
-        remove_file(&self.shortcut)?;
+        // A shortcut of the same name that opens something else is not Wisp's to remove.
+        if shortcut_target(&self.shortcut).is_some_and(|target| same_path(&target, &self.exe)) {
+            remove_file(&self.shortcut)?;
+        }
         registry_remove(unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, &self.uninstall_key) })
+    }
+
+    /// Lets this process become the desktop app. An isolated one only notes it.
+    fn run_in_place(&self, event: &str) -> Result<bool, String> {
+        let Some(root) = &self.test_root else {
+            return Ok(false);
+        };
+        let mut log = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(root.join("launch.log"))
+            .map_err(|e| e.to_string())?;
+        // One write, so two isolated processes never share a line.
+        log.write_all(format!("{event}\n").as_bytes())
+            .map_err(|e| e.to_string())?;
+        Ok(true)
+    }
+
+    /// Asks whichever Wisp is running to quit, and returns where it ran from.
+    fn quit_running(&self) -> Result<Option<PathBuf>, String> {
+        if self.test_root.is_none() {
+            return quit(None);
+        }
+        #[cfg(any(debug_assertions, feature = "perf-trace"))]
+        if let Some(path) = std::env::var_os("WISP_INSTALL_TEST_RUNNING") {
+            return Ok(Some(PathBuf::from(path)));
+        }
+        Ok(None)
+    }
+
+    fn restart_previous(&self, exe: &Path) {
+        if self.test_root.is_some() {
+            let _ = self.run_in_place(&format!("restart {}", exe.display()));
+        } else {
+            let _ = update::restart(exe);
+        }
+    }
+}
+
+fn known_folder(id: &GUID, name: &str) -> Result<PathBuf, String> {
+    unsafe {
+        let path = SHGetKnownFolderPath(id, KF_FLAG_DONT_VERIFY, None)
+            .map_err(|e| format!("Cannot find your {name} folder: {e}"))?;
+        crate::util::take_co_string(path)
+            .map(PathBuf::from)
+            .ok_or_else(|| format!("Cannot read your {name} folder."))
     }
 }
 
@@ -280,22 +384,35 @@ fn read_string(key: &HSTRING, name: PCWSTR) -> windows::core::Result<Option<Stri
 
 fn create_shortcut(shortcut: &Path, target: &Path) -> windows::core::Result<()> {
     let _ole = crate::drag::Ole::new()?;
-    let parent = shortcut.parent().unwrap();
-    fs::create_dir_all(parent)?;
-    let temporary = tempfile::Builder::new()
-        .suffix(".lnk")
-        .tempfile_in(parent)?
-        .into_temp_path();
+    fs::create_dir_all(shortcut.parent().unwrap())?;
     unsafe {
         let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
         link.SetPath(&HSTRING::from(target.as_os_str()))?;
         link.SetWorkingDirectory(&HSTRING::from(target.parent().unwrap().as_os_str()))?;
         link.SetIconLocation(&HSTRING::from(target.as_os_str()), 0)?;
         link.cast::<IPersistFile>()?
-            .Save(&HSTRING::from(temporary.as_os_str()), true)?;
+            .Save(&HSTRING::from(shortcut.as_os_str()), true)
     }
-    fs::rename(&temporary, shortcut)?;
-    Ok(())
+}
+
+/// Where a shortcut points, without asking Windows to search for a moved target.
+fn shortcut_target(shortcut: &Path) -> Option<PathBuf> {
+    if !shortcut.is_file() {
+        return None;
+    }
+    let _ole = crate::drag::Ole::new().ok()?;
+    unsafe {
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+        link.cast::<IPersistFile>()
+            .ok()?
+            .Load(&HSTRING::from(shortcut.as_os_str()), STGM_READ)
+            .ok()?;
+        let mut path = [0u16; 1024];
+        link.GetPath(&mut path, std::ptr::null_mut(), SLGP_RAWPATH.0 as u32)
+            .ok()?;
+        let len = path.iter().position(|c| *c == 0)?;
+        (len > 0).then(|| PathBuf::from(String::from_utf16_lossy(&path[..len])))
+    }
 }
 
 fn file_version(path: &Path) -> Option<Version> {
@@ -345,6 +462,12 @@ fn same_path(a: &Path, b: &Path) -> bool {
             .is_some_and(|(a, b)| super::normalized(&a) == super::normalized(&b))
 }
 
+fn suffixed(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = OsString::from(path);
+    name.push(suffix);
+    name.into()
+}
+
 fn remove_file(path: &Path) -> Result<(), String> {
     match fs::remove_file(path) {
         Ok(()) => Ok(()),
@@ -363,6 +486,11 @@ fn test_root() -> Option<PathBuf> {
 
 fn quiet(args: &[String]) -> bool {
     args.iter().any(|a| a == "--uninstall") && args.iter().any(|a| a == "--quiet")
+}
+
+/// An isolated run keeps its panics out of the real Wisp log.
+pub fn isolated() -> bool {
+    test_root().is_some()
 }
 
 pub fn report_error(args: &[String], error: &str) {
@@ -392,18 +520,15 @@ pub fn dispatch(args: &[String]) -> Result<bool, String> {
         .into_iter()
         .any(flag)
         || (flag("--settings") && flag("--config"));
-    if bypass {
-        // An isolated invocation must never fall through to the desktop app.
-        return Ok(
-            root.is_some() || decide(true, uninstall, Installed::Missing, false, None) == Launch::IgnoreUninstall
-        );
-    }
     let source = std::env::current_exe().map_err(|e| format!("Cannot find the Wisp executable: {e}"))?;
-    if source
-        .file_name()
-        .is_some_and(|name| name.eq_ignore_ascii_case("wisp-settings.exe"))
+    if bypass
+        || source
+            .file_name()
+            .is_some_and(|name| name.eq_ignore_ascii_case("wisp-settings.exe"))
         || super::current_manager().is_some()
     {
+        // Uninstall is for the installed copy, and an isolated invocation
+        // must never fall through to the desktop app.
         return Ok(uninstall || root.is_some());
     }
     let paths = match root {
@@ -411,47 +536,19 @@ pub fn dispatch(args: &[String]) -> Result<bool, String> {
         Some(root) => Locations::isolated(root)?,
         _ => Locations::per_user()?,
     };
-    let lock = paths.lock()?;
-    let installed = if same_path(&source, &paths.exe) {
-        Installed::Here
-    } else {
-        match fs::metadata(&paths.exe) {
-            Ok(_) => Installed::Elsewhere(file_version(&paths.exe)),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Installed::Missing,
-            Err(e) => return Err(format!("Cannot open the installed Wisp: {e}")),
-        }
-    };
-    let own_version = if uninstall { None } else { file_version(&source) };
-    let registered = !uninstall && installed == Installed::Here && paths.registered(own_version);
-    let action = decide(false, uninstall, installed, registered, own_version);
-    match action {
-        Launch::Run | Launch::Repair => {
-            if action == Launch::Repair {
-                // A Start menu or registry problem should not stop an installed Wisp from opening.
-                let _ = paths.register(own_version);
-            }
-            if let Some(root) = &paths.test_root {
-                let event = if flag("--check-updates-now") { "check" } else { "start" };
-                let mut log = fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(root.join("launch.log"))
-                    .map_err(|e| e.to_string())?;
-                writeln!(log, "{event}").map_err(|e| e.to_string())?;
+    let started = if flag("--check-updates-now") { "check" } else { "start" };
+    // Decided without the lock, so a plain start never waits on an update
+    // and no dialog is open while the lock is held.
+    let first = decide(uninstall, paths.state(&source, uninstall)?);
+    let mut remove_settings = false;
+    match first {
+        Launch::Run => return paths.run_in_place(started),
+        Launch::CheckForUpdates => return check_installed(&paths).map(|()| true),
+        Launch::IgnoreUninstall => return Err("Run uninstall from the installed copy of Wisp.".into()),
+        Launch::OfferInstall => {
+            if !confirm_install(&paths)? {
                 return Ok(true);
             }
-            return Ok(false);
-        }
-        Launch::OfferInstall => {
-            if confirm_install(&paths)? {
-                install(&paths, &source, own_version, false)?;
-            }
-        }
-        Launch::Replace => install(&paths, &source, own_version, true)?,
-        Launch::CheckForUpdates => {
-            // The installed app may need the lock for its own startup.
-            drop(lock);
-            check_installed(&paths)?;
         }
         Launch::Uninstall => {
             let choice = if quiet(args) {
@@ -459,48 +556,113 @@ pub fn dispatch(args: &[String]) -> Result<bool, String> {
             } else {
                 confirm_uninstall(&paths)?
             };
-            if let Some(remove_settings) = choice {
-                uninstall_copy(&paths, remove_settings)?;
+            match choice {
+                Some(choice) => remove_settings = choice,
+                None => return Ok(true),
             }
         }
+        // A copy opened with arguments, say for its Settings, belongs to a
+        // Wisp that is running from here. It moves on a plain start.
+        Launch::Migrate if args.len() > 1 => return paths.run_in_place(started),
+        Launch::Repair | Launch::Migrate | Launch::Replace => {}
+    }
+    let Some(lock) = paths.lock(if first == Launch::Repair { 0 } else { LOCK_WAIT_MS }) else {
+        // Another install or update is at work and will finish the job. A
+        // copy that is already someone's Wisp still opens.
+        return match first {
+            Launch::Repair | Launch::Migrate => paths.run_in_place(started),
+            _ => Ok(true),
+        };
+    };
+    // That other install may have changed everything while the dialog was open.
+    let state = paths.state(&source, uninstall)?;
+    match decide(uninstall, state) {
+        Launch::Run => return paths.run_in_place(started),
+        Launch::Repair => {
+            // A Start menu or registry problem should not stop an installed Wisp from opening.
+            let _ = paths.register(state.own_version, true);
+            return paths.run_in_place(started);
+        }
+        Launch::OfferInstall if first == Launch::OfferInstall => {
+            install(&paths, &source, state.own_version, Mode::Fresh)?;
+        }
+        // The installed copy went away while this one waited; nobody agreed to install.
+        Launch::OfferInstall => {}
+        Launch::Migrate => {
+            if migrate(&paths, &source, state.own_version).is_err() {
+                // An existing Wisp keeps working from its old folder.
+                drop(lock);
+                return paths.run_in_place("fallback");
+            }
+        }
+        Launch::Replace => install(&paths, &source, state.own_version, Mode::Replace)?,
+        Launch::CheckForUpdates => {
+            // The installed app may need the lock for its own startup.
+            drop(lock);
+            check_installed(&paths)?;
+        }
+        Launch::Uninstall => uninstall_copy(&paths, remove_settings)?,
         Launch::IgnoreUninstall => return Err("Run uninstall from the installed copy of Wisp.".into()),
     }
     Ok(true)
 }
 
-fn install(paths: &Locations, source: &Path, version: Option<Version>, replacing: bool) -> Result<(), String> {
+fn install(paths: &Locations, source: &Path, version: Option<Version>, mode: Mode) -> Result<(), String> {
     let folder = paths.exe.parent().unwrap();
-    fs::create_dir_all(folder).map_err(|e| format!("Cannot create the Wisp folder: {e}"))?;
     let mut source_file = fs::File::open(source).map_err(|e| format!("Cannot open the Wisp download: {e}"))?;
+    let run_before = paths.run_command();
     // Whichever copy is running, even one in another folder, makes way for the installed one.
-    let running = if paths.test_root.is_some() { None } else { quit(None)? };
-    let result = update::stage_and_swap(&paths.exe, |staged| io::copy(&mut source_file, staged).map(|_| ()));
-    if let Err(e) = result {
-        if let Some(exe) = &running {
-            let _ = update::restart(exe);
-        }
-        return Err(e);
-    }
-    let registered = paths.register(version).and_then(|()| {
-        if !replacing {
-            paths.repoint_run()?;
-        }
-        Ok(())
+    let running = paths.quit_running()?;
+    fs::create_dir_all(folder).map_err(|e| format!("Cannot create the Wisp folder: {e}"))?;
+    let _ = stale_uninstallers(folder);
+    let swapped = update::stage_and_swap(&paths.exe, |staged| io::copy(&mut source_file, staged).map(|_| ()));
+    let result = swapped.clone().and_then(|()| {
+        paths.register(version, false)?;
+        paths.repoint_run()?;
+        update::restart(&paths.exe).map_err(|e| format!("Cannot start Wisp: {e}"))
     });
-    if !replacing && registered.is_err() {
-        let _ = paths.remove_registration();
-        let _ = remove_file(&paths.exe);
-        return registered;
-    }
-    let result = registered.and_then(|()| update::restart(&paths.exe).map_err(|e| format!("Cannot start Wisp: {e}")));
-    if result.is_err() && replacing {
-        update::rollback(&paths.exe);
-        let _ = paths.register(file_version(&paths.exe));
-        if running.is_some() {
-            let _ = update::restart(&paths.exe);
+    if result.is_err() {
+        if swapped.is_ok() && mode == Mode::Replace {
+            update::rollback(&paths.exe);
+            let _ = paths.register(file_version(&paths.exe), false);
+        } else if swapped.is_ok() {
+            // Nothing of a failed first install stays behind.
+            let _ = paths.remove_registration();
+            if let Ok(Some(command)) = &run_before {
+                let _ = paths.set_run_command(command);
+            }
+            let _ = remove_file(&paths.exe);
+            let _ = fs::remove_dir(folder);
+        }
+        // The Wisp that made way comes back. A migrating copy opens itself instead.
+        if mode != Mode::Migrate
+            && let Some(exe) = &running
+        {
+            paths.restart_previous(exe);
         }
     }
     result
+}
+
+/// Moves an existing user's Wisp into the install folder, then removes the old copy.
+fn migrate(paths: &Locations, source: &Path, version: Option<Version>) -> Result<(), String> {
+    install(paths, source, version, Mode::Migrate)?;
+    // The installed copy is open now, so nothing left behind may fail this launch.
+    let _ = update::cleanup(source);
+    let mut leftover = vec![source.to_path_buf()];
+    for backup in [suffixed(source, ".old"), suffixed(source, ".new")] {
+        if fs::symlink_metadata(&backup).is_ok_and(|meta| meta.file_type().is_file()) && remove_file(&backup).is_err() {
+            leftover.push(backup);
+        }
+    }
+    // Only a folder made for Wisp goes, and only once it is empty.
+    let folder = source.parent().filter(|folder| {
+        folder
+            .file_name()
+            .is_some_and(|name| name.to_string_lossy().to_ascii_lowercase().starts_with("wisp"))
+    });
+    let _ = schedule_delete(&leftover, folder);
+    Ok(())
 }
 
 fn launcher() -> Result<Option<(HWND, Owned<HANDLE>, PathBuf)>, String> {
@@ -546,6 +708,7 @@ fn quit(exe: Option<&Path>) -> Result<Option<PathBuf>, String> {
 fn check_installed(paths: &Locations) -> Result<(), String> {
     let start = || {
         Command::new(&paths.exe)
+            .current_dir(paths.exe.parent().unwrap())
             .arg("--check-updates-now")
             .spawn()
             .map(|_| ())
@@ -586,14 +749,48 @@ fn check_installed(paths: &Locations) -> Result<(), String> {
     Err("The installed Wisp did not start.".into())
 }
 
+/// Removes uninstallers an earlier attempt left behind, and returns those still in use.
+fn stale_uninstallers(folder: &Path) -> Vec<PathBuf> {
+    fs::read_dir(folder)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| {
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            name.starts_with("wisp-uninstall-")
+                && name.ends_with(".exe")
+                && entry.file_type().is_ok_and(|kind| kind.is_file())
+        })
+        .map(|entry| entry.path())
+        .filter(|path| fs::remove_file(path).is_err())
+        .collect()
+}
+
 fn uninstall_copy(paths: &Locations, remove_settings: bool) -> Result<(), String> {
     if paths.test_root.is_none() {
         quit(Some(&paths.exe))?;
     }
-    let pending = paths
+    let folder = paths.exe.parent().unwrap();
+    let _ = update::cleanup(&paths.exe);
+    remove_file(&suffixed(&paths.exe, ".new"))?;
+    let mut pending = stale_uninstallers(folder);
+    let run_before = paths.run_command();
+    paths.unregister()?;
+    // Give this uninstall its own filename so a later install can safely recreate wisp.exe.
+    let renamed = paths
         .exe
         .with_file_name(format!("wisp-uninstall-{}.exe", std::process::id()));
-    schedule_delete(&pending)?;
+    if let Err(e) = fs::rename(&paths.exe, &renamed) {
+        // Still installed, so it stays listed in Windows.
+        let _ = paths.register(file_version(&paths.exe), false);
+        if let Ok(Some(command)) = &run_before {
+            let _ = paths.set_run_command(command);
+        }
+        return Err(format!("Cannot remove Wisp: {e}"));
+    }
+    pending.push(renamed);
+    let scheduled = schedule_delete(&pending, Some(folder));
+    // Settings go last: by now nothing else can fail and leave Wisp installed without them.
     if remove_settings {
         match fs::remove_dir_all(&paths.settings) {
             Ok(()) => {}
@@ -601,14 +798,11 @@ fn uninstall_copy(paths: &Locations, remove_settings: bool) -> Result<(), String
             Err(e) => return Err(format!("Cannot remove Wisp settings: {e}")),
         }
     }
-    let _ = update::cleanup(&paths.exe);
-    remove_file(&paths.exe.with_extension("exe.new"))?;
-    paths.unregister()?;
-    // Give this uninstall its own filename so a later install can safely recreate wisp.exe.
-    fs::rename(&paths.exe, pending).map_err(|e| format!("Cannot remove Wisp: {e}"))
+    scheduled
 }
 
-fn schedule_delete(pending: &Path) -> Result<(), String> {
+/// Deletes `files` once this process has exited, then `folder` if that left it empty.
+fn schedule_delete(files: &[PathBuf], folder: Option<&Path>) -> Result<(), String> {
     let mut system = [0u16; 260];
     let len = unsafe { GetSystemDirectoryW(Some(&mut system)) } as usize;
     if len == 0 || len >= system.len() {
@@ -616,31 +810,44 @@ fn schedule_delete(pending: &Path) -> Result<(), String> {
     }
     let system = PathBuf::from(String::from_utf16_lossy(&system[..len]));
     let shell = system.join(r"WindowsPowerShell\v1.0\powershell.exe");
-    // Paths go through the environment, so spaces and shell metacharacters stay literal.
+    // `|` cannot appear in a Windows path.
+    let mut list = OsString::new();
+    for (index, file) in files.iter().enumerate() {
+        if index > 0 {
+            list.push("|");
+        }
+        list.push(file);
+    }
+    // Paths go through the environment, so spaces and shell metacharacters stay
+    // literal. Cmdlets only: .NET calls fail where Windows restricts PowerShell
+    // to Constrained Language mode.
     Command::new(shell)
         .current_dir(system)
         .creation_flags(CREATE_NO_WINDOW.0)
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            r#"
-            $owner = Get-Process -Id ([int]$env:WISP_DELETE_PID) -ErrorAction SilentlyContinue
-            if ($owner) { $owner.WaitForExit() }
-            $file = $env:WISP_DELETE_FILE
-            for ($attempt = 0; $attempt -lt 40; $attempt++) {
-                try { [IO.File]::Delete($file); break }
-                catch { Start-Sleep -Milliseconds 250 }
-            }
-            try { [IO.Directory]::Delete([IO.Path]::GetDirectoryName($file)) } catch {}
-        "#,
-        ])
+        .args(["-NoProfile", "-NonInteractive", "-Command", DELETE_SCRIPT])
         .env("WISP_DELETE_PID", std::process::id().to_string())
-        .env("WISP_DELETE_FILE", pending)
+        .env("WISP_DELETE_FILES", list)
+        .env("WISP_DELETE_FOLDER", folder.map_or(OsString::new(), OsString::from))
         .spawn()
         .map(|_| ())
         .map_err(|e| format!("Cannot schedule removal of Wisp: {e}"))
 }
+
+// Without -Recurse, Remove-Item never takes a folder that still holds anything.
+const DELETE_SCRIPT: &str = r"
+    Wait-Process -Id $env:WISP_DELETE_PID -Timeout 30 -ErrorAction SilentlyContinue
+    foreach ($file in $env:WISP_DELETE_FILES -split '\|') {
+        for ($attempt = 0; $attempt -lt 40; $attempt++) {
+            Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue
+            if (-not (Test-Path -LiteralPath $file)) { break }
+            Start-Sleep -Milliseconds 250
+        }
+    }
+    $folder = $env:WISP_DELETE_FOLDER
+    if ($folder -and -not (Get-ChildItem -LiteralPath $folder -Force -ErrorAction SilentlyContinue | Select-Object -First 1)) {
+        Remove-Item -LiteralPath $folder -ErrorAction SilentlyContinue
+    }
+";
 
 fn confirm_install(paths: &Locations) -> Result<bool, String> {
     if paths.test_root.is_some() {
@@ -716,38 +923,38 @@ mod tests {
     #[test]
     fn launch_decision() {
         let own = Some([0, 10, 1, 0]);
-        for (bypass, uninstall, installed, registered, expected) in [
-            (true, false, Installed::Missing, false, Launch::Run),
-            (true, false, Installed::Here, false, Launch::Run),
-            (true, true, Installed::Here, true, Launch::IgnoreUninstall),
-            (false, true, Installed::Here, false, Launch::Uninstall),
-            (false, true, Installed::Missing, false, Launch::IgnoreUninstall),
-            (false, true, Installed::Elsewhere(own), true, Launch::IgnoreUninstall),
-            (false, false, Installed::Here, true, Launch::Run),
-            (false, false, Installed::Here, false, Launch::Repair),
-            (false, false, Installed::Missing, false, Launch::OfferInstall),
-            (
-                false,
-                false,
-                Installed::Elsewhere(Some([0, 9, 99, 99])),
-                true,
-                Launch::Replace,
-            ),
-            (false, false, Installed::Elsewhere(own), true, Launch::CheckForUpdates),
-            (
-                false,
-                false,
-                Installed::Elsewhere(Some([0, 10, 1, 1])),
-                true,
-                Launch::CheckForUpdates,
-            ),
-            (false, false, Installed::Elsewhere(None), true, Launch::CheckForUpdates),
+        let older = Installed::Elsewhere(Some([0, 9, 99, 99]));
+        let newer = Installed::Elsewhere(Some([0, 10, 1, 1]));
+        for (uninstall, installed, registered, existing_user, expected) in [
+            (true, Installed::Here, false, false, Launch::Uninstall),
+            (true, Installed::Missing, false, true, Launch::IgnoreUninstall),
+            (true, Installed::Elsewhere(own), true, false, Launch::IgnoreUninstall),
+            (false, Installed::Here, true, false, Launch::Run),
+            (false, Installed::Here, false, true, Launch::Repair),
+            (false, Installed::Missing, false, false, Launch::OfferInstall),
+            (false, Installed::Missing, false, true, Launch::Migrate),
+            (false, older, true, false, Launch::Replace),
+            (false, older, true, true, Launch::Replace),
+            (false, Installed::Elsewhere(None), true, false, Launch::Replace),
+            (false, Installed::Elsewhere(own), true, true, Launch::CheckForUpdates),
+            (false, newer, true, false, Launch::CheckForUpdates),
         ] {
-            assert_eq!(decide(bypass, uninstall, installed, registered, own), expected);
+            let state = State {
+                installed,
+                registered,
+                own_version: own,
+                existing_user,
+            };
+            assert_eq!(decide(uninstall, state), expected, "{state:?}");
         }
-        assert_eq!(
-            decide(false, false, Installed::Elsewhere(own), true, None),
-            Launch::CheckForUpdates
-        );
+        for installed in [Installed::Elsewhere(own), Installed::Elsewhere(None)] {
+            let state = State {
+                installed,
+                registered: true,
+                own_version: None,
+                existing_user: false,
+            };
+            assert_eq!(decide(false, state), Launch::CheckForUpdates);
+        }
     }
 }
