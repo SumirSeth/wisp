@@ -25,6 +25,8 @@ mod jump_lists;
 pub(crate) mod logic;
 #[path = "dock/menu.rs"]
 mod menu;
+#[path = "dock/mock.rs"]
+mod mock;
 #[path = "dock/motion.rs"]
 mod motion;
 #[path = "dock/pins.rs"]
@@ -2155,7 +2157,8 @@ impl State {
     fn refresh_items(&mut self, draw: bool, mut attention_changed: bool) {
         // A window-change refresh may skip layout and redraw when nothing it shows changed.
         let may_skip = draw && self.layout_unchanged_ok && !self.layout_stale;
-        let windows = open_windows::list();
+        // A capture's mock dock shows its own apps and none of this PC's windows.
+        let windows = if mock::on() { Vec::new() } else { open_windows::list() };
         RECENT_FOREGROUND.with(|recent| {
             recent
                 .borrow_mut()
@@ -2243,6 +2246,14 @@ impl State {
             };
             item.z_order.push(window.hwnd);
             item.windows.push(window);
+        }
+        if mock::on() {
+            for (app, window) in mock::running(&self.apps) {
+                let mut item = Item::new(app, false);
+                item.z_order.push(window.hwnd);
+                item.windows.push(window);
+                items.push(item);
+            }
         }
         // A slot may now belong to another app, or contain different windows.
         let old_items = std::mem::take(&mut self.items);
@@ -2395,6 +2406,9 @@ impl State {
                 self.icons.insert(id.clone(), pixels.clone());
                 changed = true;
             }
+        }
+        if mock::on() && self.tray.is_empty() {
+            self.sync_tray();
         }
         if changed {
             self.refresh();
@@ -2576,7 +2590,7 @@ impl State {
             status: self.status_placement,
             percent_width: self.percent_width,
             edge: self.edge,
-            tray: self.tray_host.as_ref().map(|_| logic::TrayLayout {
+            tray: self.has_tray().then_some(logic::TrayLayout {
                 inline: self.inline.len(),
                 overflow: !self.hidden.is_empty() || self.flyout_open,
             }),
@@ -2782,7 +2796,7 @@ impl State {
         let mut row = self.row_layout();
         row.apps.count = self.items.len();
         row.apps.pinned = self.pinned.len().min(row.apps.count);
-        row.tray = self.tray_host.as_ref().map(|_| logic::TrayLayout {
+        row.tray = self.has_tray().then_some(logic::TrayLayout {
             inline,
             overflow: inline < shown.len() || self.flyout_open,
         });
@@ -3143,8 +3157,17 @@ impl State {
     }
 
     /// Rereads the tray host's icons.
+    /// Whether the dock has a notification area: it hosts one, or mocks one.
+    fn has_tray(&self) -> bool {
+        self.tray_host.is_some() || mock::on()
+    }
+
     fn sync_tray(&mut self) {
-        let icons = self.tray_host.as_ref().map(TrayHost::icons).unwrap_or_default();
+        let icons = if mock::on() {
+            mock::tray()
+        } else {
+            self.tray_host.as_ref().map(TrayHost::icons).unwrap_or_default()
+        };
         let size = tray::icon_size(self.dpi);
         let old_tray = std::mem::take(&mut self.tray);
         let old_positions = tray_positions(&old_tray, &self.inline, self.flyout_icons(), self.flyout_columns);
@@ -3828,6 +3851,9 @@ impl State {
 }
 
 fn load_pins() -> Vec<AppEntry> {
+    if mock::on() {
+        return mock::pins();
+    }
     pins::load(&crate::util::data_dir().join("dock-pins.toml"))
         .into_iter()
         .map(|pin| bare_app(pin.id, pin.name, pin.path))
