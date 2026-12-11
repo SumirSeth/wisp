@@ -230,7 +230,11 @@ fn standalone_lifecycle_uses_only_the_isolated_install() {
     test.run_value(&other);
     test.run(&test.download, "accept", &[]);
     wait_for(|| fs::read_to_string(&log).is_ok_and(|log| log.lines().count() == 7));
-    assert_eq!(test.value("Run", w!("Wisp")), Some(format!("\"{}\"", other.display())));
+    // A copy elsewhere that started with Windows hands that over to the install.
+    assert_eq!(
+        test.value("Run", w!("Wisp")),
+        Some(format!("\"{}\"", test.installed.display()))
+    );
     test.run(&test.installed, "remove-settings", &["--uninstall"]);
     wait_for(|| !installed_dir.exists());
     assert!(!settings.parent().unwrap().exists());
