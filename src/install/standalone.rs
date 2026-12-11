@@ -501,6 +501,32 @@ pub fn report_error(args: &[String], error: &str) {
     }
 }
 
+/// Whether this exe runs from a folder an installer put it in: our own
+/// `Programs\Wisp*` folders, or Scoop and winget.
+pub fn installed_location() -> bool {
+    if super::current_manager().is_some() {
+        return true;
+    }
+    let (Ok(exe), Ok(local)) = (
+        std::env::current_exe(),
+        known_folder(&FOLDERID_LocalAppData, "local app data"),
+    ) else {
+        return false;
+    };
+    let Some(folder) = exe.parent() else {
+        return false;
+    };
+    let programs = local.join("Programs");
+    folder
+        .parent()
+        .is_some_and(|parent| parent.as_os_str().eq_ignore_ascii_case(programs.as_os_str()))
+        && folder
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.get(..4))
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("wisp"))
+}
+
 pub fn dispatch(args: &[String]) -> Result<bool, String> {
     let flag = |name: &str| args.iter().any(|a| a == name);
     let uninstall = flag("--uninstall");
