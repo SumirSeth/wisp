@@ -23,6 +23,7 @@ pub const MESSAGE: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 9;
 pub const CHECK_DONE: usize = 0;
 pub const CATCH_UP: usize = 1;
 pub const CHECK_NOW: usize = 2;
+pub const INSTALLER_REQUEST: isize = 1;
 pub const TIMER: usize = 5;
 const INTERVAL: Duration = Duration::from_hours(24);
 const FIRST_RETRY: Duration = Duration::from_mins(5);
@@ -42,6 +43,7 @@ pub struct Checks {
     enabled: bool,
     route_watch: Option<RouteWatch>,
     pending: Option<Receiver<CheckOutcome>>,
+    notify_after_check: bool,
     failures: u32,
     last_attempt: Option<Instant>,
 }
@@ -54,6 +56,7 @@ impl Checks {
             enabled: false,
             route_watch: None,
             pending: None,
+            notify_after_check: false,
             failures: 0,
             last_attempt: None,
         }
@@ -124,12 +127,22 @@ impl Checks {
         }
     }
 
+    pub fn start_from_installer(&mut self, hwnd: HWND) {
+        self.start(hwnd, true);
+        self.notify_after_check = self.pending.is_some();
+    }
+
     pub fn complete(&mut self, hwnd: HWND) -> bool {
         let Some(outcome) = self.pending.as_ref().and_then(|rx| rx.try_recv().ok()) else {
             return false;
         };
         self.pending = None;
+        let notify = std::mem::take(&mut self.notify_after_check) && matches!(&outcome, CheckOutcome::Checked(Some(_)));
         self.record(hwnd, outcome);
+        if notify && crate::tray::notify_update(hwnd, &self.state.version) {
+            self.state.last_notified.clone_from(&self.state.version);
+            let _ = self.state.save(&self.path);
+        }
         true
     }
 

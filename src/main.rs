@@ -45,8 +45,16 @@ mod util;
 mod win_key;
 
 fn main() {
-    panic_log::install();
     let args: Vec<String> = std::env::args().collect();
+    match install::standalone::dispatch(&args) {
+        Ok(true) => return,
+        Err(error) => {
+            install::standalone::report_error(&args, &error);
+            std::process::exit(1);
+        }
+        Ok(false) => {}
+    }
+    panic_log::install();
     match migration::dispatch(&args) {
         Ok(true) => return,
         Err(error) => {
