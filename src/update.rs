@@ -194,10 +194,10 @@ pub fn finish_restart() {
         let _ = worker.join();
     }
 }
-fn restart(target: &Path) -> Result<(), String> {
+pub(crate) fn restart(target: &Path) -> Result<(), String> {
     Command::new(target).spawn().map(|_| ()).map_err(|e| e.to_string())
 }
-fn rollback(target: &Path) {
+pub(crate) fn rollback(target: &Path) {
     let old = old_path(target);
     if old.is_file() {
         let _ = std::fs::remove_file(target);
@@ -216,11 +216,18 @@ fn install_files(
     let sums = String::from_utf8(sums).map_err(|e| e.to_string())?;
     let bytes = download(url)?;
     verify(&name, &bytes, &parse_sums(&sums))?;
+    stage_and_swap(target, |file| file.write_all(&bytes))
+}
+
+pub(crate) fn stage_and_swap(
+    target: &Path,
+    write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+) -> Result<(), String> {
     let new = with_suffix(target, ".new");
     // Flushed to disk before the swap, so a power cut cannot leave an empty
     // or partial file under Wisp's name.
     let staged = std::fs::File::create(&new).and_then(|mut file| {
-        file.write_all(&bytes)?;
+        write(&mut file)?;
         file.sync_all()
     });
     if let Err(error) = staged {
@@ -245,7 +252,7 @@ fn verify(asset: &str, bytes: &[u8], sums: &[(&str, &str)]) -> Result<(), String
     Ok(())
 }
 /// Cleans this executable's backup and the exact legacy update filenames.
-fn cleanup(target: &Path) -> bool {
+pub(crate) fn cleanup(target: &Path) -> bool {
     let Some(dir) = target.parent() else { return false };
     if crate::migration::settings_running(dir) {
         return false;
@@ -282,13 +289,19 @@ pub fn remove_old_files() {
 
 /// A named mutex held while an update replaces files. Each thread that takes
 /// it releases it on the same thread, as Windows requires.
-struct UpdateLock(HANDLE);
+pub(crate) struct UpdateLock(HANDLE);
 
 impl UpdateLock {
     fn acquire() -> Option<Self> {
+        Self::acquire_named(Self::NAME, 0)
+    }
+
+    pub(crate) const NAME: PCWSTR = w!("Local\\Wisp.Settings.Update");
+
+    pub(crate) fn acquire_named(name: PCWSTR, timeout_ms: u32) -> Option<Self> {
         unsafe {
-            let mutex = CreateMutexW(None, false, w!("Local\\Wisp.Settings.Update")).ok()?;
-            let wait = WaitForSingleObject(mutex, 0);
+            let mutex = CreateMutexW(None, false, name).ok()?;
+            let wait = WaitForSingleObject(mutex, timeout_ms);
             if wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED {
                 Some(Self(mutex))
             } else {
