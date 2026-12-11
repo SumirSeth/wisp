@@ -11,9 +11,14 @@ use windows::{
 fn process_path(pid: u32) -> Option<PathBuf> {
     unsafe {
         let process = Owned::new(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?);
+        process_exe(*process)
+    }
+}
+pub(crate) fn process_exe(process: HANDLE) -> Option<PathBuf> {
+    unsafe {
         let mut path = vec![0u16; 32768];
         let mut len = path.len() as u32;
-        QueryFullProcessImageNameW(*process, PROCESS_NAME_WIN32, PWSTR(path.as_mut_ptr()), &mut len).ok()?;
+        QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, PWSTR(path.as_mut_ptr()), &mut len).ok()?;
         Some(PathBuf::from(String::from_utf16_lossy(&path[..len as usize])))
     }
 }
