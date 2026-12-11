@@ -41,10 +41,9 @@ Wisp is one 2.9 MB executable, written in Rust with Win32 and Direct2D. It needs
 ## Install
 
 1. Download `wisp-vX.Y.Z-x86_64.exe` from the [latest release](https://github.com/SumirSeth/wisp/releases/latest).
-2. Save it as `wisp.exe` in `%LOCALAPPDATA%\Programs\Wisp`.
-3. Run `wisp.exe`. Setup opens to check your shortcut and **Start with Windows**.
+2. Run the download and select **Install**. Wisp installs for your account and opens setup.
 
-To update, select **Install and restart** on the **About** page in Settings.
+To update, select **Install and restart** on the **About** page in Wisp Settings. To uninstall, open **Settings → Apps** in Windows.
 
 > [!NOTE]
 > Wisp is not code-signed. If SmartScreen warns you, select **More info → Run anyway**.
