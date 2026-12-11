@@ -3,6 +3,9 @@
 
 use std::path::{Path, PathBuf};
 
+#[path = "install/standalone.rs"]
+pub mod standalone;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Manager {
     Winget,

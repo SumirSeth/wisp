@@ -218,6 +218,10 @@ pub fn run() -> Result<()> {
         }
         let _mutex = Instance(CreateMutexW(None, true, crate::channel::INSTANCE_MUTEX)?);
         if GetLastError() == ERROR_ALREADY_EXISTS {
+            if flag("--check-updates-now") {
+                // The installer will post its request to the existing launcher.
+                return Ok(());
+            }
             // Wait up to 3 s for a starting instance to create its window.
             for _ in 0..30 {
                 if let Ok(existing) = FindWindowW(CLASS_NAME, PCWSTR::null()) {
@@ -4060,6 +4064,9 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                     }
                 }
                 update_notice::CATCH_UP => l.updates.catch_up(hwnd),
+                update_notice::CHECK_NOW if lparam.0 == update_notice::INSTALLER_REQUEST => {
+                    l.updates.start_from_installer(hwnd);
+                }
                 update_notice::CHECK_NOW => l.updates.start(hwnd, true),
                 _ => {}
             });
