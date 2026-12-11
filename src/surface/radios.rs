@@ -3,6 +3,7 @@ use super::{Input, Widget};
 use crate::{
     commands::{Command, bluetooth, bluetooth_audio, glyph, wifi},
     search::Action,
+    util::Wake,
 };
 use std::{
     sync::{
@@ -13,9 +14,8 @@ use std::{
     time::{Duration, Instant},
 };
 use windows::Win32::{
-    Foundation::{HWND, LPARAM, WPARAM},
+    Foundation::HWND,
     System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize},
-    UI::WindowsAndMessaging::PostMessageW,
 };
 
 #[derive(Default, PartialEq, Debug)]
@@ -188,7 +188,7 @@ impl Panel {
         let (tx, rx) = mpsc::channel();
         self.active = Arc::new(AtomicBool::new(true));
         let active = self.active.clone();
-        let window = hwnd.0 as usize;
+        let wake = Wake::new(hwnd, message);
         let was_on = self.confirmed_on;
         // Opening or rescanning shows Windows' last list at once, as its own
         // flyout does; the scan's list replaces it a few seconds later.
@@ -213,6 +213,10 @@ impl Panel {
                     Job::Scan | Job::Read => Ok(()),
                     Job::Power(on, access) => {
                         use windows::Devices::Radios::RadioKind;
+                        if !wifi_view {
+                            // Devices drop and return with the radio.
+                            bluetooth::forget_connected();
+                        }
                         crate::commands::radio::set_with_access(
                             if wifi_view {
                                 RadioKind::WiFi
@@ -254,9 +258,7 @@ impl Panel {
                                 more: true,
                             };
                             if tx.send(cached).is_ok() {
-                                unsafe {
-                                    let _ = PostMessageW(Some(HWND(window as _)), message, WPARAM(0), LPARAM(0));
-                                }
+                                wake.post();
                             }
                         }
                         if reading.on && active.load(Ordering::Acquire) {
@@ -283,9 +285,7 @@ impl Panel {
                 unsafe { RoUninitialize() };
             }
             if active.load(Ordering::Acquire) && tx.send(reading).is_ok() {
-                unsafe {
-                    let _ = PostMessageW(Some(HWND(window as _)), message, WPARAM(0), LPARAM(0));
-                }
+                wake.post();
             }
         });
         if spawn.is_err() {

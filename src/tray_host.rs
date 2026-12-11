@@ -179,7 +179,7 @@ pub fn invoke(icon: &Icon, action: Action, x: i32, y: i32) -> std::result::Resul
             eprintln!("Tray foreground for {pid}: {error}");
         }
         // Posted, so a menu's modal loop in the app never blocks the dock.
-        for event in model::events(action, icon.version) {
+        for &event in model::events(action, icon.version) {
             let (wp, lp) = model::callback_words(icon.version, icon.uid, event, x, y);
             PostMessageW(Some(hwnd), icon.callback, WPARAM(wp), LPARAM(lp)).map_err(|e| e.message())?;
         }

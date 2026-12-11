@@ -4,8 +4,9 @@ mod controls;
 #[path = "native_settings/pages.rs"]
 mod pages;
 use crate::{
+    config::{Backdrop, Config, Position, Theme},
     editor::Editor,
-    settings_config::{Config, Store},
+    settings_config::Store,
     settings_system as system,
 };
 use controls::{Control, Kind};
@@ -27,6 +28,13 @@ thread_local! {
 }
 const UPDATE_DONE: u32 = WM_APP + 31;
 const BACKGROUND_UPDATE: usize = 1;
+/// Saves the dock color a moment after the last change to it.
+const COLOR_TIMER: usize = 42;
+/// Saves a slider's value a moment after the last change to it.
+const SLIDER_TIMER: usize = 43;
+/// Long enough that a drag or a held arrow key saves once it pauses, and
+/// short enough that the dock follows a slow drag.
+const SLIDER_SAVE_DELAY_MS: u32 = 150;
 
 pub fn post_update_notice() {
     HANDLE.with(|handle| {
@@ -89,6 +97,8 @@ struct Settings {
     picker: bool,
     color: String,
     pending_color: Option<String>,
+    /// A slider's id and the value it shows, not yet saved.
+    pending_slider: Option<(String, i64)>,
     welcome: Option<usize>,
     hover: Option<usize>,
     /// The focus ring shows only after Tab, never after a click.
@@ -253,6 +263,7 @@ fn open_path(page: usize, path: PathBuf, preview: bool) -> Result<()> {
             picker: false,
             color: "#1E3A8ABF".into(),
             pending_color: None,
+            pending_slider: None,
             welcome: (page == 4).then_some(0),
             hover: None,
             focus_visible: false,
@@ -300,13 +311,16 @@ pub fn preview(args: &[String]) -> Result<()> {
     Ok(())
 }
 impl Settings {
+    /// Whether Settings draws dark: the chosen theme, or Windows' own.
+    fn dark(&self) -> bool {
+        match self.config.theme {
+            Theme::Dark => true,
+            Theme::Light => false,
+            Theme::System => !crate::system::system_uses_light_theme(),
+        }
+    }
     fn style(&self) {
-        let dark = match self.config.theme.as_str() {
-            "dark" => true,
-            "light" => false,
-            _ => !crate::system::system_uses_light_theme(),
-        };
-        crate::theme::apply_backdrop(self.hwnd, dark, crate::config::Backdrop::Mica, false, None);
+        crate::theme::apply_backdrop(self.hwnd, self.dark(), Backdrop::Mica, false, None);
     }
     fn check_updates(&mut self) {
         if matches!(self.updates, Updates::Checking | Updates::Installing) {
@@ -546,7 +560,7 @@ impl Settings {
                 "App icon size",
                 &format!("{} DIP", c.dock_icon_size),
                 Kind::Slider {
-                    value: c.dock_icon_size,
+                    value: c.dock_icon_size as i64,
                     min: 24,
                     max: 40,
                 },
@@ -566,7 +580,7 @@ impl Settings {
                 ("always".into(), "Titles, always".into()),
                 ("off".into(), "Off".into()),
             ];
-            let selected = choices.iter().position(|(v, _)| v == &c.window_list).unwrap_or(0);
+            let selected = choices.iter().position(|(v, _)| v == c.window_list.name()).unwrap_or(0);
             add(
                 "window_list",
                 "App window list",
@@ -585,7 +599,7 @@ impl Settings {
                 "position",
                 "Launcher at the bottom",
                 "",
-                Kind::Toggle(c.position == "bottom"),
+                Kind::Toggle(c.position == Position::Bottom),
                 !c.dock || !edge.vertical(),
             );
             add("status", "Status", "", Kind::Heading, true);
@@ -712,7 +726,47 @@ impl Settings {
         self.controls = rows;
         self.scroll = self.scroll.clamp(0., (self.extent - self.height).max(0.));
     }
+    /// Shows a slider's new value at once and saves it a moment after the
+    /// last change. Each save rewrites and syncs config.toml and makes the
+    /// launcher reload it, so a drag saves when it pauses or ends, not on
+    /// every step.
+    fn queue_slider(&mut self, id: &str, value: i64) {
+        if !show_slider(&mut self.config, id, value) {
+            return;
+        }
+        self.pending_slider = Some((id.to_owned(), value));
+        if !self.hwnd.is_invalid() {
+            unsafe {
+                SetTimer(Some(self.hwnd), SLIDER_TIMER, SLIDER_SAVE_DELAY_MS, None);
+            }
+        }
+        // Only the slider's own row shows its value, so the rows are not rebuilt.
+        for control in self.controls.iter_mut().filter(|control| control.id == id) {
+            if let Kind::Slider { value: shown, .. } = &mut control.kind {
+                *shown = value;
+            }
+        }
+    }
+    fn cancel_slider(&mut self) {
+        self.pending_slider = None;
+        if !self.hwnd.is_invalid() {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), SLIDER_TIMER);
+            }
+        }
+    }
+    fn flush_slider(&mut self) {
+        if let Some((id, value)) = self.pending_slider.take() {
+            self.save(&id, value.into());
+        }
+    }
     fn save(&mut self, key: &str, value: toml_edit::Value) {
+        // The saved config replaces the shown one, so a slider still waiting
+        // is saved first. A new value for the same slider takes its place.
+        if self.pending_slider.as_ref().is_some_and(|(id, _)| id != key) {
+            self.flush_slider();
+        }
+        self.cancel_slider();
         match self.store.set(key, value) {
             Ok(c) => {
                 self.config = c;
@@ -732,6 +786,10 @@ impl Settings {
         };
         let text = self.editor.text().to_owned();
         match id.as_str() {
+            // Leaving a field as it was saves nothing. With an error showing,
+            // the save goes ahead, to clear the error or report it again.
+            "hotkey" if text == self.config.hotkey && self.error.is_none() => {}
+            "search_url" if text == self.config.search_url && self.error.is_none() => {}
             "hotkey" | "search_url" => self.save(&id, text.into()),
             "folder" => self.folder = text,
             "dock_color_hex" => self.edit_color(&text, None),
@@ -771,6 +829,7 @@ impl Settings {
             }
             "reload" => {
                 self.cancel_color();
+                self.cancel_slider();
                 match self.store.load() {
                     Ok(c) => {
                         self.config = c;
@@ -823,12 +882,12 @@ impl Settings {
                 Kind::Toggle(v) => self.save(
                     &c.id,
                     if c.id == "position" {
-                        if v { "center" } else { "bottom" }.into()
+                        if v { Position::Center } else { Position::Bottom }.name().into()
                     } else {
                         (if c.id == "dock_autohide" { v } else { !v }).into()
                     },
                 ),
-                Kind::Slider { value, min, max } => self.save(&c.id, (value + delta).clamp(min, max).into()),
+                Kind::Slider { value, min, max } => self.queue_slider(&c.id, (value + delta).clamp(min, max)),
                 Kind::Select { choices, selected } => {
                     let next = if popup {
                         self.popup(&c.rect, &choices, selected)
@@ -1079,8 +1138,6 @@ impl Settings {
                 {
                     self.activate(i, 1, false)
                 }
-                0x21 => self.scroll = (self.scroll - self.height + 48.).max(0.),
-                0x22 => self.scroll = (self.scroll + self.height - 48.).min((self.extent - self.height).max(0.)),
                 _ => {}
             }
         }
@@ -1105,12 +1162,7 @@ impl Settings {
             self.height = height;
             self.rebuild();
         }
-        let dark = match self.config.theme.as_str() {
-            "dark" => true,
-            "light" => false,
-            _ => !crate::system::system_uses_light_theme(),
-        };
-        let p = crate::theme::Palette::settings(dark);
+        let p = crate::theme::Palette::settings(self.dark());
         let scroll = self.scroll;
         let focus = self.focus;
         let page = self.page;
@@ -1895,6 +1947,27 @@ impl Settings {
         )
     }
 }
+/// The value under the pointer at `x` DIPs on a slider's track, which is
+/// inset 16 DIPs from the row's sides.
+/// Puts a slider's value in the config Settings shows. False if `id` is not
+/// a slider's setting.
+fn show_slider(config: &mut Config, id: &str, value: i64) -> bool {
+    let Ok(value) = u32::try_from(value) else {
+        return false;
+    };
+    match id {
+        "dock_icon_size" => config.dock_icon_size = value as usize,
+        "max_results" => config.max_results = value as usize,
+        "transparency" => config.transparency = value,
+        "dock_margin" => config.dock_margin = value,
+        _ => return false,
+    }
+    true
+}
+fn slider_value(row: &D2D_RECT_F, min: i64, max: i64, x: f32) -> i64 {
+    let along = (x - row.left - 16.) / (row.right - row.left - 32.);
+    ((min as f32 + along * (max - min) as f32).round() as i64).clamp(min, max)
+}
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if msg == WM_NCDESTROY {
         HANDLE.with(|h| h.set(HWND::default()));
@@ -1989,16 +2062,24 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     s.text_changed();
                 }
             }
-            WM_TIMER if wp.0 == 42 => {
+            WM_TIMER if wp.0 == COLOR_TIMER => {
                 s.flush_color();
+            }
+            WM_TIMER if wp.0 == SLIDER_TIMER => {
+                s.flush_slider();
             }
             WM_CLOSE => {
                 s.flush_color();
+                s.flush_slider();
+                s.commit_text();
                 return false;
             }
             WM_LBUTTONUP | WM_CAPTURECHANGED => {
                 s.pressed = None;
-                s.dragging = None;
+                // The drag is over: save where it ended.
+                if s.dragging.take().is_some() {
+                    s.flush_slider();
+                }
                 unsafe {
                     let _ = ReleaseCapture();
                 }
@@ -2013,17 +2094,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 {
                     let scale = unsafe { GetDpiForWindow(hwnd) } as f32 / 96.;
                     let x = (lp.0 as u16 as i16) as f32 / scale;
-                    let next = (*min as f32
-                        + (x - rect.left - 16.) / (rect.right - rect.left - 32.) * (*max - *min) as f32)
-                        .round() as i64;
-                    let next = next.clamp(*min, *max);
+                    let next = slider_value(rect, *min, *max, x);
                     if next != *value {
-                        s.save(&id, next.into());
+                        s.queue_slider(&id, next);
                     }
                 }
             }
             WM_MOUSEMOVE => {
-                s.hover = s.hit(lp);
+                let hover = s.hit(lp);
                 unsafe {
                     let mut track = TRACKMOUSEEVENT {
                         cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
@@ -2032,6 +2110,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         ..Default::default()
                     };
                     let _ = TrackMouseEvent(&mut track);
+                }
+                // Only a move onto another row changes what is drawn.
+                if std::mem::replace(&mut s.hover, hover) == hover {
+                    return true;
                 }
             }
             windows::Win32::UI::Controls::WM_MOUSELEAVE => {
@@ -2044,21 +2126,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             WM_KILLFOCUS => {
                 s.recording = false;
+                s.flush_slider();
                 s.commit_text();
             }
             WM_LBUTTONDOWN => {
                 let scale = unsafe { GetDpiForWindow(hwnd) } as f32 / 96.;
                 let x = (lp.0 as u16 as i16) as f32 / scale;
-                let y = ((lp.0 >> 16) as u16 as i16) as f32 / scale;
-                let hit = s.controls.iter().enumerate().rposition(|(i, c)| {
-                    let yy = y + if i >= 4 { s.scroll } else { 0. };
-                    c.focusable()
-                        && (i < 4 || y >= 68.)
-                        && x >= c.rect.left
-                        && x < c.rect.right
-                        && yy >= c.rect.top
-                        && yy < c.rect.bottom
-                });
+                let hit = s.hit(lp);
                 s.pressed = hit;
                 s.focus_visible = false;
                 if let Some(i) = hit {
@@ -2070,14 +2144,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         ..
                     }) = s.controls.get(i)
                     {
-                        let value = (*min as f32
-                            + (x - rect.left - 16.) / (rect.right - rect.left - 32.) * (*max - *min) as f32)
-                            .round() as i64;
+                        let value = slider_value(rect, *min, *max, x);
                         s.dragging = Some(id.clone());
                         unsafe {
                             SetCapture(hwnd);
                         }
-                        s.save(&id.clone(), value.clamp(*min, *max).into());
+                        s.queue_slider(&id.clone(), value);
                     } else if !s.controls.get(i).is_some_and(|c| matches!(c.kind, Kind::Text(_))) {
                         s.activate(i, 1, true);
                     }
@@ -2100,6 +2172,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::WindowListMode;
     fn fixture(path: PathBuf) -> Settings {
         let store = Store::new(path);
         store.ensure_exists().unwrap();
@@ -2129,6 +2202,7 @@ mod tests {
             picker: false,
             color: "#1E3A8ABF".into(),
             pending_color: None,
+            pending_slider: None,
             welcome: None,
             hover: None,
             focus_visible: false,
@@ -2164,9 +2238,10 @@ mod tests {
         assert_eq!(s.store.load().unwrap().dock_color, "#1E3A8ABF");
         s.flush_color();
         activate(&mut s, "max_results", 99);
+        s.flush_slider();
         let c = s.store.load().unwrap();
-        assert_eq!(c.theme, "dark");
-        assert_eq!(c.backdrop, "mica");
+        assert_eq!(c.theme, Theme::Dark);
+        assert_eq!(c.backdrop, Backdrop::Mica);
         assert_eq!(c.dock_margin, 24);
         assert_eq!(c.max_results, 20);
         assert_eq!(c.dock_color, "#112233BF");
@@ -2313,9 +2388,9 @@ mod tests {
         assert!(c.dock_dodge_windows);
         assert!(!c.dock_search_button);
         assert_eq!(c.dock_icon_size, 40);
-        assert_eq!(c.window_list, "multiple");
+        assert_eq!(c.window_list, WindowListMode::Multiple);
         assert!(!c.hide_taskbar);
-        assert_eq!(c.position, "center");
+        assert_eq!(c.position, Position::Center);
         assert!(!c.check_for_updates);
         activate(&mut s, "dock", 1);
         assert!(!s.store.load().unwrap().dock);
@@ -2325,12 +2400,99 @@ mod tests {
         assert!(saved.contains("unknown=42"));
     }
     #[test]
+    fn a_slider_drag_shows_each_step_and_saves_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = fixture(dir.path().join("config.toml"));
+        let before = std::fs::read_to_string(&s.store.path).unwrap();
+        let shown = |s: &Settings| {
+            s.controls
+                .iter()
+                .find_map(|c| match c.kind {
+                    Kind::Slider { value, .. } if c.id == "dock_icon_size" => Some(value),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        for size in 33..=38 {
+            s.queue_slider("dock_icon_size", size);
+            assert_eq!((shown(&s), s.config.dock_icon_size), (size, size as usize));
+            assert_eq!(std::fs::read_to_string(&s.store.path).unwrap(), before);
+        }
+        s.flush_slider();
+        assert_eq!(s.store.load().unwrap().dock_icon_size, 38);
+        assert_eq!(shown(&s), 38);
+        // Nothing waits after the save, so a second flush writes nothing.
+        let saved = std::fs::read_to_string(&s.store.path).unwrap();
+        s.flush_slider();
+        assert_eq!(std::fs::read_to_string(&s.store.path).unwrap(), saved);
+        // Another setting saved mid-drag keeps the slider's value.
+        s.queue_slider("dock_icon_size", 26);
+        activate(&mut s, "hide_taskbar", 1);
+        let c = s.store.load().unwrap();
+        assert_eq!((c.dock_icon_size, c.hide_taskbar), (26, false));
+        assert_eq!(shown(&s), 26);
+        // Reloading drops a value that was never saved.
+        s.queue_slider("dock_icon_size", 40);
+        activate(&mut s, "dock", 1);
+        s.queue_slider("dock_icon_size", 30);
+        s.error = Some("shown so that Reload config is offered".into());
+        s.rebuild();
+        s.error = None;
+        let reload = s.controls.iter().position(|c| c.id == "reload").unwrap();
+        s.activate(reload, 1, false);
+        assert_eq!((shown(&s), s.store.load().unwrap().dock_icon_size), (40, 40));
+        s.flush_slider();
+        assert_eq!(s.store.load().unwrap().dock_icon_size, 40);
+    }
+
+    #[test]
+    fn text_fields_save_when_left_and_only_if_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = fixture(dir.path().join("config.toml"));
+        s.page = 2;
+        s.rebuild();
+        let before = std::fs::read_to_string(&s.store.path).unwrap();
+        let modified = || {
+            std::fs::metadata(dir.path().join("config.toml"))
+                .unwrap()
+                .modified()
+                .unwrap()
+        };
+        let written = modified();
+        let field = s.controls.iter().position(|c| c.id == "search_url").unwrap();
+        s.focus_to(Some(field));
+        // Leaving the field untouched writes nothing.
+        s.commit_text();
+        assert_eq!(modified(), written);
+        // Typing checks the text and shows what is wrong, without saving.
+        s.editor.select_all();
+        s.editor.insert("https://example.com/?q=");
+        s.text_changed();
+        assert!(s.error.is_some());
+        s.editor.insert("{query}");
+        s.text_changed();
+        assert!(s.error.is_none());
+        assert_eq!(std::fs::read_to_string(&s.store.path).unwrap(), before);
+        s.commit_text();
+        assert_eq!(s.store.load().unwrap().search_url, "https://example.com/?q={query}");
+        // An error left by a rejected value clears when the field is left as saved.
+        s.editor.select_all();
+        s.editor.insert("https://example.com");
+        s.commit_text();
+        assert!(s.error.is_some());
+        s.editor.select_all();
+        s.editor.insert("https://example.com/?q={query}");
+        s.commit_text();
+        assert!(s.error.is_none());
+    }
+
+    #[test]
     fn window_list_choices_cycle_through_previews_and_off() {
         let dir = tempfile::tempdir().unwrap();
         let mut s = fixture(dir.path().join("config.toml"));
         for expected in ["multiple", "always", "off", "thumbnails"] {
             activate(&mut s, "window_list", 1);
-            assert_eq!(s.store.load().unwrap().window_list, expected);
+            assert_eq!(s.store.load().unwrap().window_list.name(), expected);
         }
     }
 

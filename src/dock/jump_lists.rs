@@ -1,4 +1,5 @@
-//! Read-only Jump Lists. No undocumented COM.
+//! Read-only Jump Lists. The one undocumented interface, `resolver`'s, is
+//! optional: the documented checks in `resolve_id` run without it.
 //!
 //! One background thread reads them, starting when the pointer rests on an
 //! app, so the right-click menu rarely waits. Each app's first read loads its

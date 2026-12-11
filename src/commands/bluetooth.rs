@@ -6,7 +6,44 @@ use windows::Devices::{
     Radios::RadioKind,
 };
 
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
 use super::radio;
+
+/// How long the names of connected devices are reused. The launcher reads
+/// the state after every command and each time it opens, and the dock reads
+/// it on a timer, while listing paired devices asks Windows about each one.
+const CONNECTED_MAX_AGE: Duration = Duration::from_secs(5);
+
+static CONNECTED: Mutex<Cached<Vec<String>>> = Mutex::new(Cached::new());
+
+/// A reading kept for a while after it was taken.
+struct Cached<T>(Option<(Instant, T)>);
+
+impl<T: Clone> Cached<T> {
+    const fn new() -> Self {
+        Self(None)
+    }
+
+    /// The reading, if one was taken within `max_age` before `now`.
+    fn get(&self, now: Instant, max_age: Duration) -> Option<T> {
+        let (taken, value) = self.0.as_ref()?;
+        (now.saturating_duration_since(*taken) < max_age).then(|| value.clone())
+    }
+
+    fn put(&mut self, now: Instant, value: T) {
+        self.0 = Some((now, value));
+    }
+
+    fn clear(&mut self) {
+        self.0 = None;
+    }
+}
+
+fn connected_cache() -> std::sync::MutexGuard<'static, Cached<Vec<String>>> {
+    CONNECTED.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct State {
@@ -28,12 +65,23 @@ pub struct Device {
 /// `None` if the PC has no Bluetooth adapter.
 pub fn state() -> Option<State> {
     let on = radio::is_on(RadioKind::Bluetooth)?;
-    let connected = if on {
-        devices().into_iter().filter(|d| d.connected).map(|d| d.name).collect()
-    } else {
-        Vec::new()
-    };
+    let connected = if on { connected_names() } else { Vec::new() };
     Some(State { on, connected })
+}
+
+/// Names of connected devices, from the last list if it is recent. The lock
+/// is not held while Windows is asked, so no reader waits behind another.
+fn connected_names() -> Vec<String> {
+    let recent = connected_cache().get(Instant::now(), CONNECTED_MAX_AGE);
+    recent.unwrap_or_else(|| names_of_connected(&devices()))
+}
+
+fn names_of_connected(devices: &[Device]) -> Vec<String> {
+    devices
+        .iter()
+        .filter(|device| device.connected)
+        .map(|device| device.name.clone())
+        .collect()
 }
 
 /// The adapter's Bluetooth version ("5.4"), from the LMP version Device
@@ -109,10 +157,19 @@ fn lmp_version() -> Option<u8> {
 }
 
 pub fn set_power(on: bool) -> Result<(), String> {
+    // Devices drop and return with the radio.
+    forget_connected();
     radio::set(RadioKind::Bluetooth, "Bluetooth", on)
 }
 
-/// Paired devices, classic and Low Energy, connected ones first.
+/// Makes the next `state` ask Windows again, after a change to what is
+/// connected.
+pub fn forget_connected() {
+    connected_cache().clear();
+}
+
+/// Paired devices, classic and Low Energy, connected ones first. Always asks
+/// Windows, and `state` reuses the answer for a few seconds.
 pub fn devices() -> Vec<Device> {
     let mut devices = Vec::new();
     let classic = BluetoothDevice::GetDeviceSelectorFromPairingState(true);
@@ -158,7 +215,9 @@ pub fn devices() -> Vec<Device> {
             });
         }
     }
-    model(devices)
+    let devices = model(devices);
+    connected_cache().put(Instant::now(), names_of_connected(&devices));
+    devices
 }
 
 /// Merge dual-mode halves by physical identity, preserving distinct same-named devices.
@@ -249,6 +308,27 @@ mod tests {
         assert_eq!(devices.len(), 2);
         assert!(devices[0].connected);
         assert_eq!(devices[0].battery, Some(72));
+    }
+    #[test]
+    fn a_reading_is_reused_until_it_ages_or_is_cleared() {
+        let max_age = Duration::from_secs(5);
+        let taken = Instant::now();
+        let mut cached = Cached::new();
+        assert_eq!(cached.get(taken, max_age), None::<Vec<String>>);
+        cached.put(taken, vec!["Headphones".to_owned()]);
+        let young = taken + Duration::from_secs(4);
+        assert_eq!(cached.get(young, max_age), Some(vec!["Headphones".to_owned()]));
+        assert_eq!(cached.get(taken + max_age, max_age), None);
+        // A newer reading replaces it and starts its own age.
+        cached.put(young, Vec::new());
+        assert_eq!(cached.get(taken + max_age, max_age), Some(Vec::new()));
+        cached.clear();
+        assert_eq!(cached.get(young, max_age), None);
+    }
+    #[test]
+    fn only_connected_devices_are_named() {
+        let devices = [device("a", 1, true), device("b", 2, false)];
+        assert_eq!(names_of_connected(&devices), ["Headphones"]);
     }
     #[test]
     fn missing_container_never_merges_by_name() {

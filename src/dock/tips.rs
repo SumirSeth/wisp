@@ -1,0 +1,146 @@
+//! Tooltips: the name or details of what the pointer rests on, shown after a
+//! short hover.
+
+use super::*;
+
+impl State {
+    /// The pointer rests on `target`; its tooltip follows after a moment.
+    pub(super) fn hover_tip(&mut self, target: Option<tray::Tip>) {
+        // The open flyout already shows what the chevron's tooltip offers.
+        let target = target.filter(|&t| !(t == tray::Tip::Chevron && self.flyout_open));
+        // Beside an icon's menu, a tooltip would raise the dock's popups,
+        // flyout included, above the menu. Steam's menu opens slowly, so a
+        // small move after the right-click was enough to bury it.
+        let target = target.filter(|t| !(matches!(t, tray::Tip::Flyout(_)) && self.flyout_menu.is_some()));
+        if self.tip_target == target || self.held {
+            return;
+        }
+        self.hide_tip();
+        self.tip_target = target;
+        if target.is_some() {
+            self.hide_windows();
+            unsafe {
+                SetTimer(Some(self.hwnd), TIP_TIMER, TIP_MS, None);
+            }
+        }
+    }
+
+    pub(super) fn hide_tip(&mut self) {
+        self.tip_target = None;
+        self.card = None;
+        self.desktop_pill = None;
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), DESKTOP_TIMER);
+            let _ = KillTimer(Some(self.hwnd), TIP_TIMER);
+            let _ = ShowWindow(self.tip, SW_HIDE);
+        }
+    }
+
+    /// Shows the tooltip above what the pointer rests on.
+    pub(super) fn show_tip(&mut self) {
+        if matches!(self.tip_target, Some(tray::Tip::Status(_)))
+            && self.visible
+            && self.revealed
+            && !self.suspended
+            && !self.fullscreen
+        {
+            // Hovering wants fresh details, but not a read on every redraw.
+            self.refresh_radios(status::RADIO_HOVER);
+        }
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), TIP_TIMER);
+        }
+        if self.tip_target == Some(tray::Tip::Clock) {
+            self.show_card();
+            return;
+        }
+        self.card = None;
+        let (text, anchor) = match self.tip_target {
+            Some(tray::Tip::Status(part)) => (
+                self.status.tooltip_for(&self.radios, &self.status_items(part)),
+                self.part_rect(part),
+            ),
+            Some(tray::Tip::Chevron) => ("Show hidden icons".to_string(), self.part_rect(logic::Part::Chevron)),
+            Some(tray::Tip::Clock) => return,
+            Some(tray::Tip::Inline(i)) => (
+                self.inline
+                    .get(i)
+                    .map(|&i| self.tray[i].icon.tip.clone())
+                    .unwrap_or_default(),
+                self.part_rect(logic::Part::Tray(i)),
+            ),
+            Some(tray::Tip::Flyout(i)) => (
+                self.hidden
+                    .get(i)
+                    .and_then(|&index| self.tray.get(index))
+                    .map(|shown| shown.icon.tip.clone())
+                    .unwrap_or_default(),
+                Some(self.cell_rect(i)),
+            ),
+            None => return,
+        };
+        let text = text.trim().to_string();
+        let Some(anchor) = anchor.filter(|_| !text.is_empty()) else {
+            return;
+        };
+        let scale = self.scale();
+        let info = self.window_monitor_info().unwrap_or_default();
+        let gap = (6.0 * scale).round() as i32;
+        let bounds = if self.edge.vertical() {
+            info.rcWork
+        } else {
+            info.rcMonitor
+        };
+        let beside_dock = self.edge.vertical() && !matches!(self.tip_target, Some(tray::Tip::Flyout(_)));
+        let wide = if beside_dock {
+            self.side_popup_width(bounds, gap)
+        } else {
+            bounds.right - bounds.left - 2 * gap
+        };
+        let text_space = wide as f32 / scale - if beside_dock { 2.0 * render::TIP_PAD.0 } else { 0.0 };
+        if beside_dock && text_space < 1.0 {
+            self.hide_tip();
+            return;
+        }
+        let max_width = if self.edge.vertical() {
+            text_space.max(1.0 / scale).min(TIP_MAX)
+        } else {
+            TIP_MAX
+        };
+        let Ok((width, height)) = self.tip_renderer.measure_tip(&text, max_width) else {
+            return;
+        };
+        let width = (width * scale).ceil() as i32;
+        let height = (height * scale).ceil() as i32;
+        let (width, height) = if beside_dock {
+            (width.min(wide), height.min(bounds.bottom - bounds.top - 2 * gap))
+        } else {
+            (width, height)
+        };
+        if beside_dock && height <= 0 {
+            self.hide_tip();
+            return;
+        }
+        let (x, y) = if !self.edge.vertical() {
+            let x = ((anchor.left + anchor.right - width) / 2)
+                .min(bounds.right - gap - width)
+                .max(bounds.left + gap);
+            (x, anchor.top - gap - height)
+        } else if matches!(self.tip_target, Some(tray::Tip::Flyout(_))) {
+            let x = ((anchor.left + anchor.right - width) / 2)
+                .max(bounds.left + gap)
+                .min(bounds.right - gap - width);
+            let above = anchor.top - gap - height;
+            let y = if above >= bounds.top + gap {
+                above
+            } else {
+                (anchor.bottom + gap).min(bounds.bottom - gap - height)
+            };
+            (x, y)
+        } else {
+            self.popup_origin(anchor, width, height, gap, bounds)
+        };
+        self.tip_text = text;
+        show_popup(self.tip, x, y, width, height);
+    }
+}

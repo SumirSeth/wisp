@@ -4,6 +4,7 @@
 #[path = "render/quick.rs"]
 mod quick;
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -22,7 +23,7 @@ use crate::search::{Kind, ResultItem};
 use crate::surface::nav::{self, Rect};
 use crate::surface::{Input, Widget};
 use crate::theme::Palette;
-use crate::util::wide;
+use crate::util::{wide, with_utf16};
 
 pub mod layout {
     pub const WIDTH: f32 = 680.0;
@@ -75,6 +76,21 @@ pub mod layout {
     pub fn rows_h(sections: &[u8]) -> f32 {
         let headers = (0..sections.len()).filter(|&r| header_at(sections, r, false)).count();
         sections.len() as f32 * ROW_H + headers as f32 * HEADER_H
+    }
+
+    /// How many rows, from the first of `sections`, fit with their headers
+    /// in `room` DIPs. The first row always fits.
+    pub fn rows_that_fit(sections: impl IntoIterator<Item = u8>, room: f32) -> usize {
+        let (mut rows, mut headers, mut previous) = (0, 0, 0);
+        for section in sections {
+            headers += usize::from(section != 0 && section != previous);
+            if rows > 0 && (rows + 1) as f32 * ROW_H + headers as f32 * HEADER_H > room {
+                break;
+            }
+            rows += 1;
+            previous = section;
+        }
+        rows
     }
 
     /// The window's height for these visible rows.
@@ -193,6 +209,36 @@ pub mod layout {
             // Without sections, there are no headers.
             assert!(!(0..3).any(|row| header_at(&[0; 3], row, false)));
         }
+
+        #[test]
+        fn rows_that_fit_leave_room_for_their_headers() {
+            let lists: [&[u8]; 6] = [
+                &[],
+                &[0, 0, 0, 0],
+                &[1, 1, 3, 7],
+                &[1, 2, 3, 4, 5, 6],
+                &[2, 2, 2, 0, 2, 2],
+                &[7, 1, 1, 1, 1, 1, 1, 3],
+            ];
+            for sections in lists {
+                for budget in 0..=8 {
+                    let room = budget as f32 * ROW_H;
+                    // The longest run of rows from the first that fits, or one row.
+                    let expected = (1..=sections.len())
+                        .rev()
+                        .find(|&rows| rows == 1 || rows_h(&sections[..rows]) <= room)
+                        .unwrap_or(0);
+                    assert_eq!(
+                        rows_that_fit(sections.iter().copied(), room),
+                        expected,
+                        "{sections:?} {budget}"
+                    );
+                }
+            }
+            // Headers use room that rows would have had.
+            assert_eq!(rows_that_fit([1, 1, 3, 7], 4.0 * ROW_H), 2);
+            assert_eq!(rows_that_fit([0, 0, 0, 0], 4.0 * ROW_H), 4);
+        }
     }
 }
 use layout::*;
@@ -229,7 +275,6 @@ pub struct Frame<'a> {
     pub edge: Edge,
     pub opacity: f32,
     pub dock_opacity: f32,
-    pub radius: f32,
     pub content_size: Option<(f32, f32)>,
 }
 
@@ -266,8 +311,10 @@ struct Formats {
     /// Settings keeps the type it was designed with.
     settings_query: IDWriteTextFormat,
     settings_title: IDWriteTextFormat,
-    /// Key hints and keycaps: 11 px.
+    /// Keycaps: 11 px, centered on the cap.
     keys: IDWriteTextFormat,
+    /// The key hints at the end of the query box, which start at their left.
+    key_hints: IDWriteTextFormat,
     subtitle: IDWriteTextFormat,
     hint: IDWriteTextFormat,
     /// The lock beside a secured Wi-Fi network.
@@ -299,6 +346,13 @@ struct CachedTitle {
     layout: IDWriteTextLayout,
 }
 
+/// The text of one visible result row, kept while the row shows the same result.
+#[derive(Default)]
+struct RowText {
+    title: Option<CachedTitle>,
+    subtitle: Option<CachedLayout>,
+}
+
 fn cached_layout(
     cached: &mut Option<CachedLayout>,
     dw: &IDWriteFactory,
@@ -323,12 +377,13 @@ struct Target {
     brush: ID2D1SolidColorBrush,
     accent: ID2D1SolidColorBrush,
     match_text: ID2D1SolidColorBrush,
+    rim: crate::theme::Rim,
     bitmaps: HashMap<String, ID2D1Bitmap>,
     query_layout: Option<CachedLayout>,
     chip_layout: Option<CachedLayout>,
     keys_layout: Option<CachedLayout>,
-    titles: Vec<Option<CachedTitle>>,
-    quick_text: HashMap<(String, u8, u32, u32), IDWriteTextLayout>,
+    rows: Vec<RowText>,
+    quick_text: quick::TextCache,
 }
 
 struct SearchAssets {
@@ -453,6 +508,7 @@ impl Renderer {
                 settings_query: text_format(&dwrite, fonts.display, 20.0, DWRITE_FONT_WEIGHT_NORMAL)?,
                 settings_title: ellipsized(&dwrite, text_format(&dwrite, ui, 14.5, DWRITE_FONT_WEIGHT_NORMAL)?)?,
                 keys: text_format(&dwrite, ui, 11.0, DWRITE_FONT_WEIGHT_NORMAL)?,
+                key_hints: text_format(&dwrite, ui, 11.0, DWRITE_FONT_WEIGHT_NORMAL)?,
                 subtitle: ellipsized(&dwrite, text_format(&dwrite, ui, 12.0, DWRITE_FONT_WEIGHT_NORMAL)?)?,
                 hint: text_format(&dwrite, ui, 12.0, DWRITE_FONT_WEIGHT_NORMAL)?,
                 lock: text_format(&dwrite, icons, 13.0, DWRITE_FONT_WEIGHT_NORMAL)?,
@@ -579,10 +635,11 @@ impl Renderer {
         let result = unsafe {
             rt.BeginDraw();
             self.stops.clear();
-            crate::theme::paint_background(&rt, &target.brush, frame.palette, frame.radius);
+            crate::theme::paint_background_with(&rt, &target.brush, frame.palette, &mut target.rim);
             let size = rt.GetSize();
             let (width, height) = frame.content_size.unwrap_or((size.width, size.height));
             let (x, y) = crate::morph::content_offset_on(frame.edge, size.width, size.height, width, height);
+            let content = Content { x, y, width, height };
             let layer = |opacity| D2D1_LAYER_PARAMETERS {
                 contentBounds: rect(-10000., -10000., 10000., 10000.),
                 opacity,
@@ -608,9 +665,18 @@ impl Renderer {
                     target,
                     &mut self.input_scroll,
                     frame,
+                    content,
                 )
                 .and_then(|()| match &frame.surface {
-                    Some(surface) => draw_surface(&self.dwrite, &self.formats, target, frame, surface, &mut self.stops),
+                    Some(surface) => draw_surface(
+                        &self.dwrite,
+                        &self.formats,
+                        target,
+                        frame,
+                        surface,
+                        content.height,
+                        &mut self.stops,
+                    ),
                     None => Ok(()),
                 })
             } else {
@@ -682,12 +748,13 @@ impl Renderer {
                 brush: rt.CreateSolidColorBrush(&white, None)?,
                 accent: rt.CreateSolidColorBrush(&white, None)?,
                 match_text: rt.CreateSolidColorBrush(&white, None)?,
+                rim: crate::theme::Rim::default(),
                 bitmaps: HashMap::new(),
                 query_layout: None,
                 chip_layout: None,
                 keys_layout: None,
-                titles: Vec::new(),
-                quick_text: HashMap::new(),
+                rows: Vec::new(),
+                quick_text: quick::TextCache::default(),
                 rt,
             })
         }
@@ -836,16 +903,16 @@ unsafe fn draw_text(
     r: D2D_RECT_F,
     brush: &ID2D1SolidColorBrush,
 ) {
-    unsafe {
+    with_utf16(text, |text| unsafe {
         rt.DrawText(
-            &wide(text),
+            text,
             format,
             &r,
             brush,
             D2D1_DRAW_TEXT_OPTIONS_NONE,
             DWRITE_MEASURING_MODE_NATURAL,
         );
-    }
+    });
 }
 
 unsafe fn caret_x(layout: &IDWriteTextLayout, pos: u32) -> f32 {
@@ -857,6 +924,16 @@ unsafe fn caret_x(layout: &IDWriteTextLayout, pos: u32) -> f32 {
     x
 }
 
+/// Where the launcher's content sits in the window and how large it is, in
+/// DIPs. A morph draws it at its full size in a window that is still growing.
+#[derive(Clone, Copy)]
+struct Content {
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+}
+
 unsafe fn draw_frame(
     dw: &IDWriteFactory,
     fm: &Formats,
@@ -864,20 +941,23 @@ unsafe fn draw_frame(
     t: &mut Target,
     input_scroll: &mut f32,
     f: &Frame,
+    content: Content,
 ) -> Result<()> {
     unsafe {
         let rt: &ID2D1RenderTarget = &t.rt;
         let p = f.palette;
-        let width = f.content_size.map_or(rt.GetSize().width, |s| s.0);
+        let Content {
+            x: ox,
+            y: oy,
+            width,
+            height: window_h,
+        } = content;
         let brush = &t.brush;
         let accent = &t.accent;
         accent.SetColor(&p.accent);
         t.match_text.SetColor(&p.match_text);
 
         // The query box is drawn from y = 0 and moved to where it sits.
-        let window_h = f.content_size.map_or(rt.GetSize().height, |s| s.1);
-        let (ox, oy) =
-            crate::morph::content_offset_on(f.edge, rt.GetSize().width, rt.GetSize().height, width, window_h);
         let input_y = input_top(window_h, f.bottom);
         rt.SetTransform(&Matrix3x2::translation(ox, oy + input_y));
         let mid = INPUT_H / 2.0;
@@ -916,8 +996,7 @@ unsafe fn draw_frame(
         };
         let mut text_right = width - 20.0;
         if !keys.is_empty() {
-            let layout = cached_layout(&mut t.keys_layout, dw, &fm.keys, keys, 400.0, INPUT_H)?;
-            layout.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING)?;
+            let layout = cached_layout(&mut t.keys_layout, dw, &fm.key_hints, keys, 400.0, INPUT_H)?;
             let mut metrics = DWRITE_TEXT_METRICS::default();
             layout.GetMetrics(&mut metrics)?;
             // The query keeps most of the box; hints give way when it is narrow.
@@ -939,6 +1018,8 @@ unsafe fn draw_frame(
         let mut caret_at = text_x;
         if f.text.is_empty() {
             *input_scroll = 0.0;
+            // Not whatever the chip or the key hints left in the brush.
+            brush.SetColor(&p.subtext);
             draw_text(
                 rt,
                 f.placeholder,
@@ -995,6 +1076,9 @@ unsafe fn draw_frame(
         } else if f.rows > 0 {
             brush.SetColor(&p.divider);
             rt.FillRectangle(&rect(0.0, divider, width, divider + 1.0), brush);
+            if t.rows.len() < f.rows {
+                t.rows.resize_with(f.rows, RowText::default);
+            }
 
             for (row, (index, item)) in f.results.iter().enumerate().skip(f.scroll).take(f.rows).enumerate() {
                 let top = row_top(row, &f.sections, window_h, f.bottom);
@@ -1097,11 +1181,9 @@ unsafe fn draw_frame(
                     HINT_W
                 };
                 let text_right = width - PAD - hint_w;
-                if t.titles.len() < f.rows {
-                    t.titles.resize_with(f.rows, || None);
-                }
                 let title_width = text_right - TEXT_X;
-                if t.titles[row]
+                if t.rows[row]
+                    .title
                     .as_ref()
                     .is_none_or(|c| c.text != item.title || c.width != title_width || c.highlights != item.highlights)
                 {
@@ -1118,14 +1200,14 @@ unsafe fn draw_frame(
                             let _ = layout.SetFontAxisValues(&[weight_axis(650.0)], range);
                         }
                     }
-                    t.titles[row] = Some(CachedTitle {
+                    t.rows[row].title = Some(CachedTitle {
                         text: item.title.clone(),
                         width: title_width,
                         highlights: item.highlights.clone(),
                         layout: title,
                     });
                 }
-                let title = &t.titles[row].as_ref().unwrap().layout;
+                let title = &t.rows[row].title.as_ref().unwrap().layout;
                 let title_top = if item.subtitle.is_empty() {
                     mid - 10.0
                 } else {
@@ -1142,14 +1224,18 @@ unsafe fn draw_frame(
                     D2D1_DRAW_TEXT_OPTIONS_NONE,
                 );
                 if !item.subtitle.is_empty() {
-                    brush.SetColor(&p.subtext);
-                    draw_text(
-                        rt,
-                        &item.subtitle,
+                    // Kept like the title: a path is long, and cutting it
+                    // short with an ellipsis is the row's costliest text.
+                    let subtitle = cached_layout(
+                        &mut t.rows[row].subtitle,
+                        dw,
                         &fm.subtitle,
-                        rect(TEXT_X, mid + 1.0, text_right, mid + 18.0),
-                        brush,
-                    );
+                        &item.subtitle,
+                        title_width,
+                        17.0,
+                    )?;
+                    brush.SetColor(&p.subtext);
+                    rt.DrawTextLayout(at(TEXT_X, mid + 1.0), &subtitle, brush, D2D1_DRAW_TEXT_OPTIONS_NONE);
                 }
 
                 if selected && !item.enter_label().is_empty() {
@@ -1275,6 +1361,7 @@ unsafe fn draw_surface(
     t: &mut Target,
     f: &Frame,
     s: &SurfaceFrame,
+    window_h: f32,
     stops: &mut Vec<(usize, usize, Rect)>,
 ) -> Result<()> {
     unsafe {
@@ -1283,7 +1370,6 @@ unsafe fn draw_surface(
         let brush = &t.brush;
         let accent = &t.accent;
         let (ox, oy) = if f.edge.vertical() {
-            let window_h = f.content_size.map_or_else(|| rt.GetSize().height, |s| s.1);
             surface_origin(f.bottom, window_h, s.view_h)
         } else {
             (PAD, if f.bottom { LIST_PAD } else { LIST_TOP })
@@ -1414,10 +1500,10 @@ unsafe fn draw_surface(
                         rt.FillRectangle(&rect(left + 12.0, tile.bottom - 1.0, end, tile.bottom), brush);
                     }
                     Input::Info { value } => {
-                        let detail = if widget.detail.is_empty() {
-                            value.clone()
+                        let detail: Cow<str> = if widget.detail.is_empty() {
+                            value.into()
                         } else {
-                            format!("{} \u{b7} {value}", widget.detail)
+                            format!("{} \u{b7} {value}", widget.detail).into()
                         };
                         draw_text(
                             rt,
@@ -1432,10 +1518,10 @@ unsafe fn draw_surface(
                             action,
                             crate::search::Action::Command(crate::commands::Command::RadioView(_))
                         );
-                        let detail = if opens_view {
-                            format!("{}  \u{203a}", widget.detail)
+                        let detail: Cow<str> = if opens_view {
+                            format!("{}  \u{203a}", widget.detail).into()
                         } else {
-                            widget.detail.clone()
+                            widget.detail.as_str().into()
                         };
                         // A network's signal strength, as an icon at the row's end.
                         let strength = !opens_view && crate::commands::glyph::WIFI_STRENGTH.contains(&widget.glyph);
@@ -1553,10 +1639,10 @@ unsafe fn draw_surface(
                 }
                 Input::Info { value } => {
                     brush.SetColor(&p.subtext);
-                    let label = if widget.detail.is_empty() {
-                        widget.label.clone()
+                    let label: Cow<str> = if widget.detail.is_empty() {
+                        widget.label.as_str().into()
                     } else {
-                        format!("{} · {}", widget.label, widget.detail)
+                        format!("{} · {}", widget.label, widget.detail).into()
                     };
                     draw_text(
                         rt,
@@ -1612,12 +1698,12 @@ unsafe fn draw_surface(
                     );
                 }
                 Input::Slider { value, muted, .. } => {
-                    let label = if *muted {
-                        format!("{} · Muted", widget.label)
+                    let label: Cow<str> = if *muted {
+                        format!("{} · Muted", widget.label).into()
                     } else if widget.detail.is_empty() {
-                        widget.label.clone()
+                        widget.label.as_str().into()
                     } else {
-                        format!("{} · {}", widget.label, widget.detail)
+                        format!("{} · {}", widget.label, widget.detail).into()
                     };
                     brush.SetColor(&p.text);
                     draw_text(
@@ -1804,6 +1890,11 @@ unsafe fn bitmap(
 ) -> Option<ID2D1Bitmap> {
     if let Some(bitmap) = cache.get(key) {
         return Some(bitmap.clone());
+    }
+    // CreateBitmap reads `width * height` BGRA pixels from `bgra`, however
+    // many are there.
+    if px.bgra.len() < px.width as usize * px.height as usize * 4 {
+        return None;
     }
     let props = D2D1_BITMAP_PROPERTIES {
         pixelFormat: D2D1_PIXEL_FORMAT {

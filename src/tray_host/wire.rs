@@ -94,14 +94,15 @@ fn guid_at(bytes: &[u8], at: usize) -> Option<GUID> {
 /// A NUL-terminated UTF-16 string in at most `units` code units.
 fn text_at(bytes: &[u8], at: usize, units: usize) -> String {
     let raw = bytes.get(at..(at + units * 2).min(bytes.len())).unwrap_or_default();
-    let wide: Vec<u16> = raw
+    let units = raw
         .as_chunks::<2>()
         .0
         .iter()
         .map(|c| u16::from_le_bytes(*c))
-        .take_while(|&c| c != 0)
-        .collect();
-    String::from_utf16_lossy(&wide)
+        .take_while(|&c| c != 0);
+    char::decode_utf16(units)
+        .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
+        .collect()
 }
 
 /// Zero-extends a 32-bit USER handle from the wire into a native handle value.

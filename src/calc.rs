@@ -9,11 +9,11 @@ const MAX_DEPTH: usize = 64;
 /// Rejects plain numbers and invalid expressions so app names such as
 /// "7-Zip" do not produce calculator results.
 pub fn evaluate(input: &str) -> Option<f64> {
-    evaluate_grouped(input, grouping_mark())
+    evaluate_grouped(input, grouping_mark)
 }
 
 /// The mark Windows' regional settings group digits with, such as `,` in
-/// English (US) or `.` in German. Read on each evaluation so a change in
+/// English (US) or `.` in German. Read for each expression so a change in
 /// Settings applies at once.
 fn grouping_mark() -> char {
     use windows::Win32::Globalization::{GetLocaleInfoEx, LOCALE_STHOUSAND};
@@ -26,7 +26,9 @@ fn grouping_mark() -> char {
         .unwrap_or(',')
 }
 
-fn evaluate_grouped(input: &str, group: char) -> Option<f64> {
+/// `group` is asked for the grouping mark only once the input looks like
+/// math, so a keystroke in an ordinary search asks Windows nothing.
+fn evaluate_grouped(input: &str, group: impl FnOnce() -> char) -> Option<f64> {
     let s = input.trim();
     if s.len() > MAX_LEN {
         return None;
@@ -53,7 +55,7 @@ fn evaluate_grouped(input: &str, group: char) -> Option<f64> {
         chars,
         pos: 0,
         depth: 0,
-        group,
+        group: group(),
     };
     let value = parser.expr()?;
     (parser.pos == parser.chars.len() && value.is_finite()).then_some(value)
@@ -253,7 +255,7 @@ mod tests {
 
     /// As in English (US), where `,` groups digits.
     fn calc(s: &str) -> Option<String> {
-        evaluate_grouped(s, ',').map(format)
+        evaluate_grouped(s, || ',').map(format)
     }
 
     #[test]
@@ -277,12 +279,12 @@ mod tests {
         assert_eq!(calc("2.5 * 2").as_deref(), Some("5"));
         assert_eq!(calc("1.5.2 + 1"), None);
         // `.` groups digits, as in German: `,` is the decimal mark.
-        let german = |s| evaluate_grouped(s, '.').map(format);
+        let german = |s| evaluate_grouped(s, || '.').map(format);
         assert_eq!(german("2,5 * 2").as_deref(), Some("5"));
         assert_eq!(german("1.234,5 + 1").as_deref(), Some("1235.5"));
         assert_eq!(german("2.200 + 2").as_deref(), Some("2202"));
         // A space groups digits, as in French: both marks are decimal.
-        let french = |s| evaluate_grouped(s, '\u{202F}').map(format);
+        let french = |s| evaluate_grouped(s, || '\u{202F}').map(format);
         assert_eq!(french("2,5 * 2").as_deref(), Some("5"));
         assert_eq!(french("2.5 * 2").as_deref(), Some("5"));
     }
@@ -303,6 +305,13 @@ mod tests {
         assert_eq!(calc("notepad"), None);
         assert_eq!(calc("1 / 0"), None);
         assert_eq!(calc("Windows 11 - settings"), None);
+        // Text that can't be math is turned away before the grouping mark is read.
+        for text in ["notepad", "42", "", "7zip"] {
+            assert_eq!(
+                evaluate_grouped(text, || panic!("read the grouping mark for {text:?}")),
+                None
+            );
+        }
     }
 
     #[test]

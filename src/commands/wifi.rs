@@ -232,8 +232,8 @@ fn read_networks(scan: bool) -> Result<Networks, String> {
     let client = Client::open()?;
     let interface = client.interface().ok_or("This PC has no Wi-Fi adapter.")?;
     let code = if scan { client.scan(&interface) } else { 0 };
-    if code != 0 && code != ERROR_ACCESS_DENIED.0 {
-        return Err(windows::core::Error::from_hresult(windows::core::HRESULT::from_win32(code)).message());
+    if code != ERROR_ACCESS_DENIED.0 {
+        win32(code)?;
     }
     match client.available(&interface) {
         Ok(list) if code == 0 => Ok(Networks {
@@ -253,7 +253,7 @@ fn read_networks(scan: bool) -> Result<Networks, String> {
                 .collect(),
             location_off: true,
         }),
-        Err(code) => Err(windows::core::Error::from_hresult(windows::core::HRESULT::from_win32(code)).message()),
+        Err(code) => Err(win32_message(code)),
     }
 }
 
@@ -271,12 +271,7 @@ pub fn connect(profile: &str) -> Result<(), String> {
         dot11BssType: dot11_BSS_type_any,
         dwFlags: 0,
     };
-    let code = unsafe { WlanConnect(client.0, &interface, &parameters, None) };
-    if code == 0 {
-        Ok(())
-    } else {
-        Err(windows::core::Error::from_hresult(windows::core::HRESULT::from_win32(code)).message())
-    }
+    win32(unsafe { WlanConnect(client.0, &interface, &parameters, None) })
 }
 
 /// The connected network's name. WLAN needs location access for it, so the
@@ -578,12 +573,13 @@ pub fn disconnect() -> Result<(), String> {
     Err("Could not disconnect. Try Windows Wi-Fi settings.".into())
 }
 
+/// Turns a WLAN call's Win32 error code into Windows' message for it.
 fn win32(code: u32) -> Result<(), String> {
-    if code == 0 {
-        Ok(())
-    } else {
-        Err(windows::core::Error::from_hresult(windows::core::HRESULT::from_win32(code)).message())
-    }
+    if code == 0 { Ok(()) } else { Err(win32_message(code)) }
+}
+
+fn win32_message(code: u32) -> String {
+    windows::core::Error::from_hresult(windows::core::HRESULT::from_win32(code)).message()
 }
 
 /// Builds a per-user automatic profile. Enterprise authentication remains in Settings.

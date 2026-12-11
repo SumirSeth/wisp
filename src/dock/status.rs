@@ -1,6 +1,6 @@
 //! The status matrix and clock at the right end of the dock.
 
-use super::logic::{STATUS_ITEMS, StatusItem, StatusPlacement};
+use super::logic::{StatusItem, StatusPlacement};
 
 use windows::Win32::Globalization::{GetDateFormatEx, GetTimeFormatEx, TIME_NOSECONDS};
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
@@ -142,21 +142,6 @@ pub fn bluetooth_icon(read: bool, state: Option<&crate::commands::bluetooth::Sta
         None => {}
     }
     icon
-}
-
-impl Status {
-    /// `tray` describes the notification icons and overflow, if the dock hosts them.
-    pub fn parts(&self, tray: Option<super::logic::TrayLayout>, placement: StatusPlacement) -> Vec<super::logic::Part> {
-        let mut parts = super::logic::parts(tray);
-        parts.retain(|part| *part != super::logic::Part::Status || placement.group.contains(&true));
-        parts.extend(
-            STATUS_ITEMS
-                .into_iter()
-                .filter(|item| placement.icons[*item as usize])
-                .map(super::logic::Part::Icon),
-        );
-        parts
-    }
 }
 
 fn battery() -> Option<Battery> {
@@ -323,6 +308,7 @@ impl Drop for RadioWorker {
 
 #[cfg(test)]
 mod tests {
+    use super::super::logic::STATUS_ITEMS;
     use super::*;
 
     #[test]

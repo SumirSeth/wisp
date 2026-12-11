@@ -356,14 +356,17 @@ fn parse(bytes: &[u8], max: u32) -> Option<Vec<Row>> {
         }
         let start = at.checked_add(4)?;
         let end = start.checked_add(len.checked_mul(2)?)?;
-        let units: Vec<u16> = bytes
+        let units = bytes
             .get(start..end)?
             .as_chunks::<2>()
             .0
             .iter()
-            .map(|c| u16::from_le_bytes(*c))
+            .map(|c| u16::from_le_bytes(*c));
+        // As `String::from_utf16_lossy` reads it, without copying the units first.
+        let text = char::decode_utf16(units)
+            .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
             .collect();
-        Some((String::from_utf16_lossy(&units), end.checked_add(2)?))
+        Some((text, end.checked_add(2)?))
     };
     let mut rows = Vec::with_capacity(count as usize);
     for item in 0..count as usize {

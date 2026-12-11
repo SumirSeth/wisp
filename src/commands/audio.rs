@@ -15,15 +15,14 @@ use windows::{
             Endpoints::{IAudioEndpointVolume, IAudioEndpointVolumeCallback, IAudioEndpointVolumeCallback_Impl},
             *,
         },
-        System::Com::{
-            CLSCTX_ALL, CoCreateInstance, CoTaskMemFree, STGM_READ, StructuredStorage::PropVariantToStringAlloc,
-        },
+        System::Com::{CLSCTX_ALL, CoCreateInstance, STGM_READ, StructuredStorage::PropVariantToStringAlloc},
         UI::WindowsAndMessaging::PostMessageW,
     },
     core::{GUID, HRESULT, HSTRING, IUnknown, IUnknown_Vtbl, PCWSTR, interface},
 };
 
 use crate::messages::WM_APP_NOW_LEVEL;
+use crate::util::take_co_string;
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct State {
@@ -80,14 +79,10 @@ fn name(device: &IMMDevice) -> String {
         let Ok(value) = store.GetValue(&PKEY_Device_FriendlyName) else {
             return String::new();
         };
-        match PropVariantToStringAlloc(&value) {
-            Ok(text) => {
-                let name = text.to_string().unwrap_or_default();
-                CoTaskMemFree(Some(text.0 as _));
-                name
-            }
-            Err(_) => String::new(),
-        }
+        PropVariantToStringAlloc(&value)
+            .ok()
+            .and_then(|text| take_co_string(text))
+            .unwrap_or_default()
     }
 }
 
@@ -387,10 +382,9 @@ fn description(exe: &str) -> Option<String> {
     }
     unsafe {
         let item: IShellItem2 = SHCreateItemFromParsingName(&HSTRING::from(exe), None).ok()?;
-        let text = item.GetString(&FILE_DESCRIPTION).ok()?;
-        let name = text.to_string().ok();
-        CoTaskMemFree(Some(text.0 as _));
-        name.map(|n| n.trim().to_string()).filter(|n| !n.is_empty())
+        take_co_string(item.GetString(&FILE_DESCRIPTION).ok()?)
+            .map(|n| n.trim().to_string())
+            .filter(|n| !n.is_empty())
     }
 }
 
@@ -453,11 +447,10 @@ pub fn set_app_volume(pid: u32, percent: u32) -> Result<(), String> {
 pub fn outputs() -> Result<Vec<Output>, String> {
     unsafe {
         let enumerator = enumerator().map_err(|error| error.message())?;
-        let default_id = default_device().and_then(|d| d.GetId()).ok().map(|id| {
-            let text = id.to_string().unwrap_or_default();
-            CoTaskMemFree(Some(id.0 as _));
-            text
-        });
+        let default_id = default_device()
+            .and_then(|d| d.GetId())
+            .ok()
+            .map(|id| take_co_string(id).unwrap_or_default());
         let devices = enumerator
             .EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)
             .map_err(|error| error.message())?;
@@ -465,8 +458,7 @@ pub fn outputs() -> Result<Vec<Output>, String> {
         for index in 0..devices.GetCount().unwrap_or(0) {
             let Ok(device) = devices.Item(index) else { continue };
             let Ok(id) = device.GetId() else { continue };
-            let id_text = id.to_string().unwrap_or_default();
-            CoTaskMemFree(Some(id.0 as _));
+            let id_text = take_co_string(id).unwrap_or_default();
             outputs.push(Output {
                 default: default_id.as_deref() == Some(id_text.as_str()),
                 id: id_text,

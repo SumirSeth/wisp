@@ -39,22 +39,21 @@ use crate::theme::Palette;
 use crate::update_notice;
 use crate::{hotkey, launch, system, tray, util};
 
-use crate::messages::WM_APP_FRAME;
-use crate::messages::WM_APP_INDEX;
-use crate::messages::WM_APP_NOW_LEVEL;
-use crate::messages::WM_APP_QUIT;
-use crate::messages::{WM_APP_FILES, WM_DOCK_NUMBER, WM_DOCK_SPACE_PLACED};
-/// Settings posts this message after it changes the config.
+use crate::messages::{
+    WM_APP_COMMANDS, WM_APP_FILES, WM_APP_FRAME, WM_APP_INDEX, WM_APP_NOW_LEVEL, WM_APP_QUIT, WM_APP_RELOAD,
+    WM_APP_SHOW, WM_DOCK_NUMBER, WM_DOCK_SPACE_PLACED,
+};
+
+/// Drives the scripted capture of the dock and the launcher.
 #[path = "app/capture.rs"]
 mod capture;
-/// Drives the scripted capture of the dock and the launcher.
-use crate::messages::WM_APP_COMMANDS;
-use crate::messages::WM_APP_RELOAD;
-use crate::messages::WM_APP_SHOW;
+
 const CLASS_NAME: PCWSTR = crate::channel::LAUNCHER_CLASS;
 const HOTKEY_ID: i32 = 1;
 /// How far left of a slider's track, in DIPs, a press still grabs it.
 const SLIDER_GRAB: f32 = 8.0;
+/// How far a notch of the wheel scrolls a surface, in DIPs.
+const SURFACE_NOTCH: f32 = 48.0;
 const CARET_TIMER: usize = 1;
 /// Reads the state again while a surface is open, so it stays live.
 const SURFACE_TIMER: usize = 2;
@@ -74,13 +73,12 @@ const PLACEHOLDER: &str = "Search apps and files, or try wifi, vol, time";
 
 /// Rows that fit in `available` DIPs below the query box, always at least one.
 fn fit_rows(available: f32) -> usize {
-    (((available - layout::height(1)) / layout::ROW_H).max(0.0) as usize + 1).max(1)
+    ((available - layout::height(1)) / layout::ROW_H).max(0.0) as usize + 1
 }
 
-/// A side launcher's window: pinned to the dock's edge, top aligned with its
-/// column, and tall enough to keep every dock band.
-/// Beside a side dock, centered down the work area at its tallest `height`,
-/// so the query box stays put while results come and go.
+/// A side launcher's window: pinned to the dock's edge and centered down the
+/// work area at its tallest `height`, so the query box stays put while
+/// results come and go.
 fn side_launcher_rect(edge: Edge, work: RECT, margin: i32, width: i32, height: i32) -> RECT {
     let left = match edge {
         Edge::Left => work.left + margin,
@@ -186,6 +184,8 @@ pub fn run() -> Result<()> {
     let _trace = util::perf::Session::new();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let flag = |name: &str| args.iter().any(|a| a == name);
+    // Each of these opens Settings, on the page the arguments name.
+    let opens_settings = flag("--settings") || flag("--welcome") || flag("--page");
 
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -206,7 +206,7 @@ pub fn run() -> Result<()> {
             // Wait up to 3 s for a starting instance to create its window.
             for _ in 0..30 {
                 if let Ok(existing) = FindWindowW(CLASS_NAME, PCWSTR::null()) {
-                    if (flag("--settings") || flag("--welcome") || flag("--page"))
+                    if opens_settings
                         && let Ok(exe) = std::env::current_exe()
                         && !crate::migration::same_install_window(
                             existing,
@@ -223,7 +223,7 @@ pub fn run() -> Result<()> {
                     let _ = AllowSetForegroundWindow(pid);
                     let msg = if flag("--quit") {
                         WM_APP_QUIT
-                    } else if flag("--settings") || flag("--welcome") || flag("--page") {
+                    } else if opens_settings {
                         crate::channel::NATIVE_SETTINGS_MESSAGE
                     } else {
                         WM_APP_SHOW
@@ -348,6 +348,7 @@ pub fn run() -> Result<()> {
             drag_press: None,
             drag_consumed: false,
             slider_drag: None,
+            wheel: Wheel::default(),
             apps: Vec::new(),
             icons: HashMap::new(),
             history: History::load(),
@@ -376,6 +377,7 @@ pub fn run() -> Result<()> {
             dock: None,
             morph: None,
             morphed: false,
+            animations_enabled: crate::theme::animations_enabled(),
             outline: None,
             previous_foreground: HWND::default(),
             previous_target: None,
@@ -392,7 +394,7 @@ pub fn run() -> Result<()> {
                 tray::notify(l.hwnd, "Wisp config", &error, true);
             }
             l.updates.notify(l.hwnd);
-            if flag("--settings") || flag("--welcome") || flag("--page") {
+            if opens_settings {
                 let _ = PostMessageW(
                     Some(l.hwnd),
                     crate::channel::NATIVE_SETTINGS_MESSAGE,
@@ -505,6 +507,7 @@ struct Launcher {
     /// The id of the surface slider held under the mouse button, and the
     /// value last sent for it.
     slider_drag: Option<(String, Option<u32>)>,
+    wheel: Wheel,
 
     apps: Vec<AppEntry>,
     icons: HashMap<String, Arc<IconPixels>>,
@@ -546,6 +549,9 @@ struct Launcher {
     dock: Option<Dock>,
     morph: Option<Morph>,
     morphed: bool,
+    /// Read again each time the launcher opens: Windows' broadcast of the
+    /// change doesn't get past `theme::filter_broadcast`.
+    animations_enabled: bool,
     outline: Option<RECT>,
     previous_foreground: HWND,
     previous_target: Option<commands::open_windows::Target>,
@@ -580,11 +586,13 @@ impl Morph {
         self.from_opacity + (target - self.from_opacity) * self.progress
     }
 
-    fn clock(&self) -> crate::morph::Clock {
-        let elapsed = capture::fixed_morph().map_or_else(
-            || self.start.elapsed().as_secs_f32() * 1000.0 / crate::util::perf::slowdown(),
-            |value| value * crate::morph::duration(self.opening),
-        );
+    /// Where the morph is now. Not `animated`, it is over as it begins.
+    fn clock(&self, animated: bool) -> crate::morph::Clock {
+        let elapsed = match capture::fixed_morph() {
+            Some(value) => value * crate::morph::duration(self.opening),
+            None if animated => self.start.elapsed().as_secs_f32() * 1000.0 / crate::util::perf::slowdown(),
+            None => return crate::morph::Clock::END,
+        };
         crate::morph::clock(elapsed, self.opening)
     }
 }
@@ -597,6 +605,9 @@ struct OpenSurface {
     index: usize,
     parent: Option<usize>,
     parent_focus: Option<String>,
+    /// The Now panel's height, for its submenus, which keep it. Worked out
+    /// with the widgets: every paint and every mouse move asks for it.
+    now_height: Option<f32>,
     widgets: Vec<Widget>,
     rects: Vec<Rect>,
     focus: usize,
@@ -638,6 +649,32 @@ impl Slide {
     fn retarget(active: Option<Self>, from: u32, to: u32, now: Instant) -> Self {
         let from = active.map_or(from as f32, |slide| slide.position(now));
         Self { from, to, started: now }
+    }
+}
+
+/// Wheel travel waiting to add up to a whole step. A precision touchpad sends
+/// many deltas far smaller than a mouse wheel's notch, and a fast wheel sends
+/// several notches in one message.
+#[derive(Default)]
+struct Wheel {
+    /// In `WHEEL_DELTA`ths of a step.
+    rest: i32,
+}
+
+impl Wheel {
+    /// Adds `delta` and returns the whole steps it completes, positive away
+    /// from the user, where `per_notch` steps make up one notch. Turning the
+    /// wheel back starts over, so the leftover never works against the turn.
+    fn steps(&mut self, delta: i32, per_notch: i32) -> i32 {
+        const NOTCH: i32 = WHEEL_DELTA as i32;
+        let travel = delta * per_notch;
+        if (self.rest < 0) != (travel < 0) {
+            self.rest = 0;
+        }
+        self.rest += travel;
+        let steps = self.rest / NOTCH;
+        self.rest %= NOTCH;
+        steps
     }
 }
 
@@ -1097,12 +1134,12 @@ impl Launcher {
             self.register_hotkey(false);
         }
         self.commands.refresh();
+        self.animations_enabled = crate::theme::animations_enabled();
         self.armed = None;
         self.leave_scope();
         self.radios.close();
         if let Some(open) = self.surface.take() {
-            self.editor.select_all();
-            self.editor.insert(&open.query);
+            self.editor.set_text(&open.query);
             unsafe {
                 let _ = KillTimer(Some(self.hwnd), SURFACE_TIMER);
             }
@@ -1112,7 +1149,6 @@ impl Launcher {
             self.indexer.rescan();
             self.last_scan = Instant::now();
         }
-        // Selecting the previous query lets the user replace it by typing.
         let should_morph =
             self.unified() && (self.morph.is_some() || self.dock.as_ref().is_some_and(Dock::mostly_visible));
         self.morphed = should_morph;
@@ -1137,6 +1173,7 @@ impl Launcher {
             self.previous_foreground = unsafe { GetForegroundWindow() };
             self.previous_target = commands::open_windows::Target::capture(self.previous_foreground);
         }
+        // Selecting the previous query lets the user replace it by typing.
         self.editor.select_all();
         self.update_results();
         self.place_on_active_monitor();
@@ -1144,6 +1181,7 @@ impl Launcher {
             self.begin_morph(from, self.launcher_rect(), true, opacity);
         }
         self.last_mouse = cursor_pos();
+        self.wheel = Wheel::default();
         self.visible = true;
         // The launcher takes the dock's place while it is open.
         if let Some(dock) = &mut self.dock
@@ -1187,7 +1225,7 @@ impl Launcher {
         self.radios.close();
         if self.morphed && self.unified() && !self.taskbar.as_ref().is_some_and(TaskbarWorker::is_peeking) {
             let to = self.dock.as_ref().unwrap().resting_rect();
-            self.begin_morph(self.outline.unwrap_or_else(|| self.current_rect()), to, false, opacity);
+            let from = self.outline.unwrap_or_else(|| self.current_rect());
             self.set_collapsed_style(true);
             unsafe {
                 if GetForegroundWindow() == self.hwnd && !self.previous_foreground.is_invalid() {
@@ -1196,6 +1234,9 @@ impl Launcher {
                 let _ = KillTimer(Some(self.hwnd), CARET_TIMER);
                 let _ = KillTimer(Some(self.hwnd), SURFACE_TIMER);
             }
+            // Last: without animations this ends the morph at once, and the
+            // dock should resume with the previous app in front again.
+            self.begin_morph(from, to, false, opacity);
             return;
         }
         unsafe {
@@ -1350,24 +1391,20 @@ impl Launcher {
 
     /// The section of each of `rows` results from `from`, for their headers.
     /// A scoped list, such as Wi-Fi networks, is one list without sections.
-    fn sections(&self, from: usize, rows: usize) -> Vec<u8> {
+    fn sections(&self, from: usize, rows: usize) -> impl Iterator<Item = u8> {
+        let scoped = self.scope.is_some();
         self.results
             .iter()
             .skip(from)
             .take(rows)
-            .map(|r| if self.scope.is_some() { 0 } else { r.kind.section() })
-            .collect()
+            .map(move |r| if scoped { 0 } else { r.kind.section() })
     }
 
     /// The results that fit from `from`, headers included, in the room of
     /// `list_rows` plain rows.
     fn rows_from(&self, from: usize) -> usize {
         let room = self.list_rows() as f32 * layout::ROW_H;
-        let mut rows = self.results.len().saturating_sub(from).min(self.list_rows());
-        while rows > 1 && layout::rows_h(&self.sections(from, rows)) > room {
-            rows -= 1;
-        }
-        rows
+        layout::rows_that_fit(self.sections(from, self.list_rows()), room)
     }
 
     /// Whether this launcher opens beside a dock down a screen side.
@@ -1395,7 +1432,7 @@ impl Launcher {
     }
 
     fn visible_sections(&self) -> Vec<u8> {
-        self.sections(self.scroll, self.visible_rows())
+        self.sections(self.scroll, self.visible_rows()).collect()
     }
 
     fn apply_size(&mut self) {
@@ -1406,8 +1443,11 @@ impl Launcher {
             }
             return;
         }
-        if self.unified() && self.visible && self.outline.is_some_and(|r| r != target) {
-            self.begin_morph(self.outline.unwrap(), target, true, 1.0);
+        if self.unified()
+            && self.visible
+            && let Some(outline) = self.outline.filter(|outline| *outline != target)
+        {
+            self.begin_morph(outline, target, true, 1.0);
         } else {
             self.set_bounds(target);
             self.outline = Some(target);
@@ -1506,15 +1546,19 @@ impl Launcher {
         // The live blur stays on while the window grows or shrinks: plain
         // composition blur keeps up with the resize, so the surface looks the
         // same in motion as at rest.
-        // The clock starts once the backdrop is set, which can take a moment.
         self.morph = Some(Morph::new(from, to, opening, from_opacity));
-        request_frames();
         self.outline = Some(from);
         self.set_bounds(from);
+        if self.animations_enabled {
+            request_frames();
+        } else {
+            // No frames to wait for: this one step lands on the target.
+            self.step_morph();
+        }
     }
 
-    /// Ends the morph: the live material comes back, and after a closing one
-    /// the window is the dock's again, at its resting place.
+    /// Ends the morph. After a closing one the window is the dock's again, at
+    /// its resting place.
     fn finish_morph(&mut self) {
         let Some(morph) = self.morph.take() else {
             return;
@@ -1543,9 +1587,8 @@ impl Launcher {
             return;
         };
         util::perf::event("morph_frame");
-        let tick = Instant::now();
-        let elapsed = morph.start.elapsed().as_secs_f64() * 1000.0;
-        let clock = morph.clock();
+        let timing = util::perf::hook_on("WISP_FRAME_TIMING").then(|| (Instant::now(), morph.start.elapsed()));
+        let clock = morph.clock(self.animations_enabled);
         if morph.opening {
             capture::type_during_morph(self);
         }
@@ -1553,8 +1596,10 @@ impl Launcher {
         let Some(morph) = &mut self.morph else {
             return;
         };
-        let faded = morph.progress != clock.fade;
+        let opacity = morph.opacity();
         morph.progress = clock.fade;
+        // The open launcher changing size has nothing to fade.
+        let faded = morph.opacity() != opacity;
         let rect = crate::morph::bounds(morph.from, morph.to, clock.travel);
         // Near the end the size moves less than a pixel a frame: such a frame
         // needs no resize, and once the fade is done no drawing either.
@@ -1573,9 +1618,10 @@ impl Launcher {
         if clock.done {
             self.finish_morph();
         }
-        if crate::util::perf::hook_on("WISP_FRAME_TIMING") {
+        if let Some((tick, elapsed)) = timing {
             eprintln!(
-                "morph frame timestamp_ms={elapsed:.3} work_ms={:.3}",
+                "morph frame timestamp_ms={:.3} work_ms={:.3}",
+                elapsed.as_secs_f64() * 1000.0,
                 tick.elapsed().as_secs_f64() * 1000.0
             );
         }
@@ -1599,15 +1645,20 @@ impl Launcher {
             return;
         }
         if let Some(scope) = &self.scope {
+            let loading;
             let items = match (scope.drill, &self.list) {
-                (Some(_), Some(list)) => list.clone(),
-                (Some(drill), None) => vec![commands::loading(drill)],
-                (None, _) => scope.actions.clone(),
+                (Some(_), Some(list)) => list.as_slice(),
+                (Some(drill), None) => {
+                    loading = [commands::loading(drill)];
+                    loading.as_slice()
+                }
+                (None, _) => scope.actions.as_slice(),
             };
             let filter = self.editor.text().trim().to_lowercase();
             self.base_results = items
-                .into_iter()
+                .iter()
                 .filter(|item| filter.is_empty() || item.title.to_lowercase().contains(&filter))
+                .cloned()
                 .collect();
             self.file_query = None;
             self.file_results.clear();
@@ -1709,13 +1760,12 @@ impl Launcher {
 
     /// Rebuilds `results` from `base_results` and `file_results`.
     fn merge_results(&mut self) {
-        let base = std::mem::take(&mut self.base_results);
+        let base = &self.base_results;
         let web = base.iter().position(|r| r.kind == Kind::Web).unwrap_or(base.len());
-        self.results = Vec::with_capacity(base.len() + self.file_results.len());
-        self.results.extend(base[..web].iter().cloned());
-        self.results.extend(self.file_results.iter().cloned());
-        self.results.extend(base[web..].iter().cloned());
-        self.base_results = base;
+        let (before, after) = base.split_at(web);
+        self.results.clear();
+        self.results
+            .extend(before.iter().chain(&self.file_results).chain(after).cloned());
         if self.scope.is_none() {
             group_by_section(&mut self.results);
         }
@@ -1738,9 +1788,10 @@ impl Launcher {
     }
 
     fn drain_file_results(&mut self) {
-        let mut latest = None;
+        let (mut latest, mut new_icons) = (None, false);
         while let Ok(results) = self.file_events.try_recv() {
             // Icons are cached even for results that are already outdated.
+            new_icons |= !results.icons.is_empty();
             self.icons.extend(results.icons);
             if let Some(hits) = results.hits
                 && self.file_query.as_deref() == Some(results.query.as_str())
@@ -1749,7 +1800,10 @@ impl Launcher {
             }
         }
         let Some(hits) = latest else {
-            self.invalidate();
+            // Results for a query typed over since change nothing on screen.
+            if new_icons {
+                self.invalidate();
+            }
             return;
         };
 
@@ -1775,7 +1829,7 @@ impl Launcher {
         if len == 0 {
             return;
         }
-        let old_scroll = self.scroll;
+        let old = (self.selected, self.scroll);
         let old_height = self.window_h();
         let target = self.selected as isize + delta;
         self.selected = if wrap {
@@ -1790,10 +1844,13 @@ impl Launcher {
         while self.scroll < self.selected && self.selected >= self.scroll + self.visible_rows() {
             self.scroll += 1;
         }
-        if self.scroll != old_scroll && self.window_h() != old_height {
+        if self.scroll != old.1 && self.window_h() != old_height {
             self.apply_size();
         }
-        self.invalidate();
+        // At either end of the list the wheel has nothing left to move.
+        if (self.selected, self.scroll) != old {
+            self.invalidate();
+        }
     }
 
     fn activate(&mut self, admin: bool) {
@@ -1840,7 +1897,7 @@ impl Launcher {
                 return;
             }
             Action::SoundView => {
-                if let Some(index) = self.surfaces.specs.iter().position(|s| s.title == "Sound") {
+                if let Some(index) = self.surface_named("Sound") {
                     self.open_surface(index);
                 }
                 return;
@@ -1901,8 +1958,7 @@ impl Launcher {
     fn run_command(&mut self, command: Command) {
         match &command {
             Command::RadioView(wifi) => {
-                let title = if *wifi { "Wi-Fi" } else { "Bluetooth" };
-                if let Some(index) = self.surfaces.specs.iter().position(|s| s.title == title) {
+                if let Some(index) = self.surface_named(if *wifi { "Wi-Fi" } else { "Bluetooth" }) {
                     self.open_surface(index);
                 }
                 return;
@@ -2063,8 +2119,7 @@ impl Launcher {
             actions,
             query: self.editor.text().to_string(),
         });
-        self.editor.select_all();
-        self.editor.insert("");
+        self.editor.set_text("");
         self.update_results();
     }
 
@@ -2074,8 +2129,7 @@ impl Launcher {
             return false;
         };
         self.list = None;
-        self.editor.select_all();
-        self.editor.insert(&scope.query);
+        self.editor.set_text(&scope.query);
         self.update_results();
         true
     }
@@ -2256,8 +2310,8 @@ impl Launcher {
             self.armed = None;
             self.update_results();
         }
+        // Also draws the launcher again.
         self.restart_caret();
-        self.invalidate();
         true
     }
 
@@ -2329,6 +2383,10 @@ impl Launcher {
     }
 
     fn on_mouse_move(&mut self, x: i32, y: i32) {
+        // Nothing to select in a launcher that is closing.
+        if !self.visible {
+            return;
+        }
         // Windows also sends mouse moves when the launcher moves under the cursor.
         // Compare screen positions so resizing and morphing keep the selection.
         let Some(position) = cursor_pos() else {
@@ -2352,6 +2410,11 @@ impl Launcher {
     }
 
     fn on_click(&mut self, x: i32, y: i32) {
+        // The second click of a double-click lands on a launcher that the
+        // first one closed, while it still shrinks back into the dock.
+        if !self.visible {
+            return;
+        }
         if self.surface.is_some() {
             self.on_surface_click(x, y);
             return;
@@ -2378,7 +2441,7 @@ impl Launcher {
 
     fn paint(&mut self) {
         let _span = util::perf::Span::new("paint");
-        let opacity = self.morph_opacity();
+        let (dock_opacity, opacity) = crate::morph::fades(self.morph_opacity());
         let sections = self.visible_sections();
         let content_size = self.morph.as_ref().map(|_| {
             let height = if self.surface.is_some() {
@@ -2424,15 +2487,13 @@ impl Launcher {
             }),
             bottom: self.bottom(),
             edge,
-            opacity: crate::morph::fades(opacity).1,
-            dock_opacity: crate::morph::fades(opacity).0,
+            opacity,
+            dock_opacity,
             content_size,
-            radius: crate::morph::radius(opacity),
         };
+        // Only called while the dock still shows through.
         if let Err(e) = self.renderer.draw(self.hwnd, &frame, |rt| {
-            if crate::morph::fades(opacity).0 > 0.0
-                && let Some(dock) = &mut self.dock
-            {
+            if let Some(dock) = &mut self.dock {
                 let size = unsafe { rt.GetSize() };
                 let rect = dock.resting_rect();
                 let scale = self.dpi as f32 / 96.0;
@@ -2498,17 +2559,22 @@ impl Launcher {
     fn load_surfaces(&mut self) {
         let _span = util::perf::Span::new("surfaces");
         self.surfaces.reload();
-        let new: Vec<&String> = self
+        let new: Vec<&str> = self
             .surfaces
             .errors
             .iter()
             .filter(|e| !self.surface_errors.contains(e))
+            .map(String::as_str)
             .collect();
         if !new.is_empty() {
-            let message = new.iter().map(|e| e.as_str()).collect::<Vec<_>>().join("\n");
-            tray::notify(self.hwnd, "Wisp surfaces", &message, true);
+            tray::notify(self.hwnd, "Wisp surfaces", &new.join("\n"), true);
         }
-        self.surface_errors = self.surfaces.errors.clone();
+        self.surface_errors.clone_from(&self.surfaces.errors);
+    }
+
+    /// The index of the surface titled `title`, such as "Now".
+    fn surface_named(&self, title: &str) -> Option<usize> {
+        self.surfaces.specs.iter().position(|spec| spec.title == title)
     }
 
     fn open_surface(&mut self, index: usize) {
@@ -2523,14 +2589,13 @@ impl Launcher {
         {
             self.commands.request_brightness();
         }
-        self.leave_scope();
-        let radio = self.surfaces.specs.get(index).and_then(|s| {
-            s.parts.iter().find_map(|p| match p {
-                surface::Part::Networks => Some(true),
-                surface::Part::Devices => Some(false),
-                _ => None,
-            })
+        // Whether this is the Wi-Fi list, the Bluetooth list or neither.
+        let radio = spec.parts.iter().find_map(|part| match part {
+            surface::Part::Networks => Some(true),
+            surface::Part::Devices => Some(false),
+            _ => None,
         });
+        self.leave_scope();
         let parent = surface::parent_index(&self.surfaces.specs, self.surface.as_ref().map(|s| s.index), index);
         let parent_focus = self
             .surface
@@ -2554,6 +2619,7 @@ impl Launcher {
             index,
             parent,
             parent_focus,
+            now_height: self.now_height(parent),
             widgets: Vec::new(),
             rects: Vec::new(),
             focus: 0,
@@ -2568,8 +2634,7 @@ impl Launcher {
             };
             self.surface.as_mut().unwrap().live = Some(NowNotifications(power.ok()));
         }
-        self.editor.select_all();
-        self.editor.insert("");
+        self.editor.set_text("");
         self.results.clear();
         self.update_surface();
         if self.window_h() != height_before {
@@ -2592,8 +2657,7 @@ impl Launcher {
         open.live = None;
         self.radios.close();
         if let Some(parent) = open.parent {
-            self.editor.select_all();
-            self.editor.insert(&open.query);
+            self.editor.set_text(&open.query);
             self.open_surface(parent);
             if let Some(id) = open.parent_focus
                 && let Some(index) = self
@@ -2608,8 +2672,7 @@ impl Launcher {
         unsafe {
             let _ = KillTimer(Some(self.hwnd), SURFACE_TIMER);
         }
-        self.editor.select_all();
-        self.editor.insert(&open.query);
+        self.editor.set_text(&open.query);
         self.update_results();
         true
     }
@@ -2619,6 +2682,7 @@ impl Launcher {
     fn update_surface(&mut self) {
         let height = self.window_h();
         let accepts = NOW_SLIDERS.map(|slot| self.accepts_slider(slot));
+        let now_height = self.now_height(self.surface.as_ref().and_then(|open| open.parent));
         let Some(open) = &mut self.surface else {
             return;
         };
@@ -2645,7 +2709,7 @@ impl Launcher {
                 let (old, new) = (value(&open.widgets), value(&widgets));
                 if old != new {
                     let prior = open.slides[i];
-                    let next = old.zip(new).filter(|_| accepts[i]);
+                    let next = old.zip(new).filter(|_| accepts[i] && self.animations_enabled);
                     open.slides[i] = next.map(|(from, to)| Slide::retarget(prior, from, to, Instant::now()));
                 }
             }
@@ -2685,6 +2749,7 @@ impl Launcher {
             }
         }
         open.rects = nav::layout(&open.widgets, crate::render::surface_width_for(self.launcher_width));
+        open.now_height = now_height;
         let same = focused
             .as_ref()
             .and_then(|(id, _)| open.widgets.iter().position(|w| &w.id == id));
@@ -2734,23 +2799,28 @@ impl Launcher {
         let room = self.rows_that_fit as f32 * layout::ROW_H;
         match &self.surface {
             Some(open) if open.widgets.iter().any(|w| w.quick.is_some()) => nav::content_height(&open.rects).min(room),
-            // Now's submenus (Wi-Fi, Bluetooth, Sound) keep the Now panel's
-            // height rather than the search's row count.
-            Some(open)
-                if open
-                    .parent
-                    .and_then(|p| self.surfaces.specs.get(p))
-                    .is_some_and(|spec| spec.parts.iter().any(|p| matches!(p, surface::Part::Quick))) =>
-            {
+            Some(OpenSurface {
+                now_height: Some(height),
+                ..
+            }) => height.min(room),
+            _ => list,
+        }
+    }
+
+    /// The Now panel's height if `parent`, the surface a submenu opened from,
+    /// is Now. Its submenus (Wi-Fi, Bluetooth, Sound) keep that height rather
+    /// than the search's row count.
+    fn now_height(&self, parent: Option<usize>) -> Option<f32> {
+        parent
+            .and_then(|index| self.surfaces.specs.get(index))
+            .is_some_and(|spec| spec.parts.iter().any(|part| matches!(part, surface::Part::Quick)))
+            .then(|| {
                 let now = surface::quick::widgets(&self.command_state);
                 nav::content_height(&nav::layout(
                     &now,
                     crate::render::surface_width_for(self.launcher_width),
                 ))
-                .min(room)
-            }
-            _ => list,
-        }
+            })
     }
 
     fn scroll_surface_to_focus(&mut self) {
@@ -2881,13 +2951,8 @@ impl Launcher {
                 }
             }
             VK_PRIOR | VK_NEXT => {
-                let view_h = self.view_height();
-                if let Some(open) = &mut self.surface {
-                    let max = (nav::content_height(&open.rects) - view_h).max(0.0);
-                    let by = if vk == VK_PRIOR { -view_h } else { view_h };
-                    open.scroll = (open.scroll + by).clamp(0.0, max);
-                }
-                self.invalidate();
+                let page = self.view_height();
+                self.scroll_surface(if vk == VK_PRIOR { -page } else { page });
             }
             _ => return false,
         }
@@ -3053,13 +3118,36 @@ impl Launcher {
         }
     }
 
-    fn on_surface_wheel(&mut self, up: bool) {
-        let view_h = self.view_height();
-        if let Some(open) = &mut self.surface {
-            let max = (nav::content_height(&open.rects) - view_h).max(0.0);
-            open.scroll = (open.scroll + if up { -48.0 } else { 48.0 }).clamp(0.0, max);
+    /// Wheel `delta` scrolls an open surface by whole pixels, so its text
+    /// stays sharp, or moves the selection a result a notch.
+    fn on_wheel(&mut self, delta: i32) {
+        // A closing launcher keeps the pointer until its morph ends.
+        if !self.visible {
+            return;
         }
-        self.invalidate();
+        if self.surface.is_some() {
+            let pixels = self.wheel.steps(delta, self.px(SURFACE_NOTCH));
+            self.scroll_surface(-pixels as f32 * 96.0 / self.dpi as f32);
+        } else {
+            let results = self.wheel.steps(delta, 1);
+            if results != 0 {
+                self.move_on_screen(-results as isize, false);
+            }
+        }
+    }
+
+    /// Scrolls the open surface `by` DIPs, as far as it goes.
+    fn scroll_surface(&mut self, by: f32) {
+        let view_h = self.view_height();
+        let Some(open) = &mut self.surface else {
+            return;
+        };
+        let max = (nav::content_height(&open.rects) - view_h).max(0.0);
+        let scroll = (open.scroll + by).clamp(0.0, max);
+        if scroll != open.scroll {
+            open.scroll = scroll;
+            self.invalidate();
+        }
     }
 
     fn surface_tick(&mut self) {
@@ -3608,13 +3696,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
         }
         WM_MOUSEWHEEL => {
             let delta = (wparam.0 >> 16) as u16 as i16;
-            with_launcher(|l| {
-                if l.surface.is_some() {
-                    l.on_surface_wheel(delta > 0);
-                } else {
-                    l.move_on_screen(if delta > 0 { -1 } else { 1 }, false);
-                }
-            });
+            with_launcher(|l| l.on_wheel(delta.into()));
         }
         WM_TIMER if wparam.0 == SURFACE_TIMER => {
             with_launcher(Launcher::surface_tick);
@@ -3637,6 +3719,9 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
         WM_THEMECHANGED | WM_POWERBROADCAST => {
             with_launcher(|l| {
                 l.apply_theme();
+                if let Some(dock) = &l.dock {
+                    dock.on_broadcast(msg, wparam);
+                }
                 if msg == WM_POWERBROADCAST {
                     l.commands.refresh();
                 }
@@ -3649,7 +3734,13 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                 let _ = ReplyMessage(LRESULT(0));
             }
             with_launcher(|l| {
-                l.on_taskbar_message(msg);
+                if let Some(dock) = &l.dock {
+                    dock.on_broadcast(msg, wparam);
+                }
+                // Other settings that get this far are the dock's alone.
+                if wparam.0 == SPI_SETWORKAREA.0 as usize {
+                    l.on_taskbar_message(msg);
+                }
             });
         }
         WM_DISPLAYCHANGE | taskbar::WM_TASKBAR_SHOW | taskbar::WM_RECOVERY_DONE => {
@@ -3676,9 +3767,9 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
         dock::WM_SHOW_NOW => {
             with_launcher(|l| {
                 l.load_surfaces();
-                if l.surfaces.specs.iter().any(|s| s.title == "Now") {
+                if l.surface_named("Now").is_some() {
                     l.show();
-                    if let Some(index) = l.surfaces.specs.iter().position(|s| s.title == "Now") {
+                    if let Some(index) = l.surface_named("Now") {
                         l.open_surface(index);
                     }
                 } else if let Err(error) = crate::launch::open("ms-actioncenter:") {
@@ -3762,7 +3853,7 @@ fn group_by_section(results: &mut [ResultItem]) {
 #[cfg(test)]
 mod tests {
     use super::{
-        Instant, SLIDE_TIME, Slide, fit_rows, group_by_section, mouse_moved, outside_updates, side_launcher_rect,
+        Instant, SLIDE_TIME, Slide, Wheel, fit_rows, group_by_section, mouse_moved, outside_updates, side_launcher_rect,
     };
     use crate::dock::logic::Edge;
     use crate::render::layout;
@@ -3778,6 +3869,57 @@ mod tests {
         let next = Slide::retarget(Some(slide), 100, 40, halfway);
         assert_eq!(next.position(halfway), 90.0);
         assert_eq!(next.position(halfway + SLIDE_TIME * 2), 40.0);
+    }
+
+    #[test]
+    fn a_mouse_wheel_steps_once_a_notch() {
+        let mut wheel = Wheel::default();
+        assert_eq!(wheel.steps(120, 1), 1);
+        assert_eq!(wheel.steps(-120, 1), -1);
+        // A fast wheel reports several notches in one message.
+        assert_eq!(wheel.steps(360, 1), 3);
+        assert_eq!(wheel.steps(-240, 1), -2);
+        assert_eq!(wheel.rest, 0);
+    }
+
+    #[test]
+    fn touchpad_deltas_add_up_to_a_step() {
+        let mut wheel = Wheel::default();
+        // Four small deltas make one notch, not four steps.
+        assert_eq!([30, 30, 30, 30].map(|delta| wheel.steps(delta, 1)), [0, 0, 0, 1]);
+        // What is left over counts toward the next step.
+        assert_eq!([100, 100, 100].map(|delta| wheel.steps(delta, 1)), [0, 1, 1]);
+        assert_eq!(wheel.steps(60, 1), 1);
+        assert_eq!([-50, -50, -50].map(|delta| wheel.steps(delta, 1)), [0, 0, -1]);
+    }
+
+    #[test]
+    fn turning_the_wheel_back_drops_the_leftover() {
+        let mut wheel = Wheel::default();
+        assert_eq!(wheel.steps(100, 1), 0);
+        // Not 70 toward the old direction: the turn starts from here.
+        assert_eq!(wheel.steps(-30, 1), 0);
+        assert_eq!(wheel.steps(-90, 1), -1);
+        assert_eq!(wheel.steps(119, 1), 0);
+        assert_eq!(wheel.steps(1, 1), 1);
+    }
+
+    #[test]
+    fn finer_steps_lose_nothing_of_a_notch() {
+        // 48 or 60 pixels a notch, whatever the deltas it arrives in.
+        for per_notch in [48, 60, 72] {
+            for delta in [1, 7, 15, 40, 120] {
+                let mut wheel = Wheel::default();
+                let down: i32 = (0..120).map(|_| wheel.steps(-delta, per_notch)).sum();
+                assert_eq!(down, -delta * per_notch, "{per_notch} {delta}");
+                assert_eq!(wheel.rest, 0);
+                let up: i32 = (0..120).map(|_| wheel.steps(delta, per_notch)).sum();
+                assert_eq!(up, delta * per_notch);
+            }
+        }
+        let mut wheel = Wheel::default();
+        // A delta of 3 is 1.2 pixels at 48 a notch: one now, the rest later.
+        assert_eq!([3, 3, 3, 3, 3].map(|delta| wheel.steps(delta, 48)), [1, 1, 1, 1, 2]);
     }
 
     #[test]

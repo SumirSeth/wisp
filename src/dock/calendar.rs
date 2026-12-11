@@ -143,13 +143,18 @@ pub fn step_timer(remaining_secs: u64, notches: i32) -> u64 {
     (remaining_secs as i64 + notches as i64 * step).clamp(0, max) as u64
 }
 
-/// "24:12", or "1:05:00" from an hour up.
-pub fn countdown(secs: u64) -> String {
-    let (h, m, s) = (secs / 3600, secs / 60 % 60, secs % 60);
-    if h > 0 {
-        format!("{h}:{m:02}:{s:02}")
-    } else {
-        format!("{m:02}:{s:02}")
+/// Seconds left, shown as "24:12", or "1:05:00" from an hour up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Countdown(pub u64);
+
+impl std::fmt::Display for Countdown {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (h, m, s) = (self.0 / 3600, self.0 / 60 % 60, self.0 % 60);
+        if h > 0 {
+            write!(f, "{h}:{m:02}:{s:02}")
+        } else {
+            write!(f, "{m:02}:{s:02}")
+        }
     }
 }
 
@@ -293,8 +298,8 @@ mod tests {
 
     #[test]
     fn counts_down_in_minutes_then_hours() {
-        assert_eq!(countdown(24 * 60 + 12), "24:12");
-        assert_eq!(countdown(59), "00:59");
-        assert_eq!(countdown(3900), "1:05:00");
+        assert_eq!(Countdown(24 * 60 + 12).to_string(), "24:12");
+        assert_eq!(Countdown(59).to_string(), "00:59");
+        assert_eq!(Countdown(3900).to_string(), "1:05:00");
     }
 }

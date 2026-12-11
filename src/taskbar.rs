@@ -198,6 +198,26 @@ pub fn taskbar_windows() -> Vec<HWND> {
     list
 }
 
+/// The main screen's taskbar among `bars`.
+fn primary(bars: &[Bar]) -> Option<&Bar> {
+    bars.iter().find(|bar| bar.class == "Shell_TrayWnd")
+}
+
+/// Watches the windows process `pid` shows; every process's for zero.
+fn hook_shows(pid: u32) -> HWINEVENTHOOK {
+    unsafe {
+        SetWinEventHook(
+            EVENT_OBJECT_SHOW,
+            EVENT_OBJECT_SHOW,
+            None,
+            Some(show_event),
+            pid,
+            0,
+            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+        )
+    }
+}
+
 fn bars() -> Result<Vec<Bar>> {
     let mut list = Vec::new();
     for hwnd in taskbar_windows().into_iter().filter(|&hwnd| is_taskbar(hwnd)) {
@@ -254,9 +274,7 @@ pub fn appbar_state() -> u32 {
 
 fn set_state(state: u32) -> Result<()> {
     // Not FindWindow, which finds the tray proxy first.
-    let hwnd = bars()?
-        .into_iter()
-        .find(|bar| bar.class == "Shell_TrayWnd")
+    let hwnd = primary(&bars()?)
         .map(|bar| HWND(bar.hwnd as _))
         .ok_or_else(|| failure("Primary taskbar was not found"))?;
     let mut data = APPBARDATA {
@@ -544,7 +562,7 @@ impl TaskbarHider {
     /// Takes the snapshot, starts the watchdog and the show hook. `reapply`
     /// then hides the taskbars.
     /// `notification_window` must be a top-level window pumped by this thread.
-    /// The current executable must dispatch the `--watchdog` mode.
+    /// The current executable must dispatch the `--taskbar-watchdog` mode.
     fn start(notification_window: HWND) -> Result<Self> {
         if STOP_REQUESTED.load(Ordering::SeqCst) {
             return Err(failure("Console shutdown was requested"));
@@ -559,28 +577,14 @@ impl TaskbarHider {
             bars: bars()?,
             monitors: monitors()?,
         };
-        if !snapshot.bars.iter().any(|b| b.class == "Shell_TrayWnd") {
+        let Some(explorer) = primary(&snapshot.bars).map(|bar| bar.pid) else {
             return Err(failure("Primary taskbar was not found"));
-        }
+        };
         let watchdog = Watchdog::start(&snapshot)?;
         *RECOVERY.lock().unwrap_or_else(|e| e.into_inner()) = Some(snapshot.clone());
         TARGET.store(notification_window.0 as usize, Ordering::SeqCst);
         ACTIVE.store(true, Ordering::SeqCst);
-        let hook = unsafe {
-            SetWinEventHook(
-                EVENT_OBJECT_SHOW,
-                EVENT_OBJECT_SHOW,
-                None,
-                Some(show_event),
-                snapshot
-                    .bars
-                    .iter()
-                    .find(|bar| bar.class == "Shell_TrayWnd")
-                    .map_or(0, |bar| bar.pid),
-                0,
-                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
-            )
-        };
+        let hook = hook_shows(explorer);
         let controller = Self {
             snapshot,
             hook,
@@ -602,23 +606,10 @@ impl TaskbarHider {
     pub fn on_message(&mut self, msg: u32) -> Result<bool> {
         if self.taskbar_created != 0 && msg == self.taskbar_created {
             // Explorer's new process needs its own hook; never retain the old PID.
-            let current = bars()?;
-            let pid = current
-                .iter()
-                .find(|bar| bar.class == "Shell_TrayWnd")
+            let pid = primary(&bars()?)
                 .map(|bar| bar.pid)
                 .ok_or_else(|| failure("Primary taskbar was not found"))?;
-            let hook = unsafe {
-                SetWinEventHook(
-                    EVENT_OBJECT_SHOW,
-                    EVENT_OBJECT_SHOW,
-                    None,
-                    Some(show_event),
-                    pid,
-                    0,
-                    WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
-                )
-            };
+            let hook = hook_shows(pid);
             if hook.is_invalid() {
                 return Err(Error::from_thread());
             }
@@ -690,7 +681,7 @@ impl TaskbarHider {
         }
         // Auto-hide keeps a shown taskbar collapsed until it has the focus or
         // the pointer. The click that asked for it lets Wisp give it focus.
-        if let Some(primary) = current.iter().find(|bar| bar.class == "Shell_TrayWnd") {
+        if let Some(primary) = primary(&current) {
             unsafe {
                 let _ = SetForegroundWindow(HWND(primary.hwnd as _));
             }

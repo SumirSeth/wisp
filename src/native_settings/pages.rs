@@ -95,14 +95,14 @@ impl Settings {
                         "Theme",
                         "",
                         vec![("system", "System"), ("dark", "Dark"), ("light", "Light")],
-                        &c.theme,
+                        c.theme.name(),
                     ),
                     (
                         "backdrop",
                         "Backdrop",
                         "Acrylic and Mica blur what is behind the launcher and fade in. Solid appears at once.",
                         vec![("acrylic", "Acrylic"), ("mica", "Mica"), ("solid", "Solid")],
-                        &c.backdrop,
+                        c.backdrop.name(),
                     ),
                 ] {
                     let selected = values.iter().position(|(v, _)| *v == current).unwrap_or(0);
@@ -121,7 +121,7 @@ impl Settings {
                     "Transparency",
                     "How much of Acrylic or Mica shows through. Solid ignores it.",
                     Kind::Slider {
-                        value: c.transparency,
+                        value: i64::from(c.transparency),
                         min: 0,
                         max: 100,
                     },
@@ -153,7 +153,7 @@ impl Settings {
                         },
                         "",
                         Kind::Slider {
-                            value: c.dock_margin,
+                            value: i64::from(c.dock_margin),
                             min: 0,
                             max: 24,
                         },
@@ -204,7 +204,7 @@ impl Settings {
                     "Visible results",
                     "",
                     Kind::Slider {
-                        value: c.max_results,
+                        value: c.max_results as i64,
                         min: 1,
                         max: 20,
                     },
@@ -314,7 +314,7 @@ impl Settings {
         self.pending_color = None;
         if !self.hwnd.is_invalid() {
             unsafe {
-                let _ = KillTimer(Some(self.hwnd), 42);
+                let _ = KillTimer(Some(self.hwnd), super::COLOR_TIMER);
             }
         }
     }
@@ -332,7 +332,7 @@ impl Settings {
         self.pending_color = Some(value);
         if !self.hwnd.is_invalid() {
             unsafe {
-                SetTimer(Some(self.hwnd), 42, 250, None);
+                SetTimer(Some(self.hwnd), super::COLOR_TIMER, 250, None);
             }
         }
         self.rebuild();
@@ -479,8 +479,11 @@ impl Settings {
                 } else {
                     if c.id == "next"
                         && !self.config.win_key
-                        && self.store.set("hotkey", self.config.hotkey.clone().into()).is_err()
+                        && let Err(error) = self.store.set("hotkey", self.config.hotkey.clone().into())
                     {
+                        // Say why the step stays, rather than ignore the click.
+                        self.error = Some(error);
+                        self.rebuild();
                         return true;
                     }
                     self.welcome = self.welcome.map(|s| {
@@ -509,7 +512,8 @@ impl Settings {
         let text = self.editor.text().to_owned();
         match id.as_str() {
             "hotkey" => self.error = crate::hotkey::parse(&text).err(),
-            "search_url" => self.save("search_url", text.into()),
+            // Checked as it is typed, and saved when the field is left.
+            "search_url" => self.error = crate::settings_config::validate_url(&text).err(),
             "dock_color_hex" | "red" | "green" | "blue" | "alpha" if !text.is_empty() => {
                 self.edit_color(&text, if id == "dock_color_hex" { None } else { Some(&id) });
             }

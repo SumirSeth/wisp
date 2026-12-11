@@ -6,16 +6,14 @@ use windows::{
         System::{Diagnostics::ToolHelp::*, Threading::*},
         UI::WindowsAndMessaging::*,
     },
-    core::PWSTR,
+    core::{Owned, PWSTR},
 };
 fn process_path(pid: u32) -> Option<PathBuf> {
     unsafe {
-        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let process = Owned::new(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?);
         let mut path = vec![0u16; 32768];
         let mut len = path.len() as u32;
-        let result = QueryFullProcessImageNameW(handle, PROCESS_NAME_WIN32, PWSTR(path.as_mut_ptr()), &mut len);
-        let _ = CloseHandle(handle);
-        result.ok()?;
+        QueryFullProcessImageNameW(*process, PROCESS_NAME_WIN32, PWSTR(path.as_mut_ptr()), &mut len).ok()?;
         Some(PathBuf::from(String::from_utf16_lossy(&path[..len as usize])))
     }
 }
@@ -35,12 +33,12 @@ pub fn settings_running(dir: &Path) -> bool {
         let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
             return true;
         };
+        let snapshot = Owned::new(snapshot);
         let mut entry = PROCESSENTRY32W {
             dwSize: size_of::<PROCESSENTRY32W>() as u32,
             ..Default::default()
         };
-        let mut next = Process32FirstW(snapshot, &mut entry);
-        let mut found = false;
+        let mut next = Process32FirstW(*snapshot, &mut entry);
         while next.is_ok() {
             let len = entry
                 .szExeFile
@@ -51,23 +49,15 @@ pub fn settings_running(dir: &Path) -> bool {
             if ["wisp-settings.exe", "wisp-settings.exe.old"]
                 .iter()
                 .any(|n| name.eq_ignore_ascii_case(n))
+                // A process whose path cannot be read counts as ours.
+                && process_path(entry.th32ProcessID)
+                    .is_none_or(|path| path.parent().is_some_and(|parent| same_path(parent, dir)))
             {
-                match process_path(entry.th32ProcessID) {
-                    Some(p) if p.parent().is_some_and(|parent| same_path(parent, dir)) => {
-                        found = true;
-                        break;
-                    }
-                    None => {
-                        found = true;
-                        break;
-                    }
-                    _ => {}
-                }
+                return true;
             }
-            next = Process32NextW(snapshot, &mut entry);
+            next = Process32NextW(*snapshot, &mut entry);
         }
-        let _ = CloseHandle(snapshot);
-        found
+        false
     }
 }
 /// The compatibility copy only forwards or starts the adjacent real launcher.

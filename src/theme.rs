@@ -1,31 +1,33 @@
+use std::sync::atomic::{AtomicU32, Ordering};
+
 use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
 
 /// The accent when Windows has none to give, for the light and dark themes.
 const FALLBACK_ACCENT: (u32, u32) = (0x73559C, 0xB9A2DA);
 
 /// The highlight color chosen in Settings, or `NO_HIGHLIGHT` for Windows' accent.
-static HIGHLIGHT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(NO_HIGHLIGHT);
+static HIGHLIGHT: AtomicU32 = AtomicU32::new(NO_HIGHLIGHT);
 const NO_HIGHLIGHT: u32 = u32::MAX;
 
 /// Sets the highlight color every palette made after this uses, as `0xRRGGBB`.
 /// `None` follows the Windows accent color.
 pub fn set_highlight(rgb: Option<u32>) {
-    HIGHLIGHT.store(rgb.unwrap_or(NO_HIGHLIGHT), std::sync::atomic::Ordering::Relaxed);
+    HIGHLIGHT.store(rgb.unwrap_or(NO_HIGHLIGHT), Ordering::Relaxed);
 }
 
 /// How much of the acrylic or mica backdrop shows through, 0 to 100.
-static TRANSPARENCY: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(DEFAULT_TRANSPARENCY);
+static TRANSPARENCY: AtomicU32 = AtomicU32::new(DEFAULT_TRANSPARENCY);
 pub const DEFAULT_TRANSPARENCY: u32 = 70;
 /// Gives each theme its usual fill: 40% light, 30% dark.
 const USUAL_TRANSPARENCY: u32 = 60;
 
 /// Sets the transparency every palette made after this uses, 0 to 100.
 pub fn set_transparency(percent: u32) {
-    TRANSPARENCY.store(percent.min(100), std::sync::atomic::Ordering::Relaxed);
+    TRANSPARENCY.store(percent.min(100), Ordering::Relaxed);
 }
 
 fn transparency() -> u32 {
-    TRANSPARENCY.load(std::sync::atomic::Ordering::Relaxed)
+    TRANSPARENCY.load(Ordering::Relaxed)
 }
 
 /// The fill's opacity over the backdrop: opaque at 0, the theme's own `usual`
@@ -40,7 +42,7 @@ fn fill_alpha(usual: f32, percent: u32) -> f32 {
 }
 
 fn highlight() -> Option<u32> {
-    let rgb = HIGHLIGHT.load(std::sync::atomic::Ordering::Relaxed);
+    let rgb = HIGHLIGHT.load(Ordering::Relaxed);
     (rgb != NO_HIGHLIGHT).then_some(rgb)
 }
 
@@ -243,11 +245,10 @@ impl Palette {
         let text_dark = if alpha < Tint::TEXT_ALPHA { dark } else { tint.is_dark() };
         let theme = Self::new_on(dark, translucent, mica);
         let mut palette = Self::new_on(text_dark, translucent, mica);
+        palette.background = over(theme.background, tint.rgb, alpha);
         if translucent {
-            palette.background = over(theme.background, tint.rgb, alpha);
+            // The blur keeps the theme's tint, whichever way the text went.
             palette.acrylic_tint = theme.acrylic_tint;
-        } else {
-            palette.background = over(theme.background, tint.rgb, alpha);
         }
         palette.update_match_text();
         palette
@@ -548,12 +549,14 @@ fn backdrop_call_succeeded(accent: bool, system: bool, composition: bool) -> boo
     if accent { composition } else { system }
 }
 
-/// The shared tint and hairline, in device-independent coordinates.
-pub fn paint_background(
+/// The shared tint and hairline, in device-independent coordinates. The
+/// surface keeps its rim's brush in `rim` from one frame to the next, instead
+/// of making it again each time.
+pub fn paint_background_with(
     rt: &windows::Win32::Graphics::Direct2D::ID2D1HwndRenderTarget,
     brush: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
     palette: &Palette,
-    _radius: f32,
+    rim: &mut Rim,
 ) {
     let size = unsafe { rt.GetSize() };
     let (width, height) = (size.width, size.height);
@@ -580,11 +583,12 @@ pub fn paint_background(
             radiusY: (radius - pixel / 2.0).max(0.0),
         };
         // A light rim, brightest along the top edge, as if lit from above.
-        match rim(rt, palette, height) {
-            Some(rim) => rt.DrawRoundedRectangle(&rect, &rim, pixel, None),
+        let light_text = palette.text.r > 0.5;
+        match rim.brush(rt, light_text, height) {
+            Some(rim) => rt.DrawRoundedRectangle(&rect, rim, pixel, None),
             None => {
                 brush.SetColor(&D2D1_COLOR_F {
-                    a: if palette.text.r > 0.5 { 0.14 } else { 0.12 },
+                    a: if light_text { 0.14 } else { 0.12 },
                     ..palette.text
                 });
                 rt.DrawRoundedRectangle(&rect, brush, pixel, None);
@@ -593,20 +597,41 @@ pub fn paint_background(
     }
 }
 
+/// The rim's gradient brush, kept between frames. It belongs to one render
+/// target, so a new target starts with a new `Rim`.
+#[derive(Default)]
+pub struct Rim {
+    /// The brush, and whether it was made for a surface with light text.
+    brush: Option<(bool, windows::Win32::Graphics::Direct2D::ID2D1LinearGradientBrush)>,
+}
+
+impl Rim {
+    /// The brush for a surface `height` DIPs tall. Only the surface's
+    /// lightness needs a new brush; its height just moves the fade's end.
+    fn brush(
+        &mut self,
+        rt: &windows::Win32::Graphics::Direct2D::ID2D1HwndRenderTarget,
+        light_text: bool,
+        height: f32,
+    ) -> Option<&windows::Win32::Graphics::Direct2D::ID2D1LinearGradientBrush> {
+        if self.brush.as_ref().is_none_or(|(made_for, _)| *made_for != light_text) {
+            self.brush = rim(rt, light_text).map(|brush| (light_text, brush));
+        }
+        let (_, brush) = self.brush.as_ref()?;
+        unsafe { brush.SetEndPoint(windows_numerics::Vector2 { X: 0.0, Y: height }) };
+        Some(brush)
+    }
+}
+
 /// White, fading from the top edge to the bottom one. Lighter surfaces need
-/// more of it to show.
+/// more of it to show. `Rim::brush` sets where the fade ends.
 fn rim(
     rt: &windows::Win32::Graphics::Direct2D::ID2D1HwndRenderTarget,
-    palette: &Palette,
-    height: f32,
+    light_text: bool,
 ) -> Option<windows::Win32::Graphics::Direct2D::ID2D1LinearGradientBrush> {
     use windows::Win32::Graphics::Direct2D::Common::*;
     use windows::Win32::Graphics::Direct2D::*;
-    let (top, bottom) = if palette.text.r > 0.5 {
-        (0.21, 0.07)
-    } else {
-        (0.58, 0.24)
-    };
+    let (top, bottom) = if light_text { (0.21, 0.07) } else { (0.58, 0.24) };
     let white = |a| D2D1_COLOR_F {
         r: 1.0,
         g: 1.0,
@@ -627,15 +652,8 @@ fn rim(
         let stops = rt
             .CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
             .ok()?;
-        rt.CreateLinearGradientBrush(
-            &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-                startPoint: Default::default(),
-                endPoint: windows_numerics::Vector2 { X: 0.0, Y: height },
-            },
-            None,
-            &stops,
-        )
-        .ok()
+        rt.CreateLinearGradientBrush(&D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES::default(), None, &stops)
+            .ok()
     }
 }
 
@@ -859,19 +877,39 @@ pub unsafe fn filter_broadcast(
             }
         };
         setting_message(wp.0, immersive)
-    } else if msg == WM_POWERBROADCAST && wp.0 != 10 {
-        // PBT_APMPOWERSTATUSCHANGE includes battery-saver transitions.
+    } else if msg == WM_POWERBROADCAST && wp.0 != PBT_APMPOWERSTATUSCHANGE as usize {
+        // Only a power status change can be battery saver turning on or off.
         None
     } else {
         Some(msg)
     }
 }
 
+/// Windows' Ease of Access preference for client-area animations. Without
+/// them the dock's slides and the launcher's morph jump to their end.
+pub fn animations_enabled() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
+    };
+    use windows::core::BOOL;
+    let mut enabled = BOOL(0);
+    let result = unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            Some((&raw mut enabled).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    };
+    result.map_or(true, |()| enabled.as_bool())
+}
+
 fn setting_message(action: usize, immersive: bool) -> Option<u32> {
     use windows::Win32::UI::WindowsAndMessaging::*;
     if immersive {
         Some(WM_THEMECHANGED)
-    } else if action == SPI_SETWORKAREA.0 as usize {
+    } else if action == SPI_SETWORKAREA.0 as usize || action == SPI_SETCLIENTAREAANIMATION.0 as usize {
+        // The work area, for the taskbar, and animation effects, for the dock.
         Some(WM_SETTINGCHANGE)
     } else {
         None
@@ -883,12 +921,12 @@ mod broadcast_tests {
     use super::*;
     use windows::Win32::UI::WindowsAndMessaging::*;
     #[test]
-    fn only_theme_and_work_area_settings_trigger_work() {
+    fn only_theme_work_area_and_animation_settings_trigger_work() {
         assert_eq!(setting_message(0, false), None);
-        assert_eq!(
-            setting_message(SPI_SETWORKAREA.0 as usize, false),
-            Some(WM_SETTINGCHANGE)
-        );
+        assert_eq!(setting_message(SPI_SETMOUSE.0 as usize, false), None);
+        for action in [SPI_SETWORKAREA, SPI_SETCLIENTAREAANIMATION] {
+            assert_eq!(setting_message(action.0 as usize, false), Some(WM_SETTINGCHANGE));
+        }
         assert_eq!(setting_message(0, true), Some(WM_THEMECHANGED));
     }
 }

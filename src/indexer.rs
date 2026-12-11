@@ -7,12 +7,14 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::PROPERTYKEY;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::Com::*;
 use windows::Win32::UI::Shell::*;
-use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
-use windows::core::{HSTRING, Interface, PWSTR, Result};
+use windows::core::{GUID, HSTRING, Interface, Result};
+
+use crate::util::{Wake, take_co_string};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct AppEntry {
@@ -48,14 +50,10 @@ impl Indexer {
     /// Posts `notify_msg` to `hwnd` after each event to wake the message loop.
     pub fn spawn(hwnd: HWND, notify_msg: u32, events: Sender<IndexEvent>, icon_size: i32) -> Indexer {
         let (requests, rx) = channel();
-        let hwnd = hwnd.0 as isize;
+        let wake = Wake::new(hwnd, notify_msg);
         std::thread::Builder::new()
             .name("indexer".into())
-            .spawn(move || {
-                worker(rx, events, icon_size, move || unsafe {
-                    let _ = PostMessageW(Some(HWND(hwnd as _)), notify_msg, WPARAM(0), LPARAM(0));
-                })
-            })
+            .spawn(move || worker(rx, events, icon_size, move || wake.post()))
             .expect("could not start app indexing thread");
         Indexer { requests }
     }
@@ -161,7 +159,7 @@ unsafe fn enumerate_apps() -> Result<Vec<(AppEntry, IShellItem)>> {
                 add_tool_shortcuts(std::path::Path::new(&path), &mut apps, &mut seen);
             }
         }
-        apps.sort_by_key(|(app, _)| app.name.to_lowercase());
+        apps.sort_by_cached_key(|(app, _)| app.name.to_lowercase());
         Ok(apps)
     }
 }
@@ -199,31 +197,27 @@ fn app_aliases(id: &str, path: Option<&str>, shortcut_target: Option<&str>) -> V
 /// AppsFolder can expose an opaque desktop AUMID; ask its property store for
 /// the saved link target rather than guessing a program from that identifier.
 unsafe fn shell_target(item: &IShellItem) -> Option<String> {
-    const TARGET: windows::Win32::Foundation::PROPERTYKEY = windows::Win32::Foundation::PROPERTYKEY {
-        fmtid: windows::core::GUID::from_u128(0xb9b4b3fc_2b51_4a42_b5d8_324146afcf25),
+    const TARGET: PROPERTYKEY = PROPERTYKEY {
+        fmtid: GUID::from_u128(0xb9b4b3fc_2b51_4a42_b5d8_324146afcf25),
         pid: 2, // System.Link.TargetParsingPath
     };
-    unsafe {
-        let item: IShellItem2 = item.cast().ok()?;
-        let ptr = item.GetString(&TARGET).ok()?;
-        let target = ptr.to_string().ok().filter(|s| !s.is_empty());
-        CoTaskMemFree(Some(ptr.0 as _));
-        target
-    }
+    unsafe { item_string(item, &TARGET) }
 }
 
 /// A Store app's install folder, from its AppsFolder item.
 unsafe fn package_folder(item: &IShellItem) -> Option<String> {
-    const INSTALL_PATH: windows::Win32::Foundation::PROPERTYKEY = windows::Win32::Foundation::PROPERTYKEY {
-        fmtid: windows::core::GUID::from_u128(0x9f4c2855_9f79_4b39_a8d0_e1d42de1d5f3),
+    const INSTALL_PATH: PROPERTYKEY = PROPERTYKEY {
+        fmtid: GUID::from_u128(0x9f4c2855_9f79_4b39_a8d0_e1d42de1d5f3),
         pid: 15, // System.AppUserModel.PackageInstallPath
     };
+    unsafe { item_string(item, &INSTALL_PATH) }
+}
+
+/// A text property of a shell item. `None` if it is missing or empty.
+unsafe fn item_string(item: &IShellItem, key: &PROPERTYKEY) -> Option<String> {
     unsafe {
         let item: IShellItem2 = item.cast().ok()?;
-        let ptr = item.GetString(&INSTALL_PATH).ok()?;
-        let folder = ptr.to_string().ok().filter(|s| !s.is_empty());
-        CoTaskMemFree(Some(ptr.0 as _));
-        folder
+        take_co_string(item.GetString(key).ok()?).filter(|s| !s.is_empty())
     }
 }
 
@@ -330,12 +324,7 @@ fn is_launchable(name: &str, id: &str) -> bool {
 }
 
 unsafe fn display_name(item: &IShellItem, kind: SIGDN) -> Option<String> {
-    unsafe {
-        let ptr = item.GetDisplayName(kind).ok()?;
-        let text = ptr.to_string().ok();
-        CoTaskMemFree(Some(ptr.0 as _));
-        text
-    }
+    unsafe { take_co_string(item.GetDisplayName(kind).ok()?) }
 }
 
 /// Desktop app IDs use paths such as `{KnownFolderGUID}\sub\app.exe` or `C:\path\app.exe`.
@@ -350,13 +339,8 @@ fn resolve_path(id: &str) -> Option<String> {
     Some(format!("{folder}{}", &rest[close + 1..]))
 }
 
-fn known_folder_path(guid: &windows::core::GUID) -> Option<String> {
-    unsafe {
-        let ptr: PWSTR = SHGetKnownFolderPath(guid, KF_FLAG_DEFAULT, None).ok()?;
-        let folder = ptr.to_string().ok();
-        CoTaskMemFree(Some(ptr.0 as _));
-        folder
-    }
+fn known_folder_path(guid: &GUID) -> Option<String> {
+    unsafe { take_co_string(SHGetKnownFolderPath(guid, KF_FLAG_DEFAULT, None).ok()?) }
 }
 
 pub(crate) unsafe fn load_icon(item: &IShellItem, size: i32) -> Option<IconPixels> {

@@ -19,10 +19,6 @@ mod files;
 mod history;
 mod hotkey;
 mod indexer;
-mod panic_log;
-mod win_key;
-// Settings also uses package-manager detection and update instructions.
-#[allow(dead_code)]
 mod install;
 mod launch;
 mod messages;
@@ -30,12 +26,11 @@ mod migration;
 mod minimize;
 mod morph;
 mod native_settings;
+mod panic_log;
 mod render;
 mod screens;
 mod search;
-#[allow(dead_code)]
 mod settings_config;
-#[allow(dead_code)]
 mod settings_system;
 mod surface;
 mod system;
@@ -46,6 +41,7 @@ mod tray_host;
 mod update;
 mod update_notice;
 mod util;
+mod win_key;
 
 fn main() {
     panic_log::install();

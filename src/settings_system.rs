@@ -1,97 +1,38 @@
-//! Windows integration. These functions run only after the app starts.
+//! What Settings asks of Windows: Start with Windows, the PowerToys Run
+//! check, and opening the config file.
 
 use std::path::{Path, PathBuf};
 
 use windows::{
     Win32::{
-        Foundation::{CloseHandle, ERROR_FILE_NOT_FOUND, LPARAM, WPARAM},
-        System::{Diagnostics::ToolHelp::*, Registry::*},
+        Foundation::{LPARAM, WPARAM},
+        System::Diagnostics::ToolHelp::*,
         UI::{Shell::ShellExecuteW, WindowsAndMessaging::*},
     },
-    core::{PCWSTR, w},
+    core::{Owned, PCWSTR, w},
 };
-
-const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
-const RUN_VALUE: PCWSTR = crate::channel::RUN_VALUE;
 
 fn wide(value: impl AsRef<std::ffi::OsStr>) -> Vec<u16> {
     use std::os::windows::ffi::OsStrExt;
     value.as_ref().encode_wide().chain(Some(0)).collect()
 }
 
-pub fn autostart_enabled() -> bool {
-    unsafe { RegGetValueW(HKEY_CURRENT_USER, RUN_KEY, RUN_VALUE, RRF_RT_REG_SZ, None, None, None).is_ok() }
-}
+pub use crate::system::autostart_enabled;
 
 pub fn set_autostart(enabled: bool) -> Result<(), String> {
-    unsafe {
+    crate::system::set_autostart(enabled).map_err(|error| {
         if enabled {
-            let settings_exe = std::env::current_exe().map_err(|error| error.to_string())?;
-            let launcher = launcher_path(&settings_exe)?;
-            let scoop = std::env::var_os("SCOOP").map(PathBuf::from);
-            let launcher = crate::install::autostart_path(&launcher, scoop.as_deref());
-            if !launcher.is_file() {
-                return Err("Cannot find wisp.exe in the install folder.".into());
-            }
-            let command = wide(format!("\"{}\"", launcher.display()));
-            RegSetKeyValueW(
-                HKEY_CURRENT_USER,
-                RUN_KEY,
-                RUN_VALUE,
-                REG_SZ.0,
-                Some(command.as_ptr().cast()),
-                (command.len() * 2) as u32,
-            )
-            .ok()
-            .map_err(|error| format!("Cannot start Wisp with Windows: {error}"))
+            format!("Cannot start Wisp with Windows: {error}")
         } else {
-            let status = RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN_KEY, RUN_VALUE);
-            if status == ERROR_FILE_NOT_FOUND {
-                return Ok(());
-            }
-            status
-                .ok()
-                .map_err(|error| format!("Cannot turn off Start with Windows: {error}"))
+            format!("Cannot turn off Start with Windows: {error}")
         }
-    }
-}
-
-fn launcher_path(settings_exe: &Path) -> Result<PathBuf, String> {
-    settings_exe
-        .parent()
-        .map(|parent| parent.join("wisp.exe"))
-        .ok_or_else(|| "Cannot find the Wisp folder.".into())
-}
-
-/// Colors the Windows title bar of this app's window to match the page.
-/// `background` and `text` are 0xRRGGBB.
-pub fn style_title_bar(title: &str, dark: bool, background: u32, text: u32) {
-    use windows::Win32::Graphics::Dwm::*;
-    let bgr = |rgb: u32| ((rgb & 0xff) << 16) | (rgb & 0xff00) | ((rgb >> 16) & 0xff);
-    let title = wide(title);
-    unsafe {
-        let Ok(hwnd) = FindWindowW(None, PCWSTR(title.as_ptr())) else {
-            return;
-        };
-        let mut pid = 0;
-        GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        if pid != std::process::id() {
-            return;
-        }
-        let set = |attribute: DWMWINDOWATTRIBUTE, value: u32| {
-            let _ = DwmSetWindowAttribute(hwnd, attribute, (&raw const value).cast(), size_of::<u32>() as u32);
-        };
-        set(DWMWA_USE_IMMERSIVE_DARK_MODE, dark as u32);
-        set(DWMWA_CAPTION_COLOR, bgr(background));
-        set(DWMWA_BORDER_COLOR, bgr(background));
-        set(DWMWA_TEXT_COLOR, bgr(text));
-    }
+    })
 }
 
 pub fn notify_launcher() {
     unsafe {
         if let Ok(hwnd) = FindWindowW(crate::channel::LAUNCHER_CLASS, None) {
-            let _ = PostMessageW(Some(hwnd), WM_APP + 6, WPARAM(0), LPARAM(0));
+            let _ = PostMessageW(Some(hwnd), crate::messages::WM_APP_RELOAD, WPARAM(0), LPARAM(0));
         }
     }
 }
@@ -124,13 +65,12 @@ fn powerlauncher_setting(text: &str) -> Result<bool, String> {
 
 fn powerlauncher_process_running() -> Result<bool, String> {
     unsafe {
-        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).map_err(|error| error.to_string())?;
+        let snapshot = Owned::new(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).map_err(|error| error.to_string())?);
         let mut entry = PROCESSENTRY32W {
             dwSize: size_of::<PROCESSENTRY32W>() as u32,
             ..Default::default()
         };
-        let mut has_entry = Process32FirstW(snapshot, &mut entry).is_ok();
-        let mut running = false;
+        let mut has_entry = Process32FirstW(*snapshot, &mut entry).is_ok();
         while has_entry {
             let len = entry
                 .szExeFile
@@ -138,13 +78,11 @@ fn powerlauncher_process_running() -> Result<bool, String> {
                 .position(|&unit| unit == 0)
                 .unwrap_or(entry.szExeFile.len());
             if String::from_utf16_lossy(&entry.szExeFile[..len]).eq_ignore_ascii_case("PowerToys.PowerLauncher.exe") {
-                running = true;
-                break;
+                return Ok(true);
             }
-            has_entry = Process32NextW(snapshot, &mut entry).is_ok();
+            has_entry = Process32NextW(*snapshot, &mut entry).is_ok();
         }
-        let _ = CloseHandle(snapshot);
-        Ok(running)
+        Ok(false)
     }
 }
 
@@ -189,13 +127,5 @@ mod tests {
         assert!(!has_shortcut_conflict("Alt+Shift+Space", true));
         assert!(!has_shortcut_conflict("Alt+Space", false));
         assert!(!has_shortcut_conflict("invalid", true));
-    }
-
-    #[test]
-    fn autostart_targets_launcher_beside_settings() {
-        assert_eq!(
-            launcher_path(Path::new(r"C:\Program Files\Wisp\wisp-settings.exe")).unwrap(),
-            PathBuf::from(r"C:\Program Files\Wisp\wisp.exe")
-        );
     }
 }

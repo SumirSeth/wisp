@@ -1,6 +1,6 @@
 //! Small Direct2D renderer, separate from the launcher's renderer.
 
-use super::calendar::Card;
+use super::calendar::{Card, Countdown};
 use super::logic::Part;
 use super::status::Status;
 use super::tray::Shown;
@@ -8,6 +8,7 @@ use super::{AppExit, Item, TrayExit, TrayMotion, logic, motion};
 use crate::indexer::IconPixels;
 use crate::theme::Palette;
 use crate::tray_host::Key;
+use crate::util::with_utf16;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
@@ -38,6 +39,8 @@ pub enum WindowRows<'a> {
 struct Target {
     rt: ID2D1HwndRenderTarget,
     brush: ID2D1SolidColorBrush,
+    /// The rim's brush, kept from one frame to the next.
+    rim: crate::theme::Rim,
     bitmaps: HashMap<String, (Arc<IconPixels>, ID2D1Bitmap)>,
     shield_bitmap: Option<(Arc<IconPixels>, ID2D1Bitmap)>,
     /// Notification-area icons, by their tray identity.
@@ -178,7 +181,6 @@ pub struct Frame<'a> {
     pub radios: &'a super::status::Radios,
     pub hover_part: Option<Part>,
     pub hover_part_level: f32,
-    pub parts: &'a [Part],
     /// Every shown notification icon, and which of them sit in the dock.
     pub tray: &'a [Shown],
     pub(super) tray_motion: &'a HashMap<Key, TrayMotion>,
@@ -190,10 +192,10 @@ pub struct Frame<'a> {
 }
 
 /// The focus timer as the clock shows it.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Focus {
-    /// "24:12".
-    pub left: String,
+    /// The time left, drawn as "24:12".
+    pub left: Countdown,
     /// How much of the timer is left, 1 to 0.
     pub fraction: f32,
     /// The timer just ended: the clock lights up for a moment.
@@ -405,7 +407,7 @@ impl Renderer {
         self.update_formats(frame.layout_scale)?;
         self.ensure_side_time(frame)?;
         self.paint(hwnd, frame.dpi, frame.palette, |target, formats| {
-            background(target, frame.palette, frame.layout_scale);
+            background(target, frame.palette);
             unsafe { draw(target, formats, frame) }.and_then(|()| draw_status(target, formats, frame))
         })
     }
@@ -416,6 +418,7 @@ impl Renderer {
             self.shared_target = Some(Target {
                 rt: rt.clone(),
                 brush: unsafe { rt.CreateSolidColorBrush(&frame.palette.text, None)? },
+                rim: crate::theme::Rim::default(),
                 bitmaps: HashMap::new(),
                 shield_bitmap: None,
                 tray: HashMap::new(),
@@ -455,7 +458,7 @@ impl Renderer {
 
     pub fn draw_tip(&mut self, hwnd: HWND, dpi: u32, palette: &Palette, tip: &str) -> Result<()> {
         self.paint(hwnd, dpi, palette, |target, formats| {
-            background(target, palette, 1.0);
+            background(target, palette);
             let size = unsafe { target.rt.GetSize() };
             unsafe { target.brush.SetColor(&palette.text) };
             text(
@@ -496,7 +499,7 @@ impl Renderer {
 
     pub fn draw_card(&mut self, hwnd: HWND, dpi: u32, palette: &Palette, card: &Card) -> Result<()> {
         self.paint(hwnd, dpi, palette, |target, formats| {
-            background(target, palette, 1.0);
+            background(target, palette);
             let size = unsafe { target.rt.GetSize() };
             let (rt, brush) = (&target.rt, &target.brush);
             let (left, right) = (CARD_PAD, size.width - CARD_PAD);
@@ -594,7 +597,7 @@ impl Renderer {
         attention: &logic::AttentionTracker,
     ) -> Result<()> {
         self.paint(hwnd, dpi, palette, |target, formats| {
-            background(target, palette, 1.0);
+            background(target, palette);
             let size = unsafe { target.rt.GetSize() };
             let (previews, list, closable) = match style {
                 WindowRows::Previews { thumbnails, closable } => {
@@ -770,7 +773,6 @@ impl Renderer {
                     };
                     target.brush.SetColor(&color);
                 }
-                let wide: Vec<u16> = row.encode_utf16().collect();
                 // Previews place titles with their own offsets; only the text list pads.
                 let text = if previews.is_some() {
                     line
@@ -782,9 +784,9 @@ impl Renderer {
                         line.bottom,
                     )
                 };
-                unsafe {
+                with_utf16(row, |wide| unsafe {
                     target.rt.DrawText(
-                        &wide,
+                        wide,
                         if previews.is_some() {
                             &formats.thumb_row
                         } else {
@@ -795,7 +797,7 @@ impl Renderer {
                         D2D1_DRAW_TEXT_OPTIONS_CLIP,
                         DWRITE_MEASURING_MODE_NATURAL,
                     );
-                }
+                });
             }
             Ok(())
         })
@@ -833,7 +835,7 @@ impl Renderer {
         name: &str,
     ) -> Result<()> {
         self.paint(hwnd, dpi, palette, |target, formats| {
-            background(target, palette, 1.0);
+            background(target, palette);
             let size = unsafe { target.rt.GetSize() };
             let middle = size.height / 2.0;
             let mut x = DESKTOP_PAD;
@@ -917,6 +919,7 @@ impl Renderer {
                 self.target = Some(Target {
                     brush: rt.CreateSolidColorBrush(&palette.text, None)?,
                     rt,
+                    rim: crate::theme::Rim::default(),
                     bitmaps: HashMap::new(),
                     shield_bitmap: None,
                     tray: HashMap::new(),
@@ -1045,8 +1048,8 @@ fn tile_span(
 }
 
 /// DWM rounds the corners and draws the backdrop; this only tints it.
-fn background(target: &Target, palette: &Palette, layout_scale: f32) {
-    crate::theme::paint_background(&target.rt, &target.brush, palette, 8.0 * layout_scale);
+fn background(target: &mut Target, palette: &Palette) {
+    crate::theme::paint_background_with(&target.rt, &target.brush, palette, &mut target.rim);
 }
 
 /// Draws a notification icon centered on (`x`, `y`). Its pixels are made
@@ -1058,22 +1061,7 @@ fn tray_icon(target: &mut Target, dpi: u32, shown: &Shown, x: f32, y: f32, opaci
     let stale = target.tray.get(&key).is_none_or(|(old, _)| !Arc::ptr_eq(old, pixels));
     unsafe {
         if stale {
-            let bitmap = target.rt.CreateBitmap(
-                D2D_SIZE_U {
-                    width: pixels.width,
-                    height: pixels.height,
-                },
-                Some(pixels.bgra.as_ptr().cast()),
-                pixels.width * 4,
-                &D2D1_BITMAP_PROPERTIES {
-                    pixelFormat: D2D1_PIXEL_FORMAT {
-                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                        alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-                    },
-                    dpiX: 96.0,
-                    dpiY: 96.0,
-                },
-            )?;
+            let bitmap = create_app_bitmap(&target.rt, pixels)?;
             target.tray.insert(key, (pixels.clone(), bitmap));
         }
         let (width, height) = (
@@ -1125,16 +1113,16 @@ fn draw_app_bitmap(
 }
 
 fn draw_flyout(target: &mut Target, frame: &FlyoutFrame) -> Result<()> {
-    background(target, frame.palette, 1.0);
-    let shown: Vec<_> = frame.hidden.iter().filter_map(|&index| frame.tray.get(index)).collect();
+    background(target, frame.palette);
+    let shown = || frame.hidden.iter().filter_map(|&index| frame.tray.get(index));
     target.tray.retain(|key, _| {
-        shown.iter().any(|shown| shown.icon.key() == *key)
+        shown().any(|shown| shown.icon.key() == *key)
             || frame.tray_exits.iter().any(|exit| exit.shown.icon.key() == *key)
     });
     let scale = frame.dpi as f32 / 96.0;
     let snap = |dip: f32| (dip * scale).round() / scale;
     let zoom = frame.geometry.zoom;
-    for (index, icon) in shown.iter().enumerate() {
+    for (index, icon) in shown().enumerate() {
         let ([hl, ht, hr, hb], opacity) =
             frame
                 .geometry
@@ -1316,8 +1304,8 @@ unsafe fn draw(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
                 let mut text_color = p.text;
                 text_color.a *= opacity;
                 target.brush.SetColor(&text_color);
-                let initial = item.app.name.chars().next().unwrap_or('?').to_uppercase().to_string();
-                text(&target.rt, &target.brush, &formats.letter, &initial, icon_rect);
+                let initial = initial(&item.app.name);
+                text(&target.rt, &target.brush, &formats.letter, initial.as_str(), icon_rect);
             }
             if !item.windows.is_empty() {
                 // A dot for running apps, an amber pill when waiting on the user, a longer
@@ -1410,8 +1398,8 @@ unsafe fn draw(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
                 let mut text_color = p.text;
                 text_color.a *= opacity;
                 target.brush.SetColor(&text_color);
-                let initial = exit.app.name.chars().next().unwrap_or('?').to_uppercase().to_string();
-                text(&target.rt, &target.brush, &formats.letter, &initial, rect);
+                let initial = initial(&exit.app.name);
+                text(&target.rt, &target.brush, &formats.letter, initial.as_str(), rect);
             }
         }
         if frame.edge.vertical() {
@@ -1428,17 +1416,57 @@ fn text(
     text: &str,
     area: D2D_RECT_F,
 ) {
-    let text: Vec<u16> = text.encode_utf16().collect();
-    unsafe {
+    with_utf16(text, |text| unsafe {
         rt.DrawText(
-            &text,
+            text,
             format,
             &area,
             brush,
             D2D1_DRAW_TEXT_OPTIONS_NONE,
             DWRITE_MEASURING_MODE_NATURAL,
         );
+    });
+}
+
+/// A few characters formatted where they are drawn, without the heap: a
+/// percentage, a countdown, a tile's initial. Anything past its room is cut.
+#[derive(Default)]
+struct Short {
+    bytes: [u8; 24],
+    len: usize,
+}
+
+impl Short {
+    fn new(args: std::fmt::Arguments) -> Self {
+        let mut short = Self::default();
+        // Text that ran out of room keeps what fit.
+        let _ = std::fmt::Write::write_fmt(&mut short, args);
+        short
     }
+
+    fn as_str(&self) -> &str {
+        // Only whole characters are ever written.
+        std::str::from_utf8(&self.bytes[..self.len]).unwrap_or_default()
+    }
+}
+
+impl std::fmt::Write for Short {
+    fn write_str(&mut self, text: &str) -> std::fmt::Result {
+        let room = &mut self.bytes[self.len..];
+        let fits = text.floor_char_boundary(text.len().min(room.len()));
+        room[..fits].copy_from_slice(&text.as_bytes()[..fits]);
+        self.len += fits;
+        if fits == text.len() {
+            Ok(())
+        } else {
+            Err(std::fmt::Error)
+        }
+    }
+}
+
+/// The capital a fallback tile shows for an app with no icon.
+fn initial(name: &str) -> Short {
+    Short::new(format_args!("{}", name.chars().next().unwrap_or('?').to_uppercase()))
 }
 
 /// Segoe Fluent Icons speaker: muted, silent, or one to three waves.
@@ -1453,9 +1481,9 @@ fn volume_glyph(percent: u32, muted: bool) -> &'static str {
 }
 
 /// Segoe Fluent Icons battery in tenths, from Battery0 (U+EBA0) or BatteryCharging0 (U+EBAB).
-fn battery_glyph(percent: u32, charging: bool) -> String {
+fn battery_glyph(percent: u32, charging: bool) -> Option<char> {
     let first = if charging { 0xEBAB } else { 0xEBA0 };
-    char::from_u32(first + (percent.min(100) + 5) / 10).map_or_else(String::new, String::from)
+    char::from_u32(first + (percent.min(100) + 5) / 10)
 }
 
 /// A separator, the status matrix and the two-line clock.
@@ -1465,7 +1493,6 @@ fn draw_status(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
         status,
         hover_part,
         hover_part_level,
-        parts,
         ..
     } = frame;
     target.tray.retain(|key, _| {
@@ -1483,7 +1510,7 @@ fn draw_status(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
         }
         previous_right = Some(left + width);
     }
-    for &part in parts.iter() {
+    for part in frame.layout.parts() {
         let Some(left) = frame.layout.part_left(part, frame.layout_scale) else {
             continue;
         };
@@ -1535,8 +1562,7 @@ fn draw_status(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
         let open_chevron = part == Part::Chevron && frame.flyout_open;
         if *hover_part == Some(part) && *hover_part_level > 0.0 && !(open_chevron && frame.edge.vertical()) {
             let mut color = p.row_selected;
-            let eased = *hover_part_level * *hover_part_level * (3.0 - 2.0 * *hover_part_level);
-            color.a *= eased * opacity;
+            color.a *= crate::ease::smoothstep(*hover_part_level) * opacity;
             highlight(&color);
         }
         if open_chevron {
@@ -1580,15 +1606,17 @@ fn draw_status(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
                 Part::Status | Part::Icon(_) => {
                     let radios = frame.radios;
                     let volume = status.volume.map_or("\u{E767}", |v| volume_glyph(v.percent, v.muted));
-                    let battery = status
+                    let mut battery = [0u8; 4];
+                    let battery: &str = status
                         .battery
-                        .map_or_else(|| battery_glyph(0, false), |b| battery_glyph(b.percent, b.charging));
+                        .map_or_else(|| battery_glyph(0, false), |b| battery_glyph(b.percent, b.charging))
+                        .map_or("", |glyph| glyph.encode_utf8(&mut battery));
                     let wifi = super::status::wifi_icon(radios.read, radios.wired, radios.wifi.as_ref());
                     let bluetooth = super::status::bluetooth_icon(radios.read, radios.bluetooth.as_ref());
                     let cells = [
                         (volume, status.volume.is_some(), false),
                         (
-                            battery.as_str(),
+                            battery,
                             status.battery.is_some(),
                             status.battery.is_some_and(|b| b.percent <= 20 && !b.charging),
                         ),
@@ -1620,8 +1648,9 @@ fn draw_status(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
                                 if hovering || low || muted {
                                     brush.SetColor(color);
                                     text(rt, brush, &formats.glyph, cells[i].0, upper);
-                                    let value = if muted { "Muted".into() } else { format!("{percent}%") };
-                                    text(rt, brush, &formats.value, &value, lower);
+                                    let percent = Short::new(format_args!("{percent}%"));
+                                    let value = if muted { "Muted" } else { percent.as_str() };
+                                    text(rt, brush, &formats.value, value, lower);
                                 } else {
                                     brush.SetColor(color);
                                     text(rt, brush, &formats.glyph, cells[i].0, middle);
@@ -1709,7 +1738,8 @@ fn draw_status(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
                     }
                     let shown = focus.filter(|focus| !focus.done);
                     brush.SetColor(if shown.is_some() { &p.accent } else { &p.text });
-                    let time = shown.map_or(status.time.as_str(), |focus| focus.left.as_str());
+                    let countdown = shown.map(|focus| Short::new(format_args!("{}", focus.left)));
+                    let time = countdown.as_ref().map_or(status.time.as_str(), Short::as_str);
                     if frame.edge.vertical()
                         && let Some(side_time) = formats.side_time.get()
                     {
@@ -1816,5 +1846,32 @@ mod own_width_tests {
             assert_eq!(renderer.percent_width(scale)?, width);
         }
         Ok(())
+    }
+
+    #[test]
+    fn short_text_is_formatted_in_place_and_cut_at_a_whole_character() {
+        assert_eq!(Short::new(format_args!("{}%", 100)).as_str(), "100%");
+        assert_eq!(Short::new(format_args!("{}", Countdown(3900))).as_str(), "1:05:00");
+        assert_eq!(Short::new(format_args!("{}", Countdown(u64::MAX))).as_str().len(), 22);
+        // One lowercase letter can become two capitals.
+        for (name, shown) in [("wisp", "W"), ("\u{E9}clair", "\u{C9}"), ("\u{DF}eta", "SS"), ("", "?")] {
+            assert_eq!(initial(name).as_str(), shown);
+        }
+        // Twenty-four bytes of room: eight three-byte characters fill it, and
+        // a two-byte one is left out when only one byte remains.
+        let (euros, accents) = ("\u{20AC}".repeat(9), "\u{E9}".repeat(12));
+        assert_eq!(Short::new(format_args!("{euros}")).as_str(), &euros[..24]);
+        assert_eq!(
+            Short::new(format_args!("a{accents}")).as_str(),
+            format!("a{}", &accents[..22])
+        );
+    }
+
+    #[test]
+    fn battery_glyphs_run_from_empty_to_full_in_tenths() {
+        assert_eq!(battery_glyph(0, false), Some('\u{EBA0}'));
+        assert_eq!(battery_glyph(100, false), Some('\u{EBAA}'));
+        assert_eq!(battery_glyph(250, true), Some('\u{EBB5}'));
+        assert_eq!(battery_glyph(44, false), battery_glyph(40, false));
     }
 }

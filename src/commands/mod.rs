@@ -23,17 +23,18 @@ pub mod wifi;
 
 use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
+use windows::Win32::Foundation::HWND;
+use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::UI::Shell::{IShellItem, SHCreateItemFromParsingName};
-use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 use windows::core::HSTRING;
 
 use crate::indexer::{self, IconPixels};
 use crate::search::{Action, Drill, Kind, ResultItem};
+use crate::util::Wake;
 use media::Control;
 use power::Power;
 
@@ -176,14 +177,10 @@ impl Commands {
     pub fn spawn(hwnd: HWND, notify_msg: u32, icon_size: i32) -> (Commands, Receiver<Event>) {
         let (requests, rx) = channel();
         let (events, events_rx) = channel();
-        let hwnd = hwnd.0 as isize;
+        let wake = Wake::new(hwnd, notify_msg);
         std::thread::Builder::new()
             .name("commands".into())
-            .spawn(move || {
-                worker(rx, events, icon_size, move || unsafe {
-                    let _ = PostMessageW(Some(HWND(hwnd as _)), notify_msg, WPARAM(0), LPARAM(0));
-                })
-            })
+            .spawn(move || worker(rx, events, icon_size, move || wake.post()))
             .expect("could not start commands thread");
         (Commands { requests }, events_rx)
     }
@@ -223,7 +220,12 @@ impl Commands {
     }
 }
 
-fn worker(requests: Receiver<Request>, events: Sender<Event>, icon_size: i32, notify: impl Fn()) {
+fn worker(
+    requests: Receiver<Request>,
+    events: Sender<Event>,
+    icon_size: i32,
+    notify: impl Fn() + Clone + Send + 'static,
+) {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     }
@@ -236,6 +238,7 @@ fn worker(requests: Receiver<Request>, events: Sender<Event>, icon_size: i32, no
             notify();
         }
     };
+    let scanning = Arc::new(AtomicBool::new(false));
     let mut icons_sent = HashSet::new();
     let mut ran = 0;
     let mut night_light_written = 0;
@@ -268,6 +271,22 @@ fn worker(requests: Receiver<Request>, events: Sender<Event>, icon_size: i32, no
                     return;
                 }
                 Request::Refresh => stale = true,
+                // A Wi-Fi scan waits seconds for the radio, so it gets a
+                // thread of its own and the worker goes on to the next
+                // request. Without the thread, the list is read here.
+                Request::List(drill @ Drill::WifiNetworks) => {
+                    let list = move || {
+                        unsafe {
+                            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+                        }
+                        let items = list_items(drill);
+                        unsafe { CoUninitialize() };
+                        items
+                    };
+                    if !list_apart(drill, &scanning, &events, notify.clone(), list) {
+                        send(Event::List(drill, list_items(drill)));
+                    }
+                }
                 Request::List(drill) => send(Event::List(drill, list_items(drill))),
                 Request::Run(command) => {
                     let skipped = superseded(&command, &requests, &mut queued);
@@ -324,6 +343,39 @@ fn worker(requests: Receiver<Request>, events: Sender<Event>, icon_size: i32, no
     if let Err(error) = power_saver::restore_pending() {
         eprintln!("Power saver recovery: {error}");
     }
+}
+
+/// Builds a slow list on a thread of its own and sends it as the worker
+/// would. `busy` is set while that thread runs: a second request for the
+/// list is answered by the one already being built. False if the thread
+/// could not start.
+fn list_apart(
+    drill: Drill,
+    busy: &Arc<AtomicBool>,
+    events: &Sender<Event>,
+    notify: impl Fn() + Send + 'static,
+    list: impl FnOnce() -> Vec<ResultItem> + Send + 'static,
+) -> bool {
+    if busy.swap(true, Ordering::AcqRel) {
+        return true;
+    }
+    let (done, events) = (busy.clone(), events.clone());
+    let started = std::thread::Builder::new()
+        .name("commands-list".into())
+        .spawn(move || {
+            let items = list();
+            // Cleared before the list is sent, so a request that follows the
+            // list always starts a new one.
+            done.store(false, Ordering::Release);
+            if events.send(Event::List(drill, items)).is_ok() {
+                notify();
+            }
+        })
+        .is_ok();
+    if !started {
+        busy.store(false, Ordering::Release);
+    }
+    started
 }
 
 /// Pressing a toggle repeatedly, or holding a volume key, queues a change per
@@ -442,31 +494,35 @@ fn open(title: &str, link: &str) -> ResultItem {
 
 /// Whether the query lists open windows instead of searching.
 pub fn is_window_query(query: &str) -> bool {
-    query.trim_start().to_lowercase().starts_with(WINDOW_PREFIX)
+    query
+        .trim_start()
+        .get(..WINDOW_PREFIX.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(WINDOW_PREFIX))
 }
 
 /// Command results for `query`, shown above apps.
 pub fn search(query: &str, state: &State) -> Vec<ResultItem> {
     // "w" alone is the start of many queries; only "w " lists windows.
-    if let Some(filter) = query.trim_start().to_lowercase().strip_prefix(WINDOW_PREFIX) {
+    let lower = query.trim_start().to_lowercase();
+    if let Some(filter) = lower.strip_prefix(WINDOW_PREFIX) {
         return window_items(filter.trim(), &state.windows);
     }
-    let query = query.trim().to_lowercase();
+    let query = lower.trim_end();
     if query.is_empty() || query.starts_with(['>', '?']) {
         return Vec::new();
     }
     let words: Vec<&str> = query.split_whitespace().collect();
     let mut items = Vec::new();
-    items.extend(setting_actions(&query, state));
+    items.extend(setting_actions(query, state));
     items.extend(wifi_items(&words, state.wifi.as_ref()));
     items.extend(bluetooth_items(&words, state.bluetooth.as_ref()));
     items.extend(volume_items(&words, state.audio.as_ref()));
     items.extend(media_items(&words, state.media.as_ref()));
-    items.extend(power_items(&query));
-    items.extend(wisp_settings_item(&query));
-    items.extend(quit_item(&query));
+    items.extend(power_items(query));
+    items.extend(wisp_settings_item(query));
+    items.extend(quit_item(query));
     items.extend(time_items(&words));
-    for (title, link) in settings::find(&query) {
+    for (title, link) in settings::find(query) {
         let duplicate = items
             .iter()
             .any(|item| matches!(&item.action, Action::Open(l) if l == link));
@@ -770,18 +826,20 @@ fn power_items_with_capability(query: &str, can_hibernate: bool) -> Vec<ResultIt
 /// Wisp's own Settings, for `wisp`, `settings` or `wisp settings`, so they
 /// don't need the tray icon, which is hidden with the taskbar.
 fn wisp_settings_item(query: &str) -> Option<ResultItem> {
+    if query.chars().count() < 3 {
+        return None;
+    }
     let name = crate::channel::NAME.to_lowercase();
-    let matches = query.chars().count() >= 3
-        && [
-            "wisp",
-            "wisp settings",
-            "settings",
-            "preferences",
-            &name,
-            &format!("{name} settings"),
-        ]
-        .iter()
-        .any(|keyword| keyword.starts_with(query));
+    let matches = [
+        "wisp",
+        "wisp settings",
+        "settings",
+        "preferences",
+        &name,
+        &format!("{name} settings"),
+    ]
+    .iter()
+    .any(|keyword| keyword.starts_with(query));
     matches.then(|| {
         row(
             format!("{} Settings", crate::channel::NAME),
@@ -795,11 +853,13 @@ fn wisp_settings_item(query: &str) -> Option<ResultItem> {
 
 /// The tray icon is hidden with the taskbar, so the launcher offers Quit too.
 fn quit_item(query: &str) -> Option<ResultItem> {
+    if query.chars().count() < 3 {
+        return None;
+    }
     let name = crate::channel::NAME.to_lowercase();
-    let matches = query.chars().count() >= 3
-        && ["quit", "exit"]
-            .iter()
-            .any(|verb| verb.starts_with(query) || format!("{verb} {name}").starts_with(query));
+    let matches = ["quit", "exit"]
+        .iter()
+        .any(|verb| verb.starts_with(query) || format!("{verb} {name}").starts_with(query));
     matches.then(|| {
         let title = format!("Quit {}", crate::channel::NAME);
         row(
@@ -1046,12 +1106,12 @@ fn setting_actions(query: &str, state: &State) -> Vec<ResultItem> {
         for keyword in ["night light", "nightlight", "blue light"] {
             let target = if keyword.starts_with(query) {
                 state.night_light.map(|on| !on)
-            } else if query == format!("{keyword} on") {
-                state.night_light.map(|_| true)
-            } else if query == format!("{keyword} off") {
-                state.night_light.map(|_| false)
             } else {
-                None
+                match query.strip_prefix(keyword) {
+                    Some(" on") => state.night_light.map(|_| true),
+                    Some(" off") => state.night_light.map(|_| false),
+                    _ => None,
+                }
             };
             if let (Some(target), Some(on)) = (target, state.night_light) {
                 items.push(
@@ -1109,6 +1169,37 @@ fn setting_actions(query: &str, state: &State) -> Vec<ResultItem> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_slow_list_is_built_off_the_worker_and_asked_for_once() {
+        let busy = Arc::new(AtomicBool::new(false));
+        let (events, received) = channel();
+        let (release, wait) = channel::<()>();
+        let (notified, notifications) = channel();
+        let notify = move || notified.send(()).unwrap();
+        let slow = move || {
+            wait.recv().unwrap();
+            vec![loading(Drill::WifiNetworks)]
+        };
+        // Returns while the list is still being built.
+        assert!(list_apart(Drill::WifiNetworks, &busy, &events, notify.clone(), slow));
+        assert!(busy.load(Ordering::Acquire));
+        assert!(received.try_recv().is_err());
+        // A second request waits for the same list rather than building another.
+        let second = || panic!("a list is already being built");
+        assert!(list_apart(Drill::WifiNetworks, &busy, &events, notify.clone(), second));
+        release.send(()).unwrap();
+        let timeout = Duration::from_secs(10);
+        let Ok(Event::List(Drill::WifiNetworks, items)) = received.recv_timeout(timeout) else {
+            panic!("the list never arrived");
+        };
+        assert_eq!(items.len(), 1);
+        notifications.recv_timeout(timeout).unwrap();
+        // Once it has arrived, the next request builds a new list.
+        assert!(!busy.load(Ordering::Acquire));
+        assert!(list_apart(Drill::WifiNetworks, &busy, &events, notify, Vec::new));
+        assert!(matches!(received.recv_timeout(timeout), Ok(Event::List(_, items)) if items.is_empty()));
+    }
 
     fn ready() -> State {
         State {
@@ -1265,7 +1356,13 @@ mod tests {
     fn lists_windows_after_w() {
         let state = ready();
         assert!(is_window_query("w code"));
+        assert!(is_window_query("  W code"));
         assert!(!is_window_query("wifi"));
+        assert!(!is_window_query("w"));
+        // A first letter of more than one byte is not cut in half.
+        assert!(!is_window_query("é"));
+        assert_eq!(search("  W CODE ", &state).len(), 1);
+        assert_eq!(titles(" WiFi ", &state)[0], "Wi-Fi · On");
         let items = search("w code", &state);
         assert_eq!(items[0].subtitle, "Code");
         assert_eq!(items[0].icon.as_deref(), Some(r"exe:c:\apps\code.exe"));
@@ -1338,6 +1435,12 @@ mod system_action_tests {
             assert!(matches!(
                 search("night light off", &state)[0].action,
                 Action::Command(Command::NightLight(false))
+            ));
+        }
+        for (query, target) in [("nightlight on", true), ("blue light off", false)] {
+            assert!(matches!(
+                search(query, &state)[0].action,
+                Action::Command(Command::NightLight(on)) if on == target
             ));
         }
         assert!(

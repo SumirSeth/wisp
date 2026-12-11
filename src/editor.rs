@@ -52,6 +52,12 @@ impl Editor {
         self.anchor = self.caret;
     }
 
+    /// Replaces the whole text and leaves the caret at its end.
+    pub fn set_text(&mut self, s: &str) {
+        self.select_all();
+        self.insert(s);
+    }
+
     /// Buffers UTF-16 surrogate pairs from separate `WM_CHAR` messages.
     /// Returns true when a complete character changes the text.
     pub fn push_utf16(&mut self, unit: u16) -> bool {
@@ -64,8 +70,13 @@ impl Editor {
                 let Some(high) = self.high_surrogate.take() else {
                     return false;
                 };
-                self.insert(&String::from_utf16_lossy(&[high, unit]));
-                true
+                match char::decode_utf16([high, unit]).next() {
+                    Some(Ok(c)) => {
+                        self.insert(c.encode_utf8(&mut [0; 4]));
+                        true
+                    }
+                    _ => false,
+                }
             }
             _ => {
                 self.high_surrogate = None;
@@ -246,5 +257,17 @@ mod tests {
         e.home(false);
         e.end(true);
         assert_eq!(e.selection(), 0..1);
+    }
+
+    #[test]
+    fn set_text_replaces_everything_and_ends_with_the_caret_last() {
+        let mut e = typed("wifi");
+        e.home(false);
+        e.set_text("vol 40");
+        assert_eq!(e.text(), "vol 40");
+        assert_eq!((e.caret(), e.anchor()), (6, 6));
+        e.set_text("");
+        assert_eq!(e.text(), "");
+        assert!(!e.has_selection());
     }
 }

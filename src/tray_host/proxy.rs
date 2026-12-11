@@ -14,7 +14,7 @@ use windows::Win32::System::Registry::*;
 use windows::Win32::System::Threading::*;
 use windows::Win32::UI::Shell::{KNOWN_FOLDER_FLAG, SHGetKnownFolderPath};
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{GUID, HSTRING, PCWSTR, PWSTR, w};
+use windows::core::{GUID, HSTRING, Owned, PCWSTR, PWSTR, w};
 
 use super::model::{self, Owner, Promotion};
 use super::wire::{self, Notify};
@@ -87,7 +87,8 @@ fn publish_icon_batch(shared: &Shared, keep_batching: bool) {
 struct Explorer {
     tray: HWND,
     pid: u32,
-    process: HANDLE,
+    /// Signaled when Explorer exits.
+    process: Owned<HANDLE>,
 }
 
 struct Host {
@@ -97,9 +98,10 @@ struct Host {
     proxy: Option<HWND>,
     explorer: Option<Explorer>,
     taskbar_created: u32,
-    mutex: HANDLE,
-    settings: Option<HKEY>,
-    settings_event: HANDLE,
+    /// Held so only one Wisp hosts the notification area.
+    _mutex: Owned<HANDLE>,
+    settings: Option<Owned<HKEY>>,
+    settings_event: Owned<HANDLE>,
     /// Checks a new Explorer tray has been seen, before attaching to it.
     waiting: u8,
     refresh: IconRefresh,
@@ -130,9 +132,8 @@ pub(super) fn run(shared: Arc<Shared>, ready: mpsc::Sender<Result<usize, String>
 
 fn setup(shared: Arc<Shared>) -> Result<Host, String> {
     unsafe {
-        let mutex = CreateMutexW(None, false, w!(r"Local\Wisp.TrayHost")).map_err(|e| e.message())?;
+        let mutex = Owned::new(CreateMutexW(None, false, w!(r"Local\Wisp.TrayHost")).map_err(|e| e.message())?);
         if GetLastError() == ERROR_ALREADY_EXISTS {
-            let _ = CloseHandle(mutex);
             return Err("Another Wisp already hosts the notification area".into());
         }
         let instance: HINSTANCE = GetModuleHandleW(None).map_err(|e| e.message())?.into();
@@ -149,7 +150,6 @@ fn setup(shared: Arc<Shared>) -> Result<Host, String> {
                 ..Default::default()
             };
             if RegisterClassExW(&class) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS {
-                let _ = CloseHandle(mutex);
                 return Err(format!("Could not register a tray window class: {:?}", GetLastError()));
             }
         }
@@ -168,10 +168,7 @@ fn setup(shared: Arc<Shared>) -> Result<Host, String> {
             Some(instance),
             None,
         )
-        .map_err(|e| {
-            let _ = CloseHandle(mutex);
-            e.message()
-        })?;
+        .map_err(|e| e.message())?;
         let mut host = Host {
             shared,
             instance,
@@ -179,9 +176,9 @@ fn setup(shared: Arc<Shared>) -> Result<Host, String> {
             proxy: None,
             explorer: None,
             taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")),
-            mutex,
+            _mutex: mutex,
             settings: None,
-            settings_event: CreateEventW(None, false, false, None).unwrap_or_default(),
+            settings_event: Owned::new(CreateEventW(None, false, false, None).unwrap_or_default()),
             waiting: 0,
             refresh: IconRefresh::new(),
             asked: HashSet::new(),
@@ -202,16 +199,20 @@ fn setup(shared: Arc<Shared>) -> Result<Host, String> {
 fn pump() {
     let mut msg = MSG::default();
     loop {
-        let handles: Vec<HANDLE> = HOST.with(|h| {
-            h.borrow().as_ref().map_or_else(Vec::new, |host| {
-                [host.explorer.as_ref().map(|e| e.process), Some(host.settings_event)]
-                    .into_iter()
-                    .flatten()
-                    .filter(|handle| !handle.is_invalid())
-                    .collect()
-            })
+        // At most two handles, kept on the stack: this runs for every message.
+        let mut handles = [HANDLE::default(); 2];
+        let mut count = 0;
+        HOST.with(|h| {
+            if let Some(host) = h.borrow().as_ref() {
+                let watched = [host.explorer.as_ref().map(|e| *e.process), Some(*host.settings_event)];
+                for handle in watched.into_iter().flatten().filter(|handle| !handle.is_invalid()) {
+                    handles[count] = handle;
+                    count += 1;
+                }
+            }
         });
-        let wait = unsafe { MsgWaitForMultipleObjectsEx(Some(&handles), INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE) };
+        let handles = &handles[..count];
+        let wait = unsafe { MsgWaitForMultipleObjectsEx(Some(handles), INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE) };
         let index = wait.0.wrapping_sub(WAIT_OBJECT_0.0) as usize;
         if let Some(&handle) = handles.get(index) {
             with_host(|host| host.signaled(handle));
@@ -323,7 +324,7 @@ impl Host {
     fn attach(&mut self) -> Result<(), String> {
         let (tray, pid) = explorer_tray().ok_or("Explorer's taskbar was not found")?;
         unsafe {
-            let process = OpenProcess(PROCESS_SYNCHRONIZE, false, pid).map_err(|e| e.message())?;
+            let process = Owned::new(OpenProcess(PROCESS_SYNCHRONIZE, false, pid).map_err(|e| e.message())?);
             self.explorer = Some(Explorer { tray, pid, process });
             EXPLORER.with(|e| e.set(tray.0 as usize));
             let mut rect = RECT::default();
@@ -453,11 +454,7 @@ impl Host {
                 let _ = DestroyWindow(proxy);
             }
         }
-        if let Some(explorer) = self.explorer.take() {
-            unsafe {
-                let _ = CloseHandle(explorer.process);
-            }
-        }
+        self.explorer = None;
         lock(&self.shared.model).icons.clear();
         self.shared.changed();
         self.waiting = 0;
@@ -469,20 +466,16 @@ impl Host {
             let _ = KillTimer(Some(self.control), CHECK_TIMER);
             let _ = KillTimer(Some(self.control), SETTINGS_TIMER);
             let _ = DestroyWindow(self.control);
-            if let Some(key) = self.settings.take() {
-                let _ = RegCloseKey(key);
-            }
-            let _ = CloseHandle(self.settings_event);
-            let _ = CloseHandle(self.mutex);
         }
+        // Dropping the host closes the settings key, its event and the mutex.
     }
 
     fn signaled(&mut self, handle: HANDLE) {
-        if self.explorer.as_ref().is_some_and(|e| e.process == handle) {
+        if self.explorer.as_ref().is_some_and(|e| *e.process == handle) {
             // Leave before a new Explorer starts, so it never meets our window.
             eprintln!("Tray host: Explorer exited");
             self.detach();
-        } else if handle == self.settings_event {
+        } else if handle == *self.settings_event {
             unsafe {
                 SetTimer(Some(self.control), SETTINGS_TIMER, 500, None);
             }
@@ -555,15 +548,15 @@ impl Host {
             if self.settings.is_none() {
                 let mut key = HKEY::default();
                 if RegOpenKeyExW(HKEY_CURRENT_USER, SETTINGS_KEY, None, KEY_READ | KEY_NOTIFY, &mut key).is_ok() {
-                    self.settings = Some(key);
+                    self.settings = Some(Owned::new(key));
                 }
             }
-            if let Some(key) = self.settings {
+            if let Some(key) = &self.settings {
                 let _ = RegNotifyChangeKeyValue(
-                    key,
+                    **key,
                     true,
                     REG_NOTIFY_CHANGE_NAME | REG_NOTIFY_CHANGE_LAST_SET,
-                    Some(self.settings_event),
+                    Some(*self.settings_event),
                     true,
                 );
             }
@@ -620,7 +613,7 @@ pub fn explorer_tray() -> Option<(HWND, u32)> {
         let len = unsafe { GetClassNameW(hwnd, &mut class) } as usize;
         let mut pid = 0;
         unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
-        (class[..len] == *"Shell_TrayWnd".encode_utf16().collect::<Vec<_>>()
+        (class[..len].iter().copied().eq("Shell_TrayWnd".encode_utf16())
             && pid != std::process::id()
             && unsafe { GetPropW(hwnd, PROXY_PROP) }.is_invalid()
             && process_path(pid).is_some_and(|path| path.to_lowercase().ends_with(r"\explorer.exe")))
@@ -630,12 +623,10 @@ pub fn explorer_tray() -> Option<(HWND, u32)> {
 
 pub fn process_path(pid: u32) -> Option<String> {
     unsafe {
-        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let process = Owned::new(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?);
         let mut buffer = [0u16; 1024];
         let mut len = buffer.len() as u32;
-        let result = QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, PWSTR(buffer.as_mut_ptr()), &mut len);
-        let _ = CloseHandle(process);
-        result.ok()?;
+        QueryFullProcessImageNameW(*process, PROCESS_NAME_WIN32, PWSTR(buffer.as_mut_ptr()), &mut len).ok()?;
         Some(String::from_utf16_lossy(&buffer[..len as usize]))
     }
 }
@@ -680,6 +671,8 @@ fn read_promotions() -> Vec<Promotion> {
         if RegOpenKeyExW(HKEY_CURRENT_USER, SETTINGS_KEY, None, KEY_READ, &mut key).is_err() {
             return entries;
         }
+        // Closes the key when this returns.
+        let _close = Owned::new(key);
         let order = model::order_list(&reg_binary(key, PCWSTR::null(), w!("UIOrderList")));
         let mut index = 0;
         loop {
@@ -715,7 +708,6 @@ fn read_promotions() -> Vec<Promotion> {
                     .and_then(|id| order.iter().position(|&o| o == id)),
             });
         }
-        let _ = RegCloseKey(key);
     }
     entries
 }
@@ -865,13 +857,7 @@ fn on_copy_data(wp: WPARAM, lp: LPARAM) -> LRESULT {
                 return forward_copy(wp, data.dwData, &bytes);
             };
             let image = notify_image(&n);
-            let known = {
-                let model = lock(&shared.model);
-                model.icons.iter().any(|icon| match n.guid {
-                    Some(guid) => icon.guid == Some(guid),
-                    None => icon.guid.is_none() && icon.hwnd == n.hwnd && icon.uid == n.uid,
-                })
-            };
+            let known = lock(&shared.model).icon_mut(&n).is_some();
             let owner = if n.op == wire::NIM_ADD || !known {
                 owner(&n)
             } else {
@@ -892,14 +878,8 @@ fn on_copy_data(wp: WPARAM, lp: LPARAM) -> LRESULT {
             let result = forward_copy(wp, data.dwData, &bytes);
             let mut model = lock(&shared.model);
             if model.apply(&n, result.0 == 1, image, owner) {
-                let key = n.guid.map_or(
-                    model::Key::Window {
-                        hwnd: n.hwnd,
-                        uid: n.uid,
-                    },
-                    model::Key::Guid,
-                );
-                if let Some(icon) = model.icons.iter_mut().find(|icon| icon.key() == key) {
+                // A deleted icon is gone; any other gets Windows' placement.
+                if let Some(icon) = model.icon_mut(&n) {
                     resolve(icon);
                 }
                 drop(model);

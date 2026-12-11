@@ -14,10 +14,11 @@ use crate::config_write as write;
 const PREVIEWS_MARKER: &str = "window-list-previews";
 const TRANSPARENCY_MARKER: &str = "transparency-70";
 
-/// Native Settings uses the same defaults.
-const DEFAULT_CONFIG: &str = include_str!("default-config.toml");
-/// Values for missing keys that differ from the default config, shared with native Settings.
-const MISSING_KEYS: &str = include_str!("config-0.3.toml");
+/// Settings reads the same defaults.
+pub const DEFAULT_CONFIG: &str = include_str!("default-config.toml");
+/// Values for missing keys that differ from the default config. Settings
+/// reads the same file.
+pub const MISSING_KEYS: &str = include_str!("config-0.3.toml");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -25,6 +26,17 @@ pub enum Theme {
     System,
     Dark,
     Light,
+}
+
+impl Theme {
+    /// The value in config.toml.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Dark => "dark",
+            Self::Light => "light",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -35,6 +47,17 @@ pub enum Backdrop {
     Solid,
 }
 
+impl Backdrop {
+    /// The value in config.toml.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Acrylic => "acrylic",
+            Self::Mica => "mica",
+            Self::Solid => "solid",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Position {
@@ -42,6 +65,16 @@ pub enum Position {
     Center,
     /// The query box sits at the bottom of the screen, where the dock is.
     Bottom,
+}
+
+impl Position {
+    /// The value in config.toml.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Center => "center",
+            Self::Bottom => "bottom",
+        }
+    }
 }
 
 /// When hovering an app shows its window list.
@@ -55,16 +88,30 @@ pub enum WindowListMode {
     Off,
 }
 
-/// Keys missing from the user's file take their value from `config-0.3.toml`,
-/// then from the default config, as in native Settings, so both readers agree on
-/// what an old config means.
-#[derive(Debug, Deserialize)]
+impl WindowListMode {
+    /// The value in config.toml.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Multiple => "multiple",
+            Self::Always => "always",
+            Self::Thumbnails => "thumbnails",
+            Self::Off => "off",
+        }
+    }
+}
+
+/// The one model of config.toml: the launcher runs on it and Settings shows
+/// and edits it. Keys missing from the user's file take their value from
+/// `config-0.3.toml`, then from the default config, so an old config means
+/// the same to both.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct Config {
     pub check_for_updates: bool,
     pub hide_taskbar: bool,
     pub dock: bool,
     pub dock_autohide: bool,
     pub dock_over_fullscreen: bool,
+    /// The gap between the dock and its edge, 0 to 24 DIPs.
     pub dock_margin: u32,
     pub dock_dodge_windows: bool,
     pub dock_search_button: bool,
@@ -122,8 +169,12 @@ impl Config {
         util::data_dir().join("config.toml")
     }
 
+    /// Asked each time the launcher opens, so it only reads the file's time
+    /// and leaves creating the folder to `path`.
     pub fn modified() -> Option<SystemTime> {
-        std::fs::metadata(Self::path()).and_then(|m| m.modified()).ok()
+        std::fs::metadata(util::data_path().join("config.toml"))
+            .and_then(|m| m.modified())
+            .ok()
     }
 
     /// Creates the default config on first run. Returns defaults and an error
@@ -149,9 +200,7 @@ impl Config {
             // Preserve unreadable files, including locked files and invalid UTF-8.
             Err(e) => return Err(format!("config.toml: {e}")),
         };
-        let mut config = Self::parse(&text).map_err(|e| format!("config.toml: {}", e.message()))?;
-        config.max_results = config.max_results.clamp(1, 20);
-        config.dock_icon_size = config.dock_icon_size.clamp(24, 40);
+        let mut config = Self::parse(&text).map_err(|error| format!("config.toml: {error}"))?;
         let warning = match (config.drop_unusable_color(), config.drop_unusable_edge()) {
             (Some(color), Some(edge)) => Some(format!("{color}\n{edge}")),
             (color, edge) => color.or(edge),
@@ -162,15 +211,9 @@ impl Config {
     /// Clears a `dock_color` that is not a color, which returns the dock to
     /// the theme's colors, and says what was wrong with it.
     fn drop_unusable_color(&mut self) -> Option<String> {
-        if self.dock_color.trim().is_empty() || self.dock_tint().is_some() {
-            return None;
-        }
-        let warning = format!(
-            "config.toml: dock_color \"{}\" must look like #1E3A8A or #1E3A8AC0. Using the theme's colors.",
-            self.dock_color
-        );
+        let problem = unusable_color("dock_color", &self.dock_color)?;
         self.dock_color.clear();
-        Some(warning)
+        Some(format!("config.toml: {problem} Using the theme's colors."))
     }
 
     fn drop_unusable_edge(&mut self) -> Option<String> {
@@ -182,11 +225,18 @@ impl Config {
     }
 
     /// Reads a config, taking each missing key from `config-0.3.toml` or the
-    /// default config.
-    fn parse(text: &str) -> Result<Config, toml::de::Error> {
-        let mut table: toml::Table = toml::from_str(DEFAULT_CONFIG)?;
-        table.extend(toml::from_str::<toml::Table>(MISSING_KEYS)?);
-        table.extend(toml::from_str::<toml::Table>(text)?);
+    /// default config, and brings its numbers into range. The error names
+    /// the line or the key at fault.
+    pub(crate) fn parse(text: &str) -> Result<Config, String> {
+        let user: toml::Table = toml::from_str(text).map_err(|error| match error.span() {
+            Some(span) => {
+                let line = text[..span.start.min(text.len())].matches('\n').count() + 1;
+                format!("line {line}: {}", error.message())
+            }
+            None => error.message().to_owned(),
+        })?;
+        let mut table = fallbacks().clone();
+        table.extend(user);
         let names = table
             .get("dock_order")
             .and_then(toml::Value::as_array)
@@ -202,10 +252,36 @@ impl Config {
                     .collect(),
             ),
         );
-        let mut config: Config = table.try_into()?;
+        let mut config: Config = table.try_into().map_err(|error: toml::de::Error| {
+            let message = error.message();
+            match faulty_key(text) {
+                Some(key) => format!("{key}: {message}"),
+                None => message.to_owned(),
+            }
+        })?;
+        config.max_results = config.max_results.clamp(1, 20);
+        config.dock_icon_size = config.dock_icon_size.clamp(24, 40);
+        config.dock_margin = config.dock_margin.min(24);
+        config.transparency = config.transparency.min(100);
         let placement = crate::dock::logic::StatusPlacement::new(&config.dock_status_group, &config.dock_status_icons);
         config.dock_status_group = placement.names(true);
         config.dock_status_icons = placement.names(false);
+        Ok(config)
+    }
+
+    /// Reads a config for Settings to edit: as the launcher reads it, except
+    /// that a color it cannot use is an error. The launcher falls back to the
+    /// theme and says so; Settings shows the error until the file is fixed.
+    pub fn parse_strict(text: &str) -> Result<Config, String> {
+        let mut config = Self::parse(text)?;
+        let colors = [
+            ("dock_color", &config.dock_color),
+            ("highlight_color", &config.highlight_color),
+        ];
+        if let Some(problem) = colors.into_iter().find_map(|(key, color)| unusable_color(key, color)) {
+            return Err(problem);
+        }
+        config.drop_unusable_edge();
         Ok(config)
     }
 
@@ -270,13 +346,47 @@ impl Config {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => DEFAULT_CONFIG.into(),
             Err(error) => return Err(format!("Cannot read config.toml: {error}")),
         };
-        Self::parse(&text).map_err(|error| error.to_string())?;
+        Self::parse(&text)?;
         let mut doc: toml_edit::DocumentMut = text.parse().map_err(|error: toml_edit::TomlError| error.to_string())?;
         let order = crate::dock::logic::section_order(names.iter().copied());
         let array: toml_edit::Array = order.iter().map(|section| section.name()).collect();
         write::replace(&mut doc, "dock_order", array.into());
         write::save(path, &doc)
     }
+}
+
+/// The default config under the values for keys missing from an old one.
+/// Parsed once: every load starts from the same two files.
+fn fallbacks() -> &'static toml::Table {
+    static FALLBACKS: std::sync::OnceLock<toml::Table> = std::sync::OnceLock::new();
+    FALLBACKS.get_or_init(|| {
+        let mut table: toml::Table = toml::from_str(DEFAULT_CONFIG).expect("valid default config");
+        table.extend(toml::from_str::<toml::Table>(MISSING_KEYS).expect("valid missing keys"));
+        table
+    })
+}
+
+/// The first of the user's keys whose value the config cannot take, found by
+/// trying each one alone. Only runs once a config has failed to load.
+fn faulty_key(text: &str) -> Option<String> {
+    let user: toml::Table = toml::from_str(text).ok()?;
+    user.into_iter()
+        .find(|(key, value)| {
+            let mut table = fallbacks().clone();
+            table.insert(key.clone(), value.clone());
+            table.try_into::<Config>().is_err()
+        })
+        .map(|(key, _)| key)
+}
+
+/// Whether `value` is empty, for the theme's color, or `#RRGGBB` / `#RRGGBBAA`.
+pub fn is_color(value: &str) -> bool {
+    value.trim().is_empty() || crate::theme::Tint::parse(value).is_some()
+}
+
+/// What is wrong with the color under `key`, if anything.
+fn unusable_color(key: &str, value: &str) -> Option<String> {
+    (!is_color(value)).then(|| format!("{key} \"{value}\" must look like #1E3A8A or #1E3A8AC0."))
 }
 
 #[cfg(test)]

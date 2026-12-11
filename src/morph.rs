@@ -23,6 +23,15 @@ pub struct Clock {
     pub done: bool,
 }
 
+impl Clock {
+    /// A morph that has come to rest. Without animations it starts here.
+    pub const END: Self = Self {
+        fade: 1.0,
+        travel: 1.0,
+        done: true,
+    };
+}
+
 /// How long a morph takes to come to rest.
 pub fn duration(opening: bool) -> f32 {
     if opening { OPEN_TRAVEL_MS } else { CLOSE_TRAVEL_MS }
@@ -47,10 +56,6 @@ pub fn fades(expanded: f32) -> (f32, f32) {
 
 pub fn can_morph(visible: bool, hidden_fraction: f32) -> bool {
     visible && hidden_fraction <= 0.4
-}
-
-pub fn radius(expanded: f32) -> f32 {
-    8.0 + 4.0 * expanded.clamp(0.0, 1.0)
 }
 
 /// The window `travel` of the way from `from` to `to`, kept centred and on
@@ -127,7 +132,7 @@ mod tests {
                 assert!(c.travel >= last && c.travel <= 1.0);
                 last = c.travel;
             }
-            assert!(clock(duration(opening), opening).done);
+            assert_eq!(clock(duration(opening), opening), Clock::END);
         }
     }
     #[test]

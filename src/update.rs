@@ -217,7 +217,13 @@ fn install_files(
     let bytes = download(url)?;
     verify(&name, &bytes, &parse_sums(&sums))?;
     let new = with_suffix(target, ".new");
-    if let Err(error) = std::fs::write(&new, bytes) {
+    // Flushed to disk before the swap, so a power cut cannot leave an empty
+    // or partial file under Wisp's name.
+    let staged = std::fs::File::create(&new).and_then(|mut file| {
+        file.write_all(&bytes)?;
+        file.sync_all()
+    });
+    if let Err(error) = staged {
         let _ = std::fs::remove_file(&new);
         return Err(format!("Cannot save the update: {error}"));
     }
@@ -368,15 +374,80 @@ fn parse_sums(text: &str) -> Vec<(&str, &str)> {
         .collect()
 }
 
-fn version_parts(version: &str) -> Option<Vec<u64>> {
-    let version = version.trim().trim_start_matches('v');
-    // A pre-release suffix such as `-beta` is ignored.
-    let version = version.split(['-', '+']).next()?;
-    version.split('.').map(|part| part.parse().ok()).collect()
+/// A release's version: `MAJOR.MINOR.PATCH`, with or without a leading `v`,
+/// then an optional pre-release such as `-beta.1` or `-nightly.20261211`.
+/// Build metadata after `+` is ignored.
+///
+/// Ordered as Semantic Versioning orders them: by the three numbers, then a
+/// pre-release before its release, then the pre-release's dot-separated
+/// parts, where numbers sort by value and before words.
+#[derive(Debug, PartialEq, Eq)]
+struct Version<'a> {
+    numbers: [u64; 3],
+    pre_release: Option<&'a str>,
 }
 
-fn is_newer(latest: &str, current: &str) -> bool {
-    match (version_parts(latest), version_parts(current)) {
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum PreReleasePart<'a> {
+    Number(u64),
+    Word(&'a str),
+}
+
+impl<'a> Version<'a> {
+    fn parse(text: &'a str) -> Option<Self> {
+        let text = text.trim();
+        let text = text.strip_prefix('v').unwrap_or(text);
+        let text = text.split_once('+').map_or(text, |(version, _build)| version);
+        let (numbers, pre_release) = match text.split_once('-') {
+            Some((numbers, pre_release)) => (numbers, Some(pre_release)),
+            None => (text, None),
+        };
+        if pre_release.is_some_and(|pre| pre.split('.').any(str::is_empty)) {
+            return None;
+        }
+        let mut numbers = numbers.split('.').map(number);
+        let version = Self {
+            numbers: [numbers.next()??, numbers.next()??, numbers.next()??],
+            pre_release,
+        };
+        numbers.next().is_none().then_some(version)
+    }
+
+    fn pre_release_parts(&self) -> impl Iterator<Item = PreReleasePart<'a>> {
+        self.pre_release
+            .into_iter()
+            .flat_map(|pre| pre.split('.'))
+            .map(|part| number(part).map_or(PreReleasePart::Word(part), PreReleasePart::Number))
+    }
+}
+
+/// Digits only: `str::parse` would also accept a sign.
+fn number(text: &str) -> Option<u64> {
+    text.bytes()
+        .all(|byte| byte.is_ascii_digit())
+        .then(|| text.parse().ok())?
+}
+
+impl Ord for Version<'_> {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.numbers
+            .cmp(&other.numbers)
+            .then_with(|| other.pre_release.is_some().cmp(&self.pre_release.is_some()))
+            .then_with(|| self.pre_release_parts().cmp(other.pre_release_parts()))
+    }
+}
+
+impl PartialOrd for Version<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// Whether `latest` is a newer version than `current`. The one rule for the
+/// update check, the saved notice and Settings. A version that cannot be read
+/// is never newer, and nothing is newer than one.
+pub fn is_newer(latest: &str, current: &str) -> bool {
+    match (Version::parse(latest), Version::parse(current)) {
         (Some(latest), Some(current)) => latest > current,
         _ => false,
     }
@@ -489,6 +560,75 @@ fn wide(value: impl AsRef<str>) -> Vec<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn versions_compare_by_number_not_by_text() {
+        for (latest, current) in [
+            ("0.10.0", "0.9.9"),
+            ("0.10.1", "0.10.0"),
+            ("1.0.0", "0.99.99"),
+            ("v0.10.2", "0.10.1"),
+            ("0.10.2", "v0.10.1"),
+            (" 0.10.2\n", "0.10.1"),
+        ] {
+            assert!(is_newer(latest, current), "{latest} > {current}");
+            assert!(!is_newer(current, latest), "{current} < {latest}");
+        }
+        for same in ["0.10.1", "v0.10.1", "0.10.1+build.7"] {
+            assert!(!is_newer(same, "0.10.1"), "{same}");
+            assert!(!is_newer("0.10.1", same), "{same}");
+        }
+    }
+
+    #[test]
+    fn a_pre_release_or_nightly_comes_before_its_release() {
+        // Each version is older than the next.
+        let ascending = [
+            "0.10.0",
+            "0.10.1-alpha",
+            "0.10.1-alpha.1",
+            "0.10.1-beta",
+            "0.10.1-beta.2",
+            "0.10.1-beta.10",
+            "0.10.1-nightly.20261210",
+            "0.10.1-nightly.20261211",
+            "0.10.1-rc.1",
+            "0.10.1",
+            "0.10.2-nightly.1",
+            "0.10.2",
+        ];
+        for (i, older) in ascending.iter().enumerate() {
+            assert!(!is_newer(older, older), "{older}");
+            for newer in &ascending[i + 1..] {
+                assert!(is_newer(newer, older), "{newer} > {older}");
+                assert!(!is_newer(older, newer), "{older} < {newer}");
+            }
+        }
+        // Build metadata never makes a version newer.
+        assert!(!is_newer("0.10.1-beta+2", "0.10.1-beta+1"));
+    }
+
+    #[test]
+    fn a_version_that_cannot_be_read_is_never_newer() {
+        for bad in [
+            "",
+            "oops",
+            "0.99",
+            "1",
+            "1.2.3.4",
+            "1.2.x",
+            "1..3",
+            "+1.2.3",
+            "1.-2.3",
+            "1.2.3-",
+            "1.2.3-a..b",
+            "-1.2.3",
+        ] {
+            assert!(!is_newer(bad, "0.0.1"), "{bad}");
+            assert!(!is_newer("99.0.0", bad), "{bad}");
+        }
+    }
+
     fn release() -> Release {
         parse_release(br#"{"tag_name":"v0.9.1","assets":[{"name":"wisp-v0.9.1-x86_64.exe","browser_download_url":"exe"},{"name":"SHA256SUMS.txt","browser_download_url":"sums"}]}"#).unwrap()
     }

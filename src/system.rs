@@ -1,6 +1,6 @@
 //! Clipboard access, Start with Windows and Windows theme lookup.
 
-use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND};
+use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, GlobalFree, HANDLE, HGLOBAL, HWND};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
 };
@@ -81,7 +81,11 @@ pub fn set_autostart(enabled: bool) -> Result<()> {
             )
             .ok()
         } else {
-            RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN_KEY, RUN_VALUE).ok()
+            // Already off: nothing to delete.
+            match RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN_KEY, RUN_VALUE) {
+                ERROR_FILE_NOT_FOUND => Ok(()),
+                status => status.ok(),
+            }
         }
     }
 }

@@ -155,12 +155,7 @@ unsafe extern "system" fn collect(hwnd: HWND, data: LPARAM) -> BOOL {
         if pid == std::process::id() {
             return true.into();
         }
-        let mut class = [0u16; 128];
-        let len = GetClassNameW(hwnd, &mut class);
-        if matches!(
-            String::from_utf16_lossy(&class[..len as usize]).as_str(),
-            "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
-        ) {
+        if super::is_shell_surface(hwnd) {
             return true.into();
         }
         let mut cloaked = 0u32;

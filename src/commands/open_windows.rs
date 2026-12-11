@@ -835,13 +835,14 @@ impl Target {
 pub fn target_items(query: &str, target: Option<&Target>) -> Vec<crate::search::ResultItem> {
     use super::{Command, glyph, row};
     use crate::search::Action;
-    let Some(target) = target.filter(|t| t.valid()) else {
-        return Vec::new();
-    };
+    // The query is checked first: it costs nothing, and the window check asks Windows.
     let query = query.trim().to_lowercase();
     if query.len() < 3 {
         return Vec::new();
     }
+    let Some(target) = target.filter(|t| t.valid()) else {
+        return Vec::new();
+    };
     let hwnd = HWND(target.hwnd as _);
     let (zoomed, topmost, style) = unsafe {
         (

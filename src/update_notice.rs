@@ -237,18 +237,7 @@ impl State {
     }
 
     pub fn available(&self) -> bool {
-        let parts = |s: &str| {
-            let mut parts = s.splitn(3, '.');
-            Some([
-                parts.next()?.parse::<u32>().ok()?,
-                parts.next()?.parse::<u32>().ok()?,
-                parts.next()?.parse::<u32>().ok()?,
-            ])
-        };
-        match (parts(&self.version), parts(env!("CARGO_PKG_VERSION"))) {
-            (Some(latest), Some(current)) => latest > current,
-            _ => false,
-        }
+        crate::update::is_newer(&self.version, env!("CARGO_PKG_VERSION"))
     }
 
     pub fn notify(&mut self, show: impl FnOnce(&str) -> bool) -> bool {

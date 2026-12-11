@@ -161,6 +161,11 @@ impl<I> Model<I> {
         before != self.icons.len()
     }
 
+    /// The icon a packet is about, if the model has it.
+    pub fn icon_mut(&mut self, n: &Notify) -> Option<&mut Icon<I>> {
+        self.position(n.guid, n.hwnd, n.uid).map(|at| &mut self.icons[at])
+    }
+
     /// The icon a GetRect query names.
     pub fn find_query(&self, query: &wire::RectQuery) -> Option<&Icon<I>> {
         self.position(query.guid, query.hwnd, query.uid)
@@ -206,20 +211,14 @@ pub enum Action {
 
 /// The events Explorer sends for a gesture: the mouse messages every app
 /// understands, then for version 3 and 4 the selection or menu event.
-pub fn events(action: Action, version: u32) -> Vec<u32> {
-    let mut events = match action {
-        Action::Click => vec![WM_MOUSEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP],
-        Action::DoubleClick => vec![WM_LBUTTONDBLCLK, WM_LBUTTONUP],
-        Action::Menu => vec![WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_RBUTTONUP],
-    };
-    if version >= 3 {
-        match action {
-            Action::Click => events.push(NIN_SELECT),
-            Action::Menu => events.push(WM_CONTEXTMENU),
-            Action::DoubleClick => {}
-        }
+pub fn events(action: Action, version: u32) -> &'static [u32] {
+    match (action, version >= 3) {
+        (Action::Click, false) => &[WM_MOUSEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP],
+        (Action::Click, true) => &[WM_MOUSEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP, NIN_SELECT],
+        (Action::DoubleClick, _) => &[WM_LBUTTONDBLCLK, WM_LBUTTONUP],
+        (Action::Menu, false) => &[WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_RBUTTONUP],
+        (Action::Menu, true) => &[WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_CONTEXTMENU],
     }
-    events
 }
 
 /// The callback message's wParam and lParam. Version 4 puts the anchor in

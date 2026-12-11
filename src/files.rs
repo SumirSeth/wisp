@@ -18,15 +18,15 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel}
 use std::time::{Duration, Instant};
 
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
-use windows::Win32::Foundation::{E_FAIL, HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{E_FAIL, HWND};
 use windows::Win32::System::Com::*;
 use windows::Win32::System::Search::*;
 use windows::Win32::UI::Shell::{IShellItem, SHCreateItemFromParsingName};
-use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 use windows::core::{GUID, HSTRING, IUnknown, Interface, Result, w};
 
 use crate::indexer::{self, IconPixels};
 use crate::search::NameMatcher;
+use crate::util::Wake;
 use everything::Everything;
 
 /// The index has no constant for this OLE DB dialect GUID in the `windows` crate.
@@ -104,16 +104,13 @@ impl FileSearch {
         let replies = messages.clone();
         let forget = Arc::new(AtomicBool::new(false));
         let worker_forget = forget.clone();
-        let hwnd = hwnd.0 as isize;
+        let wake = Wake::new(hwnd, notify_msg);
         std::thread::Builder::new()
             .name("file search".into())
             .spawn(move || {
-                let notify = move || unsafe {
-                    let _ = PostMessageW(Some(HWND(hwnd as _)), notify_msg, WPARAM(0), LPARAM(0));
-                };
                 let output = Output {
                     results,
-                    notify,
+                    notify: move || wake.post(),
                     icon_size,
                     icons_sent: HashSet::new(),
                     forget: worker_forget,
@@ -436,7 +433,7 @@ fn fetch(index: &mut Option<Index>, sql: &str) -> Vec<Row> {
 fn rank(passes: &[Vec<Row>], request: &Request, profile: &str, matcher: &mut NameMatcher) -> Vec<FileHit> {
     let pattern = Pattern::parse(&request.query, CaseMatching::Ignore, Normalization::Smart);
     let word_count = request.query.split_whitespace().count();
-    let mut scored: Vec<(i64, FileHit)> = passes
+    let mut scored: Vec<_> = passes
         .iter()
         .flat_map(|rows| {
             // Recency counts the same over Everything's 500 rows as over 100.
@@ -451,20 +448,22 @@ fn rank(passes: &[Vec<Row>], request: &Request, profile: &str, matcher: &mut Nam
             let recency = (CANDIDATES - position.min(CANDIDATES)) as i64 / 4;
             let (in_user_folder, depth) = location(&row.path, profile);
             let score = name_score as i64 + recency + if in_user_folder { 40 } else { 0 } - 4 * depth.min(10) as i64;
-            Some((
-                score,
-                FileHit {
-                    name: row.name.clone(),
-                    path: row.path.clone(),
-                    is_folder: row.is_folder,
-                    highlights,
-                    icon_key: icon_key(row),
-                },
-            ))
+            Some((score, row, highlights))
         })
         .collect();
-    scored.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
-    scored.into_iter().take(request.limit).map(|(_, hit)| hit).collect()
+    scored.sort_by_key(|&(score, ..)| std::cmp::Reverse(score));
+    // Only the rows that are shown get a hit of their own.
+    scored
+        .into_iter()
+        .take(request.limit)
+        .map(|(_, row, highlights)| FileHit {
+            name: row.name.clone(),
+            path: row.path.clone(),
+            is_folder: row.is_folder,
+            highlights,
+            icon_key: icon_key(row),
+        })
+        .collect()
 }
 
 /// True if the file or any folder in `path` starts with a dot, or if any
@@ -539,8 +538,11 @@ struct RowBuffer {
 }
 
 impl Column {
-    fn text(&self) -> String {
-        String::from_utf16_lossy(&self.value[..(self.length / 2).min(MAX_CHARS)])
+    /// The column's text. `None` if the index gave no value or cut it short:
+    /// it then leaves the length and text of the row before in the buffer.
+    fn text(&self) -> Option<String> {
+        (self.status == DBSTATUS_S_OK.0 as u32)
+            .then(|| String::from_utf16_lossy(&self.value[..(self.length / 2).min(MAX_CHARS)]))
     }
 }
 
@@ -549,17 +551,15 @@ impl Index {
         unsafe {
             let manager: ISearchManager = CoCreateInstance(&CSearchManager, None, CLSCTX_LOCAL_SERVER)?;
             let catalog = manager.GetCatalog(w!("SystemIndex"))?;
-            let connection = catalog.GetQueryHelper()?.ConnectionString()?;
-            let connection_text = connection.to_string();
-            CoTaskMemFree(Some(connection.0 as _));
-            let connection_text = connection_text.map_err(|_| windows::core::Error::from(E_FAIL))?;
+            let connection = crate::util::take_co_string(catalog.GetQueryHelper()?.ConnectionString()?)
+                .ok_or(windows::core::Error::from(E_FAIL))?;
 
             let init: IDataInitialize = CoCreateInstance(&MSDAINITIALIZE, None, CLSCTX_INPROC_SERVER)?;
             let mut source: Option<IUnknown> = None;
             init.GetDataSource(
                 None,
                 CLSCTX_INPROC_SERVER.0,
-                &HSTRING::from(connection_text),
+                &HSTRING::from(connection),
                 &IDBInitialize::IID,
                 &mut source,
             )?;
@@ -630,16 +630,17 @@ impl Index {
                     {
                         // A truncated URL could point at a different file. Do not
                         // convert missing, truncated or otherwise failed values.
-                        if buffer.path.status != DBSTATUS_S_OK.0 as u32 {
+                        let Some(path) = buffer.path.text().and_then(|url| item_url_to_path(&url)) else {
                             continue;
-                        }
-                        let Some(path) = item_url_to_path(&buffer.path.text()) else {
+                        };
+                        // A row without a name matches no query.
+                        let Some(name) = buffer.name.text() else {
                             continue;
                         };
                         rows.push(Row {
-                            name: buffer.name.text(),
+                            name,
                             path,
-                            is_folder: buffer.item_type.text() == "Directory",
+                            is_folder: buffer.item_type.text().as_deref() == Some("Directory"),
                         });
                     }
                 }
@@ -832,6 +833,20 @@ mod tests {
     }
 
     #[test]
+    fn columns_without_a_value_have_no_text() {
+        // The buffer is reused, so a column the index skips still holds the last row's text.
+        let mut column: Box<Column> = Box::new(unsafe { std::mem::zeroed() });
+        column.value[..5].copy_from_slice(&crate::util::wide("a.txt"));
+        column.length = 10;
+        column.status = DBSTATUS_S_OK.0 as u32;
+        assert_eq!(column.text().as_deref(), Some("a.txt"));
+        for status in [DBSTATUS_S_ISNULL, DBSTATUS_S_TRUNCATED, DBSTATUS_E_UNAVAILABLE] {
+            column.status = status.0 as u32;
+            assert_eq!(column.text(), None);
+        }
+    }
+
+    #[test]
     fn index_queries_select_real_item_urls() {
         for query in sql(&words("report")) {
             assert!(query.contains("System.ItemUrl, System.FileName, System.ItemType"));
@@ -993,6 +1008,14 @@ mod tests {
         let names: Vec<&str> = hits.iter().map(|hit| hit.name.as_str()).collect();
         assert_eq!(names, ["setup.exe", "rsetup.exe"]);
         assert_eq!(hits[1].highlights, vec![(1, 5)]);
+
+        // The limit keeps the best hits, and equal scores stay newest first.
+        let passes = vec![vec![row("rsetup.exe"), row("setup.exe"), row("setup.msi")]];
+        let request = Request { limit: 2, ..request };
+        let hits = rank(&passes, &request, r"c:\users\me", &mut NameMatcher::new());
+        let names: Vec<&str> = hits.iter().map(|hit| hit.name.as_str()).collect();
+        assert_eq!(names, ["setup.exe", "setup.msi"]);
+        assert_eq!(hits[0].icon_key, r"file:c:\users\me\downloads\setup.exe");
     }
 
     #[test]

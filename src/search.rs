@@ -412,8 +412,9 @@ impl Searcher {
         let mut scored: Vec<_> = apps
             .iter()
             .filter_map(|app| {
-                let name = app.name.to_lowercase();
                 let mut best = self.names.score(&pattern, &app.name).map(|(score, highlights)| {
+                    // Lowercased only for names that match: most apps don't.
+                    let name = app.name.to_lowercase();
                     (
                         name == lower,
                         score + if name.starts_with(&lower) { 40 } else { 0 },
@@ -531,19 +532,27 @@ fn haystack<'a>(text: &'a str, buf: &'a mut Vec<char>) -> Utf32Str<'a> {
     }
 }
 
-/// Allows at most one group of consecutive matched characters to start within
-/// a word. Accepts `vsc` for Visual Studio Code; rejects `code` for Recorder.
+/// Allows at most `allowed` groups of consecutive matched characters to start
+/// within a word. With one, accepts `vsc` for Visual Studio Code and rejects
+/// `code` for Recorder. `char_indices` must be sorted and distinct.
 fn is_clean_match(text: &str, char_indices: &[u32], allowed: usize) -> bool {
-    let chars: Vec<char> = text.chars().collect();
-    let word_start = |i: usize| {
-        i == 0 || !chars[i - 1].is_alphanumeric() || (chars[i - 1].is_lowercase() && chars[i].is_uppercase())
-    };
-    let mid_word_runs = char_indices
-        .iter()
-        .enumerate()
-        .filter(|&(n, &i)| n == 0 || char_indices[n - 1] + 1 != i)
-        .filter(|&(_, &i)| !word_start(i as usize))
-        .count();
+    let mut wanted = char_indices.iter().peekable();
+    let mut previous: Option<char> = None;
+    let mut previous_matched = false;
+    let mut mid_word_runs = 0;
+    for (i, c) in text.chars().enumerate() {
+        if wanted.peek().is_none() {
+            break;
+        }
+        let matched = wanted.next_if(|&&w| w as usize == i).is_some();
+        // A run starts at a matched character that follows an unmatched one.
+        if matched && !previous_matched {
+            let word_start = previous.is_none_or(|p| !p.is_alphanumeric() || (p.is_lowercase() && c.is_uppercase()));
+            mid_word_runs += usize::from(!word_start);
+        }
+        previous = Some(c);
+        previous_matched = matched;
+    }
     mid_word_runs <= allowed
 }
 
@@ -585,12 +594,15 @@ fn host(url: &str) -> Option<&str> {
 }
 
 fn url_encode(s: &str) -> String {
+    use std::fmt::Write;
     let mut out = String::with_capacity(s.len() * 3);
     for b in s.bytes() {
         match b {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
             b' ' => out.push('+'),
-            _ => out.push_str(&format!("%{b:02X}")),
+            _ => {
+                let _ = write!(out, "%{b:02X}");
+            }
         }
     }
     out
@@ -780,6 +792,24 @@ mod tests {
             "https://www.rust-lang.org"
         );
         assert!(searcher.search("", &[app("Notepad")], &h, &c).is_empty());
+    }
+
+    #[test]
+    fn counts_runs_that_start_inside_a_word() {
+        // Word starts: the first character, after a non-alphanumeric one, and a camelCase hump.
+        assert!(is_clean_match("Visual Studio Code", &[0, 7, 14], 0));
+        assert!(is_clean_match("OneNote", &[3, 4, 5, 6], 0));
+        assert!(is_clean_match("7-Zip", &[2, 3], 0));
+        assert!(is_clean_match("Notepad", &[], 0));
+        // "ecor" starts inside "Recorder": one run.
+        assert!(!is_clean_match("Sound Recorder", &[7, 8, 9, 10], 0));
+        assert!(is_clean_match("Sound Recorder", &[7, 8, 9, 10], 1));
+        // Two separate runs inside words.
+        assert!(!is_clean_match("Q32024_bugreporting.pdf", &[2, 3, 4, 5, 10, 11, 12], 1));
+        assert!(is_clean_match("Q32024_bugreporting.pdf", &[2, 3, 4, 5, 10, 11, 12], 2));
+        // Indices count characters, not bytes.
+        assert!(is_clean_match("Café Tools", &[5, 6], 0));
+        assert!(!is_clean_match("Café Tools", &[3], 0));
     }
 
     #[test]

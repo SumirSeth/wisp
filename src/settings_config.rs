@@ -1,179 +1,11 @@
 //! Read the latest config before each edit, then replace it atomically.
 
-use std::{io::Write, path::PathBuf};
+use std::path::PathBuf;
 
 use toml_edit::{DocumentMut, Value};
 
+use crate::config::{Config, DEFAULT_CONFIG};
 use crate::config_write as write;
-use crate::status_options;
-use status_options::StatusPlacement;
-
-/// The launcher creates its config from the same file.
-pub const DEFAULT_CONFIG: &str = include_str!("default-config.toml");
-/// Values for missing keys that differ from the default config. The launcher
-/// reads the same file.
-const MISSING_KEYS: &str = include_str!("config-0.3.toml");
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Config {
-    pub hotkey: String,
-    pub win_key: bool,
-    pub win_number_keys: bool,
-    pub max_results: i64,
-    pub theme: String,
-    pub backdrop: String,
-    pub check_for_updates: bool,
-    pub show_recent: bool,
-    pub clear_search: bool,
-    pub search_url: String,
-    pub file_search: bool,
-    pub file_search_exclude: Vec<String>,
-    pub file_search_everything: bool,
-    pub position: String,
-    pub dock: bool,
-    pub dock_autohide: bool,
-    pub dock_over_fullscreen: bool,
-    /// The gap below the dock, 0 to 24 DIPs.
-    pub dock_margin: i64,
-    pub dock_dodge_windows: bool,
-    pub dock_search_button: bool,
-    pub dock_icon_size: i64,
-    /// `#RRGGBB` or `#RRGGBBAA`, or empty for the theme's colors.
-    pub dock_color: String,
-    /// `"pointer"`, `"main"`, or a screen's ID.
-    pub dock_screen: String,
-    /// `#RRGGBB`, or empty for the Windows accent.
-    pub highlight_color: String,
-    /// 0 (opaque) to 100 (only the backdrop).
-    pub transparency: i64,
-    /// `"bottom"`, `"left"`, or `"right"`: the edge the dock sits on.
-    pub dock_edge: String,
-    pub hide_taskbar: bool,
-    pub window_list: String,
-    pub dock_status_group: Vec<String>,
-    pub dock_status_icons: Vec<String>,
-}
-
-impl Default for Config {
-    fn default() -> Self {
-        Self::from_document(&DEFAULT_CONFIG.parse().expect("valid default config")).expect("valid default values")
-    }
-}
-
-impl Config {
-    fn from_document(doc: &DocumentMut) -> Result<Self, String> {
-        let defaults: DocumentMut = DEFAULT_CONFIG.parse().expect("valid default config");
-        let missing: DocumentMut = MISSING_KEYS.parse().expect("valid missing keys");
-        let get = |key: &str| doc.get(key).or_else(|| missing.get(key)).unwrap_or(&defaults[key]);
-        let string = |key: &str| {
-            get(key)
-                .as_str()
-                .map(str::to_owned)
-                .ok_or_else(|| format!("{key} must be a string."))
-        };
-        let boolean = |key: &str| {
-            get(key)
-                .as_bool()
-                .ok_or_else(|| format!("{key} must be true or false."))
-        };
-        let theme = string("theme")?;
-        choice(&theme, &["system", "dark", "light"], "theme")?;
-        let backdrop = string("backdrop")?;
-        choice(&backdrop, &["acrylic", "mica", "solid"], "backdrop")?;
-        let position = string("position")?;
-        choice(&position, &["center", "bottom"], "position")?;
-        let window_list = string("window_list")?;
-        choice(
-            &window_list,
-            &["always", "multiple", "thumbnails", "off"],
-            "window_list",
-        )?;
-        let dock_icon_size = get("dock_icon_size")
-            .as_integer()
-            .filter(|value| *value >= 0)
-            .ok_or("dock_icon_size must be a positive whole number of DIP.")?
-            .clamp(24, 40);
-        let dock_margin = get("dock_margin")
-            .as_integer()
-            .filter(|value| *value >= 0)
-            .ok_or("dock_margin must be a positive whole number of DIP.")?
-            .min(24);
-        let mut dock_edge = string("dock_edge")?;
-        if crate::dock::logic::Edge::try_parse(&dock_edge).is_none() {
-            dock_edge = crate::dock::logic::Edge::Bottom.name().to_owned();
-        }
-        let dock_color = string("dock_color")?;
-        validate_color(&dock_color)?;
-        let transparency = get("transparency")
-            .as_integer()
-            .filter(|value| *value >= 0)
-            .ok_or("transparency must be a whole number from 0 to 100.")?
-            .min(100);
-        let highlight_color = string("highlight_color")?;
-        validate_color(&highlight_color)?;
-        let max_results = get("max_results")
-            .as_integer()
-            .filter(|value| *value >= 0)
-            .ok_or("max_results must be a positive whole number.")?
-            .clamp(1, 20);
-        let file_search_exclude = get("file_search_exclude")
-            .as_array()
-            .ok_or("file_search_exclude must be a list of folder names.")?
-            .iter()
-            .map(|value| {
-                value
-                    .as_str()
-                    .map(str::to_owned)
-                    .ok_or_else(|| "Each excluded folder name must be a string.".into())
-            })
-            .collect::<Result<Vec<_>, String>>()?;
-        let list = |key: &str| -> Result<Vec<String>, String> {
-            get(key)
-                .as_array()
-                .ok_or_else(|| format!("{key} must be a list of status names."))?
-                .iter()
-                .map(|v| {
-                    v.as_str()
-                        .map(str::to_owned)
-                        .ok_or_else(|| format!("{key} entries must be strings."))
-                })
-                .collect()
-        };
-        let placement = StatusPlacement::new(&list("dock_status_group")?, &list("dock_status_icons")?);
-        Ok(Self {
-            hotkey: string("hotkey")?,
-            win_key: boolean("win_key")?,
-            win_number_keys: boolean("win_number_keys")?,
-            max_results,
-            theme,
-            backdrop,
-            check_for_updates: boolean("check_for_updates")?,
-            show_recent: boolean("show_recent")?,
-            clear_search: boolean("clear_search")?,
-            search_url: string("search_url")?,
-            file_search: boolean("file_search")?,
-            file_search_exclude,
-            file_search_everything: boolean("file_search_everything")?,
-            position,
-            dock: boolean("dock")?,
-            dock_autohide: boolean("dock_autohide")?,
-            dock_over_fullscreen: boolean("dock_over_fullscreen")?,
-            dock_margin,
-            dock_dodge_windows: boolean("dock_dodge_windows")?,
-            dock_search_button: boolean("dock_search_button")?,
-            dock_icon_size,
-            dock_color,
-            dock_screen: string("dock_screen")?,
-            highlight_color,
-            transparency,
-            dock_edge,
-            hide_taskbar: boolean("hide_taskbar")?,
-            window_list,
-            dock_status_group: placement.names(true),
-            dock_status_icons: placement.names(false),
-        })
-    }
-}
 
 fn choice(value: &str, choices: &[&str], key: &str) -> Result<(), String> {
     if choices.contains(&value) {
@@ -185,28 +17,11 @@ fn choice(value: &str, choices: &[&str], key: &str) -> Result<(), String> {
 
 /// Accepts an empty color (the theme's) or `#RRGGBB` / `#RRGGBBAA`, as the launcher reads it.
 pub fn validate_color(value: &str) -> Result<(), String> {
-    let value = value.trim();
-    if value.is_empty() {
-        return Ok(());
-    }
-    match value.strip_prefix('#') {
-        Some(hex) if matches!(hex.len(), 6 | 8) && hex.bytes().all(|b| b.is_ascii_hexdigit()) => Ok(()),
-        _ => Err("Use a color like #1E3A8A, or #1E3A8AC0 to set its opacity.".into()),
-    }
-}
-
-/// Splits a valid, non-empty color into `0xRRGGBB` and its opacity byte.
-pub fn color_parts(value: &str) -> Option<(u32, u8)> {
-    validate_color(value).ok()?;
-    let hex = value.trim().strip_prefix('#')?;
-    let rgb = u32::from_str_radix(&hex[..6], 16).ok()?;
-    let alpha = if hex.len() == 8 {
-        u8::from_str_radix(&hex[6..], 16).ok()?
+    if crate::config::is_color(value) {
+        Ok(())
     } else {
-        // The launcher's strength for a color without one.
-        0xBF
-    };
-    Some((rgb, alpha))
+        Err("Use a color like #1E3A8A, or #1E3A8AC0 to set its opacity.".into())
+    }
 }
 
 pub fn validate_url(value: &str) -> Result<(), String> {
@@ -215,12 +30,6 @@ pub fn validate_url(value: &str) -> Result<(), String> {
     } else {
         Err("Add {query} where the search text should go.".into())
     }
-}
-
-pub fn path() -> Result<PathBuf, String> {
-    std::env::var_os("APPDATA")
-        .map(|root| PathBuf::from(root).join(crate::channel::DATA_DIR).join("config.toml"))
-        .ok_or_else(|| "Windows did not provide the AppData folder.".into())
 }
 
 pub struct Store {
@@ -232,21 +41,21 @@ impl Store {
         Self { path }
     }
 
-    fn document(&self) -> Result<DocumentMut, String> {
-        let text = match std::fs::read_to_string(&self.path) {
-            Ok(text) => text,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => DEFAULT_CONFIG.to_owned(),
-            Err(error) => return Err(format!("Cannot read config.toml: {error}")),
-        };
-        text.parse()
-            .map_err(|error| format!("Cannot parse config.toml: {error}"))
+    /// The file's text, or the default config's before the file exists.
+    fn text(&self) -> Result<String, String> {
+        match std::fs::read_to_string(&self.path) {
+            Ok(text) => Ok(text),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(DEFAULT_CONFIG.to_owned()),
+            Err(error) => Err(format!("Cannot read config.toml: {error}")),
+        }
     }
 
     pub fn load(&self) -> Result<Config, String> {
-        Config::from_document(&self.document()?)
+        parse(&self.text()?)
     }
 
     /// Create the default file only when no config exists.
+    #[cfg(test)]
     pub fn ensure_exists(&self) -> Result<(), String> {
         if self.path.exists() {
             return Ok(());
@@ -254,7 +63,7 @@ impl Store {
         let parent = self.path.parent().ok_or("The config path has no folder.")?;
         std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
         let mut file = tempfile::NamedTempFile::new_in(parent).map_err(|error| error.to_string())?;
-        file.write_all(DEFAULT_CONFIG.as_bytes())
+        std::io::Write::write_all(&mut file, DEFAULT_CONFIG.as_bytes())
             .and_then(|()| file.as_file().sync_all())
             .map_err(|error| error.to_string())?;
         match file.persist_noclobber(&self.path) {
@@ -266,21 +75,19 @@ impl Store {
 
     pub fn set(&self, key: &str, value: Value) -> Result<Config, String> {
         validate_edit(key, &value)?;
-        let mut doc = self.document()?;
-        // Refuse to replace a config whose existing fields have invalid types.
-        Config::from_document(&doc)?;
-        if matches!(key, "dock_status_group" | "dock_status_icons") {
-            let current = Config::from_document(&doc)?;
-            let other_key = if key == "dock_status_group" {
-                "dock_status_icons"
-            } else {
-                "dock_status_group"
-            };
-            let other = if key == "dock_status_group" {
-                current.dock_status_icons
-            } else {
-                current.dock_status_group
-            };
+        let text = self.text()?;
+        // Refuse to replace a config the launcher cannot read.
+        let current = parse(&text)?;
+        let mut doc: DocumentMut = text
+            .parse()
+            .map_err(|error| format!("Cannot parse config.toml: {error}"))?;
+        // A status shows in the group or as its own icon, never both.
+        let other = match key {
+            "dock_status_group" => Some(("dock_status_icons", current.dock_status_icons)),
+            "dock_status_icons" => Some(("dock_status_group", current.dock_status_group)),
+            _ => None,
+        };
+        if let Some((other_key, other)) = other {
             let next = value.as_array().expect("validated list");
             let remaining: toml_edit::Array = other
                 .iter()
@@ -290,10 +97,14 @@ impl Store {
             write::replace(&mut doc, other_key, remaining.into());
         }
         write::replace(&mut doc, key, value);
-        let config = Config::from_document(&doc)?;
+        let config = parse(&doc.to_string())?;
         write::save(&self.path, &doc)?;
         Ok(config)
     }
+}
+
+fn parse(text: &str) -> Result<Config, String> {
+    Config::parse_strict(text).map_err(|error| format!("config.toml: {error}"))
 }
 
 fn validate_edit(key: &str, value: &Value) -> Result<(), String> {
@@ -370,6 +181,79 @@ fn validate_edit(key: &str, value: &Value) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::{Backdrop, Position, Theme, WindowListMode};
+
+    /// A config as Wisp 0.3 wrote it, with a launcher position and a key
+    /// that later versions dropped.
+    const OLD_CONFIG: &str = "# Wisp config.
+hotkey = \"Ctrl+Space\"
+max_results = 6
+theme = \"dark\"
+backdrop = \"mica\"
+position = \"top\"
+show_recent = false
+search_url = \"https://duckduckgo.com/?q={query}\"
+file_search = true
+file_search_exclude = [\"node_modules\"]
+dock_apps = [\"old.app\"]
+";
+
+    #[test]
+    fn an_old_config_loads_the_same_for_the_launcher_and_settings_and_survives_an_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().join("config.toml"));
+        std::fs::write(&store.path, OLD_CONFIG).unwrap();
+        let config = store.load().unwrap();
+        // One model: Settings shows what the launcher runs on.
+        assert_eq!(config, Config::parse(OLD_CONFIG).unwrap());
+        assert_eq!(
+            (
+                config.hotkey.as_str(),
+                config.max_results,
+                config.theme,
+                config.backdrop
+            ),
+            ("Ctrl+Space", 6, Theme::Dark, Backdrop::Mica)
+        );
+        // "top" was the centered launcher's name.
+        assert_eq!(config.position, Position::Center);
+        assert!(!config.show_recent && config.file_search);
+        assert_eq!(config.file_search_exclude, ["node_modules"]);
+        // Keys from later versions keep the taskbar and take today's defaults.
+        assert!(!config.dock && !config.hide_taskbar && config.win_number_keys);
+        assert_eq!(
+            (config.dock_icon_size, config.transparency, config.window_list),
+            (32, 70, WindowListMode::Thumbnails)
+        );
+        // An edit changes its own key and leaves the rest of the file as it was.
+        let edited = store.set("max_results", 9.into()).unwrap();
+        assert_eq!(
+            edited,
+            Config {
+                max_results: 9,
+                ..config
+            }
+        );
+        assert_eq!(
+            std::fs::read_to_string(&store.path).unwrap(),
+            OLD_CONFIG.replace("max_results = 6", "max_results = 9")
+        );
+    }
+
+    #[test]
+    fn errors_name_the_line_or_key_at_fault() {
+        assert!(parse("hotkey = 'Alt+Space'\ntheme = [").unwrap_err().contains("line 2"));
+        for (text, key) in [
+            ("theme = 'blue'", "theme: "),
+            ("hotkey = 'Alt+Space'\nshow_recent = 'yes'", "show_recent: "),
+            ("file_search_exclude = [42]", "file_search_exclude: "),
+            ("dock_color = 'blue'", "dock_color \"blue\""),
+            ("highlight_color = '#12'", "highlight_color \"#12\""),
+        ] {
+            let error = parse(text).unwrap_err();
+            assert!(error.starts_with("config.toml: ") && error.contains(key), "{error}");
+        }
+    }
 
     #[test]
     fn window_dodging_round_trips_without_changing_autohide() {
@@ -416,7 +300,7 @@ mod tests {
         assert!(config.dock_status_icons.is_empty());
         assert_eq!(config.dock_status_group, ["sound", "battery", "wifi"]);
         assert!(std::fs::read_to_string(&store.path).unwrap().contains("# keep me"));
-        let old = Config::from_document(&"".parse().unwrap()).unwrap();
+        let old = parse("").unwrap();
         assert_eq!(old.dock_status_group, ["sound", "battery", "wifi", "bluetooth"]);
         assert!(old.dock_status_icons.is_empty());
     }
@@ -426,21 +310,21 @@ mod tests {
         let config = Config::default();
         assert_eq!(config.hotkey, "Alt+Space");
         assert_eq!(config.max_results, 8);
-        assert_eq!(config.theme, "system");
-        assert_eq!(config.backdrop, "acrylic");
+        assert_eq!(config.theme, Theme::System);
+        assert_eq!(config.backdrop, Backdrop::Acrylic);
         assert!(config.show_recent && config.file_search);
         assert_eq!(config.file_search_exclude.len(), 14);
-        assert_eq!(config.position, "bottom");
+        assert_eq!(config.position, Position::Bottom);
         assert!(config.dock && config.dock_autohide && config.hide_taskbar);
         assert!(config.dock_search_button);
         assert_eq!(config.dock_icon_size, 32);
         // A config from Wisp 0.3 has no dock keys and keeps the taskbar, as in the launcher.
-        let old = Config::from_document(&"hotkey = 'Alt+Space'".parse().unwrap()).unwrap();
+        let old = parse("hotkey = 'Alt+Space'").unwrap();
         assert!(!old.dock && !old.hide_taskbar);
-        assert_eq!(old.position, "center");
+        assert_eq!(old.position, Position::Center);
         assert_eq!(old.max_results, config.max_results);
-        assert_eq!(config.window_list, "thumbnails");
-        assert_eq!(Config::from_document(&DEFAULT_CONFIG.parse().unwrap()).unwrap(), config);
+        assert_eq!(config.window_list, WindowListMode::Thumbnails);
+        assert_eq!(parse(DEFAULT_CONFIG).unwrap(), config);
     }
 
     #[test]
@@ -535,7 +419,7 @@ mod tests {
         assert!(!store.path.exists());
         assert_eq!(
             store.set("window_list", "thumbnails".into()).unwrap().window_list,
-            "thumbnails"
+            WindowListMode::Thumbnails
         );
         assert!(validate_url("https://example.com/?q={query}").is_ok());
         assert!(validate_url("https://example.com/?q={QUERY}").is_err());
@@ -546,27 +430,25 @@ mod tests {
             "#1E3A8AC0"
         );
         assert_eq!(store.set("dock_color", "".into()).unwrap().dock_color, "");
-        assert_eq!(color_parts("#1E3A8A"), Some((0x1E3A8A, 0xBF)));
-        assert_eq!(color_parts("#1E3A8A40"), Some((0x1E3A8A, 0x40)));
-        assert_eq!(color_parts(""), None);
     }
 
     #[test]
     fn matches_launcher_result_clamping_and_rejects_negative_numbers() {
         for (value, expected) in [(0, 1), (30, 20), (5, 5)] {
-            let doc = format!("max_results = {value}").parse().unwrap();
-            assert_eq!(Config::from_document(&doc).unwrap().max_results, expected);
+            assert_eq!(parse(&format!("max_results = {value}")).unwrap().max_results, expected);
         }
-        assert!(Config::from_document(&"max_results = -1".parse().unwrap()).is_err());
-        // The launcher reads the size as unsigned, so Settings rejects a negative one too.
-        assert!(Config::from_document(&"dock_icon_size = -1".parse().unwrap()).is_err());
+        // Sizes and counts are unsigned, so a negative one is an error.
+        assert!(parse("max_results = -1").unwrap_err().contains("max_results"));
+        assert!(parse("dock_icon_size = -1").unwrap_err().contains("dock_icon_size"));
     }
 
     #[test]
     fn clamps_app_icon_size_to_supported_range() {
         for (value, expected) in [(0, 24), (24, 24), (32, 32), (40, 40), (100, 40)] {
-            let doc = format!("dock_icon_size = {value}").parse().unwrap();
-            assert_eq!(Config::from_document(&doc).unwrap().dock_icon_size, expected);
+            assert_eq!(
+                parse(&format!("dock_icon_size = {value}")).unwrap().dock_icon_size,
+                expected
+            );
         }
     }
 
@@ -595,8 +477,7 @@ mod tests {
         assert!(store.set("dock_margin", 25.into()).is_err());
         assert!(store.set("dock_margin", (-1).into()).is_err());
         assert!(std::fs::read_to_string(&store.path).unwrap().contains("# keep me"));
-        let doc = "dock_margin = 90".parse().unwrap();
-        assert_eq!(Config::from_document(&doc).unwrap().dock_margin, 24);
+        assert_eq!(parse("dock_margin = 90").unwrap().dock_margin, 24);
     }
 
     #[test]
@@ -609,8 +490,7 @@ mod tests {
         assert_eq!(store.set("dock_edge", "right".into()).unwrap().dock_edge, "right");
         assert!(store.set("dock_edge", "top".into()).is_err());
         assert!(std::fs::read_to_string(&store.path).unwrap().contains("# keep me"));
-        let doc = "dock_edge = 'top'".parse().unwrap();
-        assert_eq!(Config::from_document(&doc).unwrap().dock_edge, "bottom");
+        assert_eq!(parse("dock_edge = 'top'").unwrap().dock_edge, "bottom");
         assert_eq!(crate::dock::logic::Edge::try_parse("  ToP "), None);
         std::fs::write(&store.path, "dock_edge = 'top'\n").unwrap();
         assert_eq!(store.set("dock_edge", " LEFT ".into()).unwrap().dock_edge, " LEFT ");

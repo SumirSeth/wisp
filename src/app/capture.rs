@@ -32,56 +32,51 @@ pub(super) fn start(l: &mut Launcher) {
     if !active() {
         return;
     }
-    unsafe {
-        if !matches!(
-            util::perf::hook("WISP_CAPTURE_SCENARIO").as_deref(),
-            Some("hidden" | "reel")
-        ) && let Some(dock) = &mut l.dock
-        {
-            dock.hold(
-                None,
-                util::perf::hook("WISP_CAPTURE_DOCK_PART").as_deref(),
-                util::perf::hook("DOCK_DEMO_DPI").and_then(|s| s.parse().ok()),
-            );
-        }
-        if let Some(query) = util::perf::hook("WISP_CAPTURE_QUERY") {
-            l.editor.insert(&query);
-        }
-        SetTimer(
-            Some(l.hwnd),
-            END_TIMER,
-            util::perf::hook("WISP_CAPTURE_DURATION_MS")
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(3500),
+    let scenario = util::perf::hook("WISP_CAPTURE_SCENARIO");
+    let scenario = scenario.as_deref();
+    if !matches!(scenario, Some("hidden" | "reel"))
+        && let Some(dock) = &mut l.dock
+    {
+        dock.hold(
             None,
+            util::perf::hook("WISP_CAPTURE_DOCK_PART").as_deref(),
+            util::perf::hook("DOCK_DEMO_DPI").and_then(|s| s.parse().ok()),
         );
-        #[cfg(feature = "perf-trace")]
-        if let Some(scenario) = util::perf::hook("WISP_PERF_SCENARIO") {
-            if scenario.ends_with("hidden")
-                && let Some(dock) = &mut l.dock
-            {
-                dock.hide();
-                dock.show();
-            }
-            if !scenario.starts_with("idle") {
-                SetTimer(Some(l.hwnd), PERF_TIMER, 250, None);
-            }
+    }
+    if let Some(query) = util::perf::hook("WISP_CAPTURE_QUERY") {
+        l.editor.insert(&query);
+    }
+    set_timer(
+        l.hwnd,
+        END_TIMER,
+        util::perf::hook("WISP_CAPTURE_DURATION_MS")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(3500),
+    );
+    #[cfg(feature = "perf-trace")]
+    if let Some(scenario) = util::perf::hook("WISP_PERF_SCENARIO") {
+        if scenario.ends_with("hidden")
+            && let Some(dock) = &mut l.dock
+        {
+            dock.hide();
+            dock.show();
         }
-        if util::perf::hook("WISP_CAPTURE_SCENARIO").as_deref() == Some("reel") {
-            // The app icons load during the first 4 s.
-            SetTimer(Some(l.hwnd), REEL_TIMER, 4000, None);
-        } else if util::perf::hook_on("WISP_CAPTURE_SCENARIO") {
-            SetTimer(
-                Some(l.hwnd),
-                SCENARIO_TIMER,
-                if util::perf::hook("WISP_CAPTURE_SCENARIO").as_deref() == Some("now") {
-                    400
-                } else {
-                    45
-                },
-                None,
-            );
+        if !scenario.starts_with("idle") {
+            set_timer(l.hwnd, PERF_TIMER, 250);
         }
+    }
+    match scenario {
+        // The app icons load during the first 4 s.
+        Some("reel") => set_timer(l.hwnd, REEL_TIMER, 4000),
+        Some("now") => set_timer(l.hwnd, SCENARIO_TIMER, 400),
+        Some(_) => set_timer(l.hwnd, SCENARIO_TIMER, 45),
+        None => {}
+    }
+}
+
+fn set_timer(hwnd: HWND, id: usize, ms: u32) {
+    unsafe {
+        SetTimer(Some(hwnd), id, ms, None);
     }
 }
 
@@ -184,7 +179,7 @@ fn scenario_end() {
         );
         if scenario == "now" {
             l.load_surfaces();
-            if let Some(index) = l.surfaces.specs.iter().position(|s| s.title == "Now") {
+            if let Some(index) = l.surface_named("Now") {
                 l.open_surface(index);
             }
         } else if scenario == "slide" {
@@ -213,10 +208,7 @@ fn reel_step(hwnd: HWND) {
             s.get()
         });
         if step == 1 {
-            let interval = (REEL_MS as f32 * util::perf::slowdown()) as u32;
-            unsafe {
-                SetTimer(Some(l.hwnd), REEL_TIMER, interval, None);
-            }
+            set_timer(l.hwnd, REEL_TIMER, (REEL_MS as f32 * util::perf::slowdown()) as u32);
         }
         // Steps of REEL_MS: the hidden dock slides in, grows into the
         // launcher, takes a query, then shrinks back into the dock.

@@ -98,14 +98,15 @@ pub fn identify(devices: &mut [Device]) {
                 && let Ok(id) = endpoint.GetId()
             {
                 device.connected = endpoint.GetState().is_ok_and(|s| s == DEVICE_STATE_ACTIVE);
-                device.audio_id = id.to_string().ok();
-                CoTaskMemFree(Some(id.0.cast()));
+                device.audio_id = crate::util::take_co_string(id);
             }
         }
     }
 }
 
 pub fn set(id: &str, on: bool) -> std::result::Result<(), String> {
+    // Whatever the outcome, the connected devices may have changed.
+    super::bluetooth::forget_connected();
     unsafe {
         let run = || -> Result<()> {
             let enumerator: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;

@@ -255,9 +255,12 @@ const PAGES: &[(&str, &str, &str, &str)] = &[
 
 struct Page {
     title: String,
-    english: &'static str,
-    extra: &'static str,
     link: &'static str,
+    /// The localized and English titles in lowercase, to rank a query that starts one.
+    lower: [String; 2],
+    /// Lowercase words of both titles and the extra search words. Kept so
+    /// typing doesn't split and lowercase every page on each keystroke.
+    words: Vec<String>,
 }
 
 static LOCALIZED: OnceLock<Vec<Page>> = OnceLock::new();
@@ -277,15 +280,26 @@ fn pages() -> &'static [Page] {
 fn load_pages(mut resolve: impl FnMut(&str) -> Option<String>) -> Vec<Page> {
     PAGES
         .iter()
-        .map(|&(english, extra, link, resource)| Page {
-            title: resource
+        .map(|&(english, extra, link, resource)| {
+            let title = resource
                 .split('|')
                 .find_map(&mut resolve)
                 .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| english.into()),
-            english,
-            extra,
-            link,
+                .unwrap_or_else(|| english.into());
+            let lower = [title.to_lowercase(), english.to_lowercase()];
+            let words = lower
+                .iter()
+                .flat_map(|name| name.split(|c: char| !c.is_alphanumeric()))
+                .chain(extra.split(' '))
+                .filter(|w| !w.is_empty())
+                .map(str::to_owned)
+                .collect();
+            Page {
+                title,
+                link,
+                lower,
+                words,
+            }
         })
         .collect()
 }
@@ -326,23 +340,14 @@ fn find_in<'a>(pages: &'a [Page], query: &str) -> Vec<(&'a str, &'static str)> {
     }
     let mut found: Vec<_> = pages
         .iter()
-        .filter_map(|page| {
-            let title = page.title.to_lowercase();
-            let english = page.english.to_lowercase();
-            let words: Vec<_> = title
-                .split(|c: char| !c.is_alphanumeric())
-                .chain(english.split(|c: char| !c.is_alphanumeric()))
-                .chain(page.extra.split(' '))
-                .filter(|w| !w.is_empty())
-                .collect();
+        .filter(|page| {
             query
                 .split_whitespace()
-                .all(|q| words.iter().any(|w| w.starts_with(q)))
-                .then_some((
-                    !(title.starts_with(&query) || english.starts_with(&query)),
-                    page.title.as_str(),
-                    page.link,
-                ))
+                .all(|q| page.words.iter().any(|w| w.starts_with(q)))
+        })
+        .map(|page| {
+            let starts_a_title = page.lower.iter().any(|name| name.starts_with(&query));
+            (!starts_a_title, page.title.as_str(), page.link)
         })
         .collect();
     found.sort();
@@ -432,9 +437,9 @@ mod tests {
         let started = std::time::Instant::now();
         preload();
         let pages = pages();
-        for (page, &(_, _, _, resource)) in pages.iter().zip(PAGES) {
+        for (page, &(english, _, _, resource)) in pages.iter().zip(PAGES) {
             let name = resource.split('|').find_map(localized_name);
-            println!("{} -> {:?}", page.english, name);
+            println!("{english} -> {name:?} (shown as {})", page.title);
             assert!(name.is_some(), "{resource}");
         }
         println!("Settings names loaded and checked in {:?}", started.elapsed());

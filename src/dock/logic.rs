@@ -1695,8 +1695,23 @@ impl RowLayout {
         }
     }
 
-    pub fn part_hit(self, x: f32, y: f32, parts: &[Part], scale: f32) -> Option<Part> {
-        parts.iter().copied().find(|&part| {
+    /// The row's status parts, in order: the notification area while the dock
+    /// hosts it, the matrix if anything is in it, the clock, then each item
+    /// with an icon of its own. Lazy, because every paint and pointer move asks.
+    pub fn parts(self) -> impl DoubleEndedIterator<Item = Part> {
+        let StatusPlacement { group, icons } = self.status;
+        parts(self.tray)
+            .filter(move |&part| part != Part::Status || group.contains(&true))
+            .chain(
+                STATUS_ITEMS
+                    .into_iter()
+                    .filter(move |&item| icons[item as usize])
+                    .map(Part::Icon),
+            )
+    }
+
+    pub fn part_hit(self, x: f32, y: f32, parts: impl IntoIterator<Item = Part>, scale: f32) -> Option<Part> {
+        parts.into_iter().find(|&part| {
             self.part_left(part, scale)
                 .is_some_and(|left| self.part_contains(part, scale, left, x, y))
         })
@@ -1782,31 +1797,27 @@ pub fn status_cell(index: usize, edge: Edge) -> (f32, f32) {
         HEIGHT / 2.0 - size + (index / 2) as f32 * size,
     )
 }
-/// Visible matrix cells in home order.
-pub fn status_cells(group: [bool; 4], edge: Edge) -> Vec<(StatusItem, f32, f32, f32)> {
+/// Visible matrix cells in home order: each item, its top-left and its size.
+pub fn status_cells(group: [bool; 4], edge: Edge) -> impl Iterator<Item = (StatusItem, f32, f32, f32)> {
     let count = group.iter().filter(|&&shown| shown).count();
     let width = Part::Status.width(edge);
     let cell = status_cell_size(edge);
-    let mut cells = Vec::new();
-    for (i, item) in STATUS_ITEMS.into_iter().enumerate() {
-        if !group[i] {
-            continue;
-        }
-        let (x, y, size) = match count {
-            1 => ((width - 28.0) / 2.0, 14.0, 28.0),
-            2 => (
-                width / 2.0 - cell + cells.len() as f32 * cell,
-                (HEIGHT - cell) / 2.0,
-                cell,
-            ),
-            _ => {
-                let (x, y) = status_cell(i, edge);
-                (x, y, cell)
-            }
-        };
-        cells.push((item, x, y, size));
-    }
-    cells
+    STATUS_ITEMS
+        .into_iter()
+        .enumerate()
+        .filter(move |&(home, _)| group[home])
+        .enumerate()
+        .map(move |(shown, (home, item))| {
+            let (x, y, size) = match count {
+                1 => ((width - 28.0) / 2.0, 14.0, 28.0),
+                2 => (width / 2.0 - cell + shown as f32 * cell, (HEIGHT - cell) / 2.0, cell),
+                _ => {
+                    let (x, y) = status_cell(home, edge);
+                    (x, y, cell)
+                }
+            };
+            (item, x, y, size)
+        })
 }
 pub const CLOCK_W: f32 = 78.0;
 /// The window list above an app icon: its padding, one row per window, and
@@ -2070,14 +2081,14 @@ impl TrayLayout {
 }
 
 /// The tray, fixed status matrix and clock, in order.
-pub fn parts(tray: Option<TrayLayout>) -> Vec<Part> {
+pub fn parts(tray: Option<TrayLayout>) -> impl DoubleEndedIterator<Item = Part> {
     let tray = tray.map(|tray| {
         tray.overflow
             .then_some(Part::Chevron)
             .into_iter()
             .chain((0..tray.inline.min(MAX_INLINE)).map(Part::Tray))
     });
-    tray.into_iter().flatten().chain([Part::Status, Part::Clock]).collect()
+    tray.into_iter().flatten().chain([Part::Status, Part::Clock])
 }
 
 /// The notification-area flyout: a grid of cells, as in Windows 11.
@@ -2156,8 +2167,25 @@ pub fn wheel_volume(percent: u32, delta: i32) -> (u32, i32) {
     ((percent as i32 + steps).clamp(0, 100) as u32, delta % WHEEL_PER_PERCENT)
 }
 
-/// Wheel travel that switches one desktop: a mouse wheel's notch.
-pub const DESKTOP_NOTCH: i32 = 120;
+/// Spends whole notches of the accumulated wheel `delta` on the apps'
+/// `scroll`: a notch down brings the next app in, a notch up the one before,
+/// within `max`. Returns the new scroll with the leftover delta, so a
+/// precision touchpad's small steps add up to a notch instead of each
+/// counting as one.
+pub fn wheel_scroll(scroll: usize, max: usize, delta: i32) -> (usize, i32) {
+    let notches = delta / WHEEL_NOTCH;
+    let by = notches.unsigned_abs() as usize;
+    let scroll = if notches < 0 {
+        scroll.saturating_add(by).min(max)
+    } else {
+        scroll.saturating_sub(by)
+    };
+    (scroll, delta % WHEEL_NOTCH)
+}
+
+/// One notch of a mouse wheel, `WHEEL_DELTA`: the travel that scrolls the
+/// apps by one or switches one desktop.
+pub const WHEEL_NOTCH: i32 = 120;
 
 /// Adds wheel `delta` to the `travel` so far, negative toward the right.
 /// Returns whether to switch right or left once a notch is complete, and the
@@ -2168,7 +2196,7 @@ pub fn wheel_desktop(travel: i32, delta: i32) -> (Option<bool>, i32) {
     } else {
         travel + delta
     };
-    if travel.abs() >= DESKTOP_NOTCH {
+    if travel.abs() >= WHEEL_NOTCH {
         (Some(travel < 0), 0)
     } else {
         (None, travel)
@@ -2561,13 +2589,13 @@ mod tests {
                 assert_eq!(row.part_width(part, scale), width);
                 if let Some(previous) = end {
                     assert_eq!(left, previous + 2.0 * scale);
-                    assert_eq!(row.part_hit(left - scale, 28.0 * scale, &[part], scale), None);
+                    assert_eq!(row.part_hit(left - scale, 28.0 * scale, [part], scale), None);
                 }
                 assert_eq!(
-                    row.part_hit(left + width - 0.1, 28.0 * scale, &[part], scale),
+                    row.part_hit(left + width - 0.1, 28.0 * scale, [part], scale),
                     Some(part)
                 );
-                assert_eq!(row.part_hit(left + width, 28.0 * scale, &[part], scale), None);
+                assert_eq!(row.part_hit(left + width, 28.0 * scale, [part], scale), None);
                 assert_eq!(row.section_at(left + width - 0.1, scale), Section::Icon(item));
                 assert_eq!(
                     row.section_target(Section::Apps, left + width / 2.0, scale),
@@ -2651,7 +2679,7 @@ mod tests {
                 assert_eq!(row.section_at(left, scale), section);
                 assert_eq!(row.section_at(left + 14.0 * scale, scale), section);
                 assert_eq!(
-                    row.part_hit(left + 27.0 * scale, 28.0 * scale, &[part], scale),
+                    row.part_hit(left + 27.0 * scale, 28.0 * scale, [part], scale),
                     Some(part)
                 );
             }
@@ -2698,7 +2726,7 @@ mod tests {
         }
         for mask in 0u8..16 {
             let group = std::array::from_fn(|i| mask & (1 << i) != 0);
-            let cells = status_cells(group, Edge::Bottom);
+            let cells: Vec<_> = status_cells(group, Edge::Bottom).collect();
             assert_eq!(cells.len(), mask.count_ones() as usize);
             for (at, &(item, x, y, size)) in cells.iter().enumerate() {
                 assert!(group[item as usize]);
@@ -2731,7 +2759,7 @@ mod tests {
                         assert_eq!(row.part_left(part, scale).is_some(), icons[item as usize]);
                         if let Some(left) = row.part_left(part, scale) {
                             assert_eq!(
-                                row.part_hit(left + OWN_ICON_W * scale / 2.0, HEIGHT * scale / 2.0, &[part], scale),
+                                row.part_hit(left + OWN_ICON_W * scale / 2.0, HEIGHT * scale / 2.0, [part], scale),
                                 Some(part)
                             );
                         }
@@ -2836,7 +2864,7 @@ mod tests {
                             order,
                             tray,
                         };
-                        let parts = parts(tray);
+                        let parts: Vec<_> = parts(tray).collect();
                         let mut end = pad(scale);
                         for (index, (section, left, width)) in row.sections(scale).enumerate() {
                             assert_eq!(left, end + if index == 0 { 0.0 } else { separator_width(scale) });
@@ -2844,7 +2872,7 @@ mod tests {
                             if index > 0 {
                                 let gap = left - separator_width(scale) / 2.0;
                                 assert_eq!(row.hit(gap, 10.0, scale), None);
-                                assert_eq!(row.part_hit(gap, 10.0, &parts, scale), None);
+                                assert_eq!(row.part_hit(gap, 10.0, parts.iter().copied(), scale), None);
                             }
                             end = left + width;
                         }
@@ -2852,11 +2880,11 @@ mod tests {
                         for index in 0..=count {
                             let x = row.left(index, scale) + slot(scale) / 2.0;
                             assert_eq!(row.hit(x, 10.0, scale), Some(index));
-                            assert_eq!(row.part_hit(x, 10.0, &parts, scale), None);
+                            assert_eq!(row.part_hit(x, 10.0, parts.iter().copied(), scale), None);
                         }
                         for part in &parts {
                             let x = row.part_left(*part, scale).unwrap() + part.width(row.edge) * scale / 2.0;
-                            assert_eq!(row.part_hit(x, 10.0, &parts, scale), Some(*part));
+                            assert_eq!(row.part_hit(x, 10.0, parts.iter().copied(), scale), Some(*part));
                             assert_eq!(row.hit(x, 10.0, scale), None);
                         }
                         if count > 0 {
@@ -2906,7 +2934,7 @@ mod tests {
 
     #[test]
     fn matrix_cells_fit_and_hit_one_slot() {
-        let parts = parts(None);
+        let parts: Vec<_> = parts(None).collect();
         for scale in [0.75, 1.0, 1.25, 2.0] {
             let row = RowLayout {
                 launcher: true,
@@ -2930,7 +2958,12 @@ mod tests {
                 assert_eq!((x, y), expected);
                 assert!(x + STATUS_CELL <= STATUS_W && y + STATUS_CELL <= HEIGHT);
                 assert_eq!(
-                    row.part_hit(left + (x + 9.0) * scale, (y + 9.0) * scale, &parts, scale),
+                    row.part_hit(
+                        left + (x + 9.0) * scale,
+                        (y + 9.0) * scale,
+                        parts.iter().copied(),
+                        scale
+                    ),
                     Some(Part::Status)
                 );
             }
@@ -3611,6 +3644,19 @@ mod tests {
         assert_eq!(wheel_volume(50, -70), (49, -10));
     }
     #[test]
+    fn wheel_scrolls_the_apps_one_a_notch() {
+        // Down brings in the next app, up the one before, within the ends.
+        assert_eq!(wheel_scroll(2, 5, -120), (3, 0));
+        assert_eq!(wheel_scroll(2, 5, 120), (1, 0));
+        assert_eq!(wheel_scroll(5, 5, -120), (5, 0));
+        assert_eq!(wheel_scroll(0, 5, 120), (0, 0));
+        assert_eq!(wheel_scroll(2, 5, -480), (5, 0));
+        // Precision touchpads send fractions of a notch, which add up.
+        assert_eq!(wheel_scroll(2, 5, -50), (2, -50));
+        assert_eq!(wheel_scroll(2, 5, -50 - 50 - 50), (3, -30));
+        assert_eq!(wheel_scroll(2, 5, 90 + 40), (1, 10));
+    }
+    #[test]
     fn wheel_switches_one_desktop_a_notch() {
         // Down and touchpad swipes right go to the desktop on the right.
         assert_eq!(wheel_desktop(0, -120), (Some(true), 0));
@@ -3625,10 +3671,11 @@ mod tests {
     }
     #[test]
     fn tray_sits_between_apps_and_status() {
-        let tray = parts(Some(TrayLayout {
+        let tray: Vec<_> = parts(Some(TrayLayout {
             inline: 2,
             overflow: true,
-        }));
+        }))
+        .collect();
         assert_eq!(
             tray,
             [Part::Chevron, Part::Tray(0), Part::Tray(1), Part::Status, Part::Clock]
@@ -3652,28 +3699,40 @@ mod tests {
         let chevron = row.part_left(Part::Chevron, 1.0).unwrap();
         assert_eq!(chevron, 147.0);
         assert_eq!(row.part_left(Part::Tray(0), 1.0), Some(169.0));
-        assert_eq!(row.part_hit(chevron + 1.0, 20.0, &tray, 1.0), Some(Part::Chevron));
-        assert_eq!(row.part_hit(chevron + 1.0, 55.0, &tray, 1.0), Some(Part::Chevron));
-        assert_eq!(row.part_hit(170.0, 55.0, &tray, 1.0), Some(Part::Tray(0)));
+        assert_eq!(
+            row.part_hit(chevron + 1.0, 20.0, tray.iter().copied(), 1.0),
+            Some(Part::Chevron)
+        );
+        assert_eq!(
+            row.part_hit(chevron + 1.0, 55.0, tray.iter().copied(), 1.0),
+            Some(Part::Chevron)
+        );
+        assert_eq!(
+            row.part_hit(170.0, 55.0, tray.iter().copied(), 1.0),
+            Some(Part::Tray(0))
+        );
         let status = row.part_left(Part::Status, 1.0).unwrap();
         assert_eq!(status, 228.0);
-        assert_eq!(row.part_hit(status - 1.0, 20.0, &tray, 1.0), None);
-        assert_eq!(row.part_hit(status + 1.0, 55.0, &tray, 1.0), Some(Part::Status));
+        assert_eq!(row.part_hit(status - 1.0, 20.0, tray.iter().copied(), 1.0), None);
+        assert_eq!(
+            row.part_hit(status + 1.0, 55.0, tray.iter().copied(), 1.0),
+            Some(Part::Status)
+        );
         // Inline icons are capped; hidden icons still need the chevron.
         assert_eq!(
             parts(Some(TrayLayout {
                 inline: 9,
                 overflow: true
             }))
-            .len(),
+            .count(),
             8
         );
-        assert_eq!(
+        assert!(
             parts(Some(TrayLayout {
                 inline: 0,
                 overflow: true
-            })),
-            [Part::Chevron, Part::Status, Part::Clock]
+            }))
+            .eq([Part::Chevron, Part::Status, Part::Clock])
         );
     }
     #[test]
@@ -3704,22 +3763,53 @@ mod tests {
             assert_eq!(row.part_left(Part::Status, 1.0), Some(status_left));
         }
         let empty = row(0, false);
-        assert_eq!(parts(empty.tray), [Part::Status, Part::Clock]);
+        assert!(parts(empty.tray).eq([Part::Status, Part::Clock]));
         assert_eq!(empty.section_left(Section::Tray, 1.0), None);
         assert_eq!(empty.part_left(Part::Chevron, 1.0), None);
         assert_eq!(empty.part_left(Part::Tray(0), 1.0), None);
         let shown = row(2, false);
-        let shown_parts = parts(shown.tray);
+        let shown_parts: Vec<_> = parts(shown.tray).collect();
         assert_eq!(shown_parts, [Part::Tray(0), Part::Tray(1), Part::Status, Part::Clock]);
         assert_eq!(shown.part_left(Part::Chevron, 1.0), None);
         assert_eq!(shown.part_left(Part::Tray(0), 1.0), Some(5.0));
         assert_eq!(shown.part_left(Part::Tray(1), 1.0), Some(32.0));
-        assert_eq!(shown.part_hit(5.0, 20.0, &shown_parts, 1.0), Some(Part::Tray(0)));
-        assert_eq!(shown.part_hit(32.0, 20.0, &shown_parts, 1.0), Some(Part::Tray(1)));
-        assert_eq!(shown.part_hit(59.0, 20.0, &shown_parts, 1.0), None);
+        assert_eq!(
+            shown.part_hit(5.0, 20.0, shown_parts.iter().copied(), 1.0),
+            Some(Part::Tray(0))
+        );
+        assert_eq!(
+            shown.part_hit(32.0, 20.0, shown_parts.iter().copied(), 1.0),
+            Some(Part::Tray(1))
+        );
+        assert_eq!(shown.part_hit(59.0, 20.0, shown_parts.iter().copied(), 1.0), None);
         assert_eq!(shown.width(1.5), 291.0);
         assert_eq!(shown.part_left(Part::Tray(1), 1.5), Some(48.0));
-        assert_eq!(parts(None), [Part::Status, Part::Clock]);
+        assert!(parts(None).eq([Part::Status, Part::Clock]));
+        // The row's own list follows where each status item is placed: an
+        // empty matrix goes, and an item out on its own comes after the clock.
+        let placed = |group, icons| RowLayout {
+            status: StatusPlacement { group, icons },
+            ..shown
+        };
+        assert!(shown.parts().eq(shown_parts.iter().copied()));
+        assert!(
+            placed([true, false, true, true], [false, true, false, false])
+                .parts()
+                .eq([
+                    Part::Tray(0),
+                    Part::Tray(1),
+                    Part::Status,
+                    Part::Clock,
+                    Part::Icon(STATUS_ITEMS[1])
+                ])
+        );
+        assert!(
+            placed([false; 4], [true; 4])
+                .parts()
+                .skip(2)
+                .eq([Part::Clock].into_iter().chain(STATUS_ITEMS.map(Part::Icon)))
+        );
+        assert_eq!(placed([false; 4], [false; 4]).parts().next_back(), Some(Part::Clock));
     }
     #[test]
     fn flyout_grid_wraps_at_five() {

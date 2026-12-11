@@ -1,7 +1,37 @@
 //! Drawing for the fixed quick-settings grid. Text layouts live with the target.
 use super::*;
 use crate::surface::quick::Slot;
-type TextCache = HashMap<(String, u8, u32, u32), IDWriteTextLayout>;
+
+/// The grid's text layouts, by font and box size and then by text, so that
+/// finding one borrows the text it is for.
+#[derive(Default)]
+pub(super) struct TextCache {
+    layouts: HashMap<(Font, u32, u32), HashMap<String, IDWriteTextLayout>>,
+    len: usize,
+}
+
+impl TextCache {
+    /// The most layouts kept. The clock and the sliders' levels add up.
+    const MAX: usize = 256;
+
+    fn trim(&mut self) {
+        if self.len > Self::MAX {
+            self.layouts.clear();
+            self.len = 0;
+        }
+    }
+}
+
+/// The text formats the grid draws with.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum Font {
+    Title,
+    Subtitle,
+    Glyph,
+    Value,
+    Hint,
+    Tag,
+}
 
 // Measurements and drawing share the target's layout cache.
 unsafe fn text_layout(
@@ -9,26 +39,29 @@ unsafe fn text_layout(
     fm: &Formats,
     cache: &mut TextCache,
     value: &str,
-    font: u8,
+    font: Font,
     width: f32,
     height: f32,
 ) -> Result<IDWriteTextLayout> {
-    let key = (value.to_string(), font, width.to_bits(), height.to_bits());
-    if !cache.contains_key(&key) {
-        let format = match font {
-            1 => &fm.subtitle,
-            2 => &fm.glyph,
-            3 => &fm.value,
-            4 => &fm.small,
-            5 => &fm.hint,
-            6 => &fm.tag,
-            _ => &fm.title,
-        };
-        cache.insert(key.clone(), unsafe {
-            dw.CreateTextLayout(&wide(value), format, width, height)?
-        });
+    let sized = cache
+        .layouts
+        .entry((font, width.to_bits(), height.to_bits()))
+        .or_default();
+    if let Some(kept) = sized.get(value) {
+        return Ok(kept.clone());
     }
-    Ok(cache[&key].clone())
+    let format = match font {
+        Font::Title => &fm.title,
+        Font::Subtitle => &fm.subtitle,
+        Font::Glyph => &fm.glyph,
+        Font::Value => &fm.value,
+        Font::Hint => &fm.hint,
+        Font::Tag => &fm.tag,
+    };
+    let layout = unsafe { dw.CreateTextLayout(&wide(value), format, width, height)? };
+    sized.insert(value.to_string(), layout.clone());
+    cache.len += 1;
+    Ok(layout)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -90,14 +123,12 @@ pub(super) unsafe fn draw(
                 accent,
             );
         }
-        if cache.len() > 256 {
-            cache.clear();
-        }
+        cache.trim();
         let (mut time_width, mut date_offset, mut battery_width) = (0.0, 0.0, 0.0);
         if let Input::Info { value } = &widget.input {
             if slot == Slot::Clock {
-                let time = text_layout(dw, fm, cache, value, 3, r.w, r.h)?;
-                let date = text_layout(dw, fm, cache, &widget.detail, 1, r.w, r.h)?;
+                let time = text_layout(dw, fm, cache, value, Font::Value, r.w, r.h)?;
+                let date = text_layout(dw, fm, cache, &widget.detail, Font::Subtitle, r.w, r.h)?;
                 let mut metrics = DWRITE_TEXT_METRICS::default();
                 time.GetMetrics(&mut metrics)?;
                 time_width = metrics.width;
@@ -109,7 +140,7 @@ pub(super) unsafe fn draw(
                 date_offset =
                     (date_line[0].height - time_line[0].height) / 2.0 + time_line[0].baseline - date_line[0].baseline;
             } else if slot == Slot::Battery {
-                let label = text_layout(dw, fm, cache, value, 5, r.w, r.h)?;
+                let label = text_layout(dw, fm, cache, value, Font::Hint, r.w, r.h)?;
                 let mut metrics = DWRITE_TEXT_METRICS::default();
                 label.GetMetrics(&mut metrics)?;
                 battery_width = metrics.width;
@@ -119,12 +150,12 @@ pub(super) unsafe fn draw(
         let (mut label_width, mut tag_width) = (0.0, 0.0);
         if matches!(slot, Slot::Radio(_)) && !widget.tag.is_empty() {
             let mut metrics = DWRITE_TEXT_METRICS::default();
-            text_layout(dw, fm, cache, &widget.label, 0, r.w, r.h)?.GetMetrics(&mut metrics)?;
+            text_layout(dw, fm, cache, &widget.label, Font::Title, r.w, r.h)?.GetMetrics(&mut metrics)?;
             label_width = metrics.width;
-            text_layout(dw, fm, cache, &widget.tag, 6, r.w, r.h)?.GetMetrics(&mut metrics)?;
+            text_layout(dw, fm, cache, &widget.tag, Font::Tag, r.w, r.h)?.GetMetrics(&mut metrics)?;
             tag_width = metrics.width;
         }
-        let mut text = |value: &str, font: u8, bounds: D2D_RECT_F, color: &D2D1_COLOR_F| -> Result<()> {
+        let mut text = |value: &str, font: Font, bounds: D2D_RECT_F, color: &D2D1_COLOR_F| -> Result<()> {
             let layout = text_layout(
                 dw,
                 fm,
@@ -148,15 +179,15 @@ pub(super) unsafe fn draw(
         };
         match slot {
             Slot::Hint => {
-                text(&widget.label, 1, tile, &p.subtext)?;
+                text(&widget.label, Font::Subtitle, tile, &p.subtext)?;
             }
             Slot::Clock => {
                 if let Input::Info { value } = &widget.input {
                     // A ten-pixel gap and a shared baseline, independent of font fallback.
-                    text(value, 3, rect(l + 4.0, top, right, bottom), &p.text)?;
+                    text(value, Font::Value, rect(l + 4.0, top, right, bottom), &p.text)?;
                     text(
                         &widget.detail,
-                        1,
+                        Font::Subtitle,
                         rect(
                             l + 4.0 + time_width + 10.0,
                             top + date_offset,
@@ -171,32 +202,47 @@ pub(super) unsafe fn draw(
                 if let Input::Info { value } = &widget.input {
                     text(
                         widget.glyph,
-                        2,
+                        Font::Glyph,
                         rect(right - battery_width - 32.0, top, right - battery_width - 10.0, bottom),
                         &p.subtext,
                     )?;
                     // Inset as far as the time, so the header lines up on both sides.
-                    text(value, 5, rect(l, top, right - 4.0, bottom), &p.subtext)?;
+                    text(value, Font::Hint, rect(l, top, right - 4.0, bottom), &p.subtext)?;
                 }
             }
             Slot::RadioList(_) | Slot::Footer(_) => {
-                text(widget.glyph, 2, rect(l + 8.0, top, right - 8.0, bottom), &p.subtext)?;
-            }
-            Slot::Output => {
-                text(&widget.label, 1, rect(l + 10.0, top, right - 28.0, bottom), &p.subtext)?;
                 text(
                     widget.glyph,
-                    2,
+                    Font::Glyph,
+                    rect(l + 8.0, top, right - 8.0, bottom),
+                    &p.subtext,
+                )?;
+            }
+            Slot::Output => {
+                text(
+                    &widget.label,
+                    Font::Subtitle,
+                    rect(l + 10.0, top, right - 28.0, bottom),
+                    &p.subtext,
+                )?;
+                text(
+                    widget.glyph,
+                    Font::Glyph,
                     rect(right - 24.0, top, right - 8.0, bottom),
                     &p.subtext,
                 )?;
             }
             Slot::Volume | Slot::Brightness => {
-                text(widget.glyph, 2, rect(l + 12.0, top, l + 36.0, bottom), &p.icon)?;
+                text(
+                    widget.glyph,
+                    Font::Glyph,
+                    rect(l + 12.0, top, l + 36.0, bottom),
+                    &p.icon,
+                )?;
                 if let Input::Slider { value, .. } = widget.input {
                     text(
                         &format!("{value}%"),
-                        1,
+                        Font::Subtitle,
                         rect(right - 48.0, top, right - 8.0, bottom),
                         &p.text,
                     )?;
@@ -226,20 +272,20 @@ pub(super) unsafe fn draw(
                     rt.FillRoundedRectangle(&rounded(art, 8.0), brush);
                     text(
                         "\u{E8D6}",
-                        2,
+                        Font::Glyph,
                         rect(l + 16.0, top + 16.0, l + 40.0, top + 40.0),
                         &p.subtext,
                     )?;
                 }
                 text(
                     &widget.label,
-                    0,
+                    Font::Title,
                     rect(l + 54.0, top + 6.0, right - 12.0, top + 26.0),
                     &p.text,
                 )?;
                 text(
                     &widget.detail,
-                    1,
+                    Font::Subtitle,
                     rect(l + 54.0, top + 26.0, right - 12.0, top + 43.0),
                     &p.subtext,
                 )?;
@@ -252,7 +298,7 @@ pub(super) unsafe fn draw(
                             rt.FillRoundedRectangle(&rounded(rect(x, y, x + 32.0, y + 30.0), 6.0), brush);
                             rt.DrawRoundedRectangle(&rounded(rect(x, y, x + 32.0, y + 30.0), 6.0), accent, 1.0, None);
                         }
-                        text(glyph, 2, rect(x + 8.0, y, x + 24.0, y + 30.0), &p.text)?;
+                        text(glyph, Font::Glyph, rect(x + 8.0, y, x + 24.0, y + 30.0), &p.text)?;
                         stops.push((index, stop, Rect { x, y, w: 32.0, h: 30.0 }));
                     }
                 }
@@ -277,7 +323,7 @@ pub(super) unsafe fn draw(
                 );
                 text(
                     widget.glyph,
-                    2,
+                    Font::Glyph,
                     rect(cx - 12.0, cy - 12.0, cx + 12.0, cy + 12.0),
                     if disabled {
                         &muted
@@ -294,17 +340,22 @@ pub(super) unsafe fn draw(
                     (cy - 19.0, cy + 1.0)
                 };
                 if widget.tag.is_empty() {
-                    text(&widget.label, 0, rect(l + 54.0, y0, right - 6.0, y1), label_color)?;
+                    text(
+                        &widget.label,
+                        Font::Title,
+                        rect(l + 54.0, y0, right - 6.0, y1),
+                        label_color,
+                    )?;
                 } else {
                     // The version never gives way; a long title is cut short instead.
                     let end = (l + 54.0 + label_width.ceil()).min(right - 10.0 - tag_width);
-                    text(&widget.label, 0, rect(l + 54.0, y0, end, y1), label_color)?;
-                    text(&widget.tag, 6, rect(end + 4.0, y0, right - 6.0, y1), &p.subtext)?;
+                    text(&widget.label, Font::Title, rect(l + 54.0, y0, end, y1), label_color)?;
+                    text(&widget.tag, Font::Tag, rect(end + 4.0, y0, right - 6.0, y1), &p.subtext)?;
                 }
                 if !widget.detail.is_empty() {
                     text(
                         &widget.detail,
-                        1,
+                        Font::Subtitle,
                         rect(l + 54.0, cy + 1.0, right - 6.0, cy + 18.0),
                         detail_color,
                     )?;
