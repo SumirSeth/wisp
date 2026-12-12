@@ -93,6 +93,9 @@ pub fn layout(controls: &mut [Control], width: f32, welcome: bool) -> f32 {
     let mut channel = 0;
     let mut channels_top = 0.;
     for c in controls {
+        if welcome && matches!(c.id.as_str(), "next" | "back") {
+            continue;
+        }
         if section(c) {
             if y > HEADER + 12. {
                 y += 12.;

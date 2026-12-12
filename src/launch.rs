@@ -102,7 +102,7 @@ pub fn settings(welcome: bool) -> Result<()> {
 
 /// Opens Settings where updates are installed.
 pub fn update_settings() -> Result<()> {
-    post_settings(3)
+    post_settings(crate::native_settings::GENERAL)
 }
 
 /// Asks the launcher's window to open Settings, through its deferred window
