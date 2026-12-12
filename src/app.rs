@@ -3901,6 +3901,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     | dock::WM_SHOW_NOW
                     | dock::WM_SHOW_LAUNCHER
                     | dock::WM_DOCK_SHOW_TASKBAR
+                    | dock::WM_DOCK_RESCAN
                     | WM_DOCK_SPACE_PLACED
                     | taskbar::WM_TASKBAR_SHOW
                     | taskbar::WM_RECOVERY_DONE
@@ -4355,6 +4356,12 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
         }
         dock::WM_DOCK_SHOW_TASKBAR => {
             with_launcher(Launcher::peek_taskbar);
+        }
+        dock::WM_DOCK_RESCAN => {
+            with_launcher(|l| {
+                l.indexer.rescan_for_new_app();
+                l.last_scan = Instant::now();
+            });
         }
         WM_DOCK_SPACE_PLACED => {
             with_launcher(|l| l.dock_space_placed(wparam));

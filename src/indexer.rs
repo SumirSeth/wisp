@@ -5,7 +5,8 @@
 
 use std::collections::HashSet;
 use std::sync::Arc;
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::time::Duration;
 
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Foundation::PROPERTYKEY;
@@ -43,8 +44,19 @@ pub enum IndexEvent {
 }
 
 pub struct Indexer {
-    requests: Sender<()>,
+    requests: Sender<Scan>,
 }
+
+enum Scan {
+    Once,
+    /// A window names an app the list lacks. Windows can list a new app a
+    /// moment after its window opens, so scan again until one appears.
+    ForNewApp,
+}
+
+/// How often, and how many times, to look again for a new app.
+const NEW_APP_RETRY: Duration = Duration::from_secs(2);
+const NEW_APP_TRIES: u32 = 5;
 
 impl Indexer {
     /// Posts `notify_msg` to `hwnd` after each event to wake the message loop.
@@ -59,18 +71,42 @@ impl Indexer {
     }
 
     pub fn rescan(&self) {
-        let _ = self.requests.send(());
+        let _ = self.requests.send(Scan::Once);
+    }
+
+    pub fn rescan_for_new_app(&self) {
+        let _ = self.requests.send(Scan::ForNewApp);
     }
 }
 
-fn worker(requests: Receiver<()>, events: Sender<IndexEvent>, icon_size: i32, notify: impl Fn()) {
+fn worker(requests: Receiver<Scan>, events: Sender<IndexEvent>, icon_size: i32, notify: impl Fn()) {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
     }
     let mut icons_loaded = HashSet::new();
-    while requests.recv().is_ok() {
+    let mut known = HashSet::new();
+    // Scans left while looking for a new app.
+    let mut tries = 0;
+    loop {
+        let request = if tries > 0 {
+            match requests.recv_timeout(NEW_APP_RETRY) {
+                Ok(request) => Some(request),
+                Err(RecvTimeoutError::Timeout) => None,
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
+        } else {
+            match requests.recv() {
+                Ok(request) => Some(request),
+                Err(_) => return,
+            }
+        };
         // One scan handles all pending requests.
-        while requests.try_recv().is_ok() {}
+        for request in request.into_iter().chain(requests.try_iter()) {
+            if matches!(request, Scan::ForNewApp) {
+                tries = NEW_APP_TRIES;
+            }
+        }
+        tries = tries.saturating_sub(1);
 
         let items = match unsafe { enumerate_apps() } {
             Ok(items) => items,
@@ -79,6 +115,14 @@ fn worker(requests: Receiver<()>, events: Sender<IndexEvent>, icon_size: i32, no
                 continue;
             }
         };
+        let ids: HashSet<String> = items.iter().map(|(app, _)| app.id.clone()).collect();
+        if ids != known {
+            // Found the new app, or the list changed for another reason.
+            tries = 0;
+            known = ids;
+        } else if tries > 0 {
+            continue;
+        }
         let apps = items.iter().map(|(app, _)| app.clone()).collect();
         if events.send(IndexEvent::Apps(apps)).is_err() {
             return;

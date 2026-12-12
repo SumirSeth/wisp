@@ -17,8 +17,13 @@ pub enum Source {
     Shield,
 }
 
-fn cache_key(id: &str, source: &Source, size: i32) -> Key {
-    (matches!(source, Source::ShellPath(_)).then(|| id.to_owned()), size)
+/// Keyed by where the icon comes from, not the app: a window can show as its
+/// program before the app list knows its app, such as a new web app.
+fn cache_key(source: &Source, size: i32) -> Key {
+    match source {
+        Source::ShellPath(path) => (Some(path.to_lowercase()), size),
+        Source::Shield => (None, size),
+    }
 }
 
 #[derive(Default)]
@@ -30,8 +35,8 @@ pub struct Artwork {
     posted: Arc<AtomicBool>,
 }
 impl Artwork {
-    pub fn request(&mut self, hwnd: HWND, id: &str, source: Source, size: i32) -> Option<Arc<IconPixels>> {
-        let key = cache_key(id, &source, size);
+    pub fn request(&mut self, hwnd: HWND, source: Source, size: i32) -> Option<Arc<IconPixels>> {
+        let key = cache_key(&source, size);
         if let Some(pixels) = self.cache.get(&key) {
             return pixels.clone();
         }
@@ -106,10 +111,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn shield_key_is_disjoint_from_app_ids() {
-        let shell = Source::ShellPath(String::new());
-        for id in ["", "system:uac", "SYSTEM:UAC"] {
-            assert_ne!(cache_key(id, &shell, 32), cache_key(id, &Source::Shield, 32));
-        }
+    fn keys_follow_the_icon_source() {
+        let shell = |path: &str| Source::ShellPath(path.into());
+        assert_ne!(cache_key(&shell(""), 32), cache_key(&Source::Shield, 32));
+        // A window first shown as its program, then matched to its app, loads the app's icon.
+        let program = cache_key(&shell(r"C:\Helium\chrome.exe"), 32);
+        let app = cache_key(&shell(r"shell:AppsFolder\Helium._crx_abc"), 32);
+        assert_ne!(program, app);
+        assert_eq!(program, cache_key(&shell(r"c:\helium\CHROME.EXE"), 32));
+        assert_ne!(program, cache_key(&shell(r"C:\Helium\chrome.exe"), 48));
     }
 }
