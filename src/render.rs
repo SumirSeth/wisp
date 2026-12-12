@@ -291,6 +291,8 @@ pub struct Cover {
 }
 
 pub struct SurfaceFrame<'a> {
+    pub now_card_backgrounds: bool,
+    pub now_submenu: bool,
     pub widgets: &'a [Widget],
     pub slider_positions: [Option<f32>; 2],
     /// From `nav::layout`, relative to the surface's top-left corner.
@@ -1156,13 +1158,21 @@ unsafe fn draw_frame(
                                     .and_then(|e| e.to_str())
                                     .filter(|e| !e.is_empty() && e.chars().count() <= 4);
                                 if let Some(extension) = extension {
-                                    draw_text(
-                                        rt,
-                                        &extension.to_uppercase(),
-                                        &fm.extension,
-                                        rect(-10.5, 0.0, 10.5, 8.0),
-                                        brush,
-                                    );
+                                    let label = wide(&extension.to_uppercase());
+                                    let layout = dw.CreateTextLayout(&label, &fm.extension, 12.0, 8.0)?;
+                                    let mut metrics = DWRITE_TEXT_METRICS::default();
+                                    layout.GetMetrics(&mut metrics)?;
+                                    // Leave room inside the page stroke, even for wide capitals.
+                                    if metrics.width > 12.0 {
+                                        layout.SetFontSize(
+                                            fm.extension.GetFontSize() * 12.0 / metrics.width,
+                                            DWRITE_TEXT_RANGE {
+                                                startPosition: 0,
+                                                length: label.len() as u32,
+                                            },
+                                        )?;
+                                    }
+                                    rt.DrawTextLayout(at(-6.0, 0.0), &layout, brush, D2D1_DRAW_TEXT_OPTIONS_NONE);
                                 } else {
                                     rt.DrawGeometry(&search.page_lines, brush, 1.25, &search.stroke);
                                 }
@@ -1438,7 +1448,14 @@ unsafe fn draw_surface(
             let tile = d2d(r, ox, dy);
             let (left, top, right) = (tile.left, tile.top, tile.right);
             if focused || !widget.quiet {
-                brush.SetColor(if focused { &p.row_selected } else { &p.tile });
+                let fill = if focused {
+                    p.row_selected
+                } else if s.now_submenu && !s.now_card_backgrounds {
+                    p.subtle_card()
+                } else {
+                    p.tile
+                };
+                brush.SetColor(&fill);
                 rt.FillRoundedRectangle(&rounded(tile, 8.0), brush);
             }
             if focused {

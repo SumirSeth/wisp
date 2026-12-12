@@ -131,8 +131,9 @@ const WINDOWS_HIDE_MS: u32 = 220;
 const FOCUS_TIMER: usize = 112;
 const FOCUS_DONE_TIMER: usize = 113;
 const FOCUS_DONE_MS: u32 = 6000;
+const CARD_HIDE_TIMER: usize = 114;
 /// The last timer ID handled by the dock's wndproc.
-const LAST_TIMER: usize = FOCUS_DONE_TIMER;
+const LAST_TIMER: usize = CARD_HIDE_TIMER;
 const REFRESH_TIMER: usize = 101;
 /// WM_REFRESH's wParam when only other apps' windows changed.
 const REFRESH_WINDOWS: usize = 1;
@@ -538,6 +539,7 @@ struct State {
     dark: bool,
     material: Option<crate::theme::MaterialKey>,
     window_list_mode: WindowListMode,
+    classic_spacing: bool,
     app_icon_size: f32,
     renderer: render::Renderer,
     dpi: u32,
@@ -660,6 +662,8 @@ struct State {
     tip_text: String,
     /// The clock's card while its tooltip shows it.
     card: Option<calendar::Card>,
+    card_aim: logic::PointerTrail,
+    card_hover: Option<usize>,
     /// Cities the clock's card shows the time in.
     clock_zones: Vec<String>,
     focus: Option<FocusTimer>,
@@ -867,6 +871,7 @@ pub fn chosen_screen() -> Option<RECT> {
 /// Dock settings prepared before entering the state mutation.
 #[derive(Clone)]
 pub struct DockConfig {
+    classic_spacing: bool,
     win_number_keys: bool,
     clock_zones: Vec<String>,
     placement: logic::StatusPlacement,
@@ -894,6 +899,7 @@ impl From<&crate::config::Config> for DockConfig {
         let margin = (config.dock_margin as f32).min(logic::MAX_MARGIN);
         let edge = logic::Edge::parse(&config.dock_edge);
         Self {
+            classic_spacing: config.dock_classic_spacing,
             win_number_keys: config.win_number_keys,
             clock_zones: config.clock_zones.clone(),
             placement,
@@ -967,6 +973,7 @@ impl Dock {
             dark: true,
             material: None,
             window_list_mode: WindowListMode::default(),
+            classic_spacing: false,
             app_icon_size: logic::DEFAULT_APP_ICON_SIZE,
             renderer: render::Renderer::new()?,
             dpi: 96,
@@ -1052,6 +1059,8 @@ impl Dock {
             tip_target: None,
             tip_text: String::new(),
             card: None,
+            card_aim: logic::PointerTrail::default(),
+            card_hover: None,
             clock_zones: Vec::new(),
             focus: None,
             focus_done: false,
@@ -1148,7 +1157,7 @@ impl Dock {
             (Popup::Flyout, WS_EX_TOOLWINDOW | WS_EX_TOPMOST, w!("Notification area")),
             (
                 Popup::Tip,
-                WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
+                WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
                 w!("Wisp Dock tooltip"),
             ),
             // The window list takes clicks, but not the focus.
@@ -1454,6 +1463,7 @@ impl Dock {
 
     pub fn configure(&mut self, config: &DockConfig) {
         let DockConfig {
+            classic_spacing,
             win_number_keys,
             clock_zones,
             placement,
@@ -1483,6 +1493,7 @@ impl Dock {
             }
             if s.status_placement == placement
                 && s.order == order
+                && s.classic_spacing == classic_spacing
                 && s.app_icon_size == size
                 && s.window_list_mode == mode
                 && s.search_button == search
@@ -1512,6 +1523,7 @@ impl Dock {
             }
             s.status_placement = placement;
             s.order = order;
+            s.classic_spacing = classic_spacing;
             s.app_icon_size = size;
             s.window_list_mode = mode;
             s.search_button = search;
@@ -2584,7 +2596,7 @@ impl State {
             apps: logic::AppLayout {
                 count: self.count(),
                 pinned: self.pinned.len().saturating_sub(self.scroll).min(self.count()),
-                edge: self.edge,
+                spacing: logic::Spacing::new(self.edge, self.classic_spacing),
             },
             order: self.order,
             status: self.status_placement,
@@ -2767,12 +2779,12 @@ impl State {
         fixed.apps = logic::AppLayout {
             count: 1,
             pinned: 0,
-            edge: self.edge,
+            ..fixed.apps
         };
         let slot_along = fixed.apps.step(layout_scale);
         let available = available - fixed.width(layout_scale) + slot_along
             - if !self.pinned.is_empty() && self.items.len() > self.pinned.len() {
-                logic::separator_width(layout_scale)
+                fixed.apps.spacing.separator(layout_scale)
             } else {
                 0.0
             };
@@ -2852,7 +2864,7 @@ impl State {
         let band = if self.edge.vertical() {
             logic::dock_cross(self.edge, layout_scale)
         } else {
-            logic::slot(layout_scale)
+            self.row_layout().apps.step(layout_scale)
         };
         let band = (band * dpi as f32 / 96.0).round() as i32;
         crate::minimize::set(monitor, crate::minimize::target_rect(self.edge, dock, band));
@@ -3052,7 +3064,7 @@ impl State {
         Some(motion::inline_slot(
             left,
             position,
-            row.edge,
+            row.apps.spacing,
             scale,
             transition,
             self.motion_sample,
@@ -3353,6 +3365,18 @@ impl State {
     }
 
     fn sync_hover_popups(&mut self, now: Instant) {
+        if self.card.is_some() {
+            if self.hover_part == Some(logic::Part::Clock) {
+                unsafe {
+                    let _ = KillTimer(Some(self.hwnd), CARD_HIDE_TIMER);
+                }
+            } else if self.aiming_at_card(now) {
+                unsafe {
+                    SetTimer(Some(self.hwnd), CARD_HIDE_TIMER, logic::AIM_HOLD_MS, None);
+                }
+                return;
+            }
+        }
         let slot = if self.hover_part.is_none() { self.hover } else { None };
         if slot != self.windows_slot && self.aiming_at_windows(now) {
             self.hover_tip(None);
@@ -3477,6 +3501,9 @@ impl State {
     /// Shows the desktops in a pill above the dock for a moment.
     fn show_desktops(&mut self, desktops: desktops::Desktops) {
         self.hide_windows();
+        if self.card.is_some() {
+            self.hide_tip();
+        }
         self.tip_target = None;
         let name = &desktops.names[desktops.current];
         let Ok((width, height)) = self.tip_renderer.measure_desktops(desktops.names.len(), name) else {
@@ -4207,6 +4234,21 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
                     s.show_tip();
                     return LRESULT(0);
                 }
+                WM_TIMER if wp.0 == CARD_HIDE_TIMER => {
+                    let _ = KillTimer(Some(hwnd), CARD_HIDE_TIMER);
+                    if s.card.is_some() && !s.held {
+                        let now = Instant::now();
+                        if let Some(cursor) = cursor_pos() {
+                            if s.over_card(cursor) {
+                                return LRESULT(0);
+                            }
+                            let scale = s.scale();
+                            s.card_aim.record(cursor, now, scale);
+                        }
+                        s.sync_hover_popups(now);
+                    }
+                    return LRESULT(0);
+                }
                 WM_TIMER if wp.0 == DESKTOP_TIMER => {
                     let _ = KillTimer(Some(hwnd), DESKTOP_TIMER);
                     if s.desktop_pill.take().is_some() {
@@ -4323,13 +4365,21 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
                         return LRESULT(0);
                     }
                     let now = Instant::now();
-                    if s.windows_slot.is_some() && IsWindowVisible(s.windows).as_bool() {
+                    if s.card.is_some() {
+                        let mut screen = lparam_point(lp);
+                        let _ = ClientToScreen(hwnd, &mut screen);
+                        let scale = s.scale();
+                        s.card_aim.record(screen, now, scale);
+                    } else if s.windows_slot.is_some() && IsWindowVisible(s.windows).as_bool() {
                         let mut screen = lparam_point(lp);
                         let _ = ClientToScreen(hwnd, &mut screen);
                         s.record_windows_aim(screen, now);
                     }
                     let hover = s.hit(lp);
-                    let hover_part = s.hit_part(lp);
+                    let hover_part = s.hit_part(lp).or_else(|| {
+                        let (along, cross) = s.row_point(lp);
+                        s.row_layout().icon_gap_hover(along, cross, s.layout_scale())
+                    });
                     if s.hover != hover || s.hover_part != hover_part {
                         s.hover = hover;
                         s.hover_part = hover_part;
@@ -4350,7 +4400,11 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
                     s.hover = None;
                     s.hover_part = None;
                     s.animate_hover();
-                    s.hover_tip(None);
+                    if s.card.is_some() {
+                        SetTimer(Some(hwnd), CARD_HIDE_TIMER, WINDOWS_HIDE_MS, None);
+                    } else {
+                        s.hover_tip(None);
+                    }
                     s.leave_windows();
                     let _ = InvalidateRect(Some(hwnd), None, false);
                     return LRESULT(0);
@@ -4532,8 +4586,9 @@ unsafe fn popup_wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
         let kind = GetWindowLongPtrW(hwnd, WINDOW_LONG_PTR_INDEX(0));
         let tip = kind == Popup::Tip as isize;
         if tip {
-            // The tooltip never takes the pointer or the focus.
+            // Only the clock card tracks the pointer. Neither popup takes focus.
             match msg {
+                WM_NCHITTEST if cell.try_borrow().is_ok_and(|s| s.card.is_some()) => return LRESULT(HTCLIENT as isize),
                 WM_NCHITTEST => return LRESULT(HTTRANSPARENT as isize),
                 WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
                 _ => {}
@@ -4709,6 +4764,7 @@ unsafe fn popup_wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
                     tip_text,
                     desktop_pill,
                     card,
+                    card_hover,
                     ..
                 } = &mut *s;
                 let result = if let Some(pill) = desktop_pill.as_ref().filter(|_| tip) {
@@ -4720,7 +4776,7 @@ unsafe fn popup_wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
                         &pill.names[pill.current],
                     )
                 } else if let Some(card) = card.as_ref().filter(|_| tip) {
-                    tip_renderer.draw_card(hwnd, *dpi, palette, card)
+                    tip_renderer.draw_card(hwnd, *dpi, palette, card, *card_hover)
                 } else if tip {
                     tip_renderer.draw_tip(hwnd, *dpi, palette, tip_text)
                 } else {
@@ -4743,6 +4799,26 @@ unsafe fn popup_wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
                     eprintln!("Dock popup paint: {error}");
                 }
                 let _ = EndPaint(hwnd, &paint);
+                return LRESULT(0);
+            }
+            WM_MOUSEMOVE if tip && s.card.is_some() => {
+                let _ = KillTimer(Some(s.hwnd), CARD_HIDE_TIMER);
+                track_leave(hwnd);
+                let (x, y) = s.client_dips(lp);
+                let hover = s
+                    .card
+                    .as_ref()
+                    .and_then(|card| render::card_day_at(x, y, card.days.len()));
+                if hover != s.card_hover {
+                    s.card_hover = hover;
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+                return LRESULT(0);
+            }
+            WM_MOUSELEAVE if tip && s.card.is_some() => {
+                s.card_hover = None;
+                let _ = InvalidateRect(Some(hwnd), None, false);
+                SetTimer(Some(s.hwnd), CARD_HIDE_TIMER, WINDOWS_HIDE_MS, None);
                 return LRESULT(0);
             }
             _ if tip => {}

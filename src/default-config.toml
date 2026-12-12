@@ -93,6 +93,9 @@ window_list = "thumbnails"
 # App icons in the dock, in DIPs (24 to 40).
 dock_icon_size = 32
 
+# Add more space between icons on the bottom dock.
+dock_classic_spacing = false
+
 # Sections from left to right. Drag a section in the dock to change this order.
 dock_order = ["launcher", "apps", "tray", "status", "sound", "battery", "wifi", "bluetooth", "clock"]
 
@@ -108,6 +111,9 @@ dock_color = ""
 # The highlight for selected rows, matched letters, switches and sliders, as
 # "#RRGGBB". Empty follows the Windows accent color.
 highlight_color = ""
+
+# Turn off for lightly tinted cards and Search-style icons in Now and its submenus.
+now_card_backgrounds = true
 
 # How much of the Acrylic or Mica backdrop shows through the launcher, Now and
 # the dock, from 0 (opaque) to 100 (only the blur). Solid ignores it.

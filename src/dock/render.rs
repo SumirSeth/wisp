@@ -497,7 +497,14 @@ impl Renderer {
         (7.0 * CARD_CELL.0 + 2.0 * CARD_PAD, height + CARD_PAD - 2.0)
     }
 
-    pub fn draw_card(&mut self, hwnd: HWND, dpi: u32, palette: &Palette, card: &Card) -> Result<()> {
+    pub fn draw_card(
+        &mut self,
+        hwnd: HWND,
+        dpi: u32,
+        palette: &Palette,
+        card: &Card,
+        hover: Option<usize>,
+    ) -> Result<()> {
         self.paint(hwnd, dpi, palette, |target, formats| {
             background(target, palette);
             let size = unsafe { target.rt.GetSize() };
@@ -537,6 +544,10 @@ impl Renderer {
                     let x = left + (index % 7) as f32 * CARD_CELL.0;
                     let top = y + (index / 7) as f32 * CARD_CELL.1;
                     let cell = rect(x, top, x + CARD_CELL.0, top + CARD_CELL.1);
+                    if hover == Some(index) {
+                        brush.SetColor(&palette.row_selected);
+                        rt.FillRoundedRectangle(&rounded(cell, 6.0), brush);
+                    }
                     let color = if day.today {
                         brush.SetColor(&palette.accent);
                         rt.FillRoundedRectangle(
@@ -956,6 +967,33 @@ const CARD_HEAD: f32 = 18.0;
 const CARD_CELL: (f32, f32) = (28.0, 24.0);
 const CARD_RULE_GAP: f32 = 8.0;
 const CARD_LINE: f32 = 20.0;
+
+pub(super) fn card_day_at(x: f32, y: f32, days: usize) -> Option<usize> {
+    let x = x - CARD_PAD;
+    let y = y - (CARD_PAD + CARD_TITLE + CARD_GAP + CARD_HEAD);
+    if !(0.0..7.0 * CARD_CELL.0).contains(&x) || y < 0.0 {
+        return None;
+    }
+    let index = (y / CARD_CELL.1) as usize * 7 + (x / CARD_CELL.0) as usize;
+    (index < days).then_some(index)
+}
+
+#[test]
+fn calendar_hover_excludes_headers_padding_and_zone_rows() {
+    let top = CARD_PAD + CARD_TITLE + CARD_GAP + CARD_HEAD;
+    for days in [28, 35, 42] {
+        for i in 0..days {
+            let x = CARD_PAD + (i % 7) as f32 * CARD_CELL.0;
+            let y = top + (i / 7) as f32 * CARD_CELL.1;
+            assert_eq!(card_day_at(x, y, days), Some(i));
+            assert_eq!(card_day_at(x + CARD_CELL.0 - 0.1, y + CARD_CELL.1 - 0.1, days), Some(i));
+        }
+        assert_eq!(card_day_at(CARD_PAD, top - 1.0, days), None);
+        assert_eq!(card_day_at(CARD_PAD - 1.0, top, days), None);
+        assert_eq!(card_day_at(CARD_PAD + 7.0 * CARD_CELL.0, top, days), None);
+        assert_eq!(card_day_at(CARD_PAD, top + (days / 7) as f32 * CARD_CELL.1, days), None);
+    }
+}
 /// The desktop pill's dots and spacing, in DIPs.
 const DESKTOP_PAD: f32 = 10.0;
 const DESKTOP_DOT: f32 = 6.0;
@@ -1161,7 +1199,11 @@ fn separator(target: &Target, frame: &Frame, x: f32) {
     let hairline = frame.hairline();
     let x = frame.snap(x - hairline / 2.0);
     let center = frame.layout.cross(frame.layout_scale) / 2.0;
-    let half = 6.0 * frame.layout_scale;
+    let half = if frame.layout.apps.spacing == logic::Spacing::Classic {
+        11.0
+    } else {
+        6.0
+    } * frame.layout_scale;
     unsafe {
         target.brush.SetColor(&D2D1_COLOR_F {
             a: if frame.palette.text.r > 0.5 { 0.14 } else { 0.12 },
@@ -1198,7 +1240,7 @@ unsafe fn draw(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
                 target,
                 frame,
                 frame.layout.left(frame.layout.apps.pinned + 1, frame.layout_scale)
-                    - logic::separator_width(frame.layout_scale) / 2.0,
+                    - frame.layout.apps.spacing.separator(frame.layout_scale) / 2.0,
             );
         }
         let foreground = GetForegroundWindow().0 as isize;
@@ -1506,9 +1548,32 @@ fn draw_status(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
     let mut previous_right = None;
     for (_, left, width) in frame.layout.sections(frame.layout_scale) {
         if previous_right.is_some_and(|right| left - right > frame.layout.own_inner_gap(frame.layout_scale) + 0.01) {
-            separator(target, frame, left - logic::separator_width(frame.layout_scale) / 2.0);
+            separator(
+                target,
+                frame,
+                left - frame.layout.apps.spacing.separator(frame.layout_scale) / 2.0,
+            );
         }
         previous_right = Some(left + width);
+    }
+    let scale = frame.layout_scale;
+    let hovered_icons = frame.layout.hovered_icon_span(*hover_part, scale);
+    if let Some((start, end)) = hovered_icons {
+        let mut color = p.row_selected;
+        color.a *= crate::ease::smoothstep(*hover_part_level);
+        if frame.edge.vertical() {
+            let inset = TILE_TOP * scale;
+            let side = frame.layout.cross(scale);
+            tile_span(
+                target,
+                frame,
+                (inset, start + inset),
+                (side - inset, end - inset),
+                &color,
+            );
+        } else {
+            tile(target, frame, start + 2.0 * scale, end - 2.0 * scale, &color);
+        }
     }
     for part in frame.layout.parts() {
         let Some(left) = frame.layout.part_left(part, frame.layout_scale) else {
@@ -1522,7 +1587,14 @@ fn draw_status(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
                     .and_then(|motion| motion.inline);
                 (
                     shown,
-                    motion::inline_slot(left, index, frame.edge, frame.layout_scale, transition, frame.now),
+                    motion::inline_slot(
+                        left,
+                        index,
+                        frame.layout.apps.spacing,
+                        frame.layout_scale,
+                        transition,
+                        frame.now,
+                    ),
                 )
             })
         } else {
@@ -1560,7 +1632,11 @@ fn draw_status(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
             }
         };
         let open_chevron = part == Part::Chevron && frame.flyout_open;
-        if *hover_part == Some(part) && *hover_part_level > 0.0 && !(open_chevron && frame.edge.vertical()) {
+        if !matches!(part, Part::Icon(_))
+            && *hover_part == Some(part)
+            && *hover_part_level > 0.0
+            && !(open_chevron && frame.edge.vertical())
+        {
             let mut color = p.row_selected;
             color.a *= crate::ease::smoothstep(*hover_part_level) * opacity;
             highlight(&color);
@@ -1594,7 +1670,7 @@ fn draw_status(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
         let upper = rect(left, UPPER.0 * frame.layout_scale, right, UPPER.1 * frame.layout_scale);
         let lower = rect(left, LOWER.0 * frame.layout_scale, right, LOWER.1 * frame.layout_scale);
         // Levels live in the glyphs; numbers appear on hover, or when they need attention.
-        let hovering = matches!(hover_part, Some(Part::Status | Part::Icon(_)));
+        let hovering = hovered_icons.is_some_and(|(start, end)| (start..end).contains(&left));
         let middle = rect(
             left,
             TILE_TOP * frame.layout_scale,
@@ -1628,7 +1704,7 @@ fn draw_status(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
                         Part::Icon(item) => logic::STATUS_ITEMS.map(|candidate| candidate == item),
                         _ => frame.layout.status.group,
                     };
-                    for (item, mut x, y, size) in logic::status_cells(group, frame.edge) {
+                    for (item, mut x, y, size) in logic::status_cells(group, frame.layout.apps.spacing) {
                         let own = matches!(part, Part::Icon(_));
                         if own {
                             x = ((right - left) / frame.layout_scale - size) / 2.0;
@@ -1659,7 +1735,7 @@ fn draw_status(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
                             continue;
                         }
                         let (glyph, present, low) = cells[i];
-                        let full = size > logic::status_cell_size(frame.edge);
+                        let full = size > logic::status_cell_size(frame.layout.apps.spacing);
                         let detail = size / 20.0;
                         let scale = frame.layout_scale;
                         let mut color = if low { p.warning } else { p.icon };
@@ -1780,8 +1856,11 @@ fn draw_status(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
         }
     }
     if let Some(base) = frame.layout.section_left(logic::Section::Tray, frame.layout_scale) {
-        let chevron = frame.layout.tray.map_or(0.0, |tray| tray.chevron_width(frame.edge));
-        let tray_width = Part::Tray(0).width(frame.edge);
+        let chevron = frame
+            .layout
+            .tray
+            .map_or(0.0, |tray| tray.chevron_width(frame.layout.apps.spacing));
+        let tray_width = Part::Tray(0).width(frame.layout.apps.spacing);
         for exit in frame.tray_exits {
             let Some(inline) = exit.motion.inline else { continue };
             let (position, opacity, _) = inline.value(frame.now);

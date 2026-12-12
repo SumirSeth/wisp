@@ -115,6 +115,7 @@ pub struct Config {
     pub dock_margin: u32,
     pub dock_dodge_windows: bool,
     pub dock_search_button: bool,
+    pub dock_classic_spacing: bool,
     pub dock_icon_size: usize,
     pub dock_order: Vec<String>,
     pub dock_status_group: Vec<String>,
@@ -127,6 +128,7 @@ pub struct Config {
     pub highlight_color: String,
     /// How much of the acrylic or mica backdrop shows through, 0 to 100.
     pub transparency: u32,
+    pub now_card_backgrounds: bool,
     /// `"bottom"`, `"left"`, or `"right"`: the screen edge the dock sits on.
     pub dock_edge: String,
     /// Cities whose time the clock's card shows, such as "Tokyo".

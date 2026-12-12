@@ -193,6 +193,11 @@ impl State {
                 .max(bounds.left + gap);
             (x, anchor.top - gap - height)
         };
+        if self.card.is_none()
+            && let Some(cursor) = cursor_pos()
+        {
+            self.card_aim.record(cursor, Instant::now(), scale);
+        }
         self.card = Some(card);
         show_popup(self.tip, x, y, width, height);
     }
