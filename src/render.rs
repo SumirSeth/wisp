@@ -321,8 +321,6 @@ struct Formats {
     query: IDWriteTextFormat,
     title: IDWriteTextFormat,
     /// Settings keeps the type it was designed with.
-    settings_query: IDWriteTextFormat,
-    settings_title: IDWriteTextFormat,
     /// Keycaps: 11 px, centered on the cap.
     keys: IDWriteTextFormat,
     /// The key hints at the end of the query box, which start at their left.
@@ -517,8 +515,6 @@ impl Renderer {
             let formats = Formats {
                 query: text_format(&dwrite, ui, 18.0, DWRITE_FONT_WEIGHT_NORMAL)?,
                 title: ellipsized(&dwrite, text_format(&dwrite, ui, 14.0, DWRITE_FONT_WEIGHT_MEDIUM)?)?,
-                settings_query: text_format(&dwrite, fonts.display, 20.0, DWRITE_FONT_WEIGHT_NORMAL)?,
-                settings_title: ellipsized(&dwrite, text_format(&dwrite, ui, 14.5, DWRITE_FONT_WEIGHT_NORMAL)?)?,
                 keys: text_format(&dwrite, ui, 11.0, DWRITE_FONT_WEIGHT_NORMAL)?,
                 key_hints: text_format(&dwrite, ui, 11.0, DWRITE_FONT_WEIGHT_NORMAL)?,
                 subtitle: ellipsized(&dwrite, text_format(&dwrite, ui, 12.0, DWRITE_FONT_WEIGHT_NORMAL)?)?,
@@ -562,15 +558,7 @@ impl Renderer {
     pub fn settings_canvas(
         &mut self,
         hwnd: HWND,
-        logo: Option<&IconPixels>,
-        draw: impl FnOnce(
-            &ID2D1HwndRenderTarget,
-            &IDWriteFactory,
-            &IDWriteTextFormat,
-            &IDWriteTextFormat,
-            &IDWriteTextFormat,
-            &IDWriteTextFormat,
-        ) -> Result<()>,
+        draw: impl FnOnce(&ID2D1HwndRenderTarget, &IDWriteFactory) -> Result<()>,
     ) -> Result<()> {
         if self.target.is_none() {
             self.target = Some(self.create_target(hwnd)?);
@@ -580,27 +568,7 @@ impl Renderer {
         unsafe {
             rt.BeginDraw();
         }
-        let result = draw(
-            &rt,
-            &self.dwrite,
-            &self.formats.settings_title,
-            &self.formats.subtitle,
-            &self.formats.settings_query,
-            &self.formats.glyph,
-        );
-        if let Some(logo) = logo {
-            unsafe {
-                if let Some(image) = bitmap(&mut target.bitmaps, &rt, "native-settings-logo", logo) {
-                    rt.DrawBitmap(
-                        &image,
-                        Some(&rect(24., 20., 46., 42.)),
-                        1.,
-                        D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-                        None,
-                    );
-                }
-            }
-        }
+        let result = draw(&rt, &self.dwrite);
         let end = unsafe { rt.EndDraw(None, None) };
         if end.as_ref().is_err_and(|e| e.code() == D2DERR_RECREATE_TARGET) {
             self.target = None;

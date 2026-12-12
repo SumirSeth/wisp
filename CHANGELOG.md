@@ -6,6 +6,7 @@ User-facing changes in each release. Each release on GitHub lists these notes an
 
 ### New
 
+- Settings has dedicated Dock and Launcher pages, a new light and dark design, and a search field that lets you change matching settings in place. Press / to open it.
 - Right-click the dock's search button or an empty spot on the dock to open the Win+X menu beside the dock, with Device Manager, Terminal and the like. (#199, by @RayTrunk, fixes #183)
 - Press Ctrl+Y in the launcher to preview the selected file or folder in qlite or QuickLook. Wisp starts an installed previewer if needed. With qlite 0.1.9 or later, the launcher grows into the preview and back. (fixes #186)
 - A more compact dock. Apps sit closer together, with shorter dividers and a tighter status group. Side docks keep their spacing. The dock and launcher have a thin light border, brightest along the top. (#184)

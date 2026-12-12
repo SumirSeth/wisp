@@ -12,296 +12,542 @@ const PRESETS: [&str; 9] = [
     "#475569BF",
 ];
 impl Settings {
-    pub(super) fn page_rows(&self, rows: &mut Vec<Control>) {
-        let c = &self.config;
-        let edge = crate::dock::logic::Edge::parse(&c.dock_edge);
-        let edge_name = edge.name();
-        let mut add =
-            |id: &str, label: &str, hint: &str, kind: Kind| rows.push(Control::new(id, label, hint, kind, true));
+    pub(super) fn page_rows(&self, page: usize, rows: &mut Vec<Control>) {
         if let Some(step) = self.welcome {
-            if step == 0 {
-                add(
-                    "intro",
-                    &format!(
-                        "Move the pointer to the {edge_name} edge of the screen to see the dock. Press the shortcut, type a few letters of an app or file, and press Enter."
-                    ),
-                    "",
-                    Kind::Heading,
-                );
-            }
-            if step < 2 {
-                add("hotkey", "Shortcut", "", Kind::Text(c.hotkey.clone()));
-                add(
-                    "record",
-                    "",
-                    "",
-                    Kind::Button(
-                        if self.recording {
-                            "Press a shortcut..."
-                        } else {
-                            "Record"
-                        }
-                        .into(),
-                    ),
-                );
-                add(
-                    "win_key",
-                    "Use Win key",
-                    "Tap the Windows key alone to open Wisp instead of Start.",
-                    Kind::Toggle(c.win_key),
-                );
-                if !c.win_key && system::has_shortcut_conflict(&c.hotkey, self.conflict) {
-                    add(
-                        "warning",
-                        "PowerToys Run also uses Alt+Space.",
-                        "Turn it off in PowerToys Settings, or choose another shortcut.",
-                        Kind::Heading,
-                    );
-                }
-            } else {
-                add("autostart", "Start with Windows", "", Kind::Toggle(self.autostart));
-                add(
-                    "tray-hint",
-                    "To change settings later, right-click the Wisp icon in the notification area and select Settings. With the dock, the icon is behind the \u{2304} button.",
-                    "",
-                    Kind::Heading,
-                );
-            }
-            if step > 0 {
-                add("back", "", "", Kind::Button("Back".into()));
-            }
-            add(
-                "next",
-                "",
-                "",
-                Kind::Button(if step == 2 { "Done" } else { "Next" }.into()),
-            );
-            for row in rows.iter_mut().skip(4) {
-                if matches!(row.id.as_str(), "hotkey" | "record") {
-                    row.enabled = !c.win_key;
-                }
-                if row.id == "next" {
-                    row.enabled = self.error.is_none();
-                }
-            }
+            self.welcome_rows(rows, step);
             return;
         }
-        match self.page {
-            1 => {
-                add("look", "Look", "", Kind::Heading);
-                for (id, label, hint, values, current) in [
-                    (
-                        "theme",
-                        "Theme",
-                        "",
-                        vec![("system", "System"), ("dark", "Dark"), ("light", "Light")],
-                        c.theme.name(),
-                    ),
-                    (
-                        "backdrop",
-                        "Backdrop",
-                        "Acrylic and Mica blur what is behind the launcher and fade in. Solid appears at once.",
-                        vec![("acrylic", "Acrylic"), ("mica", "Mica"), ("solid", "Solid")],
-                        c.backdrop.name(),
-                    ),
-                ] {
-                    let selected = values.iter().position(|(v, _)| *v == current).unwrap_or(0);
-                    add(
-                        id,
-                        label,
-                        hint,
-                        Kind::Select {
-                            choices: values.into_iter().map(|(v, l)| (v.into(), l.into())).collect(),
-                            selected,
-                        },
-                    );
-                }
-                add(
-                    "transparency",
-                    "Transparency",
-                    "How much of Acrylic or Mica shows through. Solid ignores it.",
-                    Kind::Slider {
-                        value: i64::from(c.transparency),
-                        min: 0,
-                        max: 100,
-                    },
-                );
-                // The Windows accent, a few named colors, and a color set in config.toml.
-                let mut choices: Vec<(String, String)> = std::iter::once(("", "Windows accent"))
-                    .chain(HIGHLIGHTS.iter().copied())
-                    .map(|(value, label)| (value.into(), label.into()))
-                    .collect();
-                let current = c.highlight_color.trim().to_uppercase();
-                if !current.is_empty() && !choices.iter().any(|(value, _)| *value == current) {
-                    choices.push((current.clone(), format!("Custom {current}")));
-                }
-                let selected = choices.iter().position(|(value, _)| *value == current).unwrap_or(0);
-                add(
-                    "highlight_color",
-                    "Highlight color",
-                    "Selected rows, matched letters, switches and sliders.",
-                    Kind::Select { choices, selected },
-                );
-                add("advanced", "Advanced", "", Kind::Button(String::new()));
-                if self.advanced {
-                    add(
-                        "dock_margin",
-                        if edge.vertical() {
-                            "Gap beside the dock"
-                        } else {
-                            "Gap below the dock"
-                        },
-                        "",
-                        Kind::Slider {
-                            value: i64::from(c.dock_margin),
-                            min: 0,
-                            max: 24,
-                        },
-                    );
-                    add(
-                        "custom-color",
-                        "Custom dock color",
-                        "Colors the dock and the launcher.",
-                        Kind::Toggle(!c.dock_color.is_empty()),
-                    );
-                    if !c.dock_color.is_empty() {
-                        add(
-                            "picker",
-                            "Dock color",
-                            "With Acrylic, the color's alpha sets how much of the theme's acrylic shows through. Mica and Solid show the color at full strength.",
-                            Kind::Button(self.shown_color().into()),
-                        );
-                        if self.picker {
-                            let color = self.shown_color();
-                            add(
-                                "preset",
-                                "Palette",
-                                "",
-                                Kind::Select {
-                                    choices: PRESETS.iter().map(|s| (s.to_string(), s.to_string())).collect(),
-                                    selected: PRESETS.iter().position(|s| *s == color).unwrap_or(2),
-                                },
-                            );
-                            add("dock_color_hex", "Hex", "", Kind::Text(color.into()));
-                            let rgba = rgba(color);
-                            for (i, (id, label)) in [
-                                ("red", "Red"),
-                                ("green", "Green"),
-                                ("blue", "Blue"),
-                                ("alpha", "Opacity"),
-                            ]
-                            .iter()
-                            .enumerate()
-                            {
-                                add(id, label, "", Kind::Text(rgba[i].to_string()));
-                            }
-                        }
-                    }
-                }
-                add("results", "Results", "", Kind::Heading);
-                add(
-                    "max_results",
-                    "Visible results",
-                    "",
-                    Kind::Slider {
-                        value: c.max_results as i64,
-                        min: 1,
-                        max: 20,
-                    },
-                );
-            }
-            2 => {
-                add("apps-web", "Apps and web", "", Kind::Heading);
-                add(
-                    "show_recent",
-                    "Recent apps",
-                    "Shown when the search box is empty.",
-                    Kind::Toggle(c.show_recent),
-                );
-                add(
-                    "clear_search",
-                    "Clear search after opening",
-                    "",
-                    Kind::Toggle(c.clear_search),
-                );
-                add(
-                    "search_url",
-                    "Web search URL",
-                    "Wisp replaces {query} with your search text.",
-                    Kind::Text(c.search_url.clone()),
-                );
-                add("files", "Files", "", Kind::Heading);
-                add("file_search", "File search", "", Kind::Toggle(c.file_search));
-                add(
-                    "file_search_everything",
-                    "Use Everything",
-                    "When Everything is running, search every drive with it.",
-                    Kind::Toggle(c.file_search_everything),
-                );
-                add(
-                    "folder",
-                    "Skipped folders",
-                    "Names that start with a dot are always skipped.",
-                    Kind::Text(self.folder.clone()),
-                );
-                add("add-folder", "", "", Kind::Button("Add".into()));
-                for (i, name) in c.file_search_exclude.iter().enumerate() {
-                    add(&format!("remove:{i}"), name, "", Kind::Button("Remove".into()));
-                }
-            }
-            3 => {
-                let mut version = format!("Version {}", env!("CARGO_PKG_VERSION"));
-                if let Some(check) = self.update_notice.status(crate::util::now_secs()) {
-                    version.push_str(" · ");
-                    version.push_str(&check);
-                }
-                add("version", "Wisp", &version, Kind::Heading);
-                let (status, label) = match &self.updates {
-                    Updates::Idle => ("".into(), "Check for updates"),
-                    Updates::Checking => ("Checking for updates...".into(), "Checking..."),
-                    Updates::Latest => (
-                        if crate::channel::NIGHTLY {
-                            "Nightly builds skip checks."
-                        } else {
-                            "Up to date."
-                        }
-                        .into(),
-                        "Check again",
-                    ),
-                    Updates::Available(release) => (
-                        format!("Wisp {} is available.", release.version()),
-                        "Install and restart",
-                    ),
-                    Updates::Installing => ("Installing and restarting...".into(), "Installing..."),
-                    Updates::Failed(error) => (error.clone(), "Try again"),
-                };
-                // Package-manager installs update through their manager.
-                let status = match crate::install::current_manager() {
-                    Some(manager) if status.is_empty() => manager.instruction().to_string(),
-                    _ => status,
-                };
-                add("update-action", "Updates", &status, Kind::Button(label.into()));
-                if matches!(self.updates, Updates::Available(_)) {
-                    add("release-notes", "", "", Kind::Link("What's new".into()));
-                }
-                add("links", "", "", Kind::Heading);
-                add(
-                    "open-config",
-                    "Config file",
-                    &self.store.path.display().to_string(),
-                    Kind::Button("Open".into()),
-                );
-                add(
-                    "source",
-                    "Source code",
-                    "github.com/SumirSeth/wisp",
-                    Kind::Button("Open".into()),
-                );
-            }
+        match page {
+            GENERAL => self.general_rows(rows),
+            DOCK => self.dock_rows(rows),
+            LAUNCHER => self.launcher_rows(rows),
+            APPEARANCE => self.appearance_rows(rows),
+            ABOUT => self.about_rows(rows),
             _ => {}
         }
     }
-    fn shown_color(&self) -> &str {
+
+    fn welcome_rows(&self, rows: &mut Vec<Control>, step: usize) {
+        let edge_name = crate::dock::logic::Edge::parse(&self.config.dock_edge).name();
+        let mut add =
+            |id: &str, label: &str, hint: &str, kind: Kind| rows.push(Control::new(id, label, hint, kind, true));
+        if step == 0 {
+            add(
+                "intro",
+                &format!(
+                    "Move the pointer to the {edge_name} edge of the screen to see the dock. Press the shortcut, type a few letters of an app or file, and press Enter."
+                ),
+                "",
+                Kind::Heading,
+            );
+        }
+        if step < 2 {
+            self.shortcut_rows(rows, true);
+        } else {
+            add("autostart", "Start with Windows", "", Kind::Toggle(self.autostart));
+            add(
+                "tray-hint",
+                "To change settings later, right-click the Wisp icon in the notification area and select Settings. With the dock, the icon is behind the \u{2304} button.",
+                "",
+                Kind::Heading,
+            );
+        }
+        if step > 0 {
+            rows.push(Control::new("back", "", "", Kind::Button("Back".into()), true));
+        }
+        rows.push(Control::new(
+            "next",
+            "",
+            "",
+            Kind::Button(if step == 2 { "Done" } else { "Next" }.into()),
+            self.error.is_none(),
+        ));
+    }
+
+    fn shortcut_rows(&self, rows: &mut Vec<Control>, welcome: bool) {
+        let c = &self.config;
+        let mut add_enabled = |id: &str, label: &str, hint: &str, kind, enabled| {
+            rows.push(Control::new(id, label, hint, kind, enabled));
+        };
+        add_enabled(
+            "hotkey",
+            "Shortcut",
+            if c.win_key && !welcome {
+                "Turn off Use Win key to choose a shortcut."
+            } else {
+                ""
+            },
+            Kind::Text(c.hotkey.clone()),
+            !c.win_key,
+        );
+        add_enabled(
+            "record",
+            "",
+            "",
+            Kind::Button(
+                if self.recording {
+                    "Press a shortcut..."
+                } else {
+                    "Record"
+                }
+                .into(),
+            ),
+            !c.win_key,
+        );
+        if !c.win_key && system::has_shortcut_conflict(&c.hotkey, self.conflict) {
+            add_enabled(
+                "warning",
+                "PowerToys Run also uses Alt+Space.",
+                "Turn it off in PowerToys Settings, or choose another shortcut.",
+                Kind::Heading,
+                true,
+            );
+        }
+        add_enabled(
+            "win_key",
+            "Use Win key",
+            "Tap the Windows key alone to open Wisp instead of Start.",
+            Kind::Toggle(c.win_key),
+            true,
+        );
+    }
+
+    fn general_rows(&self, rows: &mut Vec<Control>) {
+        rows.push(Control::new("group:shortcut", "shortcut", "", Kind::Heading, true));
+        self.shortcut_rows(rows, false);
+        let c = &self.config;
+        let mut add_enabled = |id: &str, label: &str, hint: &str, kind, enabled| {
+            rows.push(Control::new(id, label, hint, kind, enabled));
+        };
+        add_enabled("group:startup", "startup", "", Kind::Heading, true);
+        add_enabled(
+            "autostart",
+            "Start with Windows",
+            "",
+            Kind::Toggle(self.autostart),
+            true,
+        );
+        add_enabled("group:updates", "updates", "", Kind::Heading, true);
+        add_enabled(
+            "check_for_updates",
+            "Check for updates",
+            if crate::channel::NIGHTLY {
+                "Nightly builds skip checks."
+            } else {
+                "Daily, except on metered connections."
+            },
+            Kind::Toggle(c.check_for_updates),
+            true,
+        );
+        self.update_rows(rows);
+    }
+
+    fn dock_rows(&self, rows: &mut Vec<Control>) {
+        let c = &self.config;
+        let edge = crate::dock::logic::Edge::parse(&c.dock_edge);
+        let mut add_enabled = |id: &str, label: &str, hint: &str, kind, enabled| {
+            rows.push(Control::new(id, label, hint, kind, enabled));
+        };
+        add_enabled("group:where", "where", "", Kind::Heading, true);
+        add_enabled("dock", "Show the dock", "", Kind::Toggle(c.dock), true);
+        let edge_choices = [("bottom", "Bottom"), ("left", "Left"), ("right", "Right")];
+        let edge_selected = edge_choices
+            .iter()
+            .position(|(value, _)| *value == edge.name())
+            .unwrap_or(0);
+        add_enabled(
+            "dock_edge",
+            "Edge",
+            "",
+            Kind::Select {
+                choices: edge_choices
+                    .into_iter()
+                    .map(|(value, label)| (value.into(), label.into()))
+                    .collect(),
+                selected: edge_selected,
+            },
+            c.dock,
+        );
+        add_enabled(
+            "hide_taskbar",
+            "Hide the taskbar",
+            "It comes back when Wisp quits.",
+            Kind::Toggle(c.hide_taskbar),
+            true,
+        );
+        let mut screens = vec![
+            ("pointer".into(), "Follow the pointer".into()),
+            ("main".into(), "Main screen".into()),
+        ];
+        screens.extend(crate::screens::list().into_iter().map(|s| (s.id, s.name)));
+        if !c.dock_screen.is_empty() && !screens.iter().any(|(v, _)| v.eq_ignore_ascii_case(&c.dock_screen)) {
+            screens.push((c.dock_screen.clone(), "A screen that isn't connected".into()));
+        }
+        let selected = screens
+            .iter()
+            .position(|(v, _)| v.eq_ignore_ascii_case(&c.dock_screen))
+            .unwrap_or(0);
+        add_enabled(
+            "dock_screen",
+            "Screen",
+            if !c.dock_autohide && matches!(c.dock_screen.as_str(), "" | "pointer") {
+                "Uses the main screen while the dock stays visible."
+            } else {
+                ""
+            },
+            Kind::Select {
+                choices: screens,
+                selected,
+            },
+            c.dock,
+        );
+        add_enabled("group:when", "when", "", Kind::Heading, true);
+        add_enabled(
+            "dock_autohide",
+            "Keep the dock visible",
+            "Windows stop above the dock when the taskbar is hidden.",
+            Kind::Toggle(!c.dock_autohide),
+            c.dock,
+        );
+        add_enabled(
+            "dock_dodge_windows",
+            "Hide only when windows overlap",
+            "",
+            Kind::Toggle(c.dock_dodge_windows),
+            c.dock && c.dock_autohide,
+        );
+        add_enabled(
+            "dock_over_fullscreen",
+            "Show over fullscreen apps",
+            "",
+            Kind::Toggle(c.dock_over_fullscreen),
+            c.dock,
+        );
+        add_enabled("group:apps", "apps", "", Kind::Heading, true);
+        add_enabled(
+            "dock_search_button",
+            "Search button",
+            "",
+            Kind::Toggle(c.dock_search_button),
+            c.dock,
+        );
+        let choices = vec![
+            ("thumbnails".into(), "Previews".into()),
+            ("multiple".into(), "Titles, for multiple windows".into()),
+            ("always".into(), "Titles, always".into()),
+            ("off".into(), "Off".into()),
+        ];
+        let selected = choices.iter().position(|(v, _)| v == c.window_list.name()).unwrap_or(0);
+        add_enabled(
+            "window_list",
+            "App window list",
+            "Hover an icon to see its windows.",
+            Kind::Select { choices, selected },
+            true,
+        );
+        add_enabled(
+            "win_number_keys",
+            "Use Win+number for dock apps",
+            "Add Shift to start a new instance.",
+            Kind::Toggle(c.win_number_keys),
+            c.dock,
+        );
+        add_enabled(
+            "dock_icon_size",
+            "App icon size",
+            "",
+            Kind::Slider {
+                value: c.dock_icon_size as i64,
+                min: 24,
+                max: 40,
+            },
+            true,
+        );
+        let pins = crate::dock::pins::load(&self.store.path.with_file_name("dock-pins.toml")).len();
+        add_enabled(
+            "unpin",
+            "Pinned apps",
+            &format!("{pins} pinned"),
+            Kind::Button("Unpin all".into()),
+            pins > 0,
+        );
+        add_enabled("group:status", "status", "", Kind::Heading, true);
+        add_enabled(
+            "group-status",
+            "Group status icons",
+            "",
+            Kind::Toggle(!c.dock_status_group.is_empty()),
+            !c.dock_status_group.is_empty() || !c.dock_status_icons.is_empty(),
+        );
+        for (name, title) in [
+            ("sound", "Sound"),
+            ("battery", "Battery"),
+            ("wifi", "Wi-Fi"),
+            ("bluetooth", "Bluetooth"),
+        ] {
+            let selected = if c.dock_status_group.iter().any(|s| s == name) {
+                0
+            } else if c.dock_status_icons.iter().any(|s| s == name) {
+                1
+            } else {
+                2
+            };
+            add_enabled(
+                &format!("status:{name}"),
+                title,
+                "",
+                Kind::Select {
+                    choices: vec![
+                        ("group".into(), "In group".into()),
+                        ("icon".into(), "Own icon".into()),
+                        ("hidden".into(), "Hidden".into()),
+                    ],
+                    selected,
+                },
+                true,
+            );
+        }
+    }
+
+    fn appearance_rows(&self, rows: &mut Vec<Control>) {
+        let c = &self.config;
+        let mut add =
+            |id: &str, label: &str, hint: &str, kind: Kind| rows.push(Control::new(id, label, hint, kind, true));
+        add("group:theme", "theme", "", Kind::Heading);
+        for (id, label, hint, values, current) in [
+            (
+                "theme",
+                "Theme",
+                "",
+                vec![("system", "System"), ("dark", "Dark"), ("light", "Light")],
+                c.theme.name(),
+            ),
+            (
+                "backdrop",
+                "Backdrop",
+                "Acrylic and Mica blur and fade in. Solid appears at once.",
+                vec![("acrylic", "Acrylic"), ("mica", "Mica"), ("solid", "Solid")],
+                c.backdrop.name(),
+            ),
+        ] {
+            let selected = values.iter().position(|(v, _)| *v == current).unwrap_or(0);
+            add(
+                id,
+                label,
+                hint,
+                Kind::Select {
+                    choices: values.into_iter().map(|(v, l)| (v.into(), l.into())).collect(),
+                    selected,
+                },
+            );
+        }
+        add(
+            "transparency",
+            "Transparency",
+            "Applies to Acrylic and Mica.",
+            Kind::Slider {
+                value: i64::from(c.transparency),
+                min: 0,
+                max: 100,
+            },
+        );
+        add("group:color", "color", "", Kind::Heading);
+        // The Windows accent, a few named colors, and a color set in config.toml.
+        let mut choices: Vec<(String, String)> = std::iter::once(("", "Windows accent"))
+            .chain(HIGHLIGHTS.iter().copied())
+            .map(|(value, label)| (value.into(), label.into()))
+            .collect();
+        let current = c.highlight_color.trim().to_uppercase();
+        if !current.is_empty() && !choices.iter().any(|(value, _)| *value == current) {
+            choices.push((current.clone(), format!("Custom {current}")));
+        }
+        let selected = choices.iter().position(|(value, _)| *value == current).unwrap_or(0);
+        add(
+            "highlight_color",
+            "Highlight color",
+            "Selections and matches in the launcher.",
+            Kind::Select { choices, selected },
+        );
+        add(
+            "custom-color",
+            "Custom dock color",
+            "Colors the dock and the launcher.",
+            Kind::Toggle(!c.dock_color.is_empty()),
+        );
+        let color = self.shown_color();
+        add(
+            "preset",
+            "Dock color",
+            "Opacity only affects Acrylic.",
+            Kind::Select {
+                choices: PRESETS.iter().map(|s| (s.to_string(), s.to_string())).collect(),
+                selected: if c.dock_color.is_empty() && self.pending_color.is_none() {
+                    PRESETS.len()
+                } else {
+                    PRESETS
+                        .iter()
+                        .position(|s| s.eq_ignore_ascii_case(color))
+                        .unwrap_or(PRESETS.len())
+                },
+            },
+        );
+        add(
+            "picker",
+            "Custom color editor",
+            "Edit hex or RGBA values.",
+            Kind::Button(color.into()),
+        );
+        if self.picker {
+            add("dock_color_hex", "Hex", "", Kind::Text(color.into()));
+            for ((id, label), value) in [
+                ("red", "Red"),
+                ("green", "Green"),
+                ("blue", "Blue"),
+                ("alpha", "Opacity"),
+            ]
+            .into_iter()
+            .zip(rgba(color))
+            {
+                add(id, label, "", Kind::Text(value.to_string()));
+            }
+        }
+        add(
+            "dock_margin",
+            "Dock margin",
+            "",
+            Kind::Slider {
+                value: i64::from(c.dock_margin),
+                min: 0,
+                max: 24,
+            },
+        );
+    }
+
+    fn launcher_rows(&self, rows: &mut Vec<Control>) {
+        let c = &self.config;
+        let edge = crate::dock::logic::Edge::parse(&c.dock_edge);
+        let mut add =
+            |id: &str, label: &str, hint: &str, kind: Kind| rows.push(Control::new(id, label, hint, kind, true));
+        add("group:launcher", "launcher", "", Kind::Heading);
+        add(
+            "position",
+            "Launcher at the bottom",
+            "",
+            Kind::Toggle(c.position == Position::Bottom),
+        );
+        add("group:results", "results", "", Kind::Heading);
+        add(
+            "max_results",
+            "Visible results",
+            "",
+            Kind::Slider {
+                value: c.max_results as i64,
+                min: 1,
+                max: 20,
+            },
+        );
+        add(
+            "show_recent",
+            "Recent apps",
+            "Shown when the search box is empty.",
+            Kind::Toggle(c.show_recent),
+        );
+        add(
+            "clear_search",
+            "Clear search after opening",
+            "",
+            Kind::Toggle(c.clear_search),
+        );
+        add("group:web", "web", "", Kind::Heading);
+        add(
+            "search_url",
+            "Web search URL",
+            "Wisp replaces {query} with your search text.",
+            Kind::Text(c.search_url.clone()),
+        );
+        add("group:files", "files", "", Kind::Heading);
+        add("file_search", "File search", "", Kind::Toggle(c.file_search));
+        add(
+            "file_search_everything",
+            "Use Everything",
+            "When Everything is running, search every drive with it.",
+            Kind::Toggle(c.file_search_everything),
+        );
+        add(
+            "folder",
+            "Skipped folders",
+            "Names that start with a dot are always skipped.",
+            Kind::Text(self.folder.clone()),
+        );
+        add("add-folder", "", "", Kind::Button("Add".into()));
+        for (i, name) in c.file_search_exclude.iter().enumerate() {
+            add(&format!("remove:{i}"), name, "", Kind::Button("Remove".into()));
+        }
+        if let Some(row) = rows.iter_mut().find(|row| row.id == "position") {
+            row.enabled = !c.dock || !edge.vertical();
+        }
+    }
+
+    fn about_rows(&self, rows: &mut Vec<Control>) {
+        let mut add =
+            |id: &str, label: &str, hint: &str, kind: Kind| rows.push(Control::new(id, label, hint, kind, true));
+        let mut version = format!("Version {}", env!("CARGO_PKG_VERSION"));
+        if let Some(check) = self.update_notice.status(crate::util::now_secs()) {
+            version.push_str(" · ");
+            version.push_str(&check);
+        }
+        add("group:version", "version", "", Kind::Heading);
+        add("version", "Wisp", &version, Kind::Heading);
+        add("group:updates", "updates", "", Kind::Heading);
+        self.update_rows(rows);
+        let mut add = |id, label, hint: &str, kind| rows.push(Control::new(id, label, hint, kind, true));
+        add("group:links", "links", "", Kind::Heading);
+        add(
+            "open-config",
+            "Config file",
+            &self.store.path.display().to_string(),
+            Kind::Button("Open".into()),
+        );
+        add(
+            "source",
+            "Source code",
+            "github.com/SumirSeth/wisp",
+            Kind::Button("Open".into()),
+        );
+    }
+
+    fn update_rows(&self, rows: &mut Vec<Control>) {
+        let mut add = |id, label, hint: &str, kind| rows.push(Control::new(id, label, hint, kind, true));
+        let (status, label) = match &self.updates {
+            Updates::Idle => ("".into(), "Check for updates"),
+            Updates::Checking => ("Checking for updates...".into(), "Checking..."),
+            Updates::Latest => (
+                if crate::channel::NIGHTLY {
+                    "Nightly builds skip checks."
+                } else {
+                    "Up to date."
+                }
+                .into(),
+                "Check again",
+            ),
+            Updates::Available(release) => (
+                format!("Wisp {} is available.", release.version()),
+                "Install and restart",
+            ),
+            Updates::Installing => ("Installing and restarting...".into(), "Installing..."),
+            Updates::Failed(error) => (error.clone(), "Try again"),
+        };
+        // Package-manager installs update through their manager.
+        let status = match crate::install::current_manager() {
+            Some(manager) if status.is_empty() => manager.instruction().to_string(),
+            _ => status,
+        };
+        add("update-action", "Updates", &status, Kind::Button(label.into()));
+        if matches!(self.updates, Updates::Available(_)) {
+            add("release-notes", "", "", Kind::Link("What's new".into()));
+        }
+    }
+    pub(super) fn shown_color(&self) -> &str {
         self.pending_color
             .as_deref()
             .unwrap_or(if self.config.dock_color.is_empty() {
@@ -398,7 +644,7 @@ impl Settings {
         }
         self.rebuild();
     }
-    pub(super) fn page_action(&mut self, c: &Control, delta: i64, popup: bool) -> bool {
+    pub(super) fn page_action(&mut self, c: &Control, delta: i64, popup: bool, choice: Option<usize>) -> bool {
         if let Some(index) = c.id.strip_prefix("remove:").and_then(|s| s.parse::<usize>().ok()) {
             let mut folders = self.config.file_search_exclude.clone();
             if index < folders.len() {
@@ -411,9 +657,6 @@ impl Settings {
             return true;
         }
         match c.id.as_str() {
-            "advanced" => {
-                self.advanced = !self.advanced;
-            }
             "picker" => {
                 self.picker = !self.picker;
             }
@@ -434,11 +677,7 @@ impl Settings {
             }
             "preset" => {
                 if let Kind::Select { choices, selected } = &c.kind
-                    && let Some(i) = if popup {
-                        self.popup(&c.rect, choices, *selected)
-                    } else {
-                        Some((*selected as i64 + delta).rem_euclid(choices.len() as i64) as usize)
-                    }
+                    && let Some(i) = self.choose(&c.rect, choices, *selected, delta, popup, choice)
                 {
                     self.queue_color(choices[i].0.clone());
                 }
@@ -504,6 +743,10 @@ impl Settings {
         true
     }
     pub(super) fn text_changed(&mut self) {
+        if self.focus == Some(0) {
+            self.filter_changed();
+            return;
+        }
         let id = self
             .focus
             .and_then(|i| self.controls.get(i))
@@ -522,13 +765,13 @@ impl Settings {
         self.rebuild();
     }
     pub(super) fn hit(&self, lp: LPARAM) -> Option<usize> {
-        let scale = unsafe { GetDpiForWindow(self.hwnd) } as f32 / 96.;
+        let scale = self.dpi() as f32 / 96.;
         let x = (lp.0 as u16 as i16) as f32 / scale;
         let y = ((lp.0 >> 16) as u16 as i16) as f32 / scale;
         self.controls.iter().enumerate().rposition(|(i, c)| {
-            let yy = y + if i >= 4 { self.scroll } else { 0. };
+            let yy = y + if i >= SIDEBAR_COUNT { self.scroll } else { 0. };
             c.focusable()
-                && (i < 4 || y >= 68.)
+                && (i < SIDEBAR_COUNT || y >= controls::HEADER)
                 && x >= c.rect.left
                 && x < c.rect.right
                 && yy >= c.rect.top

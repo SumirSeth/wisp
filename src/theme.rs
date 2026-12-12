@@ -49,7 +49,11 @@ fn highlight() -> Option<u32> {
 /// The highlight for `dark`: a chosen color is lifted toward white in the dark
 /// theme, as Windows lifts its own accent, so text in it stays readable.
 fn accent_for(dark: bool) -> u32 {
-    match highlight() {
+    configured_accent(dark, highlight())
+}
+
+fn configured_accent(dark: bool, highlight: Option<u32>) -> u32 {
+    match highlight {
         Some(rgb) if dark => mix(rgb, 0xFFFFFF, 0.4),
         Some(rgb) => rgb,
         None => system_accent(dark).unwrap_or(if dark { FALLBACK_ACCENT.1 } else { FALLBACK_ACCENT.0 }),
@@ -206,24 +210,27 @@ pub struct Palette {
 }
 
 impl Palette {
-    /// Settings keeps its existing black/paper palette and cyan focus treatment.
-    pub fn settings(dark: bool) -> Self {
+    pub fn settings(dark: bool, highlight: Option<u32>) -> Self {
         let mut p = Self::new(dark, false);
-        p.background = rgba(if dark { 0x000000 } else { 0xfaf9f6 }, 0.96);
-        p.background_solid = rgba(if dark { 0x000000 } else { 0xffffff }, 1.);
-        p.tile = rgba(if dark { 0x0e0e0e } else { 0xffffff }, 1.);
-        p.divider = rgba(if dark { 0x232323 } else { 0xe6e4de }, 1.);
-        p.text = rgba(if dark { 0xf5f5f5 } else { 0x111111 }, 1.);
-        p.subtext = rgba(if dark { 0x8f8f8f } else { 0x6b6a66 }, 1.);
-        p.accent = rgba(if dark { 0x22d3ee } else { 0x0891b2 }, 1.);
-        // The launcher's violet-grey fills and Windows accent stay out of Settings.
-        let ink = if dark { 0xFFFFFF } else { 0x000000 };
-        p.placeholder = rgba(ink, 0.42);
-        p.row_selected = rgba(ink, if dark { 0.08 } else { 0.055 });
-        p.scrollbar = rgba(ink, if dark { 0.22 } else { 0.25 });
-        p.text_selection = rgba(0x0891B2, if dark { 0.6 } else { 0.3 });
+        p.background = rgba(if dark { 0x151514 } else { 0xEFEEEA }, 1.);
+        p.background_solid = p.background;
+        p.tile = rgba(if dark { 0x262624 } else { 0xFFFFFF }, 1.);
+        p.divider = if dark {
+            rgba(0xFFFFFF, 18. / 255.)
+        } else {
+            rgba(0x0D0D0D, 20. / 255.)
+        };
+        p.text = rgba(if dark { 0xEFEEEA } else { 0x0D0D0D }, 1.);
+        p.subtext = rgba(if dark { 0xA3A29D } else { 0x555555 }, 1.);
+        p.placeholder = rgba(if dark { 0x5F5E5A } else { 0xA9A8A3 }, 1.);
+        p.accent = rgba(configured_accent(dark, highlight), 1.);
+        p.text_selection = D2D1_COLOR_F { a: 0.35, ..p.accent };
         p.update_match_text();
         p
+    }
+
+    pub fn settings_system_accent(dark: bool) -> D2D1_COLOR_F {
+        rgba(configured_accent(dark, None), 1.)
     }
 
     /// The palette for `dark` and `translucent`, recolored by `tint`. A
