@@ -6,6 +6,7 @@ User-facing changes in each release. Each release on GitHub lists these notes an
 
 ### New
 
+- Right-click Search or an empty spot on the dock to open the Win+X menu beside the dock, on any edge.
 - Right-click the dock's search button to open the menu that Win+X or a right-click on Start opens, with Device Manager, Terminal and the like. (#199, by @RayTrunk, fixes #183)
 - Press Ctrl+Y in the launcher to preview the selected file or folder in qlite or QuickLook. Wisp starts an installed previewer if needed. With qlite 0.1.9 or later, the launcher grows into the preview and back. (fixes #186)
 - A more compact dock. Apps sit closer together, with shorter dividers and a tighter status group. Side docks keep their spacing. The dock and launcher have a thin light border, brightest along the top. (#184)
@@ -16,7 +17,6 @@ User-facing changes in each release. Each release on GitHub lists these notes an
 ### Fixes
 
 - Windows minimize to and restore from their own dock icon on any dock edge, including the bottom. Windows without a visible icon animate to the middle of the dock.
-- The Win+X menu opens beside the dock when you right-click Search or an empty spot, on any dock edge.
 - Web apps installed from a Chromium browser, such as Helium, show their own icon in the dock instead of the browser's, also right after you install one. (fixes #194)
 - Adjacent standalone status icons share a hover highlight and keep their percentages visible across gaps. Hovering the grouped icons leaves standalone percentages hidden unless they need attention. (#197, by @lukas0711)
 - Settings comes to the foreground on the first click from Now. (#197, by @lukas0711)
