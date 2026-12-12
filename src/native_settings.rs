@@ -3,6 +3,8 @@
 mod controls;
 #[path = "native_settings/pages.rs"]
 mod pages;
+#[path = "native_settings/visuals.rs"]
+mod visuals;
 use crate::{
     config::{Backdrop, Config, Position, Theme},
     editor::Editor,
@@ -12,10 +14,9 @@ use crate::{
 use controls::{Control, Kind};
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
-use windows::Win32::Graphics::DirectWrite::{IDWriteFactory, IDWriteTextFormat};
 use windows::Win32::{
     Foundation::*,
-    Graphics::{Direct2D::Common::*, Direct2D::*, Gdi::*},
+    Graphics::{Direct2D::Common::*, Gdi::*},
     System::LibraryLoader::GetModuleHandleW,
     UI::{HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
@@ -61,24 +62,60 @@ enum UpdateEvent {
     Checked(std::result::Result<Option<crate::update::Release>, String>),
     Installed(std::result::Result<(), String>),
 }
-const PAGES: [&str; 4] = ["General", "Appearance", "Search", "About"];
+// These numeric IDs also travel in the launcher's Settings window message.
+const GENERAL: usize = 0;
+const APPEARANCE: usize = 1;
+const LAUNCHER: usize = 2;
+const ABOUT: usize = 3;
+const WELCOME: usize = 4;
+const DOCK: usize = 5;
+const PAGES: [(usize, &str, &str); 5] = [
+    (GENERAL, "general", "shortcuts, startup, and updates."),
+    (DOCK, "dock", "the bar along the edge of your screen."),
+    (LAUNCHER, "launcher", "find apps, files, and more."),
+    (APPEARANCE, "appearance", "how the dock and launcher look."),
+    (ABOUT, "about", "version, updates, and project links."),
+];
+const SIDEBAR_COUNT: usize = PAGES.len() + 1;
+
+fn settings_page(id: usize) -> usize {
+    if PAGES.iter().any(|&(page, _, _)| page == id) {
+        id
+    } else {
+        GENERAL
+    }
+}
+
 pub fn page_arg(args: &[String]) -> usize {
     if args.iter().any(|a| a == "--welcome") {
-        return 4;
+        return WELCOME;
     }
     args.iter()
         .position(|a| a == "--page")
         .and_then(|i| args.get(i + 1))
-        .and_then(|s| PAGES.iter().position(|p| p.eq_ignore_ascii_case(s)))
-        .unwrap_or(0)
+        .and_then(|s| {
+            let name = if s.eq_ignore_ascii_case("search") {
+                "launcher"
+            } else {
+                s
+            };
+            PAGES
+                .iter()
+                .find(|&&(_, p, _)| p.eq_ignore_ascii_case(name))
+                .map(|&(id, _, _)| id)
+        })
+        .unwrap_or(GENERAL)
 }
 struct Settings {
     hwnd: HWND,
     renderer: crate::render::Renderer,
-    logo: Option<crate::indexer::IconPixels>,
     store: Store,
     config: Config,
     controls: Vec<Control>,
+    catalog: [Vec<Control>; PAGES.len()],
+    sidebar: Vec<Control>,
+    messages: Vec<Control>,
+    filter: Editor,
     focus: Option<usize>,
     scroll: f32,
     extent: f32,
@@ -90,10 +127,10 @@ struct Settings {
     autostart: bool,
     conflict: bool,
     preview: bool,
+    preview_dpi: Option<u32>,
     width: f32,
     height: f32,
     folder: String,
-    advanced: bool,
     picker: bool,
     color: String,
     pending_color: Option<String>,
@@ -107,45 +144,7 @@ struct Settings {
     updates: Updates,
     update_notice: crate::update_notice::State,
     update_rx: Option<std::sync::mpsc::Receiver<UpdateEvent>>,
-    formats: std::cell::OnceCell<Formats>,
-}
-/// Settings' own type scale, matching the GPUI app it replaces.
-struct Formats {
-    body: IDWriteTextFormat,
-    center: IDWriteTextFormat,
-    hint: IDWriteTextFormat,
-    section: IDWriteTextFormat,
-    title: IDWriteTextFormat,
-    brand: IDWriteTextFormat,
-    chevron: IDWriteTextFormat,
-    trailing: IDWriteTextFormat,
-}
-impl Formats {
-    fn new(dw: &IDWriteFactory) -> Result<Self> {
-        use windows::Win32::Graphics::DirectWrite::*;
-        let fonts = crate::render::Fonts::installed(dw);
-        unsafe {
-            let f = |family, size, weight| crate::render::text_format(dw, family, size, weight);
-            let center = f(fonts.text, 13.0, DWRITE_FONT_WEIGHT_NORMAL)?;
-            center.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
-            let chevron = f(fonts.icons, 10.0, DWRITE_FONT_WEIGHT_NORMAL)?;
-            chevron.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING)?;
-            let trailing = f(fonts.text, 14.0, DWRITE_FONT_WEIGHT_NORMAL)?;
-            trailing.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING)?;
-            let hint = f(fonts.text, 12.0, DWRITE_FONT_WEIGHT_NORMAL)?;
-            hint.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP)?;
-            Ok(Self {
-                body: f(fonts.text, 14.0, DWRITE_FONT_WEIGHT_NORMAL)?,
-                center,
-                hint,
-                section: f(fonts.text, 14.0, DWRITE_FONT_WEIGHT_SEMI_BOLD)?,
-                title: f(fonts.display, 20.0, DWRITE_FONT_WEIGHT_SEMI_BOLD)?,
-                brand: f(fonts.display, 17.0, DWRITE_FONT_WEIGHT_SEMI_BOLD)?,
-                chevron,
-                trailing,
-            })
-        }
-    }
+    visuals: visuals::Resources,
 }
 /// A registered chord is delivered to the launcher even while Settings records.
 pub fn record_hotkey(lp: LPARAM) -> bool {
@@ -162,9 +161,9 @@ pub fn record_hotkey(lp: LPARAM) -> bool {
     })
 }
 pub fn open(page: usize) -> Result<()> {
-    open_path(page, crate::config::Config::path(), false)
+    open_path(page, crate::config::Config::path(), None, false)
 }
-fn open_path(page: usize, path: PathBuf, preview: bool) -> Result<()> {
+fn open_path(page: usize, path: PathBuf, preview_dpi: Option<u32>, preview: bool) -> Result<()> {
     let existing = HANDLE.with(|h| {
         let hwnd = h.get();
         (!hwnd.is_invalid()).then_some(hwnd)
@@ -175,8 +174,9 @@ fn open_path(page: usize, path: PathBuf, preview: bool) -> Result<()> {
             if let Ok(mut w) = w.try_borrow_mut()
                 && let Some(s) = w.as_mut()
             {
-                s.page = page.min(3);
-                s.welcome = (page == 4).then_some(0);
+                s.filter.clear();
+                s.page = settings_page(page);
+                s.welcome = (page == WELCOME).then_some(0);
                 s.scroll = 0.;
                 s.load_available_release();
                 s.rebuild();
@@ -209,17 +209,17 @@ fn open_path(page: usize, path: PathBuf, preview: bool) -> Result<()> {
         };
         RegisterClassW(&wc);
         let dpi = GetDpiForSystem();
-        let scale = dpi as f32 / 96.;
+        let scale = preview_dpi.unwrap_or(dpi) as f32 / 96.;
         let mut bounds = RECT {
             left: 0,
             top: 0,
-            right: (if page == 4 { 560. } else { 820. } * scale) as i32,
-            bottom: (if page == 4 { 460. } else { 580. } * scale) as i32,
+            right: (if page == WELCOME { 620. } else { 820. } * scale) as i32,
+            bottom: (if page == WELCOME { 470. } else { 560. } * scale) as i32,
         };
         AdjustWindowRectExForDpi(&mut bounds, WS_OVERLAPPEDWINDOW, false, WINDOW_EX_STYLE::default(), dpi)?;
         let width = bounds.right - bounds.left;
         let height = bounds.bottom - bounds.top;
-        let title = windows::core::HSTRING::from(if page == 4 {
+        let title = windows::core::HSTRING::from(if page == WELCOME {
             format!("Welcome to {}", crate::channel::NAME)
         } else {
             format!("{} Settings", crate::channel::NAME)
@@ -241,14 +241,17 @@ fn open_path(page: usize, path: PathBuf, preview: bool) -> Result<()> {
         let mut state = Settings {
             hwnd,
             renderer,
-            logo: crate::indexer::resource_icon(),
             store,
             config,
             controls: Vec::new(),
+            catalog: Default::default(),
+            sidebar: Vec::new(),
+            messages: Vec::new(),
+            filter: Editor::default(),
             focus: None,
             scroll: 0.,
             extent: 0.,
-            page: page.min(3),
+            page: settings_page(page),
             editor: Editor::default(),
             recording: false,
             dragging: None,
@@ -256,24 +259,24 @@ fn open_path(page: usize, path: PathBuf, preview: bool) -> Result<()> {
             autostart: system::autostart_enabled(),
             conflict: system::powertoys_run_enabled().unwrap_or(false),
             preview,
+            preview_dpi,
             width: 820.,
             height: 580.,
             folder: String::new(),
-            advanced: false,
             picker: false,
             color: "#1E3A8ABF".into(),
             pending_color: None,
             pending_slider: None,
-            welcome: (page == 4).then_some(0),
+            welcome: (page == WELCOME).then_some(0),
             hover: None,
             focus_visible: false,
             pressed: None,
             updates: Updates::Idle,
             update_notice: Default::default(),
             update_rx: None,
-            formats: std::cell::OnceCell::new(),
+            visuals: visuals::Resources::default(),
         };
-        state.renderer.set_dpi(GetDpiForWindow(hwnd));
+        state.renderer.set_dpi(state.dpi());
         if !preview {
             state.refresh_update_notice();
             state.load_available_release();
@@ -301,7 +304,17 @@ pub fn preview(args: &[String]) -> Result<()> {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
-    open_path(page_arg(args), path, true)?;
+    let dpi = args
+        .iter()
+        .position(|s| s == "--dpi")
+        .map(|i| {
+            args.get(i + 1)
+                .and_then(|arg| arg.parse::<u32>().ok())
+                .filter(|dpi| (96..=288).contains(dpi))
+                .ok_or_else(|| windows::core::Error::new(E_INVALIDARG, "Preview DPI must be between 96 and 288"))
+        })
+        .transpose()?;
+    open_path(page_arg(args), path, dpi, true)?;
     unsafe {
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -312,6 +325,12 @@ pub fn preview(args: &[String]) -> Result<()> {
     Ok(())
 }
 impl Settings {
+    fn dpi(&self) -> u32 {
+        self.preview_dpi
+            .unwrap_or_else(|| unsafe { GetDpiForWindow(self.hwnd) })
+            .max(96)
+    }
+
     /// Whether Settings draws dark: the chosen theme, or Windows' own.
     fn dark(&self) -> bool {
         match self.config.theme {
@@ -409,324 +428,150 @@ impl Settings {
         };
     }
     fn load_available_release(&mut self) {
-        if self.page == 3 && self.update_notice.available() && self.update_notice.release.is_none() {
+        if matches!(self.page, GENERAL | ABOUT)
+            && self.update_notice.available()
+            && self.update_notice.release.is_none()
+        {
             self.check_updates();
         }
     }
     fn rebuild(&mut self) {
-        let focused_id = self.focus.and_then(|i| self.controls.get(i)).map(|c| c.id.clone());
-        let c = &self.config;
-        let mut rows = Vec::new();
-        for (i, p) in PAGES.iter().enumerate() {
-            rows.push(Control::new(
-                &format!("nav:{i}"),
-                p,
+        let mut sidebar = Vec::with_capacity(SIDEBAR_COUNT);
+        sidebar.push(Control::new("find", "", "", Kind::Text(String::new()), true));
+        for (id, name, _) in PAGES {
+            sidebar.push(Control::new(
+                &format!("nav:{id}"),
+                name,
                 "",
-                Kind::Link(p.to_string()),
+                Kind::Link(name.into()),
                 true,
             ));
         }
-        if self.welcome.is_some() || self.page != 0 {
-            self.page_rows(&mut rows);
-        } else {
-            let mut add = |id: &str, label: &str, hint: &str, kind: Kind, enabled: bool| {
-                rows.push(Control::new(id, label, hint, kind, enabled))
-            };
-            add("launcher", "Launcher", "", Kind::Heading, true);
-            add(
-                "hotkey",
-                "Shortcut",
-                if c.win_key {
-                    "Turn off Use Win key to choose a shortcut."
-                } else {
-                    ""
-                },
-                Kind::Text(c.hotkey.clone()),
-                !c.win_key,
-            );
-            add(
-                "record",
-                "",
-                "",
-                Kind::Button(
-                    if self.recording {
-                        "Press a shortcut..."
-                    } else {
-                        "Record"
-                    }
-                    .into(),
-                ),
-                !c.win_key,
-            );
-            if !c.win_key && system::has_shortcut_conflict(&c.hotkey, self.conflict) {
-                add(
-                    "warning",
-                    "PowerToys Run also uses Alt+Space.",
-                    "Turn it off in PowerToys Settings, or choose another shortcut.",
-                    Kind::Heading,
-                    true,
-                );
-            }
-            add(
-                "win_key",
-                "Use Win key",
-                "Tap the Windows key alone to open Wisp instead of Start.",
-                Kind::Toggle(c.win_key),
-                true,
-            );
-            add(
-                "win_number_keys",
-                "Use Win+number for dock apps",
-                "Win+1 through Win+0 switch to or open dock apps. Add Shift to start a new instance.",
-                Kind::Toggle(c.win_number_keys),
-                c.dock,
-            );
-            add("dock-group", "Dock", "", Kind::Heading, true);
-            add("dock", "Show the dock", "", Kind::Toggle(c.dock), true);
-            add(
-                "dock_autohide",
-                "Keep the dock visible",
-                "While the taskbar is hidden, windows stop above the dock.",
-                Kind::Toggle(!c.dock_autohide),
-                c.dock,
-            );
-            add(
-                "dock_dodge_windows",
-                "Hide only when windows overlap",
-                "",
-                Kind::Toggle(c.dock_dodge_windows),
-                c.dock && c.dock_autohide,
-            );
-            add(
-                "dock_over_fullscreen",
-                "Show over fullscreen apps",
-                "",
-                Kind::Toggle(c.dock_over_fullscreen),
-                c.dock,
-            );
-            let mut screens = vec![
-                ("pointer".into(), "Follow the pointer".into()),
-                ("main".into(), "Main screen".into()),
-            ];
-            screens.extend(crate::screens::list().into_iter().map(|s| (s.id, s.name)));
-            if !c.dock_screen.is_empty() && !screens.iter().any(|(v, _)| v.eq_ignore_ascii_case(&c.dock_screen)) {
-                screens.push((c.dock_screen.clone(), "A screen that isn't connected".into()));
-            }
-            let selected = screens
-                .iter()
-                .position(|(v, _)| v.eq_ignore_ascii_case(&c.dock_screen))
-                .unwrap_or(0);
-            add(
-                "dock_screen",
-                "Screen",
-                if !c.dock_autohide && matches!(c.dock_screen.as_str(), "" | "pointer") {
-                    "Uses the main screen while the dock stays visible."
-                } else {
-                    ""
-                },
-                Kind::Select {
-                    choices: screens,
-                    selected,
-                },
-                c.dock,
-            );
-            let edge = crate::dock::logic::Edge::parse(&c.dock_edge);
-            let edge_choices = [("bottom", "Bottom"), ("left", "Left"), ("right", "Right")];
-            let edge_selected = edge_choices
-                .iter()
-                .position(|(value, _)| *value == edge.name())
-                .unwrap_or(0);
-            add(
-                "dock_edge",
-                "Edge",
-                "",
-                Kind::Select {
-                    choices: edge_choices
-                        .into_iter()
-                        .map(|(value, label)| (value.into(), label.into()))
-                        .collect(),
-                    selected: edge_selected,
-                },
-                c.dock,
-            );
-            add(
-                "dock_search_button",
-                "Search button",
-                "",
-                Kind::Toggle(c.dock_search_button),
-                c.dock,
-            );
-            add(
-                "dock_icon_size",
-                "App icon size",
-                &format!("{} DIP", c.dock_icon_size),
-                Kind::Slider {
-                    value: c.dock_icon_size as i64,
-                    min: 24,
-                    max: 40,
-                },
-                true,
-            );
-            let pins = crate::dock::pins::load(&self.store.path.with_file_name("dock-pins.toml")).len();
-            add(
-                "unpin",
-                "Pinned apps",
-                &format!("{pins} pinned"),
-                Kind::Button("Unpin all".into()),
-                pins > 0,
-            );
-            let choices = vec![
-                ("thumbnails".into(), "Previews".into()),
-                ("multiple".into(), "Titles, for multiple windows".into()),
-                ("always".into(), "Titles, always".into()),
-                ("off".into(), "Off".into()),
-            ];
-            let selected = choices.iter().position(|(v, _)| v == c.window_list.name()).unwrap_or(0);
-            add(
-                "window_list",
-                "App window list",
-                "Lists an app's windows when you hover its icon.",
-                Kind::Select { choices, selected },
-                true,
-            );
-            add(
-                "hide_taskbar",
-                "Hide the taskbar",
-                "The taskbar comes back when Wisp quits.",
-                Kind::Toggle(c.hide_taskbar),
-                true,
-            );
-            add(
-                "position",
-                "Launcher at the bottom",
-                "",
-                Kind::Toggle(c.position == Position::Bottom),
-                !c.dock || !edge.vertical(),
-            );
-            add("status", "Status", "", Kind::Heading, true);
-            add(
-                "group-status",
-                "Group status icons",
-                "",
-                Kind::Toggle(!c.dock_status_group.is_empty()),
-                !c.dock_status_group.is_empty() || !c.dock_status_icons.is_empty(),
-            );
-            for (name, title) in [
-                ("sound", "Sound"),
-                ("battery", "Battery"),
-                ("wifi", "Wi-Fi"),
-                ("bluetooth", "Bluetooth"),
-            ] {
-                let selected = if c.dock_status_group.iter().any(|s| s == name) {
-                    0
-                } else if c.dock_status_icons.iter().any(|s| s == name) {
-                    1
-                } else {
-                    2
-                };
-                add(
-                    &format!("status:{name}"),
-                    title,
-                    "",
-                    Kind::Select {
-                        choices: vec![
-                            ("group".into(), "In group".into()),
-                            ("icon".into(), "Own icon".into()),
-                            ("hidden".into(), "Hidden".into()),
-                        ],
-                        selected,
-                    },
-                    true,
-                );
-            }
-            add("updates", "Updates", "", Kind::Heading, true);
-            add(
-                "check_for_updates",
-                "Check for updates",
-                if crate::channel::NIGHTLY {
-                    "Nightly builds skip checks."
-                } else {
-                    "Daily, except on metered connections."
-                },
-                Kind::Toggle(c.check_for_updates),
-                true,
-            );
-            add("startup", "Startup", "", Kind::Heading, true);
-            add(
-                "autostart",
-                "Start with Windows",
-                "",
-                Kind::Toggle(self.autostart),
-                true,
-            );
-        }
+        self.sidebar = sidebar;
+        self.messages.clear();
         if let Some(error) = &self.error {
-            rows.push(Control::new("error", error, "", Kind::Heading, true));
-            rows.push(Control::new(
+            self.messages
+                .push(Control::new("error", error, "", Kind::Heading, true));
+            self.messages.push(Control::new(
                 "reload",
                 "",
                 "",
                 Kind::Button("Reload config".into()),
                 true,
             ));
-            rows.push(Control::new(
-                "open-config",
+            self.messages.push(Control::new(
+                "open-config-error",
                 "",
                 "",
                 Kind::Link("Open config file".into()),
                 true,
             ));
         }
-        if self.error.is_some() {
-            let at = rows.len().saturating_sub(3);
-            let error_rows: Vec<_> = rows.drain(at..).collect();
-            rows.splice(4..4, error_rows);
-        }
-        if self.welcome.is_some() {
-            for c in &mut rows[..4] {
+        for (index, (id, name, _)) in PAGES.into_iter().enumerate() {
+            let mut rows = std::mem::take(&mut self.catalog[index]);
+            rows.clear();
+            if self.welcome.is_none() || index == 0 {
+                rows.push(Control::new("group:page", name, "", Kind::Heading, true));
+                self.page_rows(id, &mut rows);
+            }
+            if (matches!(self.updates, Updates::Checking | Updates::Installing)
+                || (crate::install::current_manager().is_some() && matches!(self.updates, Updates::Available(_))))
+                && let Some(c) = rows.iter_mut().find(|c| c.id == "update-action")
+            {
                 c.enabled = false;
             }
+            self.catalog[index] = rows;
         }
-        self.extent = controls::layout(&mut rows[4..], self.width);
+        self.layout_rows();
+    }
+
+    /// Reuses the cached controls and their text while the query changes.
+    fn layout_rows(&mut self) {
+        let focused = self.focus.and_then(|i| self.controls.get(i)).cloned();
+        let rows = &mut self.controls;
+        rows.clear();
+        rows.extend(self.sidebar.iter().cloned());
+        rows.extend(self.messages.iter().cloned());
+        let query = self.filter.text().trim();
         if self.welcome.is_some() {
-            for c in &mut rows[4..] {
-                if c.id != "record" {
-                    c.rect.left = 32.;
-                }
-            }
-        }
-        if self.welcome.is_some() {
-            for c in &mut rows[4..] {
-                if c.id == "next" || c.id == "back" {
-                    let right = self.width - if c.id == "next" { 32. } else { 140. };
-                    c.rect = D2D_RECT_F {
-                        left: right - 96.,
-                        right,
-                        top: self.height - 52. + self.scroll,
-                        bottom: self.height - 16. + self.scroll,
+            rows.extend(self.catalog[0].iter().skip(1).cloned());
+        } else if query.is_empty() {
+            let index = PAGES.iter().position(|&(id, _, _)| id == self.page).unwrap_or(0);
+            rows.extend(self.catalog[index].iter().skip(1).cloned());
+        } else {
+            for (index, catalog) in self.catalog.iter().enumerate() {
+                let Some((header, items)) = catalog.split_first() else {
+                    continue;
+                };
+                let mut group_matches = false;
+                let mut parent_matches = false;
+                let mut found = false;
+                for (position, row) in items.iter().enumerate() {
+                    if controls::section(row) {
+                        group_matches = controls::matched(&row.label, query).is_some();
+                        parent_matches = false;
+                        continue;
+                    }
+                    if PAGES[index].0 == ABOUT && matches!(row.id.as_str(), "update-action" | "release-notes") {
+                        continue;
+                    }
+                    let matches = if controls::inline(&row.id) {
+                        parent_matches
+                    } else {
+                        parent_matches = group_matches
+                            || row.matches(query)
+                            || items
+                                .get(position + 1)
+                                .is_some_and(|next| controls::inline(&next.id) && next.matches(query));
+                        parent_matches
                     };
+                    if matches {
+                        if !found {
+                            rows.push(header.clone());
+                            found = true;
+                        }
+                        rows.push(row.clone());
+                    }
                 }
             }
-            self.extent = self.extent.min(self.height);
         }
-        for (i, c) in rows[..4].iter_mut().enumerate() {
-            c.rect = D2D_RECT_F {
-                left: 12.,
-                top: 64. + i as f32 * 38.,
-                right: 184.,
-                bottom: 98. + i as f32 * 38.,
-            };
+        self.extent = controls::layout(&mut rows[SIDEBAR_COUNT..], self.width, self.welcome.is_some());
+        if self.welcome.is_some() {
+            for c in &mut rows[..SIDEBAR_COUNT] {
+                c.enabled = false;
+            }
+            for c in &mut rows[SIDEBAR_COUNT..] {
+                if matches!(c.id.as_str(), "next" | "back") {
+                    let right = self.width - if c.id == "next" { 34. } else { 142. };
+                    c.rect = controls::rect(right - 96., self.height - 50., right, self.height - 16.);
+                }
+            }
+            self.extent = self.height;
         }
-        if (matches!(self.updates, Updates::Checking | Updates::Installing)
-            || (crate::install::current_manager().is_some() && matches!(self.updates, Updates::Available(_))))
-            && let Some(c) = rows.iter_mut().find(|c| c.id == "update-action")
-        {
-            c.enabled = false;
+        rows[0].rect = controls::rect(22., 66., 150., 96.);
+        for (i, c) in rows[1..SIDEBAR_COUNT].iter_mut().enumerate() {
+            let y = 114. + i as f32 * 30.;
+            c.rect = controls::rect(22., y, 150., y + 30.);
         }
-        self.focus = focused_id.and_then(|id| rows.iter().position(|c| c.id == id && c.focusable()));
-        self.controls = rows;
+        self.focus = focused.and_then(|old| rows.iter().position(|c| c.id == old.id && c.focusable()));
         self.scroll = self.scroll.clamp(0., (self.extent - self.height).max(0.));
     }
+
+    fn filter_changed(&mut self) {
+        self.scroll = 0.;
+        self.hover = None;
+        self.pressed = None;
+        self.layout_rows();
+    }
+
+    fn active_editor(&mut self) -> &mut Editor {
+        if self.focus == Some(0) {
+            &mut self.filter
+        } else {
+            &mut self.editor
+        }
+    }
+
     /// Shows a slider's new value at once and saves it a moment after the
     /// last change. Each save rewrites and syncs config.toml and makes the
     /// launcher reload it, so a drag saves when it pauses or ends, not on
@@ -742,9 +587,9 @@ impl Settings {
             }
         }
         // Only the slider's own row shows its value, so the rows are not rebuilt.
-        for control in self.controls.iter_mut().filter(|control| control.id == id) {
-            if let Kind::Slider { value: shown, .. } = &mut control.kind {
-                *shown = value;
+        for control in self.controls.iter_mut().chain(self.catalog.iter_mut().flatten()) {
+            if control.id == id {
+                control.set_slider_value(value);
             }
         }
     }
@@ -785,6 +630,9 @@ impl Settings {
         let Some(id) = self.focus.and_then(|i| self.controls.get(i)).map(|c| c.id.clone()) else {
             return;
         };
+        if id == "find" {
+            return;
+        }
         let text = self.editor.text().to_owned();
         match id.as_str() {
             // Leaving a field as it was saves nothing. With an error showing,
@@ -792,7 +640,11 @@ impl Settings {
             "hotkey" if text == self.config.hotkey && self.error.is_none() => {}
             "search_url" if text == self.config.search_url && self.error.is_none() => {}
             "hotkey" | "search_url" => self.save(&id, text.into()),
-            "folder" => self.folder = text,
+            "folder" => {
+                self.folder = text;
+                self.rebuild();
+            }
+            "dock_color_hex" if text == self.shown_color() && self.error.is_none() => {}
             "dock_color_hex" => self.edit_color(&text, None),
             "red" | "green" | "blue" | "alpha" => {
                 if !text.is_empty() {
@@ -808,19 +660,20 @@ impl Settings {
         }
     }
 
-    fn activate(&mut self, index: usize, delta: i64, popup: bool) {
+    fn activate(&mut self, index: usize, delta: i64, popup: bool, choice: Option<usize>) {
         let Some(c) = self.controls.get(index).cloned().filter(|c| c.focusable()) else {
             return;
         };
         if let Some(p) = c.id.strip_prefix("nav:").and_then(|s| s.parse::<usize>().ok()) {
             self.autostart = system::autostart_enabled();
             self.page = p;
+            self.filter.clear();
             self.scroll = 0.;
             self.recording = false;
             self.rebuild();
             return;
         }
-        if self.page_action(&c, delta, popup) {
+        if self.page_action(&c, delta, popup, choice) {
             return;
         }
         match c.id.as_str() {
@@ -841,7 +694,7 @@ impl Settings {
                 self.style();
                 self.rebuild();
             }
-            "open-config" => {
+            "open-config" | "open-config-error" => {
                 if let Err(e) = system::open_config(&self.store.path) {
                     self.error = Some(e);
                     self.rebuild();
@@ -879,22 +732,18 @@ impl Settings {
                     toml_edit::Value::Array(names.iter().map(String::as_str).collect()),
                 );
             }
-            _ => match c.kind {
+            _ => match &c.kind {
                 Kind::Toggle(v) => self.save(
                     &c.id,
                     if c.id == "position" {
-                        if v { Position::Center } else { Position::Bottom }.name().into()
+                        if *v { Position::Center } else { Position::Bottom }.name().into()
                     } else {
-                        (if c.id == "dock_autohide" { v } else { !v }).into()
+                        (if c.id == "dock_autohide" { *v } else { !*v }).into()
                     },
                 ),
-                Kind::Slider { value, min, max } => self.queue_slider(&c.id, (value + delta).clamp(min, max)),
+                Kind::Slider { value, min, max } => self.queue_slider(&c.id, (value + delta).clamp(*min, *max)),
                 Kind::Select { choices, selected } => {
-                    let next = if popup {
-                        self.popup(&c.rect, &choices, selected)
-                    } else {
-                        Some((selected as i64 + delta).rem_euclid(choices.len() as i64) as usize)
-                    };
+                    let next = self.choose(&c.rect, choices, *selected, delta, popup, choice);
                     if let Some(next) = next
                         && let Some((value, _)) = choices.get(next)
                     {
@@ -927,6 +776,31 @@ impl Settings {
             },
         }
     }
+    fn choose(
+        &self,
+        rect: &D2D_RECT_F,
+        choices: &[(String, String)],
+        selected: usize,
+        delta: i64,
+        popup: bool,
+        pointer_choice: Option<usize>,
+    ) -> Option<usize> {
+        if let Some(choice) = pointer_choice {
+            Some(choice)
+        } else if popup {
+            self.popup(rect, choices, selected)
+        } else {
+            let start = if selected < choices.len() {
+                selected as i64
+            } else if delta > 0 {
+                -1
+            } else {
+                0
+            };
+            Some((start + delta).rem_euclid(choices.len() as i64) as usize)
+        }
+    }
+
     fn popup(&self, r: &D2D_RECT_F, choices: &[(String, String)], selected: usize) -> Option<usize> {
         unsafe {
             let menu = CreatePopupMenu().ok()?;
@@ -940,7 +814,7 @@ impl Settings {
                 );
             }
             // The menu opens under the select box, or above it near the screen's bottom.
-            let scale = GetDpiForWindow(self.hwnd) as f32 / 96.;
+            let scale = self.dpi() as f32 / 96.;
             let field = controls::select_field(r);
             let mut corners = [
                 POINT {
@@ -984,13 +858,15 @@ impl Settings {
         self.recording = false;
         self.focus = next;
         if let Some(c) = next.and_then(|i| self.controls.get(i)) {
-            if let Kind::Text(text) = &c.kind {
+            if c.id != "find"
+                && let Kind::Text(text) = &c.kind
+            {
                 self.editor = Editor::default();
                 self.editor.insert(text);
             }
-            if next.is_some_and(|i| i >= 4) {
-                if c.rect.top < self.scroll + 68. {
-                    self.scroll = (c.rect.top - 68.).max(0.);
+            if next.is_some_and(|i| i >= SIDEBAR_COUNT) {
+                if c.rect.top < self.scroll + controls::HEADER {
+                    self.scroll = (c.rect.top - controls::HEADER).max(0.);
                 }
                 if c.rect.bottom > self.scroll + self.height {
                     self.scroll = c.rect.bottom - self.height;
@@ -1056,6 +932,12 @@ impl Settings {
             self.save("hotkey", parts.join("+").into());
             return;
         }
+        if vk == VK_ESCAPE.0 && !self.filter.text().is_empty() {
+            self.focus_to(Some(0));
+            self.filter.clear();
+            self.filter_changed();
+            return;
+        }
         if vk == VK_ESCAPE.0 && self.picker {
             self.picker = false;
             self.rebuild();
@@ -1086,25 +968,26 @@ impl Settings {
                     }
                 }
                 0x08 => {
-                    self.editor.backspace(ctrl);
+                    self.active_editor().backspace(ctrl);
                 }
                 0x2e => {
-                    self.editor.delete(ctrl);
+                    self.active_editor().delete(ctrl);
                 }
-                0x25 => self.editor.left(ctrl, shift),
-                0x27 => self.editor.right(ctrl, shift),
-                0x24 => self.editor.home(shift),
-                0x23 => self.editor.end(shift),
-                0x41 if ctrl => self.editor.select_all(),
+                0x25 => self.active_editor().left(ctrl, shift),
+                0x27 => self.active_editor().right(ctrl, shift),
+                0x24 => self.active_editor().home(shift),
+                0x23 => self.active_editor().end(shift),
+                0x41 if ctrl => self.active_editor().select_all(),
                 0x43 | 0x58 if ctrl => {
-                    let _ = crate::system::set_clipboard(self.hwnd, self.editor.selected_text());
+                    let hwnd = self.hwnd;
+                    let _ = crate::system::set_clipboard(hwnd, self.active_editor().selected_text());
                     if vk == 0x58 {
-                        self.editor.insert("");
+                        self.active_editor().insert("");
                     }
                 }
                 0x56 if ctrl => {
                     if let Some(text) = crate::system::get_clipboard(self.hwnd) {
-                        self.editor.insert(&text);
+                        self.active_editor().insert(&text);
                     }
                 }
                 _ => {}
@@ -1114,7 +997,7 @@ impl Settings {
             }
         } else {
             match vk {
-                0x20 | 0x0d => self.activate(i, 1, true),
+                0x20 | 0x0d => self.activate(i, 1, true, None),
                 0x26 | 0x28 if self.controls.get(i).is_some_and(|c| c.id.starts_with("remove:")) => {
                     let next = if vk == 0x26 { i.checked_sub(1) } else { Some(i + 1) };
                     if let Some(next) =
@@ -1129,7 +1012,7 @@ impl Settings {
                         .get(i)
                         .is_some_and(|c| matches!(c.kind, Kind::Slider { .. } | Kind::Select { .. })) =>
                 {
-                    self.activate(i, -1, false)
+                    self.activate(i, -1, false, None)
                 }
                 0x27 | 0x28
                     if self
@@ -1137,7 +1020,7 @@ impl Settings {
                         .get(i)
                         .is_some_and(|c| matches!(c.kind, Kind::Slider { .. } | Kind::Select { .. })) =>
                 {
-                    self.activate(i, 1, false)
+                    self.activate(i, 1, false, None)
                 }
                 _ => {}
             }
@@ -1145,8 +1028,9 @@ impl Settings {
     }
     fn paint(&mut self) -> Result<()> {
         if let Some(page) = PENDING_PAGE.with(Cell::take) {
-            self.page = page.min(3);
-            self.welcome = (page == 4).then_some(0);
+            self.filter.clear();
+            self.page = settings_page(page);
+            self.welcome = (page == WELCOME).then_some(0);
             self.scroll = 0.;
             self.rebuild();
         }
@@ -1156,796 +1040,53 @@ impl Settings {
         }
         self.renderer
             .resize(rect.right.max(1) as u32, rect.bottom.max(1) as u32);
-        let scale = unsafe { GetDpiForWindow(self.hwnd) } as f32 / 96.;
+        let scale = self.dpi() as f32 / 96.;
         let (width, height) = (rect.right as f32 / scale, rect.bottom as f32 / scale);
         if self.width != width || self.height != height {
             self.width = width;
             self.height = height;
             self.rebuild();
         }
-        let p = crate::theme::Palette::settings(self.dark());
-        let scroll = self.scroll;
-        let focus = self.focus;
-        let page = self.page;
-        let edit = self.editor.text();
-        let caret = self.editor.caret();
-        let selection = self.editor.selection();
-        self.renderer.settings_canvas(
-            self.hwnd,
-            self.logo.as_ref(),
-            |rt, dw, _title, _small, _heading, glyph| unsafe {
-                if self.formats.get().is_none() {
-                    let _ = self.formats.set(Formats::new(dw)?);
-                }
-                let Some(fm) = self.formats.get() else { return Ok(()) };
-                let (title, small) = (&fm.body, &fm.hint);
-                rt.Clear(Some(&p.background));
-                let brush = rt.CreateSolidColorBrush(&p.text, None)?;
-                let text = |s: &str,
-                            r: D2D_RECT_F,
-                            format: &windows::Win32::Graphics::DirectWrite::IDWriteTextFormat,
-                            color: &D2D1_COLOR_F| {
-                    brush.SetColor(color);
-                    rt.DrawText(
-                        &s.encode_utf16().collect::<Vec<_>>(),
-                        format,
-                        &r,
-                        &brush,
-                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                        windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
-                    );
-                };
-                text(
-                    if self.welcome.is_some() { "" } else { "wisp" },
-                    D2D_RECT_F {
-                        left: 56.,
-                        top: 16.,
-                        right: 180.,
-                        bottom: 46.,
-                    },
-                    &fm.brand,
-                    &p.text,
-                );
-                text(
-                    self.welcome.map_or(PAGES[page], |step| {
-                        ["Welcome to Wisp", "Check the shortcut", "Start with Windows"][step]
-                    }),
-                    D2D_RECT_F {
-                        left: if self.welcome.is_some() { 56. } else { 228. },
-                        top: 16.,
-                        right: self.width - 24.,
-                        bottom: 60.,
-                    },
-                    &fm.title,
-                    &p.text,
-                );
-                if let Some(step) = self.welcome {
-                    for n in 0..3 {
-                        brush.SetColor(if n <= step { &p.accent } else { &p.divider });
-                        rt.FillRoundedRectangle(
-                            &D2D1_ROUNDED_RECT {
-                                rect: D2D_RECT_F {
-                                    left: self.width - 116. + n as f32 * 28.,
-                                    top: 56.,
-                                    right: self.width - 92. + n as f32 * 28.,
-                                    bottom: 59.,
-                                },
-                                radiusX: 1.5,
-                                radiusY: 1.5,
-                            },
-                            &brush,
-                        );
-                    }
-                }
-                // Section cards share a surface; individual rows draw only their divider.
-                rt.PushAxisAlignedClip(
-                    &D2D_RECT_F {
-                        left: if self.welcome.is_some() { 0. } else { 196. },
-                        top: 68.,
-                        right: self.width,
-                        bottom: self.height,
-                    },
-                    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-                );
-                let mut group: Option<D2D_RECT_F> = None;
-                let card = |r: D2D_RECT_F| {
-                    let r = D2D_RECT_F {
-                        top: r.top - scroll,
-                        bottom: r.bottom - scroll,
-                        ..r
-                    };
-                    brush.SetColor(&p.tile);
-                    rt.FillRoundedRectangle(
-                        &D2D1_ROUNDED_RECT {
-                            rect: r,
-                            radiusX: 8.,
-                            radiusY: 8.,
-                        },
-                        &brush,
-                    );
-                    brush.SetColor(&p.divider);
-                    rt.DrawRoundedRectangle(
-                        &D2D1_ROUNDED_RECT {
-                            rect: r,
-                            radiusX: 8.,
-                            radiusY: 8.,
-                        },
-                        &brush,
-                        1.,
-                        None,
-                    );
-                };
-                for c in &self.controls[4..] {
-                    if matches!(c.kind, Kind::Heading) || c.id == "back" || c.id == "next" {
-                        if let Some(r) = group.take() {
-                            card(r);
-                        }
-                    } else if !controls::inline(&c.id) {
-                        group = Some(match group {
-                            Some(r) => D2D_RECT_F {
-                                bottom: c.rect.bottom,
-                                ..r
-                            },
-                            None => c.rect,
-                        });
-                    }
-                }
-                if let Some(r) = group {
-                    card(r);
-                }
-                rt.PopAxisAlignedClip();
-                for (i, c) in self.controls.iter().enumerate() {
-                    if self.welcome.is_some() && i < 4 {
-                        continue;
-                    }
-                    let mut r = c.rect;
-                    if i >= 4 {
-                        r.top -= scroll;
-                        r.bottom -= scroll;
-                        if r.bottom < 68. || r.top > self.height {
-                            continue;
-                        }
-                        rt.PushAxisAlignedClip(
-                            &D2D_RECT_F {
-                                left: if self.welcome.is_some() { 0. } else { 196. },
-                                top: 68.,
-                                right: self.width,
-                                bottom: self.height,
-                            },
-                            D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-                        );
-                    }
-                    let fg = if c.enabled { p.text } else { p.placeholder };
-                    if (i < 4 && i == page) || controls::inline(&c.id) {
-                        brush.SetColor(&p.tile);
-                        rt.FillRoundedRectangle(
-                            &D2D1_ROUNDED_RECT {
-                                rect: r,
-                                radiusX: 6.,
-                                radiusY: 6.,
-                            },
-                            &brush,
-                        );
-                    }
-                    // Rows inside a card highlight as an inset pill; nav items and
-                    // inline buttons fill their own shape.
-                    let pill = if i < 4 || controls::inline(&c.id) {
-                        r
-                    } else {
-                        D2D_RECT_F {
-                            left: r.left + 4.,
-                            top: r.top + 3.,
-                            right: r.right - 4.,
-                            bottom: r.bottom - 3.,
-                        }
-                    };
-                    let hovered = self.hover == Some(i) && self.dragging.is_none();
-                    if c.focusable() && !matches!(c.kind, Kind::Text(_)) && (hovered || self.pressed == Some(i)) {
-                        let mut fill = p.text;
-                        fill.a = if self.pressed == Some(i) { 0.07 } else { 0.04 };
-                        brush.SetColor(&fill);
-                        rt.FillRoundedRectangle(
-                            &D2D1_ROUNDED_RECT {
-                                rect: pill,
-                                radiusX: 5.,
-                                radiusY: 5.,
-                            },
-                            &brush,
-                        );
-                    }
-                    if focus == Some(i) && self.focus_visible && !matches!(c.kind, Kind::Text(_)) {
-                        let mut ring = p.text;
-                        ring.a = 0.45;
-                        brush.SetColor(&ring);
-                        rt.DrawRoundedRectangle(
-                            &D2D1_ROUNDED_RECT {
-                                rect: D2D_RECT_F {
-                                    left: pill.left + 0.75,
-                                    top: pill.top + 0.75,
-                                    right: pill.right - 0.75,
-                                    bottom: pill.bottom - 0.75,
-                                },
-                                radiusX: 5.,
-                                radiusY: 5.,
-                            },
-                            &brush,
-                            1.5,
-                            None,
-                        );
-                    }
-                    // Label and hint sit as one block, centred in the row like the GPUI rows.
-                    let block = if matches!(c.id.as_str(), "backdrop" | "picker")
-                        || (c.id == "open-config" && !c.hint.is_empty())
-                    {
-                        56.
-                    } else if c.hint.is_empty() || matches!(c.kind, Kind::Slider { .. }) {
-                        20.
-                    } else {
-                        38.
-                    };
-                    let top = if matches!(c.kind, Kind::Text(_)) {
-                        r.top + 14.
-                    } else {
-                        r.top + ((r.bottom - r.top) - block) / 2.
-                    };
-                    let label = D2D_RECT_F {
-                        left: r.left + 16.,
-                        top: if i < 4 { r.top } else { top },
-                        right: r.right - 12.,
-                        bottom: if i < 4 { r.bottom } else { top + 20. },
-                    };
-                    match &c.kind {
-                        Kind::Heading => {
-                            text(
-                                &c.label,
-                                D2D_RECT_F {
-                                    left: r.left + 4.,
-                                    top: if c.label.len() > 100 || !c.hint.is_empty() {
-                                        r.top + 12.
-                                    } else {
-                                        r.bottom - 32.
-                                    },
-                                    bottom: r.bottom - if c.hint.is_empty() { 6. } else { 28. },
-                                    ..label
-                                },
-                                if c.id == "version" {
-                                    &fm.brand
-                                } else if controls::section(c) {
-                                    &fm.section
-                                } else {
-                                    small
-                                },
-                                if c.id == "error" {
-                                    &p.accent
-                                } else if c.id == "version" || c.id == "intro" || controls::section(c) {
-                                    &p.text
-                                } else {
-                                    &p.subtext
-                                },
-                            );
-                        }
-                        Kind::Link(s) => {
-                            if i == page {
-                                brush.SetColor(&p.accent);
-                                rt.FillRoundedRectangle(
-                                    &D2D1_ROUNDED_RECT {
-                                        rect: D2D_RECT_F {
-                                            left: r.left,
-                                            top: r.top + 10.,
-                                            right: r.left + 3.,
-                                            bottom: r.top + 24.,
-                                        },
-                                        radiusX: 1.5,
-                                        radiusY: 1.5,
-                                    },
-                                    &brush,
-                                );
-                            }
-                            if i < 4 {
-                                text(
-                                    ["\u{E713}", "\u{E790}", "\u{E721}", "\u{E946}"][i],
-                                    D2D_RECT_F {
-                                        left: r.left + 12.,
-                                        top: r.top + 6.,
-                                        right: r.left + 28.,
-                                        bottom: r.bottom - 6.,
-                                    },
-                                    glyph,
-                                    &fg,
-                                );
-                            }
-                            text(
-                                s,
-                                D2D_RECT_F {
-                                    left: if i < 4 { r.left + 40. } else { label.left },
-                                    ..label
-                                },
-                                title,
-                                &fg,
-                            );
-                        }
-                        Kind::Toggle(v) => {
-                            text(
-                                &c.label,
-                                D2D_RECT_F {
-                                    right: r.right - 72.,
-                                    ..label
-                                },
-                                title,
-                                &fg,
-                            );
-                            let mid = (r.top + r.bottom) / 2.;
-                            let track = D2D_RECT_F {
-                                left: r.right - 56.,
-                                top: mid - 10.,
-                                right: r.right - 16.,
-                                bottom: mid + 10.,
-                            };
-                            let on_color = if c.enabled { p.accent } else { p.placeholder };
-                            if *v {
-                                brush.SetColor(&on_color);
-                                rt.FillRoundedRectangle(
-                                    &D2D1_ROUNDED_RECT {
-                                        rect: track,
-                                        radiusX: 10.,
-                                        radiusY: 10.,
-                                    },
-                                    &brush,
-                                );
-                            } else {
-                                brush.SetColor(if c.enabled { &p.subtext } else { &p.placeholder });
-                                rt.DrawRoundedRectangle(
-                                    &D2D1_ROUNDED_RECT {
-                                        rect: D2D_RECT_F {
-                                            left: track.left + 0.5,
-                                            top: track.top + 0.5,
-                                            right: track.right - 0.5,
-                                            bottom: track.bottom - 0.5,
-                                        },
-                                        radiusX: 9.5,
-                                        radiusY: 9.5,
-                                    },
-                                    &brush,
-                                    1.,
-                                    None,
-                                );
-                            }
-                            // The knob grows a little under the pointer, like Windows' own switches.
-                            let knob = if hovered { 7. } else { 6. } - if *v { 0. } else { 1. };
-                            brush.SetColor(if *v { &p.background_solid } else { &p.subtext });
-                            rt.FillEllipse(
-                                &D2D1_ELLIPSE {
-                                    point: windows_numerics::Vector2 {
-                                        X: if *v { track.right - 10. } else { track.left + 10. },
-                                        Y: mid,
-                                    },
-                                    radiusX: knob,
-                                    radiusY: knob,
-                                },
-                                &brush,
-                            );
-                        }
-                        Kind::Button(_) if c.id == "advanced" => {
-                            text(&c.label, label, title, &fg);
-                            text(
-                                if self.advanced { "\u{E70E}" } else { "\u{E70D}" },
-                                D2D_RECT_F {
-                                    left: r.right - 60.,
-                                    top: r.top,
-                                    right: r.right - 18.,
-                                    bottom: r.bottom,
-                                },
-                                &fm.chevron,
-                                &p.subtext,
-                            );
-                        }
-                        Kind::Button(s) if controls::inline(&c.id) => {
-                            let mut fill = p.text;
-                            fill.a = 0.05;
-                            brush.SetColor(&fill);
-                            rt.FillRoundedRectangle(
-                                &D2D1_ROUNDED_RECT {
-                                    rect: r,
-                                    radiusX: 6.,
-                                    radiusY: 6.,
-                                },
-                                &brush,
-                            );
-                            brush.SetColor(&p.divider);
-                            rt.DrawRoundedRectangle(
-                                &D2D1_ROUNDED_RECT {
-                                    rect: D2D_RECT_F {
-                                        left: r.left + 0.5,
-                                        top: r.top + 0.5,
-                                        right: r.right - 0.5,
-                                        bottom: r.bottom - 0.5,
-                                    },
-                                    radiusX: 6.,
-                                    radiusY: 6.,
-                                },
-                                &brush,
-                                1.,
-                                None,
-                            );
-                            text(s, r, &fm.center, &fg)
-                        }
-                        Kind::Button(s) => {
-                            if c.id == "picker" {
-                                let color = pages::rgba(s);
-                                brush.SetColor(&D2D1_COLOR_F {
-                                    r: color[0] as f32 / 255.,
-                                    g: color[1] as f32 / 255.,
-                                    b: color[2] as f32 / 255.,
-                                    a: 1.,
-                                });
-                                rt.FillEllipse(
-                                    &D2D1_ELLIPSE {
-                                        point: windows_numerics::Vector2 {
-                                            X: r.right - 124.,
-                                            Y: r.top + 26.,
-                                        },
-                                        radiusX: 8.,
-                                        radiusY: 8.,
-                                    },
-                                    &brush,
-                                );
-                            }
-                            text(&c.label, label, title, &fg);
-                            text(
-                                s,
-                                D2D_RECT_F {
-                                    left: r.right - 160.,
-                                    top: if c.id == "picker" || c.id == "open-config" {
-                                        r.top + 8.
-                                    } else {
-                                        r.top
-                                    },
-                                    right: r.right - 16.,
-                                    bottom: if c.id == "picker" || c.id == "open-config" {
-                                        r.top + 44.
-                                    } else {
-                                        r.bottom
-                                    },
-                                },
-                                &fm.trailing,
-                                if c.enabled { &p.accent } else { &p.placeholder },
-                            );
-                        }
-                        Kind::Select { choices, selected } => {
-                            text(
-                                &c.label,
-                                D2D_RECT_F {
-                                    right: r.right - 252.,
-                                    ..label
-                                },
-                                title,
-                                &fg,
-                            );
-                            if let Some((_, s)) = choices.get(*selected) {
-                                let field = controls::select_field(&r);
-                                let mut fill = p.text;
-                                fill.a = 0.04;
-                                brush.SetColor(&fill);
-                                rt.FillRoundedRectangle(
-                                    &D2D1_ROUNDED_RECT {
-                                        rect: field,
-                                        radiusX: 6.,
-                                        radiusY: 6.,
-                                    },
-                                    &brush,
-                                );
-                                brush.SetColor(&p.divider);
-                                rt.DrawRoundedRectangle(
-                                    &D2D1_ROUNDED_RECT {
-                                        rect: D2D_RECT_F {
-                                            left: field.left + 0.5,
-                                            top: field.top + 0.5,
-                                            right: field.right - 0.5,
-                                            bottom: field.bottom - 0.5,
-                                        },
-                                        radiusX: 6.,
-                                        radiusY: 6.,
-                                    },
-                                    &brush,
-                                    1.,
-                                    None,
-                                );
-                                text(
-                                    s,
-                                    D2D_RECT_F {
-                                        left: field.left + 12.,
-                                        right: field.right - 32.,
-                                        ..field
-                                    },
-                                    title,
-                                    &fg,
-                                );
-                                text(
-                                    "\u{E70D}",
-                                    D2D_RECT_F {
-                                        right: field.right - 12.,
-                                        ..field
-                                    },
-                                    &fm.chevron,
-                                    &p.subtext,
-                                );
-                            }
-                        }
-                        Kind::Slider { value, min, max } => {
-                            let row = D2D_RECT_F {
-                                top: r.top + 12.,
-                                bottom: r.top + 34.,
-                                ..label
-                            };
-                            text(&c.label, row, title, &fg);
-                            text(
-                                &if c.id == "max_results" {
-                                    value.to_string()
-                                } else if c.id == "dock_margin" && *value == 0 {
-                                    "On the edge".into()
-                                } else {
-                                    format!("{value} DIP")
-                                },
-                                D2D_RECT_F {
-                                    right: r.right - 16.,
-                                    ..row
-                                },
-                                &fm.trailing,
-                                &p.subtext,
-                            );
-                            let y = r.top + 50.;
-                            brush.SetColor(&p.divider);
-                            rt.DrawLine(
-                                windows_numerics::Vector2 { X: r.left + 16., Y: y },
-                                windows_numerics::Vector2 { X: r.right - 16., Y: y },
-                                &brush,
-                                4.,
-                                None,
-                            );
-                            let x =
-                                r.left + 16. + (r.right - r.left - 32.) * (*value - *min) as f32 / (*max - *min) as f32;
-                            brush.SetColor(&p.accent);
-                            rt.DrawLine(
-                                windows_numerics::Vector2 { X: r.left + 16., Y: y },
-                                windows_numerics::Vector2 { X: x, Y: y },
-                                &brush,
-                                4.,
-                                None,
-                            );
-                            rt.FillEllipse(
-                                &D2D1_ELLIPSE {
-                                    point: windows_numerics::Vector2 { X: x, Y: y },
-                                    radiusX: 7.,
-                                    radiusY: 7.,
-                                },
-                                &brush,
-                            );
-                        }
-                        Kind::Text(s) => {
-                            let label = D2D_RECT_F {
-                                right: label.right
-                                    - if self.controls.get(i + 1).is_some_and(|n| controls::inline(&n.id)) {
-                                        92.
-                                    } else {
-                                        0.
-                                    },
-                                ..label
-                            };
-                            text(&c.label, label, title, &fg);
-                            let field_top = r.top + controls::text_field_top(c);
-                            let field = D2D_RECT_F {
-                                left: label.left,
-                                top: field_top,
-                                right: label.right,
-                                bottom: field_top + 32.,
-                            };
-                            let editing = focus == Some(i);
-                            let mut fill = p.text;
-                            fill.a = if editing { 0.02 } else { 0.04 };
-                            brush.SetColor(&fill);
-                            rt.FillRoundedRectangle(
-                                &D2D1_ROUNDED_RECT {
-                                    rect: field,
-                                    radiusX: 6.,
-                                    radiusY: 6.,
-                                },
-                                &brush,
-                            );
-                            brush.SetColor(&p.divider);
-                            rt.DrawRoundedRectangle(
-                                &D2D1_ROUNDED_RECT {
-                                    rect: D2D_RECT_F {
-                                        left: field.left + 0.5,
-                                        top: field.top + 0.5,
-                                        right: field.right - 0.5,
-                                        bottom: field.bottom - 0.5,
-                                    },
-                                    radiusX: 6.,
-                                    radiusY: 6.,
-                                },
-                                &brush,
-                                1.,
-                                None,
-                            );
-                            if editing {
-                                // Windows' text boxes mark the active field with an accent underline.
-                                brush.SetColor(&p.accent);
-                                rt.FillRoundedRectangle(
-                                    &D2D1_ROUNDED_RECT {
-                                        rect: D2D_RECT_F {
-                                            left: field.left + 1.,
-                                            top: field.bottom - 2.,
-                                            right: field.right - 1.,
-                                            bottom: field.bottom,
-                                        },
-                                        radiusX: 1.,
-                                        radiusY: 1.,
-                                    },
-                                    &brush,
-                                );
-                            }
-                            let shown = if editing { edit } else { s };
-                            // Text and caret share this inset box.
-                            let label = D2D_RECT_F {
-                                left: field.left + 12.,
-                                right: field.right - 12.,
-                                ..label
-                            };
-                            let placeholder = shown.is_empty() && c.id == "folder";
-                            text(
-                                if placeholder { "Folder name" } else { shown },
-                                D2D_RECT_F {
-                                    top: field.top,
-                                    bottom: field.bottom,
-                                    ..label
-                                },
-                                title,
-                                if placeholder { &p.placeholder } else { &fg },
-                            );
-                            if focus == Some(i) {
-                                let units: Vec<_> = edit.encode_utf16().collect();
-                                let layout =
-                                    dw.CreateTextLayout(&units, title, (label.right - label.left).max(1.), 26.)?;
-                                let position = |byte: usize| {
-                                    let mut x = 0.;
-                                    let mut y = 0.;
-                                    let mut metrics =
-                                        windows::Win32::Graphics::DirectWrite::DWRITE_HIT_TEST_METRICS::default();
-                                    let _ = layout.HitTestTextPosition(
-                                        edit[..byte].encode_utf16().count() as u32,
-                                        false,
-                                        &mut x,
-                                        &mut y,
-                                        &mut metrics,
-                                    );
-                                    x
-                                };
-                                let caret_x = position(caret).min(label.right - label.left);
-                                brush.SetColor(&p.accent);
-                                rt.DrawLine(
-                                    windows_numerics::Vector2 {
-                                        X: label.left + caret_x,
-                                        Y: r.top + 48.,
-                                    },
-                                    windows_numerics::Vector2 {
-                                        X: label.left + caret_x,
-                                        Y: r.top + 72.,
-                                    },
-                                    &brush,
-                                    1.5,
-                                    None,
-                                );
-                                if !selection.is_empty() {
-                                    rt.DrawLine(
-                                        windows_numerics::Vector2 {
-                                            X: label.left + position(selection.start),
-                                            Y: r.top + 73.,
-                                        },
-                                        windows_numerics::Vector2 {
-                                            X: label.left + position(selection.end),
-                                            Y: r.top + 73.,
-                                        },
-                                        &brush,
-                                        2.,
-                                        None,
-                                    );
-                                }
-                            }
-                        }
-                    }
-                    if !c.hint.is_empty() && !matches!(c.kind, Kind::Slider { .. }) {
-                        text(
-                            &c.hint,
-                            if matches!(c.kind, Kind::Text(_)) {
-                                D2D_RECT_F {
-                                    left: r.left + 16.,
-                                    top: label.bottom,
-                                    right: r.right - 12.,
-                                    bottom: label.bottom + 18.,
-                                }
-                            } else if matches!(c.kind, Kind::Heading) {
-                                // Under a heading the hint lines up with the heading's text.
-                                D2D_RECT_F {
-                                    left: r.left + 4.,
-                                    top: r.bottom - 24.,
-                                    right: r.right - 12.,
-                                    bottom: r.bottom - 6.,
-                                }
-                            } else {
-                                D2D_RECT_F {
-                                    left: r.left + 16.,
-                                    top: label.bottom,
-                                    right: r.right
-                                        - if c.id == "backdrop" {
-                                            252.
-                                        } else if matches!(c.kind, Kind::Button(_)) {
-                                            176.
-                                        } else if matches!(c.kind, Kind::Toggle(_)) {
-                                            72.
-                                        } else {
-                                            12.
-                                        },
-                                    bottom: label.bottom
-                                        + if matches!(c.id.as_str(), "backdrop" | "picker" | "open-config") {
-                                            36.
-                                        } else {
-                                            18.
-                                        },
-                                }
-                            },
-                            small,
-                            &p.subtext,
-                        );
-                    }
-                    if i >= 4 {
-                        if !controls::inline(&c.id)
-                            && !matches!(c.kind, Kind::Heading)
-                            && self
-                                .controls
-                                .get(i + 1)
-                                .is_some_and(|c| !matches!(c.kind, Kind::Heading))
-                        {
-                            let mut line = p.divider;
-                            line.a *= 0.7;
-                            brush.SetColor(&line);
-                            rt.DrawLine(
-                                windows_numerics::Vector2 {
-                                    X: r.left + 16.,
-                                    Y: r.bottom,
-                                },
-                                windows_numerics::Vector2 {
-                                    X: r.right - 16.,
-                                    Y: r.bottom,
-                                },
-                                &brush,
-                                1.,
-                                None,
-                            );
-                        }
-                        rt.PopAxisAlignedClip();
-                    }
-                }
-                if self.extent > self.height {
-                    let h = self.height * self.height / self.extent;
-                    let y = scroll / self.extent * self.height;
-                    brush.SetColor(&p.scrollbar);
-                    rt.FillRoundedRectangle(
-                        &D2D1_ROUNDED_RECT {
-                            rect: D2D_RECT_F {
-                                left: self.width - 6.,
-                                top: y + 2.,
-                                right: self.width - 3.,
-                                bottom: y + h - 2.,
-                            },
-                            radiusX: 1.5,
-                            radiusY: 1.5,
-                        },
-                        &brush,
-                    );
-                }
-                Ok(())
-            },
-        )
+        let mut renderer_state = std::mem::take(&mut self.visuals);
+        // The renderer owns BeginDraw/EndDraw and recreates a lost target.
+        // Drawing needs the rest of Settings as read-only state.
+        let checked = self.update_notice.checked_at.is_some();
+        let status = match self.updates {
+            Updates::Idle if !checked => "",
+            Updates::Idle | Updates::Failed(_) => "update check unavailable",
+            Updates::Checking => "checking for updates",
+            Updates::Latest if crate::channel::NIGHTLY => "nightly build",
+            Updates::Latest => "up to date",
+            Updates::Available(_) => "update available",
+            Updates::Installing => "installing update",
+        };
+        let footer = if status.is_empty() {
+            env!("CARGO_PKG_VERSION").into()
+        } else {
+            format!("{} · {status}", env!("CARGO_PKG_VERSION"))
+        };
+        let scene = visuals::Scene {
+            size: (self.width, self.height),
+            dark: self.dark(),
+            highlight: self.config.highlight(),
+            page: self.page,
+            welcome: self.welcome,
+            footer: &footer,
+            rows: &self.controls,
+            scroll: self.scroll,
+            extent: self.extent,
+            editor: &self.editor,
+            filter: &self.filter,
+            focus: self.focus,
+            focus_visible: self.focus_visible,
+            hover: self.hover.filter(|_| self.dragging.is_none()),
+            pressed: self.pressed,
+        };
+        let result = self
+            .renderer
+            .settings_canvas(self.hwnd, |rt, dw| renderer_state.draw(rt, dw, &scene));
+        self.visuals = renderer_state;
+        result
     }
 }
 /// The value under the pointer at `x` DIPs on a slider's track, which is
@@ -1966,7 +1107,8 @@ fn show_slider(config: &mut Config, id: &str, value: i64) -> bool {
     true
 }
 fn slider_value(row: &D2D_RECT_F, min: i64, max: i64, x: f32) -> i64 {
-    let along = (x - row.left - 16.) / (row.right - row.left - 32.);
+    let track = controls::slider_track(row);
+    let along = (x - track.left) / (track.right - track.left);
     ((min as f32 + along * (max - min) as f32).round() as i64).clamp(min, max)
 }
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -1991,7 +1133,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let dpi = GetDpiForWindow(hwnd) as i32;
             let info = &mut *(lp.0 as *mut MINMAXINFO);
             info.ptMinTrackSize = POINT {
-                x: 520 * dpi / 96,
+                x: 700 * dpi / 96,
                 y: 420 * dpi / 96,
             };
         }
@@ -2018,7 +1160,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 s.renderer
                     .resize((lp.0 as u32) & 0xffff, ((lp.0 as u32) >> 16) & 0xffff);
             }
-            WM_DPICHANGED => {
+            WM_DPICHANGED if s.preview_dpi.is_none() => {
                 s.renderer.set_dpi((wp.0 & 0xffff) as u32);
                 let r = unsafe { &*(lp.0 as *const RECT) };
                 unsafe {
@@ -2035,9 +1177,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             UPDATE_DONE if wp.0 == BACKGROUND_UPDATE => {
                 s.refresh_update_notice();
-                if s.page == 3 {
-                    s.rebuild();
-                }
+                s.rebuild();
             }
             UPDATE_DONE => s.update_done(),
             WM_SETTINGCHANGE | WM_THEMECHANGED => s.style(),
@@ -2055,12 +1195,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 {
                     return true;
                 }
-                if !s.recording
-                    && s.focus
-                        .is_some_and(|i| s.controls.get(i).is_some_and(|c| matches!(c.kind, Kind::Text(_))))
-                    && s.editor.push_utf16(wp.0 as u16)
-                {
-                    s.text_changed();
+                let editing = s
+                    .focus
+                    .and_then(|i| s.controls.get(i))
+                    .is_some_and(|c| matches!(c.kind, Kind::Text(_)));
+                if !s.recording {
+                    if editing && s.active_editor().push_utf16(wp.0 as u16) {
+                        s.text_changed();
+                    } else if !editing && wp.0 == b'/' as usize && s.welcome.is_none() {
+                        s.focus_to(Some(0));
+                    }
                 }
             }
             WM_TIMER if wp.0 == COLOR_TIMER => {
@@ -2087,15 +1231,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             WM_MOUSEMOVE if s.dragging.is_some() => {
                 let id = s.dragging.clone().unwrap_or_default();
-                if let Some(Control {
-                    kind: Kind::Slider { min, max, value },
-                    rect,
-                    ..
-                }) = s.controls.iter().find(|c| c.id == id)
+                if let Some(c) = s.controls.iter().find(|c| c.id == id)
+                    && let Kind::Slider { min, max, value } = &c.kind
                 {
-                    let scale = unsafe { GetDpiForWindow(hwnd) } as f32 / 96.;
+                    let scale = s.dpi() as f32 / 96.;
                     let x = (lp.0 as u16 as i16) as f32 / scale;
-                    let next = slider_value(rect, *min, *max, x);
+                    let next = slider_value(&c.rect, *min, *max, x);
                     if next != *value {
                         s.queue_slider(&id, next);
                     }
@@ -2131,28 +1272,27 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 s.commit_text();
             }
             WM_LBUTTONDOWN => {
-                let scale = unsafe { GetDpiForWindow(hwnd) } as f32 / 96.;
+                let scale = s.dpi() as f32 / 96.;
                 let x = (lp.0 as u16 as i16) as f32 / scale;
                 let hit = s.hit(lp);
                 s.pressed = hit;
                 s.focus_visible = false;
-                if let Some(i) = hit {
-                    s.focus_to(Some(i));
-                    if let Some(Control {
-                        id,
-                        kind: Kind::Slider { min, max, .. },
-                        rect,
-                        ..
-                    }) = s.controls.get(i)
+                if hit.is_some() {
+                    s.focus_to(hit);
+                }
+                if let Some(i) = s.focus.filter(|_| hit.is_some()) {
+                    if let Some(c) = s.controls.get(i)
+                        && let Kind::Slider { min, max, .. } = &c.kind
                     {
-                        let value = slider_value(rect, *min, *max, x);
-                        s.dragging = Some(id.clone());
+                        let value = slider_value(&c.rect, *min, *max, x);
+                        s.dragging = Some(c.id.clone());
                         unsafe {
                             SetCapture(hwnd);
                         }
-                        s.queue_slider(&id.clone(), value);
+                        s.queue_slider(&c.id.clone(), value);
                     } else if !s.controls.get(i).is_some_and(|c| matches!(c.kind, Kind::Text(_))) {
-                        s.activate(i, 1, true);
+                        let choice = s.controls.get(i).and_then(|c| controls::choice_at(c, x));
+                        s.activate(i, 1, true, choice);
                     }
                 }
             }
@@ -2181,10 +1321,13 @@ mod tests {
         let mut s = Settings {
             hwnd: HWND::default(),
             renderer: crate::render::Renderer::new().unwrap(),
-            logo: None,
             store,
             config,
             controls: Vec::new(),
+            catalog: Default::default(),
+            sidebar: Vec::new(),
+            messages: Vec::new(),
+            filter: Editor::default(),
             focus: None,
             scroll: 0.,
             extent: 0.,
@@ -2196,10 +1339,10 @@ mod tests {
             autostart: false,
             conflict: false,
             preview: true,
+            preview_dpi: None,
             width: 820.,
             height: 580.,
             folder: String::new(),
-            advanced: false,
             picker: false,
             color: "#1E3A8ABF".into(),
             pending_color: None,
@@ -2211,14 +1354,14 @@ mod tests {
             updates: Updates::Idle,
             update_notice: Default::default(),
             update_rx: None,
-            formats: std::cell::OnceCell::new(),
+            visuals: visuals::Resources::default(),
         };
         s.rebuild();
         s
     }
     fn activate(s: &mut Settings, id: &str, delta: i64) {
         let i = s.controls.iter().position(|c| c.id == id).unwrap();
-        s.activate(i, delta, false);
+        s.activate(i, delta, false, None);
         assert!(s.error.is_none(), "{:?}", s.error);
     }
     #[test]
@@ -2229,7 +1372,6 @@ mod tests {
         s.rebuild();
         activate(&mut s, "theme", 1);
         activate(&mut s, "backdrop", 1);
-        activate(&mut s, "advanced", 1);
         activate(&mut s, "dock_margin", 99);
         activate(&mut s, "custom-color", 1);
         activate(&mut s, "picker", 1);
@@ -2238,13 +1380,11 @@ mod tests {
         assert_eq!(s.pending_color.as_deref(), Some("#112233BF"));
         assert_eq!(s.store.load().unwrap().dock_color, "#1E3A8ABF");
         s.flush_color();
-        activate(&mut s, "max_results", 99);
-        s.flush_slider();
+
         let c = s.store.load().unwrap();
         assert_eq!(c.theme, Theme::Dark);
         assert_eq!(c.backdrop, Backdrop::Mica);
         assert_eq!(c.dock_margin, 24);
-        assert_eq!(c.max_results, 20);
         assert_eq!(c.dock_color, "#112233BF");
         let red = s.controls.iter().find(|c| c.id == "red").unwrap().rect;
         let alpha = s.controls.iter().find(|c| c.id == "alpha").unwrap().rect;
@@ -2257,8 +1397,11 @@ mod tests {
         s.edit_color("256", Some("green"));
         assert!(s.error.is_some());
         s.error = None;
-        s.page = 2;
+        s.page = LAUNCHER;
         s.rebuild();
+        activate(&mut s, "max_results", 99);
+        s.flush_slider();
+        assert_eq!(s.store.load().unwrap().max_results, 20);
         activate(&mut s, "show_recent", 1);
         assert!(!s.store.load().unwrap().clear_search);
         activate(&mut s, "clear_search", 1);
@@ -2278,7 +1421,7 @@ mod tests {
         let index = s.config.file_search_exclude.iter().position(|v| v == "sample").unwrap();
         activate(&mut s, &format!("remove:{index}"), 1);
         assert!(!s.store.load().unwrap().file_search_exclude.contains(&"sample".into()));
-        for page in 0..4 {
+        for (page, _, _) in PAGES {
             s.page = page;
             s.rebuild();
             let expected: Vec<_> = s
@@ -2309,25 +1452,25 @@ mod tests {
         assert_eq!(
             ids,
             [
+                "find",
                 "nav:0",
-                "nav:1",
+                "nav:5",
                 "nav:2",
+                "nav:1",
                 "nav:3",
                 "theme",
                 "backdrop",
                 "transparency",
                 "highlight_color",
-                "advanced",
-                "dock_margin",
                 "custom-color",
-                "picker",
                 "preset",
+                "picker",
                 "dock_color_hex",
                 "red",
                 "green",
                 "blue",
                 "alpha",
-                "max_results"
+                "dock_margin",
             ]
         );
         let before = std::fs::read_to_string(&s.store.path).unwrap();
@@ -2361,10 +1504,12 @@ mod tests {
         std::fs::write(&s.store.path, format!("# user comment\nunknown=42\n{text}")).unwrap();
         activate(&mut s, "win_key", 1);
         assert!(s.store.load().unwrap().win_key);
-        activate(&mut s, "win_number_keys", 1);
-        assert!(!s.store.load().unwrap().win_number_keys);
         assert!(!s.controls.iter().find(|c| c.id == "hotkey").unwrap().focusable());
         activate(&mut s, "win_key", 1);
+        s.page = DOCK;
+        s.rebuild();
+        activate(&mut s, "win_number_keys", 1);
+        assert!(!s.store.load().unwrap().win_number_keys);
         activate(&mut s, "dock_autohide", 1);
         assert!(!s.store.load().unwrap().dock_autohide);
         assert!(
@@ -2383,7 +1528,11 @@ mod tests {
         activate(&mut s, "dock_icon_size", 99);
         activate(&mut s, "window_list", 1);
         activate(&mut s, "hide_taskbar", 1);
+        s.page = LAUNCHER;
+        s.rebuild();
         activate(&mut s, "position", 1);
+        s.page = GENERAL;
+        s.rebuild();
         activate(&mut s, "check_for_updates", 1);
         let c = s.store.load().unwrap();
         assert!(c.dock_dodge_windows);
@@ -2393,6 +1542,8 @@ mod tests {
         assert!(!c.hide_taskbar);
         assert_eq!(c.position, Position::Center);
         assert!(!c.check_for_updates);
+        s.page = DOCK;
+        s.rebuild();
         activate(&mut s, "dock", 1);
         assert!(!s.store.load().unwrap().dock);
         assert!(!s.controls.iter().find(|c| c.id == "dock_screen").unwrap().focusable());
@@ -2405,6 +1556,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut s = fixture(dir.path().join("config.toml"));
         let before = std::fs::read_to_string(&s.store.path).unwrap();
+        s.page = DOCK;
+        s.rebuild();
         let shown = |s: &Settings| {
             s.controls
                 .iter()
@@ -2440,7 +1593,7 @@ mod tests {
         s.rebuild();
         s.error = None;
         let reload = s.controls.iter().position(|c| c.id == "reload").unwrap();
-        s.activate(reload, 1, false);
+        s.activate(reload, 1, false, None);
         assert_eq!((shown(&s), s.store.load().unwrap().dock_icon_size), (40, 40));
         s.flush_slider();
         assert_eq!(s.store.load().unwrap().dock_icon_size, 40);
@@ -2491,6 +1644,8 @@ mod tests {
     fn window_list_choices_cycle_through_previews_and_off() {
         let dir = tempfile::tempdir().unwrap();
         let mut s = fixture(dir.path().join("config.toml"));
+        s.page = DOCK;
+        s.rebuild();
         for expected in ["multiple", "always", "off", "thumbnails"] {
             activate(&mut s, "window_list", 1);
             assert_eq!(s.store.load().unwrap().window_list.name(), expected);
@@ -2501,6 +1656,8 @@ mod tests {
     fn general_status_transfer_shortcut_validation_and_screen_choice_round_trip() {
         let dir = tempfile::tempdir().unwrap();
         let mut s = fixture(dir.path().join("config.toml"));
+        s.page = DOCK;
+        s.rebuild();
         activate(&mut s, "status:sound", 1);
         let c = s.store.load().unwrap();
         assert!(!c.dock_status_group.contains(&"sound".into()));
@@ -2511,11 +1668,16 @@ mod tests {
         assert_eq!(s.store.load().unwrap().dock_screen, "main");
         activate(&mut s, "dock_edge", 2);
         assert_eq!(s.store.load().unwrap().dock_edge, "right");
+        s.page = LAUNCHER;
+        s.rebuild();
         assert!(!s.controls.iter().find(|c| c.id == "position").unwrap().enabled);
         s.config.dock = false;
         s.rebuild();
         assert!(s.controls.iter().find(|c| c.id == "position").unwrap().enabled);
+        s.page = DOCK;
+        s.rebuild();
         assert!(!s.controls.iter().find(|c| c.id == "dock_edge").unwrap().enabled);
+        s.page = GENERAL;
         s.config.dock = true;
         s.rebuild();
         let i = s.controls.iter().position(|c| c.id == "hotkey").unwrap();
@@ -2533,8 +1695,36 @@ mod tests {
     }
     #[test]
     fn page_request_has_stable_bounded_wire_values() {
-        assert_eq!(page_arg(&["--page".into(), "ABOUT".into()]), 3);
+        for (page, name, _) in PAGES {
+            assert_eq!(page_arg(&["--page".into(), name.to_uppercase()]), page);
+            assert_eq!(settings_page(page), page);
+        }
+        assert_eq!(page_arg(&["--page".into(), "search".into()]), LAUNCHER);
+        assert_eq!(page_arg(&["--welcome".into(), "--page".into(), "dock".into()]), WELCOME);
         assert_eq!(page_arg(&["--page".into(), "unknown".into()]), 0);
         assert_eq!(page_arg(&["--page".into()]), 0);
+    }
+    #[test]
+    fn filtering_finds_labels_hints_and_groups_and_keeps_results_editable() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = fixture(dir.path().join("config.toml"));
+        s.focus_to(Some(0));
+        s.filter.set_text("  QuItS  ");
+        s.text_changed();
+        assert_eq!(s.focus, Some(0));
+        assert!(s.controls.iter().any(|c| c.id == "group:page" && c.label == "dock"));
+        activate(&mut s, "hide_taskbar", 1);
+        assert!(!s.store.load().unwrap().hide_taskbar);
+        s.filter.set_text("FiLeS");
+        s.text_changed();
+        assert!(s.controls.iter().any(|c| c.id == "file_search"));
+        assert!(s.controls.iter().any(|c| c.id == "add-folder"));
+        assert!(!s.controls.iter().any(|c| c.id == "max_results"));
+        s.filter.set_text("SHORTCUT");
+        s.text_changed();
+        assert!(s.controls.iter().any(|c| c.id == "record"));
+        s.key(VK_ESCAPE.0);
+        assert!(s.filter.text().is_empty());
+        assert_eq!(s.focus, Some(0));
     }
 }

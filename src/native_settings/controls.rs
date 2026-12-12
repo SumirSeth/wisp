@@ -1,4 +1,5 @@
 //! Retained controls and layout in DIPs. Drawing and hit testing share these rectangles.
+use std::{ops::Deref, rc::Rc};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 
 #[derive(Clone)]
@@ -20,121 +21,232 @@ pub enum Kind {
 }
 #[derive(Clone)]
 pub struct Control {
+    data: Rc<ControlData>,
+    pub enabled: bool,
+    pub rect: D2D_RECT_F,
+}
+#[derive(Clone)]
+pub struct ControlData {
     pub id: String,
     pub label: String,
     pub hint: String,
     pub kind: Kind,
-    pub enabled: bool,
-    pub rect: D2D_RECT_F,
+}
+impl Deref for Control {
+    type Target = ControlData;
+
+    fn deref(&self) -> &Self::Target {
+        &self.data
+    }
 }
 impl Control {
     pub fn new(id: &str, label: &str, hint: &str, kind: Kind, enabled: bool) -> Self {
         Self {
-            id: id.into(),
-            label: label.into(),
-            hint: hint.into(),
-            kind,
+            data: Rc::new(ControlData {
+                id: id.into(),
+                label: label.into(),
+                hint: hint.into(),
+                kind,
+            }),
             enabled,
             rect: D2D_RECT_F::default(),
         }
     }
+    pub fn matches(&self, query: &str) -> bool {
+        let caption = match &self.kind {
+            Kind::Button(s) | Kind::Link(s) if self.label.is_empty() => s,
+            _ => &self.label,
+        };
+        matched(caption, query).is_some() || matched(&self.hint, query).is_some()
+    }
+
+    pub fn set_slider_value(&mut self, value: i64) {
+        if let Kind::Slider { value: shown, .. } = &mut Rc::make_mut(&mut self.data).kind {
+            *shown = value;
+        }
+    }
+
     pub fn focusable(&self) -> bool {
         self.enabled && !matches!(self.kind, Kind::Heading)
     }
 }
-pub fn layout(controls: &mut [Control], width: f32) -> f32 {
-    let mut y = 72.;
-    let mut previous = D2D_RECT_F::default();
-    let mut field_top = 44.;
+pub const SIDEBAR: f32 = 168.;
+pub const INSET: f32 = 34.;
+pub const GROUP: f32 = 92.;
+pub const HEADER: f32 = 112.;
+
+pub fn rect(left: f32, top: f32, right: f32, bottom: f32) -> D2D_RECT_F {
+    D2D_RECT_F {
+        left,
+        top,
+        right,
+        bottom,
+    }
+}
+
+pub fn layout(controls: &mut [Control], width: f32, welcome: bool) -> f32 {
+    let main = if welcome { INSET } else { SIDEBAR + INSET };
+    let left = if welcome { main } else { main + GROUP };
+    let right = width - INSET;
+    let mut y = HEADER + 12.;
+    let mut previous = rect(left, y, right, y);
+    let mut channel = 0;
+    let mut channels_top = 0.;
     for c in controls {
+        if section(c) {
+            if y > HEADER + 12. {
+                y += 12.;
+            }
+            c.rect = rect(main, y + 4., left - 8., y + 34.);
+            continue;
+        }
         if inline(&c.id) {
-            c.rect = D2D_RECT_F {
-                left: previous.right - 92.,
-                top: previous.top + field_top,
-                right: previous.right - 12.,
-                bottom: previous.top + field_top + 32.,
-            };
-            continue;
-        }
-        if matches!(c.kind, Kind::Text(_)) {
-            field_top = text_field_top(c);
-        }
-        if let Some(column) = ["red", "green", "blue", "alpha"].iter().position(|id| *id == c.id) {
-            let span = ((width - 32.).max(260.) - 228.) / 4.;
-            if column == 0 {
-                y += 88.;
-            }
-            c.rect = D2D_RECT_F {
-                left: 228. + column as f32 * span,
-                right: 228. + (column + 1) as f32 * span,
-                top: y - 88.,
-                bottom: y,
-            };
-            continue;
-        }
-        let height = if c.id == "picker" || (c.id == "open-config" && !c.hint.is_empty()) {
-            100.
-        } else if c.id == "backdrop" {
-            88.
-        } else if matches!(c.kind, Kind::Heading) {
-            // An empty heading only separates two cards.
-            if c.label.is_empty() {
-                16.
-            } else if c.label.len() > 100 {
-                112.
-            } else if y == 72. && c.hint.is_empty() {
-                28.
-            } else if section(c) {
-                48.
+            c.rect = if c.id == "record" {
+                right_field(&previous, 120., 28.)
             } else {
-                56.
+                rect(
+                    previous.right - 50.,
+                    previous.bottom - 34.,
+                    previous.right,
+                    previous.bottom - 6.,
+                )
+            };
+            continue;
+        }
+        if is_channel(&c.id) {
+            if channel == 0 {
+                channels_top = y;
+                y += 60.;
             }
-        } else if matches!(c.kind, Kind::Text(_)) {
-            text_field_top(c) + 44.
-        } else if matches!(c.kind, Kind::Slider { .. }) || !c.hint.is_empty() {
-            68.
-        } else if matches!(c.kind, Kind::Select { .. }) {
-            56.
-        } else {
-            48.
+            let span = (right - left) / 4.;
+            let x = left + channel as f32 * span;
+            c.rect = rect(x, channels_top, x + span - 8., channels_top + 60.);
+            channel += 1;
+            continue;
+        }
+        channel = 0;
+        let height = match c.kind {
+            Kind::Heading if c.label.len() > 100 => 74.,
+            Kind::Text(_) if matches!(c.id.as_str(), "search_url" | "folder") => 84.,
+            _ if !c.hint.is_empty() => 62.,
+            _ => 45.,
         };
-        c.rect = D2D_RECT_F {
-            left: 228.,
-            top: y,
-            right: (width - 32.).max(260.),
-            bottom: y + height,
-        };
+        c.rect = rect(left, y, right, y + height);
         previous = c.rect;
         y += height;
     }
-    y + 24.
+    y + 20.
 }
-/// The box a select row draws its value in, at the row's right edge.
-pub fn select_field(r: &D2D_RECT_F) -> D2D_RECT_F {
+
+pub fn right_field(r: &D2D_RECT_F, width: f32, height: f32) -> D2D_RECT_F {
     let mid = (r.top + r.bottom) / 2.;
-    D2D_RECT_F {
-        left: r.right - 240.,
-        top: mid - 16.,
-        right: r.right - 16.,
-        bottom: mid + 16.,
+    rect(r.right - width, mid - height / 2., r.right, mid + height / 2.)
+}
+
+pub fn select_field(r: &D2D_RECT_F) -> D2D_RECT_F {
+    right_field(r, ((r.right - r.left) * 0.49).clamp(92., 220.), 28.)
+}
+
+fn segments_width(choices: &[(String, String)]) -> f32 {
+    choices.iter().map(|(_, label)| segment_width(label)).sum::<f32>() + 4.
+}
+
+pub fn choice_field(c: &Control, r: &D2D_RECT_F, choices: &[(String, String)]) -> D2D_RECT_F {
+    if swatches(&c.id) {
+        right_field(r, choices.len() as f32 * 24., 28.)
+    } else if segmented(&c.id) {
+        right_field(r, segments_width(choices), 28.)
+    } else {
+        select_field(r)
     }
 }
-/// A short heading without a hint names the card below it.
-pub fn section(c: &Control) -> bool {
-    matches!(c.kind, Kind::Heading)
-        && c.hint.is_empty()
-        && !c.label.is_empty()
-        && c.label.len() < 40
-        && c.id != "version"
+
+pub fn segment_width(label: &str) -> f32 {
+    (label.len() as f32 * 7. + 16.).max(38.)
 }
-/// Buttons drawn beside the text field above them, such as Record and Add.
+
+pub fn choice_at(c: &Control, x: f32) -> Option<usize> {
+    let Kind::Select { choices, .. } = &c.kind else {
+        return None;
+    };
+    let field = choice_field(c, &c.rect, choices);
+    let mut left = field.left + if segmented(&c.id) { 2. } else { 0. };
+    if !segmented(&c.id) && !swatches(&c.id) {
+        return None;
+    }
+    for (index, (_, label)) in choices.iter().enumerate() {
+        let width = if swatches(&c.id) { 24. } else { segment_width(label) };
+        if (left..left + width).contains(&x) {
+            return Some(index);
+        }
+        left += width;
+    }
+    None
+}
+
+pub fn slider_track(r: &D2D_RECT_F) -> D2D_RECT_F {
+    let field = right_field(r, ((r.right - r.left) * 0.48).clamp(100., 202.), 22.);
+    rect(field.left + 8., field.top, field.right - 52., field.bottom)
+}
+
+pub fn text_field(c: &Control, r: &D2D_RECT_F) -> D2D_RECT_F {
+    match c.id.as_str() {
+        "find" => *r,
+        "hotkey" => {
+            let field = right_field(r, ((r.right - r.left) * 0.62).clamp(185., 280.), 28.);
+            rect(field.left, field.top, field.right - 126., field.bottom)
+        }
+        "search_url" | "folder" => rect(
+            r.left,
+            r.bottom - 34.,
+            r.right - if c.id == "folder" { 56. } else { 0. },
+            r.bottom - 6.,
+        ),
+        id if is_channel(id) => rect(r.left, r.top + 24., r.right, r.top + 52.),
+        _ => select_field(r),
+    }
+}
+
+pub fn section(c: &Control) -> bool {
+    c.id.starts_with("group:")
+}
+
 pub fn inline(id: &str) -> bool {
     matches!(id, "record" | "add-folder")
 }
-/// A text row stacks label, hint and field; the field moves down for a hint.
-pub fn text_field_top(c: &Control) -> f32 {
-    if c.hint.is_empty() { 44. } else { 62. }
+
+pub fn is_channel(id: &str) -> bool {
+    matches!(id, "red" | "green" | "blue" | "alpha")
 }
+
+pub fn segmented(id: &str) -> bool {
+    matches!(id, "theme" | "backdrop" | "dock_edge")
+}
+
+pub fn swatches(id: &str) -> bool {
+    matches!(id, "highlight_color" | "preset")
+}
+
+/// The first case-insensitive match, as byte offsets into the original text.
+pub fn matched(text: &str, query: &str) -> Option<std::ops::Range<usize>> {
+    if query.is_empty() {
+        return None;
+    }
+    text.char_indices().find_map(|(start, _)| {
+        let mut end = start;
+        let mut folded = text[start..].chars().flat_map(|c| {
+            end += c.len_utf8();
+            c.to_lowercase()
+        });
+        query
+            .chars()
+            .flat_map(char::to_lowercase)
+            .all(|c| folded.next() == Some(c))
+            .then_some(end)
+            .map(|end| start..end)
+    })
+}
+
 pub fn next_focus(controls: &[Control], current: Option<usize>, backwards: bool) -> Option<usize> {
     let order: Vec<_> = controls
         .iter()
@@ -170,15 +282,15 @@ mod tests {
     #[test]
     fn layout_and_focus_skip_labels_and_disabled_controls_and_wrap() {
         let mut c = vec![
-            Control::new("h", "Group", "", Kind::Heading, true),
+            Control::new("group:test", "Group", "", Kind::Heading, true),
             Control::new("a", "A", "", Kind::Toggle(true), true),
             Control::new("b", "B", "", Kind::Button("B".into()), false),
             Control::new("c", "C", "Hint", Kind::Text("".into()), true),
         ];
-        let end = layout(&mut c, 520.);
+        let end = layout(&mut c, 720., false);
         assert!(end > c[3].rect.bottom);
-        assert!(c.windows(2).all(|w| w[0].rect.bottom == w[1].rect.top));
-        assert_eq!(c[3].rect.right, 488.);
+        assert!(c[1..].windows(2).all(|w| w[0].rect.bottom == w[1].rect.top));
+        assert_eq!(c[3].rect.right, 686.);
         assert_eq!(next_focus(&c, None, false), Some(1));
         assert_eq!(next_focus(&c, Some(1), false), Some(3));
         assert_eq!(next_focus(&c, Some(3), false), Some(1));
