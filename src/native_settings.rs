@@ -285,6 +285,7 @@ fn open_path(page: usize, path: PathBuf, preview: bool) -> Result<()> {
         HANDLE.with(|h| h.set(hwnd));
         WINDOW.with(|w| *w.borrow_mut() = Some(state));
         let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = SetForegroundWindow(hwnd);
         let _ = InvalidateRect(Some(hwnd), None, false);
     }
     Ok(())

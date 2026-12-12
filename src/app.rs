@@ -2148,6 +2148,9 @@ impl Launcher {
             Command::WispSettings => {
                 if let Err(error) = launch::settings(false) {
                     tray::notify(self.hwnd, "Could not open Settings", &error.message(), true);
+                } else {
+                    // Keep foreground rights until the deferred Settings message runs.
+                    self.previous_foreground = HWND::default();
                 }
                 self.hide_after_launch();
                 return;

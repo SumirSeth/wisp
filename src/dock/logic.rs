@@ -1710,6 +1710,30 @@ impl RowLayout {
             )
     }
 
+    /// Adjacent standalone icons share a highlight. Keep the nearest icon for its tooltip.
+    pub fn icon_hover(self, along: f32, scale: f32) -> Option<(Part, f32, f32)> {
+        let mut start = None;
+        let mut hit: Option<(Part, f32, f32)> = None;
+        for (section, left, width) in self.sections(scale) {
+            let Section::Icon(item) = section else {
+                if along < left {
+                    break;
+                }
+                start = None;
+                hit = None;
+                continue;
+            };
+            let first = *start.get_or_insert(left);
+            let right = left + width;
+            if along >= first && along >= left - self.own_inner_gap(scale) / 2.0 {
+                hit = Some((Part::Icon(item), first, right));
+            } else if let Some((_, _, end)) = &mut hit {
+                *end = right;
+            }
+        }
+        hit.filter(|&(_, _, end)| along < end)
+    }
+
     pub fn part_hit(self, x: f32, y: f32, parts: impl IntoIterator<Item = Part>, scale: f32) -> Option<Part> {
         parts.into_iter().find(|&part| {
             self.part_left(part, scale)
@@ -2684,6 +2708,15 @@ mod tests {
                 );
             }
             let bt = row.section_left(Section::Icon(StatusItem::Bluetooth), scale).unwrap();
+            let wifi = row.section_left(Section::Icon(StatusItem::Wifi), scale).unwrap();
+            let start = wifi.min(bt);
+            let end = wifi.max(bt) + 28.0 * scale;
+            for offset in [0.0, 27.5, 28.5, 29.5, 30.0, 57.0] {
+                let (_, left, right) = row.icon_hover(start + offset * scale, scale).unwrap();
+                assert_eq!((left, right), (start, end));
+            }
+            assert_eq!(row.icon_hover(start - scale, scale), None);
+            assert_eq!(row.icon_hover(end, scale), None);
             assert_eq!(
                 row.section_target(Section::Icon(StatusItem::Wifi), bt + 14.0 * scale, scale),
                 Section::Icon(StatusItem::Bluetooth)

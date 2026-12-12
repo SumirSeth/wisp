@@ -4329,7 +4329,14 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
                         s.record_windows_aim(screen, now);
                     }
                     let hover = s.hit(lp);
-                    let hover_part = s.hit_part(lp);
+                    let hover_part = s.hit_part(lp).or_else(|| {
+                        let (along, cross) = s.row_point(lp);
+                        let scale = s.layout_scale();
+                        if !(0.0..logic::height(scale)).contains(&cross) {
+                            return None;
+                        }
+                        s.row_layout().icon_hover(along, scale).map(|(part, _, _)| part)
+                    });
                     if s.hover != hover || s.hover_part != hover_part {
                         s.hover = hover;
                         s.hover_part = hover_part;

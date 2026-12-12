@@ -1510,6 +1510,26 @@ fn draw_status(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
         }
         previous_right = Some(left + width);
     }
+    let scale = frame.layout_scale;
+    if let Some(part @ Part::Icon(_)) = *hover_part
+        && let Some(left) = frame.layout.part_left(part, scale)
+        && let Some((_, start, end)) = frame.layout.icon_hover(left, scale)
+    {
+        let mut color = p.row_selected;
+        color.a *= crate::ease::smoothstep(*hover_part_level);
+        if frame.edge.vertical() {
+            let inset = TILE_TOP * scale;
+            tile_span(
+                target,
+                frame,
+                (TILE_TOP * scale, start + inset),
+                (TILE_BOTTOM * scale, end - inset),
+                &color,
+            );
+        } else {
+            tile(target, frame, start + 2.0 * scale, end - 2.0 * scale, &color);
+        }
+    }
     for part in frame.layout.parts() {
         let Some(left) = frame.layout.part_left(part, frame.layout_scale) else {
             continue;
@@ -1560,7 +1580,11 @@ fn draw_status(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
             }
         };
         let open_chevron = part == Part::Chevron && frame.flyout_open;
-        if *hover_part == Some(part) && *hover_part_level > 0.0 && !(open_chevron && frame.edge.vertical()) {
+        if !matches!(part, Part::Icon(_))
+            && *hover_part == Some(part)
+            && *hover_part_level > 0.0
+            && !(open_chevron && frame.edge.vertical())
+        {
             let mut color = p.row_selected;
             color.a *= crate::ease::smoothstep(*hover_part_level) * opacity;
             highlight(&color);
