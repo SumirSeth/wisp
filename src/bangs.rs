@@ -3,6 +3,7 @@
 //! (`src/bangs.toml`); `[[bangs]]` in the config adds more and wins over the
 //! built-in ones.
 
+use std::fmt::Write;
 use std::sync::OnceLock;
 
 use serde::Deserialize;
@@ -10,7 +11,7 @@ use serde::Deserialize;
 const BUILT_IN: &str = include_str!("bangs.toml");
 
 /// One bang, with Kagi's field names.
-#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub struct Bang {
     /// Website name.
@@ -123,7 +124,9 @@ pub fn encode(s: &str, space_to_plus: bool) -> String {
         match b {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
             b' ' if space_to_plus => out.push('+'),
-            _ => out.push_str(&format!("%{b:02X}")),
+            _ => {
+                let _ = write!(out, "%{b:02X}");
+            }
         }
     }
     out

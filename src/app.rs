@@ -1816,11 +1816,16 @@ impl Launcher {
             self.previous_target.as_ref(),
         ));
         if !windows || bang_wins {
-            self.base_results.extend(self.surfaces.search(self.editor.text()));
-            self.base_results.extend(
-                self.searcher
-                    .search(self.editor.text(), &self.apps, &self.history, &self.config),
-            );
+            // A bang that wins over "w " searches without the prefix.
+            let text = self.editor.text();
+            let query = if bang_wins {
+                commands::without_window_prefix(text)
+            } else {
+                text
+            };
+            self.base_results.extend(self.surfaces.search(query));
+            self.base_results
+                .extend(self.searcher.search(query, &self.apps, &self.history, &self.config));
         }
         if !crate::channel::NIGHTLY
             && self.config.check_for_updates
@@ -4432,6 +4437,7 @@ mod tests {
     #[test]
     fn a_bang_beats_the_window_prefix() {
         assert!(bang_beats_window_prefix("w !yt cats", &[]));
+        assert_eq!(crate::commands::without_window_prefix("  W !yt cats"), "!yt cats");
         assert!(bang_beats_window_prefix("W cats !yt", &[]));
         // Without a known bang, `w ` lists windows; without `w `, nothing to beat.
         assert!(!bang_beats_window_prefix("w code", &[]));

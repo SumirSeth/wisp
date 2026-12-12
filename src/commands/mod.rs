@@ -500,6 +500,15 @@ pub fn is_window_query(query: &str) -> bool {
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case(WINDOW_PREFIX))
 }
 
+/// `query` without its leading "w ", if it has one.
+pub fn without_window_prefix(query: &str) -> &str {
+    if is_window_query(query) {
+        &query.trim_start()[WINDOW_PREFIX.len()..]
+    } else {
+        query
+    }
+}
+
 /// Command results for `query`, shown above apps.
 pub fn search(query: &str, state: &State) -> Vec<ResultItem> {
     // "w" alone is the start of many queries; only "w " lists windows.
