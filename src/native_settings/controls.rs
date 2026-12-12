@@ -73,7 +73,7 @@ impl Control {
 pub const SIDEBAR: f32 = 168.;
 pub const INSET: f32 = 34.;
 pub const GROUP: f32 = 92.;
-pub const HEADER: f32 = 112.;
+pub const HEADER: f32 = 96.;
 
 pub fn rect(left: f32, top: f32, right: f32, bottom: f32) -> D2D_RECT_F {
     D2D_RECT_F {
