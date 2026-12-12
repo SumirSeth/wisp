@@ -213,8 +213,8 @@ fn open_path(page: usize, path: PathBuf, preview_dpi: Option<u32>, preview: bool
         let mut bounds = RECT {
             left: 0,
             top: 0,
-            right: (if page == WELCOME { 620. } else { 820. } * scale) as i32,
-            bottom: (if page == WELCOME { 470. } else { 560. } * scale) as i32,
+            right: (if page == WELCOME { 660. } else { 900. } * scale) as i32,
+            bottom: (if page == WELCOME { 520. } else { 660. } * scale) as i32,
         };
         AdjustWindowRectExForDpi(&mut bounds, WS_OVERLAPPEDWINDOW, false, WINDOW_EX_STYLE::default(), dpi)?;
         let width = bounds.right - bounds.left;
@@ -340,7 +340,22 @@ impl Settings {
         }
     }
     fn style(&self) {
-        crate::theme::apply_backdrop(self.hwnd, self.dark(), Backdrop::Mica, false, None);
+        let dark = self.dark();
+        crate::theme::apply_backdrop(self.hwnd, dark, Backdrop::Solid, false, None);
+        // The title bar takes the paper's top edge and ink, so the frame reads as one sheet.
+        use windows::Win32::Graphics::Dwm::{DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR, DwmSetWindowAttribute};
+        let bgr = |rgb: u32| ((rgb & 0xFF) << 16) | (rgb & 0xFF00) | ((rgb >> 16) & 0xFF);
+        let (caption, text) = if dark {
+            (0x1A1A19, 0xEFEEEA)
+        } else {
+            (0xF3F2EE, 0x0D0D0D)
+        };
+        unsafe {
+            for (attribute, rgb) in [(DWMWA_CAPTION_COLOR, caption), (DWMWA_TEXT_COLOR, text)] {
+                let value = bgr(rgb);
+                let _ = DwmSetWindowAttribute(self.hwnd, attribute, (&raw const value).cast(), 4);
+            }
+        }
     }
     fn check_updates(&mut self) {
         if matches!(self.updates, Updates::Checking | Updates::Installing) {
@@ -544,10 +559,10 @@ impl Settings {
             }
             self.extent = footer + 50.;
         }
-        rows[0].rect = controls::rect(22., 66., 150., 96.);
+        rows[0].rect = controls::rect(24., 76., 160., 108.);
         for (i, c) in rows[1..SIDEBAR_COUNT].iter_mut().enumerate() {
-            let y = 114. + i as f32 * 30.;
-            c.rect = controls::rect(22., y, 150., y + 30.);
+            let y = 132. + i as f32 * 36.;
+            c.rect = controls::rect(24., y, 160., y + 34.);
         }
         self.focus = focused.and_then(|old| rows.iter().position(|c| c.id == old.id && c.focusable()));
         self.scroll = self.scroll.clamp(0., (self.extent - self.height).max(0.));

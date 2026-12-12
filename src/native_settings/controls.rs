@@ -70,10 +70,10 @@ impl Control {
         self.enabled && !matches!(self.kind, Kind::Heading)
     }
 }
-pub const SIDEBAR: f32 = 168.;
-pub const INSET: f32 = 34.;
-pub const GROUP: f32 = 92.;
-pub const HEADER: f32 = 96.;
+pub const SIDEBAR: f32 = 184.;
+pub const INSET: f32 = 48.;
+pub const GROUP: f32 = 108.;
+pub const HEADER: f32 = 124.;
 
 pub fn rect(left: f32, top: f32, right: f32, bottom: f32) -> D2D_RECT_F {
     D2D_RECT_F {
@@ -98,7 +98,7 @@ pub fn layout(controls: &mut [Control], width: f32, welcome: bool) -> f32 {
         }
         if section(c) {
             if y > HEADER + 12. {
-                y += 12.;
+                y += 32.;
             }
             c.rect = rect(main, y + 4., left - 8., y + 34.);
             continue;
@@ -131,8 +131,8 @@ pub fn layout(controls: &mut [Control], width: f32, welcome: bool) -> f32 {
         let height = match c.kind {
             Kind::Heading if c.label.len() > 100 => 74.,
             Kind::Text(_) if matches!(c.id.as_str(), "search_url" | "folder") => 84.,
-            _ if !c.hint.is_empty() => 62.,
-            _ => 45.,
+            _ if !c.hint.is_empty() => 72.,
+            _ => 54.,
         };
         c.rect = rect(left, y, right, y + height);
         previous = c.rect;
@@ -293,7 +293,7 @@ mod tests {
         let end = layout(&mut c, 720., false);
         assert!(end > c[3].rect.bottom);
         assert!(c[1..].windows(2).all(|w| w[0].rect.bottom == w[1].rect.top));
-        assert_eq!(c[3].rect.right, 686.);
+        assert_eq!(c[3].rect.right, 720. - INSET);
         assert_eq!(next_focus(&c, None, false), Some(1));
         assert_eq!(next_focus(&c, Some(1), false), Some(3));
         assert_eq!(next_focus(&c, Some(3), false), Some(1));
