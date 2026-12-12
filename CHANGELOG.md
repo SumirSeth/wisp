@@ -16,6 +16,10 @@ User-facing changes in each release. Each release on GitHub lists these notes an
 ### Fixes
 
 - Web apps installed from a Chromium browser, such as Helium, show their own icon in the dock instead of the browser's, also right after you install one. (fixes #194)
+- Adjacent standalone status icons share a hover highlight and keep their percentages visible across gaps. Hovering the grouped icons leaves standalone percentages hidden unless they need attention. (#197, by @lukas0711)
+- Settings comes to the foreground on the first click from Now. (#197, by @lukas0711)
+- Wide file extensions such as AZW3 fit inside their launcher icons. (#197, by @lukas0711)
+- The clock calendar stays open as you move the pointer to it and highlights the day under the pointer. (#197, by @lukas0711)
 
 ## 0.10.1 - 2026-12-10
 

@@ -195,6 +195,8 @@ impl State {
             || self.press.is_some()
             || self.flyout_open
             || over_windows
+            || self.over_card(cursor)
+            || self.card.is_some() && self.aiming_at_card(now)
             || cursor.x >= rect.left - slack
                 && cursor.x < rect.right + slack
                 && cursor.y >= rect.top - slack

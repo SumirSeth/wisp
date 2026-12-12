@@ -497,7 +497,14 @@ impl Renderer {
         (7.0 * CARD_CELL.0 + 2.0 * CARD_PAD, height + CARD_PAD - 2.0)
     }
 
-    pub fn draw_card(&mut self, hwnd: HWND, dpi: u32, palette: &Palette, card: &Card) -> Result<()> {
+    pub fn draw_card(
+        &mut self,
+        hwnd: HWND,
+        dpi: u32,
+        palette: &Palette,
+        card: &Card,
+        hover: Option<usize>,
+    ) -> Result<()> {
         self.paint(hwnd, dpi, palette, |target, formats| {
             background(target, palette);
             let size = unsafe { target.rt.GetSize() };
@@ -537,6 +544,10 @@ impl Renderer {
                     let x = left + (index % 7) as f32 * CARD_CELL.0;
                     let top = y + (index / 7) as f32 * CARD_CELL.1;
                     let cell = rect(x, top, x + CARD_CELL.0, top + CARD_CELL.1);
+                    if hover == Some(index) {
+                        brush.SetColor(&palette.row_selected);
+                        rt.FillRoundedRectangle(&rounded(cell, 6.0), brush);
+                    }
                     let color = if day.today {
                         brush.SetColor(&palette.accent);
                         rt.FillRoundedRectangle(
@@ -956,6 +967,33 @@ const CARD_HEAD: f32 = 18.0;
 const CARD_CELL: (f32, f32) = (28.0, 24.0);
 const CARD_RULE_GAP: f32 = 8.0;
 const CARD_LINE: f32 = 20.0;
+
+pub(super) fn card_day_at(x: f32, y: f32, days: usize) -> Option<usize> {
+    let x = x - CARD_PAD;
+    let y = y - (CARD_PAD + CARD_TITLE + CARD_GAP + CARD_HEAD);
+    if !(0.0..7.0 * CARD_CELL.0).contains(&x) || y < 0.0 {
+        return None;
+    }
+    let index = (y / CARD_CELL.1) as usize * 7 + (x / CARD_CELL.0) as usize;
+    (index < days).then_some(index)
+}
+
+#[test]
+fn calendar_hover_excludes_headers_padding_and_zone_rows() {
+    let top = CARD_PAD + CARD_TITLE + CARD_GAP + CARD_HEAD;
+    for days in [28, 35, 42] {
+        for i in 0..days {
+            let x = CARD_PAD + (i % 7) as f32 * CARD_CELL.0;
+            let y = top + (i / 7) as f32 * CARD_CELL.1;
+            assert_eq!(card_day_at(x, y, days), Some(i));
+            assert_eq!(card_day_at(x + CARD_CELL.0 - 0.1, y + CARD_CELL.1 - 0.1, days), Some(i));
+        }
+        assert_eq!(card_day_at(CARD_PAD, top - 1.0, days), None);
+        assert_eq!(card_day_at(CARD_PAD - 1.0, top, days), None);
+        assert_eq!(card_day_at(CARD_PAD + 7.0 * CARD_CELL.0, top, days), None);
+        assert_eq!(card_day_at(CARD_PAD, top + (days / 7) as f32 * CARD_CELL.1, days), None);
+    }
+}
 /// The desktop pill's dots and spacing, in DIPs.
 const DESKTOP_PAD: f32 = 10.0;
 const DESKTOP_DOT: f32 = 6.0;
@@ -1510,6 +1548,25 @@ fn draw_status(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
         }
         previous_right = Some(left + width);
     }
+    let scale = frame.layout_scale;
+    let hovered_icons = frame.layout.hovered_icon_span(*hover_part, scale);
+    if let Some((start, end)) = hovered_icons {
+        let mut color = p.row_selected;
+        color.a *= crate::ease::smoothstep(*hover_part_level);
+        if frame.edge.vertical() {
+            let inset = TILE_TOP * scale;
+            let side = frame.layout.cross(scale);
+            tile_span(
+                target,
+                frame,
+                (inset, start + inset),
+                (side - inset, end - inset),
+                &color,
+            );
+        } else {
+            tile(target, frame, start + 2.0 * scale, end - 2.0 * scale, &color);
+        }
+    }
     for part in frame.layout.parts() {
         let Some(left) = frame.layout.part_left(part, frame.layout_scale) else {
             continue;
@@ -1560,7 +1617,11 @@ fn draw_status(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
             }
         };
         let open_chevron = part == Part::Chevron && frame.flyout_open;
-        if *hover_part == Some(part) && *hover_part_level > 0.0 && !(open_chevron && frame.edge.vertical()) {
+        if !matches!(part, Part::Icon(_))
+            && *hover_part == Some(part)
+            && *hover_part_level > 0.0
+            && !(open_chevron && frame.edge.vertical())
+        {
             let mut color = p.row_selected;
             color.a *= crate::ease::smoothstep(*hover_part_level) * opacity;
             highlight(&color);
@@ -1594,7 +1655,7 @@ fn draw_status(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
         let upper = rect(left, UPPER.0 * frame.layout_scale, right, UPPER.1 * frame.layout_scale);
         let lower = rect(left, LOWER.0 * frame.layout_scale, right, LOWER.1 * frame.layout_scale);
         // Levels live in the glyphs; numbers appear on hover, or when they need attention.
-        let hovering = matches!(hover_part, Some(Part::Status | Part::Icon(_)));
+        let hovering = hovered_icons.is_some_and(|(start, end)| (start..end).contains(&left));
         let middle = rect(
             left,
             TILE_TOP * frame.layout_scale,
