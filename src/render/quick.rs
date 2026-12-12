@@ -96,8 +96,15 @@ pub(super) unsafe fn draw(
             _ => tile,
         };
         let icon_background = if s.now_card_backgrounds { &p.scrollbar } else { &p.tile };
-        if !header && !segment && (focused || s.now_card_backgrounds || matches!(slot, Slot::Footer(_))) {
-            brush.SetColor(if focused { &p.row_selected } else { &p.tile });
+        if !header && !segment {
+            let fill = if focused {
+                p.row_selected
+            } else if s.now_card_backgrounds || matches!(slot, Slot::Footer(_)) {
+                p.tile
+            } else {
+                p.subtle_card()
+            };
+            brush.SetColor(&fill);
             rt.FillRoundedRectangle(&rounded(shared, 8.0), brush);
         }
         if segment {

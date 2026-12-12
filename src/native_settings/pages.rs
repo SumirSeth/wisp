@@ -147,7 +147,7 @@ impl Settings {
                     add(
                         "now_card_backgrounds",
                         "Now card backgrounds",
-                        "Turn off to match Search in Now and its submenus.",
+                        "Turn off for a faint tint and Search-style icons in Now and its submenus.",
                         Kind::Toggle(c.now_card_backgrounds),
                     );
                     add(
