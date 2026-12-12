@@ -1625,6 +1625,22 @@ impl RowLayout {
             - self.first_app(scale)
     }
 
+    /// Icon bounds in the drawing band, before DPI snapping and translation.
+    pub fn app_icon_bounds(self, along: f32, scale: f32, size: f32, lift: f32) -> [f32; 4] {
+        let slot = if self.edge.vertical() {
+            self.apps.cross(scale)
+        } else {
+            self.apps.step(scale)
+        };
+        let top = ICON_CENTER_Y * scale - size / 2.0 - lift * scale;
+        [
+            along + (slot - size) / 2.0,
+            top,
+            along + (slot + size) / 2.0,
+            top + size,
+        ]
+    }
+
     pub fn app_exit_left(self, position: f32, scroll: usize, scale: f32) -> f32 {
         let index = position - scroll as f32;
         let gap = if index >= self.apps.pinned as f32 {
