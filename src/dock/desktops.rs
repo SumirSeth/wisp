@@ -5,10 +5,7 @@
 //! for it is undocumented and changes between Windows builds.
 
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_BINARY, RRF_RT_REG_SZ, RegGetValueW};
-use windows::Win32::UI::Input::KeyboardAndMouse::{
-    INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY,
-    VK_LCONTROL, VK_LEFT, VK_LWIN, VK_RIGHT,
-};
+use windows::Win32::UI::Input::KeyboardAndMouse::{VK_LCONTROL, VK_LEFT, VK_LWIN, VK_RIGHT};
 use windows::core::{HSTRING, PCWSTR, w};
 
 const KEY: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\VirtualDesktops");
@@ -75,34 +72,8 @@ fn guid(id: &[u8]) -> String {
 /// Shows the next desktop to the right, or to the left.
 pub fn switch(right: bool) {
     let arrow = if right { VK_RIGHT } else { VK_LEFT };
-    let key = |vk: VIRTUAL_KEY, up: bool| {
-        let mut flags = if up { KEYEVENTF_KEYUP } else { Default::default() };
-        if vk != VK_LCONTROL {
-            // The Windows and arrow keys are extended keys.
-            flags |= KEYEVENTF_EXTENDEDKEY;
-        }
-        INPUT {
-            r#type: INPUT_KEYBOARD,
-            Anonymous: INPUT_0 {
-                ki: KEYBDINPUT {
-                    wVk: vk,
-                    dwFlags: flags,
-                    ..Default::default()
-                },
-            },
-        }
-    };
-    let inputs = [
-        key(VK_LCONTROL, false),
-        key(VK_LWIN, false),
-        key(arrow, false),
-        key(arrow, true),
-        key(VK_LWIN, true),
-        key(VK_LCONTROL, true),
-    ];
-    // Fails when an elevated window has the focus; Windows blocks the keys then.
-    if unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) } != inputs.len() as u32 {
-        eprintln!("Dock desktops: {}", windows::core::Error::from_thread());
+    if let Err(error) = super::keys::press(&[VK_LCONTROL, VK_LWIN, arrow]) {
+        eprintln!("Dock desktops: {error}");
     }
 }
 
