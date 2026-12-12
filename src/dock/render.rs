@@ -497,7 +497,14 @@ impl Renderer {
         (7.0 * CARD_CELL.0 + 2.0 * CARD_PAD, height + CARD_PAD - 2.0)
     }
 
-    pub fn draw_card(&mut self, hwnd: HWND, dpi: u32, palette: &Palette, card: &Card) -> Result<()> {
+    pub fn draw_card(
+        &mut self,
+        hwnd: HWND,
+        dpi: u32,
+        palette: &Palette,
+        card: &Card,
+        hover: Option<usize>,
+    ) -> Result<()> {
         self.paint(hwnd, dpi, palette, |target, formats| {
             background(target, palette);
             let size = unsafe { target.rt.GetSize() };
@@ -537,6 +544,10 @@ impl Renderer {
                     let x = left + (index % 7) as f32 * CARD_CELL.0;
                     let top = y + (index / 7) as f32 * CARD_CELL.1;
                     let cell = rect(x, top, x + CARD_CELL.0, top + CARD_CELL.1);
+                    if hover == Some(index) {
+                        brush.SetColor(&palette.row_selected);
+                        rt.FillRoundedRectangle(&rounded(cell, 6.0), brush);
+                    }
                     let color = if day.today {
                         brush.SetColor(&palette.accent);
                         rt.FillRoundedRectangle(
@@ -956,6 +967,33 @@ const CARD_HEAD: f32 = 18.0;
 const CARD_CELL: (f32, f32) = (28.0, 24.0);
 const CARD_RULE_GAP: f32 = 8.0;
 const CARD_LINE: f32 = 20.0;
+
+pub(super) fn card_day_at(x: f32, y: f32, days: usize) -> Option<usize> {
+    let x = x - CARD_PAD;
+    let y = y - (CARD_PAD + CARD_TITLE + CARD_GAP + CARD_HEAD);
+    if !(0.0..7.0 * CARD_CELL.0).contains(&x) || y < 0.0 {
+        return None;
+    }
+    let index = (y / CARD_CELL.1) as usize * 7 + (x / CARD_CELL.0) as usize;
+    (index < days).then_some(index)
+}
+
+#[test]
+fn calendar_hover_excludes_headers_padding_and_zone_rows() {
+    let top = CARD_PAD + CARD_TITLE + CARD_GAP + CARD_HEAD;
+    for days in [28, 35, 42] {
+        for i in 0..days {
+            let x = CARD_PAD + (i % 7) as f32 * CARD_CELL.0;
+            let y = top + (i / 7) as f32 * CARD_CELL.1;
+            assert_eq!(card_day_at(x, y, days), Some(i));
+            assert_eq!(card_day_at(x + CARD_CELL.0 - 0.1, y + CARD_CELL.1 - 0.1, days), Some(i));
+        }
+        assert_eq!(card_day_at(CARD_PAD, top - 1.0, days), None);
+        assert_eq!(card_day_at(CARD_PAD - 1.0, top, days), None);
+        assert_eq!(card_day_at(CARD_PAD + 7.0 * CARD_CELL.0, top, days), None);
+        assert_eq!(card_day_at(CARD_PAD, top + (days / 7) as f32 * CARD_CELL.1, days), None);
+    }
+}
 /// The desktop pill's dots and spacing, in DIPs.
 const DESKTOP_PAD: f32 = 10.0;
 const DESKTOP_DOT: f32 = 6.0;
