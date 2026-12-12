@@ -1,14 +1,18 @@
 //! Bangs: `!yt cats` searches YouTube for "cats", wherever the bang sits in
-//! the query. The format and the built-in triggers come from Kagi's open list
-//! (`src/bangs.toml`); `[[bangs]]` in the config adds more and wins over the
-//! built-in ones.
+//! the query. The format and the built-in triggers come from Kagi's open list.
+//! `[[bangs]]` in the config adds more and wins over the built-in ones.
 
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use serde::Deserialize;
 
-const BUILT_IN: &str = include_str!("bangs.toml");
+const BUILT_IN: &[u8] = include_bytes!("bangs.deflate");
+
+/// Marks a built-in site search on the user's `search_url`; see
+/// `scripts/update-bangs.py`.
+const WEB: &str = "web:";
 
 /// One bang, with Kagi's field names.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
@@ -30,15 +34,91 @@ pub struct Bang {
     pub fmt: Option<Vec<String>>,
 }
 
-#[derive(Deserialize)]
-struct List {
+struct BuiltIn {
     bangs: Vec<Bang>,
+    by_trigger: HashMap<Arc<str>, usize>,
+    by_prefix: Vec<BuiltInTrigger>,
 }
 
-/// The built-in bangs, parsed on first use.
-pub fn built_in() -> &'static [Bang] {
-    static LIST: OnceLock<Vec<Bang>> = OnceLock::new();
-    LIST.get_or_init(|| toml::from_str::<List>(BUILT_IN).expect("valid built-in bangs").bangs)
+struct BuiltInTrigger {
+    lower: Arc<str>,
+    bang: usize,
+    alias: usize,
+    len: usize,
+    preferred: Option<usize>,
+}
+
+impl BuiltIn {
+    fn load() -> Self {
+        let data = miniz_oxide::inflate::decompress_to_vec(BUILT_IN).expect("valid compressed bangs");
+        let data = std::str::from_utf8(&data).expect("UTF-8 bangs");
+        Self::parse(data)
+    }
+
+    fn parse(data: &str) -> Self {
+        let (counts, data) = data.split_once('\n').expect("built-in bang counts");
+        let (bangs, triggers) = counts.split_once('\t').expect("valid bang counts");
+        let bangs = bangs.parse().expect("valid bang count");
+        let triggers = triggers.parse().expect("valid trigger count");
+        let mut list = Self {
+            bangs: Vec::with_capacity(bangs),
+            by_trigger: HashMap::with_capacity(triggers),
+            by_prefix: Vec::with_capacity(triggers),
+        };
+        for line in data.lines() {
+            let mut fields = line.splitn(8, '\t');
+            let [t, s, d, u, ad, ts, fmt, rank] =
+                std::array::from_fn(|_| fields.next().expect("valid built-in bang row"));
+            let bang = Bang {
+                t: t.into(),
+                s: s.into(),
+                d: d.into(),
+                u: u.into(),
+                ad: (!ad.is_empty()).then(|| ad.into()),
+                ts: parse_list(ts),
+                fmt: (fmt != "-").then(|| parse_list(fmt)),
+            };
+            let preferred = (!rank.is_empty()).then(|| rank.parse().expect("valid bang rank"));
+            let index = list.bangs.len();
+            for (alias, trigger) in bang.triggers().enumerate() {
+                let lower: Arc<str> = if trigger.is_ascii() && !trigger.bytes().any(|b| b.is_ascii_uppercase()) {
+                    trigger.into()
+                } else {
+                    trigger.to_lowercase().into()
+                };
+                // The first owner in Kagi's order wins, including aliases.
+                if let std::collections::hash_map::Entry::Vacant(entry) = list.by_trigger.entry(lower) {
+                    list.by_prefix.push(BuiltInTrigger {
+                        lower: Arc::clone(entry.key()),
+                        bang: index,
+                        alias,
+                        len: trigger.chars().count(),
+                        preferred,
+                    });
+                    entry.insert(index);
+                }
+            }
+            list.bangs.push(bang);
+        }
+        list.by_prefix.sort_unstable_by(|a, b| a.lower.cmp(&b.lower));
+        list
+    }
+
+    fn with_prefix(&self, prefix: &str) -> &[BuiltInTrigger] {
+        let start = self.by_prefix.partition_point(|entry| entry.lower.as_ref() < prefix);
+        let end = self.by_prefix[start..].partition_point(|entry| entry.lower.starts_with(prefix));
+        &self.by_prefix[start..start + end]
+    }
+}
+
+fn parse_list(field: &str) -> Vec<String> {
+    field.split_terminator('\x1f').map(String::from).collect()
+}
+
+/// The built-in bangs and indexes, loaded on first use.
+fn built_in() -> &'static BuiltIn {
+    static LIST: OnceLock<BuiltIn> = OnceLock::new();
+    LIST.get_or_init(BuiltIn::load)
 }
 
 impl Bang {
@@ -59,14 +139,26 @@ impl Bang {
         if self.s.trim().is_empty() { &self.t } else { &self.s }
     }
 
+    /// Whether the bang searches its site on the user's `search_url`.
+    pub fn searches_the_web(&self) -> bool {
+        self.u.starts_with(WEB)
+    }
+
     /// The page to open for `query`. Without a search, the site itself.
-    pub fn url(&self, query: &str) -> String {
+    /// Site searches, such as `!4chan`, search with `search_url`.
+    pub fn url(&self, query: &str, search_url: &str) -> String {
+        if query.is_empty()
+            && self.flag("open_snap_domain")
+            && let Some(domain) = self.ad.as_deref().filter(|d| is_host(d))
+        {
+            return format!("https://{domain}");
+        }
+        if let Some(template) = self.u.strip_prefix(WEB) {
+            let text = template.replace("{{{s}}}", query);
+            let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            return search_url.replace("{query}", &encode(&text, true));
+        }
         if query.is_empty() {
-            if self.flag("open_snap_domain")
-                && let Some(domain) = self.ad.as_deref().filter(|d| is_host(d))
-            {
-                return format!("https://{domain}");
-            }
             if self.flag("open_base_path")
                 && let Some(base) = base(&self.u)
             {
@@ -88,7 +180,7 @@ impl Bang {
             Some("needs a trigger, t")
         } else if self.triggers().any(|t| t.is_empty() || t.contains(char::is_whitespace)) {
             Some("has a trigger with a space")
-        } else if base(&self.u).is_none() {
+        } else if !self.searches_the_web() && base(&self.u).is_none() {
             Some("needs a URL, u, that starts with https:// and a host")
         } else if self.ad.as_deref().is_some_and(|ad| !is_host(ad)) {
             Some("needs a domain, ad, such as example.com")
@@ -146,16 +238,12 @@ pub fn drop_unusable(custom: &mut Vec<Bang>) -> Option<String> {
     (!problems.is_empty()).then(|| problems.join("\n"))
 }
 
-/// The bang for `trigger`: the config's first, then the built-in ones.
+/// The bang for a lowercase trigger: the config's first, then the built-in ones.
 fn lookup<'a>(trigger: &str, custom: &'a [Bang]) -> Option<&'a Bang> {
-    let trigger = trigger.to_lowercase();
-    custom.iter().chain(built_in()).find(|bang| bang.has_trigger(&trigger))
-}
-
-/// Whether `trigger` (lowercase) leads to `bang`, and not to a config bang
-/// that took it over.
-fn owns(bang: &Bang, trigger: &str, custom: &[Bang]) -> bool {
-    lookup(trigger, custom).is_some_and(|owner| std::ptr::eq(owner, bang))
+    custom.iter().find(|bang| bang.has_trigger(trigger)).or_else(|| {
+        let list = built_in();
+        list.by_trigger.get(trigger).map(|&index| &list.bangs[index])
+    })
 }
 
 /// A bang found in a query.
@@ -180,10 +268,12 @@ pub fn find<'a>(query: &str, custom: &'a [Bang]) -> Option<Found<'a>> {
             .find(char::is_whitespace)
             .map_or(query.len(), |i| after + i);
         let at_word_start = query[..start].chars().next_back().is_none_or(char::is_whitespace);
-        if at_word_start
-            && end > after
-            && let Some(bang) = lookup(&query[after..end], custom)
-        {
+        if at_word_start && end > after {
+            let trigger = query[after..end].to_lowercase();
+            let Some(bang) = lookup(&trigger, custom) else {
+                from = end;
+                continue;
+            };
             let before = query[..start].trim();
             let rest = query[end..].trim();
             let text = match (before.is_empty(), rest.is_empty()) {
@@ -193,7 +283,7 @@ pub fn find<'a>(query: &str, custom: &'a [Bang]) -> Option<Found<'a>> {
             };
             return Some(Found {
                 bang,
-                trigger: query[after..end].to_lowercase(),
+                trigger,
                 query: text,
             });
         }
@@ -202,33 +292,101 @@ pub fn find<'a>(query: &str, custom: &'a [Bang]) -> Option<Found<'a>> {
     None
 }
 
-/// Bangs with a trigger that starts with `prefix`, for a query that is only a
-/// bang being typed. Each site comes with its best trigger that still leads to
-/// it: exact matches first, then shorter triggers. A trigger the config took
-/// over counts for the config's bang, and the built-in site keeps its others.
+/// Bangs with a trigger that starts with `prefix`, one trigger per site.
+/// Prefer exact matches, custom bangs, and the original built-in selection.
+/// For one-letter prefixes, put popular suggestions ahead of obscure exact
+/// matches. A built-in site can still suggest aliases the config did not take.
 pub fn suggest<'a>(prefix: &str, custom: &'a [Bang], limit: usize) -> Vec<(&'a str, &'a Bang)> {
+    if limit == 0 {
+        return Vec::new();
+    }
     let prefix = prefix.to_lowercase();
-    let mut found: Vec<(&str, &Bang)> = Vec::new();
-    for bang in custom.iter().chain(built_in()) {
-        let best = bang
-            .triggers()
-            .filter(|t| {
-                let t = t.to_lowercase();
-                t.starts_with(&prefix) && owns(bang, &t, custom)
-            })
-            .min_by_key(|t| (t.to_lowercase() != prefix, t.chars().count()));
-        if let Some(trigger) = best {
-            found.push((trigger, bang));
+    let one_letter = prefix.chars().count() == 1;
+    let rank = |exact: bool, preferred: bool, len, site_order, alias_order| SuggestionRank {
+        inexact_long_prefix: !one_letter && !exact,
+        outside_preferred: !preferred,
+        inexact: !exact,
+        len,
+        site_order,
+        alias_order,
+    };
+    let mut best = Vec::new();
+    let mut custom_triggers = HashSet::new();
+    for (site, bang) in custom.iter().enumerate() {
+        for (alias, trigger) in bang.triggers().enumerate() {
+            let lower = trigger.to_lowercase();
+            if lower.starts_with(&prefix) {
+                let rank = rank(lower == prefix, true, trigger.chars().count(), site, alias);
+                if custom_triggers.insert(lower) {
+                    offer(&mut best, Suggestion { rank, trigger, bang }, limit);
+                }
+            }
         }
     }
-    found.sort_by_key(|(t, _)| (t.to_lowercase() != prefix, t.chars().count()));
-    found.truncate(limit);
-    found
+    let list = built_in();
+    for entry in list.with_prefix(&prefix) {
+        let lower = entry.lower.as_ref();
+        if custom_triggers.contains(lower) {
+            continue;
+        }
+        let bang = &list.bangs[entry.bang];
+        let trigger = if entry.alias == 0 {
+            &bang.t
+        } else {
+            &bang.ts[entry.alias - 1]
+        };
+        let rank = rank(
+            lower == prefix,
+            entry.preferred.is_some(),
+            entry.len,
+            entry.preferred.map_or(entry.bang, |rank| custom.len() + rank),
+            entry.alias,
+        );
+        offer(&mut best, Suggestion { rank, trigger, bang }, limit);
+    }
+    best.into_iter().map(|item| (item.trigger, item.bang)).collect()
+}
+
+struct Suggestion<'a> {
+    rank: SuggestionRank,
+    trigger: &'a str,
+    bang: &'a Bang,
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct SuggestionRank {
+    inexact_long_prefix: bool,
+    outside_preferred: bool,
+    inexact: bool,
+    len: usize,
+    site_order: usize,
+    alias_order: usize,
+}
+
+// Keep only the best few suggestions. A better alias can replace its site's
+// previous entry, and entries outside the limit do not need to be sorted.
+fn offer<'a>(best: &mut Vec<Suggestion<'a>>, item: Suggestion<'a>, limit: usize) {
+    if best.len() == limit && best.last().is_some_and(|last| item.rank >= last.rank) {
+        return;
+    }
+    if let Some(index) = best.iter().position(|other| std::ptr::eq(other.bang, item.bang)) {
+        if best[index].rank <= item.rank {
+            return;
+        }
+        best.remove(index);
+    }
+    if best.len() == limit {
+        best.pop();
+    }
+    let index = best.partition_point(|other| other.rank < item.rank);
+    best.insert(index, item);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const SEARCH: &str = "https://search.example/?q={query}";
 
     fn bang(t: &str, u: &str) -> Bang {
         Bang {
@@ -241,17 +399,38 @@ mod tests {
     }
 
     #[test]
-    fn the_built_in_list_parses_and_every_trigger_is_unique() {
+    fn the_built_in_list_parses_and_every_trigger_is_indexed() {
         let list = built_in();
-        assert!(list.len() >= 50, "{}", list.len());
-        let mut seen = std::collections::HashSet::new();
-        for bang in list {
+        assert_eq!(list.bangs.len(), 10_875);
+        let mut seen = HashSet::new();
+        for (index, bang) in list.bangs.iter().enumerate() {
             assert_eq!(bang.problem(), None, "{}", bang.t);
-            assert!(bang.u.contains("{{{s}}}"), "{}", bang.t);
             for trigger in bang.triggers() {
-                assert!(seen.insert(trigger.to_lowercase()), "repeated trigger {trigger}");
+                let lower = trigger.to_lowercase();
+                if seen.insert(lower.clone()) {
+                    assert_eq!(list.by_trigger[lower.as_str()], index);
+                }
             }
         }
+        assert_eq!(list.by_trigger.len(), seen.len());
+        assert_eq!(list.by_prefix.len(), seen.len());
+    }
+
+    #[test]
+    fn repeated_triggers_go_to_the_first_bang_even_if_they_are_aliases() {
+        let list = BuiltIn::parse(concat!(
+            "2\t4\n",
+            "a\tA\t\thttps://a.example\t\talt\t-\t\n",
+            "ALT\tB\t\thttps://b.example\t\talternate\t-\t",
+        ));
+        assert_eq!(list.by_trigger["alt"], 0);
+        assert_eq!(
+            list.with_prefix("alt")
+                .iter()
+                .map(|entry| entry.bang)
+                .collect::<Vec<_>>(),
+            [0, 1]
+        );
     }
 
     #[test]
@@ -286,32 +465,48 @@ mod tests {
     fn builds_urls_with_kagis_format_flags() {
         let youtube = find("!yt", &[]).unwrap().bang;
         assert_eq!(
-            youtube.url("cats & dogs"),
+            youtube.url("cats & dogs", SEARCH),
             "https://www.youtube.com/results?search_query=cats+%26+dogs"
         );
         // A bang alone opens the site.
-        assert_eq!(youtube.url(""), "https://www.youtube.com/");
+        assert_eq!(youtube.url("", SEARCH), "https://www.youtube.com/");
         // Hacker News opens its snap domain without a search.
         let hn = find("!hn", &[]).unwrap().bang;
-        assert_eq!(hn.url(""), "https://news.ycombinator.com");
-        assert_eq!(hn.url("rust lang"), "https://hn.algolia.com/?q=rust+lang");
+        assert_eq!(hn.url("", SEARCH), "https://news.ycombinator.com");
+        assert_eq!(hn.url("rust lang", SEARCH), "https://hn.algolia.com/?q=rust+lang");
         // DeepL lists flags without url_encode_space_to_plus, so spaces are %20.
         let deepl = find("!deepl", &[]).unwrap().bang;
         assert_eq!(
-            deepl.url("guten tag"),
+            deepl.url("guten tag", SEARCH),
             "https://www.deepl.com/translator#xx/en/guten%20tag"
         );
         let mut raw = bang("raw", "https://example.com/{{{s}}}");
         raw.fmt = Some(Vec::new());
-        assert_eq!(raw.url("a b"), "https://example.com/a b");
-        assert_eq!(raw.url(""), "https://example.com/");
+        assert_eq!(raw.url("a b", SEARCH), "https://example.com/a b");
+        assert_eq!(raw.url("", SEARCH), "https://example.com/");
+    }
+
+    #[test]
+    fn opens_relative_fixed_and_kagi_parsed_destinations() {
+        let url = |trigger, query| lookup(trigger, &[]).unwrap().url(query, SEARCH);
+        assert_eq!(
+            url("cpp", "vector"),
+            "https://search.example/?q=vector+site%3Acppreference.com"
+        );
+        assert_eq!(url("cpp", ""), "https://cppreference.com");
+        assert_eq!(url("ass", ""), "https://www.amazon.com/gp/subscribe-and-save/manager/");
+        // Templates only Kagi can expand are left out.
+        assert!(lookup("rsr", &[]).is_none() && lookup("rtfd", &[]).is_none());
     }
 
     #[test]
     fn config_bangs_win_over_built_in_ones() {
         let custom = [bang("yt", "https://invidious.example/search?q={{{s}}}")];
         let found = find("!yt cats", &custom).unwrap();
-        assert_eq!(found.bang.url(&found.query), "https://invidious.example/search?q=cats");
+        assert_eq!(
+            found.bang.url(&found.query, SEARCH),
+            "https://invidious.example/search?q=cats"
+        );
         // YouTube's other triggers still work.
         assert_eq!(find("!youtube cats", &custom).unwrap().bang.s, "YouTube");
         // The override is per trigger: `yt` suggests the config's bang, and
@@ -335,6 +530,8 @@ mod tests {
         assert_eq!(suggested[0].1.s, "GitHub");
         assert!(suggest("g", &[], 3).len() <= 3);
         assert_eq!(suggest("g", &[], 8)[0].1.s, "Google");
+        assert_eq!(suggest("y", &[], 3)[0].1.s, "YouTube");
+        assert_eq!(find("!y", &[]).unwrap().bang.s, "Yahoo!");
         assert!(suggest("zzzz", &[], 8).is_empty());
     }
 
