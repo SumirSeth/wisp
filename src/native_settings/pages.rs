@@ -70,6 +70,13 @@ impl Settings {
             rows.push(Control::new(id, label, hint, kind, enabled));
         };
         add_enabled(
+            "win_key",
+            "Use Win key",
+            "Tap Win alone to open Wisp instead of Start.",
+            Kind::Toggle(c.win_key),
+            true,
+        );
+        add_enabled(
             "hotkey",
             "Shortcut",
             if c.win_key && !welcome {
@@ -98,18 +105,11 @@ impl Settings {
             add_enabled(
                 "warning",
                 "PowerToys Run also uses Alt+Space.",
-                "Turn it off in PowerToys Settings, or choose another shortcut.",
+                "Choose another shortcut or turn off PowerToys Run.",
                 Kind::Heading,
                 true,
             );
         }
-        add_enabled(
-            "win_key",
-            "Use Win key",
-            "Tap the Windows key alone to open Wisp instead of Start.",
-            Kind::Toggle(c.win_key),
-            true,
-        );
     }
 
     fn general_rows(&self, rows: &mut Vec<Control>) {
@@ -130,7 +130,7 @@ impl Settings {
         add_enabled("group:updates", "updates", "", Kind::Heading, true);
         add_enabled(
             "check_for_updates",
-            "Check for updates",
+            "Check automatically",
             if crate::channel::NIGHTLY {
                 "Nightly builds skip checks."
             } else {
@@ -140,6 +140,27 @@ impl Settings {
             true,
         );
         self.update_rows(rows);
+        rows.push(Control::new("group:config", "config", "", Kind::Heading, true));
+        self.config_rows(rows);
+    }
+
+    pub(super) fn config_rows(&self, rows: &mut Vec<Control>) {
+        rows.push(Control::new(
+            "open-config",
+            "Config file",
+            &self.store.path.display().to_string(),
+            Kind::Button("Open".into()),
+            true,
+        ));
+        if self.error.is_some() {
+            rows.push(Control::new(
+                "reload",
+                "",
+                "",
+                Kind::Button("Reload config".into()),
+                true,
+            ));
+        }
     }
 
     fn dock_rows(&self, rows: &mut Vec<Control>) {
@@ -168,13 +189,6 @@ impl Settings {
             },
             c.dock,
         );
-        add_enabled(
-            "hide_taskbar",
-            "Hide the taskbar",
-            "It comes back when Wisp quits.",
-            Kind::Toggle(c.hide_taskbar),
-            true,
-        );
         let mut screens = vec![
             ("pointer".into(), "Follow the pointer".into()),
             ("main".into(), "Main screen".into()),
@@ -191,7 +205,7 @@ impl Settings {
             "dock_screen",
             "Screen",
             if !c.dock_autohide && matches!(c.dock_screen.as_str(), "" | "pointer") {
-                "Uses the main screen while the dock stays visible."
+                "Uses the main screen when the dock stays visible."
             } else {
                 ""
             },
@@ -201,11 +215,18 @@ impl Settings {
             },
             c.dock,
         );
+        add_enabled(
+            "hide_taskbar",
+            "Hide the taskbar",
+            "It comes back when Wisp quits.",
+            Kind::Toggle(c.hide_taskbar),
+            true,
+        );
         add_enabled("group:when", "when", "", Kind::Heading, true);
         add_enabled(
             "dock_autohide",
             "Keep the dock visible",
-            "Windows stop above the dock when the taskbar is hidden.",
+            "Reserves space when the taskbar is hidden.",
             Kind::Toggle(!c.dock_autohide),
             c.dock,
         );
@@ -241,27 +262,16 @@ impl Settings {
         add_enabled(
             "window_list",
             "App window list",
-            "Hover an icon to see its windows.",
+            "Shown when you hover an app.",
             Kind::Select { choices, selected },
-            true,
-        );
-        add_enabled(
-            "win_number_keys",
-            "Use Win+number for dock apps",
-            "Add Shift to start a new instance.",
-            Kind::Toggle(c.win_number_keys),
             c.dock,
         );
         add_enabled(
-            "dock_icon_size",
-            "App icon size",
-            "",
-            Kind::Slider {
-                value: c.dock_icon_size as i64,
-                min: 24,
-                max: 40,
-            },
-            true,
+            "win_number_keys",
+            "Win+number for dock apps",
+            "Add Shift to start a new instance.",
+            Kind::Toggle(c.win_number_keys),
+            c.dock,
         );
         let pins = crate::dock::pins::load(&self.store.path.with_file_name("dock-pins.toml")).len();
         add_enabled(
@@ -269,7 +279,7 @@ impl Settings {
             "Pinned apps",
             &format!("{pins} pinned"),
             Kind::Button("Unpin all".into()),
-            pins > 0,
+            c.dock && pins > 0,
         );
         add_enabled("group:status", "status", "", Kind::Heading, true);
         add_enabled(
@@ -277,7 +287,7 @@ impl Settings {
             "Group status icons",
             "",
             Kind::Toggle(!c.dock_status_group.is_empty()),
-            !c.dock_status_group.is_empty() || !c.dock_status_icons.is_empty(),
+            c.dock && (!c.dock_status_group.is_empty() || !c.dock_status_icons.is_empty()),
         );
         for (name, title) in [
             ("sound", "Sound"),
@@ -304,16 +314,17 @@ impl Settings {
                     ],
                     selected,
                 },
-                true,
+                c.dock,
             );
         }
     }
 
     fn appearance_rows(&self, rows: &mut Vec<Control>) {
         let c = &self.config;
-        let mut add =
-            |id: &str, label: &str, hint: &str, kind: Kind| rows.push(Control::new(id, label, hint, kind, true));
-        add("group:theme", "theme", "", Kind::Heading);
+        let mut add = |id: &str, label: &str, hint: &str, kind: Kind, enabled| {
+            rows.push(Control::new(id, label, hint, kind, enabled))
+        };
+        add("group:theme", "theme", "", Kind::Heading, true);
         for (id, label, hint, values, current) in [
             (
                 "theme",
@@ -325,7 +336,7 @@ impl Settings {
             (
                 "backdrop",
                 "Backdrop",
-                "Acrylic and Mica blur and fade in. Solid appears at once.",
+                "Solid appears at once.",
                 vec![("acrylic", "Acrylic"), ("mica", "Mica"), ("solid", "Solid")],
                 c.backdrop.name(),
             ),
@@ -339,6 +350,7 @@ impl Settings {
                     choices: values.into_iter().map(|(v, l)| (v.into(), l.into())).collect(),
                     selected,
                 },
+                true,
             );
         }
         add(
@@ -350,8 +362,9 @@ impl Settings {
                 min: 0,
                 max: 100,
             },
+            c.backdrop != Backdrop::Solid,
         );
-        add("group:color", "color", "", Kind::Heading);
+        add("group:color", "color", "", Kind::Heading, true);
         // The Windows accent, a few named colors, and a color set in config.toml.
         let mut choices: Vec<(String, String)> = std::iter::once(("", "Windows accent"))
             .chain(HIGHLIGHTS.iter().copied())
@@ -367,18 +380,21 @@ impl Settings {
             "Highlight color",
             "Selections and matches in the launcher.",
             Kind::Select { choices, selected },
+            true,
         );
+        let tint_on = !c.dock_color.is_empty();
         add(
             "custom-color",
-            "Custom dock color",
-            "Colors the dock and the launcher.",
-            Kind::Toggle(!c.dock_color.is_empty()),
+            "Tint dock and launcher",
+            "",
+            Kind::Toggle(tint_on),
+            true,
         );
         let color = self.shown_color();
         add(
             "preset",
-            "Dock color",
-            "Opacity only affects Acrylic.",
+            "Dock color presets",
+            "",
             Kind::Select {
                 choices: PRESETS.iter().map(|s| (s.to_string(), s.to_string())).collect(),
                 selected: if c.dock_color.is_empty() && self.pending_color.is_none() {
@@ -390,15 +406,17 @@ impl Settings {
                         .unwrap_or(PRESETS.len())
                 },
             },
+            tint_on,
         );
         add(
             "picker",
-            "Custom color editor",
-            "Edit hex or RGBA values.",
+            "Custom dock color",
+            "Edit hex or RGBA. Opacity applies to Acrylic.",
             Kind::Button(color.into()),
+            tint_on,
         );
-        if self.picker {
-            add("dock_color_hex", "Hex", "", Kind::Text(color.into()));
+        if tint_on && self.picker {
+            add("dock_color_hex", "Hex", "", Kind::Text(color.into()), true);
             for ((id, label), value) in [
                 ("red", "Red"),
                 ("green", "Green"),
@@ -408,9 +426,27 @@ impl Settings {
             .into_iter()
             .zip(rgba(color))
             {
-                add(id, label, "", Kind::Text(value.to_string()));
+                add(
+                    id,
+                    label,
+                    "",
+                    Kind::Text(value.to_string()),
+                    id != "alpha" || c.backdrop == Backdrop::Acrylic,
+                );
             }
         }
+        add("group:spacing", "spacing", "", Kind::Heading, true);
+        add(
+            "dock_icon_size",
+            "App icon size",
+            "",
+            Kind::Slider {
+                value: c.dock_icon_size as i64,
+                min: 24,
+                max: 40,
+            },
+            c.dock,
+        );
         add(
             "dock_margin",
             "Dock margin",
@@ -420,22 +456,17 @@ impl Settings {
                 min: 0,
                 max: 24,
             },
+            c.dock,
         );
     }
 
     fn launcher_rows(&self, rows: &mut Vec<Control>) {
         let c = &self.config;
         let edge = crate::dock::logic::Edge::parse(&c.dock_edge);
-        let mut add =
-            |id: &str, label: &str, hint: &str, kind: Kind| rows.push(Control::new(id, label, hint, kind, true));
-        add("group:launcher", "launcher", "", Kind::Heading);
-        add(
-            "position",
-            "Launcher at the bottom",
-            "",
-            Kind::Toggle(c.position == Position::Bottom),
-        );
-        add("group:results", "results", "", Kind::Heading);
+        let mut add = |id: &str, label: &str, hint: &str, kind: Kind, enabled| {
+            rows.push(Control::new(id, label, hint, kind, enabled))
+        };
+        add("group:results", "results", "", Kind::Heading, true);
         add(
             "max_results",
             "Visible results",
@@ -445,69 +476,72 @@ impl Settings {
                 min: 1,
                 max: 20,
             },
+            true,
         );
         add(
             "show_recent",
             "Recent apps",
-            "Shown when the search box is empty.",
+            "Shown before you type.",
             Kind::Toggle(c.show_recent),
+            true,
         );
         add(
             "clear_search",
             "Clear search after opening",
             "",
             Kind::Toggle(c.clear_search),
+            true,
         );
-        add("group:web", "web", "", Kind::Heading);
+        add("group:placement", "placement", "", Kind::Heading, true);
+        add(
+            "position",
+            "Launcher at the bottom",
+            "",
+            Kind::Toggle(c.position == Position::Bottom),
+            !c.dock || !edge.vertical(),
+        );
+        add("group:web", "web", "", Kind::Heading, true);
         add(
             "search_url",
             "Web search URL",
-            "Wisp replaces {query} with your search text.",
+            "Use {query} for the search text.",
             Kind::Text(c.search_url.clone()),
+            true,
         );
-        add("group:files", "files", "", Kind::Heading);
-        add("file_search", "File search", "", Kind::Toggle(c.file_search));
+        add("group:files", "files", "", Kind::Heading, true);
+        add("file_search", "File search", "", Kind::Toggle(c.file_search), true);
         add(
             "file_search_everything",
             "Use Everything",
-            "When Everything is running, search every drive with it.",
+            "Search every drive while Everything runs.",
             Kind::Toggle(c.file_search_everything),
+            c.file_search,
         );
         add(
             "folder",
             "Skipped folders",
-            "Names that start with a dot are always skipped.",
+            "Folders starting with a dot are always skipped.",
             Kind::Text(self.folder.clone()),
+            c.file_search,
         );
-        add("add-folder", "", "", Kind::Button("Add".into()));
+        add("add-folder", "", "", Kind::Button("Add".into()), c.file_search);
         for (i, name) in c.file_search_exclude.iter().enumerate() {
-            add(&format!("remove:{i}"), name, "", Kind::Button("Remove".into()));
-        }
-        if let Some(row) = rows.iter_mut().find(|row| row.id == "position") {
-            row.enabled = !c.dock || !edge.vertical();
+            add(
+                &format!("remove:{i}"),
+                name,
+                "",
+                Kind::Button("Remove".into()),
+                c.file_search,
+            );
         }
     }
 
     fn about_rows(&self, rows: &mut Vec<Control>) {
         let mut add =
             |id: &str, label: &str, hint: &str, kind: Kind| rows.push(Control::new(id, label, hint, kind, true));
-        let mut version = format!("Version {}", env!("CARGO_PKG_VERSION"));
-        if let Some(check) = self.update_notice.status(crate::util::now_secs()) {
-            version.push_str(" · ");
-            version.push_str(&check);
-        }
-        add("group:version", "version", "", Kind::Heading);
+        add("group:project", "project", "", Kind::Heading);
+        let version = format!("Version {}", env!("CARGO_PKG_VERSION"));
         add("version", "Wisp", &version, Kind::Heading);
-        add("group:updates", "updates", "", Kind::Heading);
-        self.update_rows(rows);
-        let mut add = |id, label, hint: &str, kind| rows.push(Control::new(id, label, hint, kind, true));
-        add("group:links", "links", "", Kind::Heading);
-        add(
-            "open-config",
-            "Config file",
-            &self.store.path.display().to_string(),
-            Kind::Button("Open".into()),
-        );
         add(
             "source",
             "Source code",
@@ -542,7 +576,12 @@ impl Settings {
             Some(manager) if status.is_empty() => manager.instruction().to_string(),
             _ => status,
         };
-        add("update-action", "Updates", &status, Kind::Button(label.into()));
+        let status = match self.update_notice.status(crate::util::now_secs()) {
+            Some(last) if status.is_empty() => last,
+            Some(last) => format!("{status} {last}"),
+            None => status,
+        };
+        add("update-action", "Update status", &status, Kind::Button(label.into()));
         if matches!(self.updates, Updates::Available(_)) {
             add("release-notes", "", "", Kind::Link("What's new".into()));
         }

@@ -462,11 +462,7 @@ impl Canvas<'_> {
         let mut previous = false;
         let mut in_channel_row = false;
         let rows = &scene.rows[SIDEBAR_COUNT..];
-        if rows
-            .iter()
-            .all(|c| matches!(c.id.as_str(), "error" | "reload" | "open-config-error"))
-            && !self.query.is_empty()
-        {
+        if rows.iter().all(|c| matches!(c.id.as_str(), "error" | "config-help")) && !self.query.is_empty() {
             let x = SIDEBAR + INSET;
             self.text(
                 "No matching settings.",
@@ -628,6 +624,10 @@ impl Canvas<'_> {
                     || Palette::settings_system_accent(self.dark),
                     |tint| color(tint.rgb, 1.),
                 );
+                let fill = D2D1_COLOR_F {
+                    a: if c.enabled { 1. } else { 0.4 },
+                    ..fill
+                };
                 if i == selected {
                     let rt = &self.target.rt;
                     unsafe {

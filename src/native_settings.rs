@@ -63,7 +63,7 @@ enum UpdateEvent {
     Installed(std::result::Result<(), String>),
 }
 // These numeric IDs also travel in the launcher's Settings window message.
-const GENERAL: usize = 0;
+pub(crate) const GENERAL: usize = 0;
 const APPEARANCE: usize = 1;
 const LAUNCHER: usize = 2;
 const ABOUT: usize = 3;
@@ -74,7 +74,7 @@ const PAGES: [(usize, &str, &str); 5] = [
     (DOCK, "dock", "the bar along the edge of your screen."),
     (LAUNCHER, "launcher", "find apps, files, and more."),
     (APPEARANCE, "appearance", "how the dock and launcher look."),
-    (ABOUT, "about", "version, updates, and project links."),
+    (ABOUT, "about", "version and project links."),
 ];
 const SIDEBAR_COUNT: usize = PAGES.len() + 1;
 
@@ -448,25 +448,23 @@ impl Settings {
             ));
         }
         self.sidebar = sidebar;
-        self.messages.clear();
+        let mut messages = std::mem::take(&mut self.messages);
+        messages.clear();
         if let Some(error) = &self.error {
-            self.messages
-                .push(Control::new("error", error, "", Kind::Heading, true));
-            self.messages.push(Control::new(
-                "reload",
-                "",
-                "",
-                Kind::Button("Reload config".into()),
-                true,
-            ));
-            self.messages.push(Control::new(
-                "open-config-error",
-                "",
-                "",
-                Kind::Link("Open config file".into()),
-                true,
-            ));
+            messages.push(Control::new("error", error, "", Kind::Heading, true));
+            if self.welcome.is_some() {
+                self.config_rows(&mut messages);
+            } else {
+                messages.push(Control::new(
+                    "config-help",
+                    "",
+                    "",
+                    Kind::Link("Config recovery".into()),
+                    true,
+                ));
+            }
         }
+        self.messages = messages;
         for (index, (id, name, _)) in PAGES.into_iter().enumerate() {
             let mut rows = std::mem::take(&mut self.catalog[index]);
             rows.clear();
@@ -499,7 +497,7 @@ impl Settings {
             let index = PAGES.iter().position(|&(id, _, _)| id == self.page).unwrap_or(0);
             rows.extend(self.catalog[index].iter().skip(1).cloned());
         } else {
-            for (index, catalog) in self.catalog.iter().enumerate() {
+            for catalog in &self.catalog {
                 let Some((header, items)) = catalog.split_first() else {
                     continue;
                 };
@@ -510,9 +508,6 @@ impl Settings {
                     if controls::section(row) {
                         group_matches = controls::matched(&row.label, query).is_some();
                         parent_matches = false;
-                        continue;
-                    }
-                    if PAGES[index].0 == ABOUT && matches!(row.id.as_str(), "update-action" | "release-notes") {
                         continue;
                     }
                     let matches = if controls::inline(&row.id) {
@@ -540,13 +535,14 @@ impl Settings {
             for c in &mut rows[..SIDEBAR_COUNT] {
                 c.enabled = false;
             }
+            let footer = (self.height - 50.).max(self.extent);
             for c in &mut rows[SIDEBAR_COUNT..] {
                 if matches!(c.id.as_str(), "next" | "back") {
                     let right = self.width - if c.id == "next" { 34. } else { 142. };
-                    c.rect = controls::rect(right - 96., self.height - 50., right, self.height - 16.);
+                    c.rect = controls::rect(right - 96., footer, right, footer + 34.);
                 }
             }
-            self.extent = self.height;
+            self.extent = footer + 50.;
         }
         rows[0].rect = controls::rect(22., 66., 150., 96.);
         for (i, c) in rows[1..SIDEBAR_COUNT].iter_mut().enumerate() {
@@ -677,6 +673,15 @@ impl Settings {
             return;
         }
         match c.id.as_str() {
+            "config-help" => {
+                self.page = GENERAL;
+                self.filter.clear();
+                self.scroll = 0.;
+                self.rebuild();
+                if let Some(index) = self.controls.iter().position(|c| c.id == "reload") {
+                    self.focus_to(Some(index));
+                }
+            }
             "record" => {
                 self.recording = true;
                 self.rebuild();
@@ -694,7 +699,7 @@ impl Settings {
                 self.style();
                 self.rebuild();
             }
-            "open-config" | "open-config-error" => {
+            "open-config" => {
                 if let Err(e) = system::open_config(&self.store.path) {
                     self.error = Some(e);
                     self.rebuild();
@@ -1407,6 +1412,13 @@ mod tests {
         activate(&mut s, "clear_search", 1);
         assert!(s.store.load().unwrap().clear_search);
         activate(&mut s, "file_search", 1);
+        assert!(
+            s.controls
+                .iter()
+                .filter(|c| c.id == "file_search_everything" || c.id == "folder" || c.id.starts_with("remove:"))
+                .all(|c| !c.focusable())
+        );
+        activate(&mut s, "file_search", 1);
         activate(&mut s, "file_search_everything", 1);
         s.add_folder(" sample ");
         assert!(s.store.load().unwrap().file_search_exclude.contains(&"sample".into()));
@@ -1469,24 +1481,25 @@ mod tests {
                 "red",
                 "green",
                 "blue",
-                "alpha",
+                "dock_icon_size",
                 "dock_margin",
             ]
         );
         let before = std::fs::read_to_string(&s.store.path).unwrap();
         s.page = 3;
         s.rebuild();
+        assert!(s.controls.iter().any(|c| c.id == "version"));
         assert!(
-            s.controls
+            !s.controls
                 .iter()
-                .any(|c| c.id == "update-action" && c.label == "Updates")
+                .any(|c| c.id == "update-action" || c.id == "open-config")
         );
         assert_eq!(before, std::fs::read_to_string(&s.store.path).unwrap());
         s.welcome = Some(0);
         s.rebuild();
         assert_eq!(
             controls::next_focus(&s.controls, None, false),
-            s.controls.iter().position(|c| c.id == "hotkey")
+            s.controls.iter().position(|c| c.id == "win_key")
         );
         activate(&mut s, "win_key", 1);
         activate(&mut s, "next", 1);
@@ -1525,7 +1538,6 @@ mod tests {
         activate(&mut s, "dock_over_fullscreen", 1);
         assert!(s.store.load().unwrap().dock_over_fullscreen);
         activate(&mut s, "dock_search_button", 1);
-        activate(&mut s, "dock_icon_size", 99);
         activate(&mut s, "window_list", 1);
         activate(&mut s, "hide_taskbar", 1);
         s.page = LAUNCHER;
@@ -1534,6 +1546,10 @@ mod tests {
         s.page = GENERAL;
         s.rebuild();
         activate(&mut s, "check_for_updates", 1);
+        s.page = APPEARANCE;
+        s.rebuild();
+        activate(&mut s, "dock_icon_size", 99);
+        s.flush_slider();
         let c = s.store.load().unwrap();
         assert!(c.dock_dodge_windows);
         assert!(!c.dock_search_button);
@@ -1556,7 +1572,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut s = fixture(dir.path().join("config.toml"));
         let before = std::fs::read_to_string(&s.store.path).unwrap();
-        s.page = DOCK;
+        s.page = APPEARANCE;
         s.rebuild();
         let shown = |s: &Settings| {
             s.controls
@@ -1581,19 +1597,26 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&s.store.path).unwrap(), saved);
         // Another setting saved mid-drag keeps the slider's value.
         s.queue_slider("dock_icon_size", 26);
-        activate(&mut s, "hide_taskbar", 1);
+        activate(&mut s, "theme", 1);
         let c = s.store.load().unwrap();
-        assert_eq!((c.dock_icon_size, c.hide_taskbar), (26, false));
+        assert_eq!((c.dock_icon_size, c.theme), (26, Theme::Dark));
         assert_eq!(shown(&s), 26);
         // Reloading drops a value that was never saved.
         s.queue_slider("dock_icon_size", 40);
-        activate(&mut s, "dock", 1);
+        s.flush_slider();
         s.queue_slider("dock_icon_size", 30);
         s.error = Some("shown so that Reload config is offered".into());
         s.rebuild();
-        s.error = None;
-        let reload = s.controls.iter().position(|c| c.id == "reload").unwrap();
-        s.activate(reload, 1, false, None);
+        let recovery = s.controls.iter().position(|c| c.id == "config-help").unwrap();
+        s.activate(recovery, 1, false, None);
+        assert_eq!(s.page, GENERAL);
+        assert_eq!(
+            s.focus.and_then(|i| s.controls.get(i)).map(|c| c.id.as_str()),
+            Some("reload")
+        );
+        activate(&mut s, "reload", 1);
+        s.page = APPEARANCE;
+        s.rebuild();
         assert_eq!((shown(&s), s.store.load().unwrap().dock_icon_size), (40, 40));
         s.flush_slider();
         assert_eq!(s.store.load().unwrap().dock_icon_size, 40);
@@ -1726,5 +1749,33 @@ mod tests {
         s.key(VK_ESCAPE.0);
         assert!(s.filter.text().is_empty());
         assert_eq!(s.focus, Some(0));
+    }
+    #[test]
+    fn maintenance_actions_have_one_home_and_dock_controls_follow_the_dock_switch() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = fixture(dir.path().join("config.toml"));
+        for id in ["open-config", "update-action", "check_for_updates"] {
+            assert_eq!(
+                s.catalog
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, rows)| rows.iter().any(|c| c.id == id))
+                    .map(|(i, _)| PAGES[i].0)
+                    .collect::<Vec<_>>(),
+                [GENERAL],
+            );
+        }
+        s.page = DOCK;
+        s.rebuild();
+        activate(&mut s, "dock", 1);
+        for id in ["dock_edge", "dock_screen", "window_list", "status:sound"] {
+            assert!(!s.controls.iter().find(|c| c.id == id).unwrap().enabled);
+        }
+        assert!(s.controls.iter().find(|c| c.id == "hide_taskbar").unwrap().enabled);
+        s.page = APPEARANCE;
+        s.rebuild();
+        for id in ["dock_icon_size", "dock_margin", "preset", "picker"] {
+            assert!(!s.controls.iter().find(|c| c.id == id).unwrap().enabled);
+        }
     }
 }
