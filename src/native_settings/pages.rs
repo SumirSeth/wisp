@@ -145,6 +145,12 @@ impl Settings {
                 add("advanced", "Advanced", "", Kind::Button(String::new()));
                 if self.advanced {
                     add(
+                        "now_card_backgrounds",
+                        "Now card backgrounds",
+                        "Turn off to match Search in Now and its submenus.",
+                        Kind::Toggle(c.now_card_backgrounds),
+                    );
+                    add(
                         "dock_margin",
                         if edge.vertical() {
                             "Gap beside the dock"

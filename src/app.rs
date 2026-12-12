@@ -3000,6 +3000,8 @@ impl Launcher {
             sections,
             icons: &self.icons,
             surface: self.surface.as_ref().map(|open| SurfaceFrame {
+                now_card_backgrounds: self.config.now_card_backgrounds,
+                now_submenu: open.now_height.is_some(),
                 widgets: &open.widgets,
                 slider_positions: open.slides.map(|s| s.map(|s| s.position(Instant::now()))),
                 rects: &open.rects,

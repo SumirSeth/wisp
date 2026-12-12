@@ -95,7 +95,8 @@ pub(super) unsafe fn draw(
             Slot::Volume | Slot::Brightness => rect(l, top, right + 178.0, bottom),
             _ => tile,
         };
-        if !header && !segment {
+        let icon_background = if s.now_card_backgrounds { &p.scrollbar } else { &p.tile };
+        if !header && !segment && (focused || s.now_card_backgrounds || matches!(slot, Slot::Footer(_))) {
             brush.SetColor(if focused { &p.row_selected } else { &p.tile });
             rt.FillRoundedRectangle(&rounded(shared, 8.0), brush);
         }
@@ -233,6 +234,11 @@ pub(super) unsafe fn draw(
                 )?;
             }
             Slot::Volume | Slot::Brightness => {
+                if !s.now_card_backgrounds {
+                    let mid = (top + bottom) / 2.0;
+                    brush.SetColor(icon_background);
+                    rt.FillRoundedRectangle(&rounded(rect(l + 8.0, mid - 16.0, l + 40.0, mid + 16.0), 8.0), brush);
+                }
                 text(
                     widget.glyph,
                     Font::Glyph,
@@ -268,7 +274,7 @@ pub(super) unsafe fn draw(
                 {
                     rt.DrawBitmap(&icon, Some(&art), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
                 } else {
-                    brush.SetColor(&p.scrollbar);
+                    brush.SetColor(icon_background);
                     rt.FillRoundedRectangle(&rounded(art, 8.0), brush);
                     text(
                         "\u{E8D6}",
@@ -316,7 +322,7 @@ pub(super) unsafe fn draw(
                 let on = matches!(widget.input, Input::Toggle { on: true, .. });
                 let (cx, cy) = (l + 28.0, top + r.h / 2.0);
                 // The same rounded square as every other icon tile; on fills it with the accent.
-                brush.SetColor(&p.scrollbar);
+                brush.SetColor(icon_background);
                 rt.FillRoundedRectangle(
                     &rounded(rect(cx - 17.0, cy - 17.0, cx + 17.0, cy + 17.0), 8.0),
                     if on { accent } else { brush },
