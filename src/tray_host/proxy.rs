@@ -2,7 +2,7 @@
 //! timers, and the Explorer lifetime it forwards to.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
@@ -14,7 +14,7 @@ use windows::Win32::System::Registry::*;
 use windows::Win32::System::Threading::*;
 use windows::Win32::UI::Shell::{KNOWN_FOLDER_FLAG, SHGetKnownFolderPath};
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{GUID, HSTRING, Owned, PCWSTR, PWSTR, w};
+use windows::core::{BOOL, GUID, HSTRING, Owned, PCWSTR, PWSTR, w};
 
 use super::model::{self, Owner, Promotion};
 use super::wire::{self, Notify};
@@ -35,11 +35,22 @@ const OUTRANKED_REFRESH: u32 = 3;
 const SETTINGS_TIMER: usize = 2;
 /// Watches FindWindow closely while apps answer a refresh. Answers can reach
 /// Explorer while it briefly outranks the proxy, such as while Wisp hides the
-/// taskbar, and those icons would be missing. Only then are apps asked again,
-/// since each request makes some apps remove and re-add their icons.
+/// taskbar, and those registrations would be missing or cut short: an icon
+/// whose `NIM_SETVERSION` went to Explorer works here with version 0, without
+/// its app's own popup. Only then are apps asked again, and only those whose
+/// registration may be incomplete: each request makes some apps remove and
+/// re-add their icons, and while apps answer a broadcast Explorer shows its
+/// taskbar for a moment, which puts it ahead of the proxy once more.
 const WATCH_TIMER: usize = 3;
 const WATCH_MS: u32 = 100;
 const WATCH_FOR: Duration = Duration::from_secs(3);
+/// Those apps are asked one at a time, one per watch tick, so that their
+/// answers don't pile up into another show of the taskbar, and a loss is
+/// charged only to the apps asked just before it.
+const ASK_SETTLE: Duration = Duration::from_millis(500);
+/// Requests to one app after one broadcast. The limit holds even if every
+/// request puts Explorer ahead again.
+const ASKS_PER_APP: u32 = 3;
 /// Below shell32's own 7 second timeout, so senders hear our answer.
 const FORWARD_MS: u32 = 5000;
 /// Other shell messages to the taskbar; their senders' waits are unknown.
@@ -251,13 +262,22 @@ fn teardown() {
 enum RefreshAction {
     Wait,
     Broadcast,
+    /// Queue the apps whose registration may be incomplete, with `ask`.
+    AskUnsettled,
     CheckCallbacks,
 }
 
 struct IconRefresh {
     /// None until we can send the first broadcast through the proxy.
     watch_until: Option<Instant>,
+    /// One-second checks that found Explorer still ahead of the proxy.
     outranked: u32,
+    /// Explorer was ahead at some moment while apps answered the broadcast.
+    lost: bool,
+    /// Processes still to ask, one per watch tick.
+    queue: VecDeque<u32>,
+    /// Requests to single processes since the last broadcast: how many, and when the last one was.
+    asks: HashMap<u32, (u32, Instant)>,
 }
 
 impl IconRefresh {
@@ -265,18 +285,39 @@ impl IconRefresh {
         Self {
             watch_until: None,
             outranked: 0,
+            lost: false,
+            queue: VecDeque::new(),
+            asks: HashMap::new(),
         }
     }
 
+    /// Apps are answering the broadcast or a request to one of them.
     fn watching(&self, now: Instant) -> bool {
         self.watch_until.is_some_and(|end| now < end)
+            || !self.queue.is_empty()
+            || self.asks.values().any(|&(_, at)| now < at + ASK_SETTLE)
     }
 
     /// Record a possible missed registration before repairing FindWindow order.
     fn observe_loss(&mut self, now: Instant) {
-        if self.watching(now) {
-            self.outranked = OUTRANKED_REFRESH;
+        if self.watch_until.is_some_and(|end| now < end) {
+            self.lost = true;
         }
+        // The answers of the apps asked just before may have gone to Explorer.
+        // They are asked again in the order they were asked.
+        let mut again: Vec<(Instant, u32)> = self
+            .asks
+            .iter()
+            .filter(|&(pid, &(count, at))| now < at + ASK_SETTLE && count < ASKS_PER_APP && !self.queue.contains(pid))
+            .map(|(&pid, &(_, at))| (at, pid))
+            .collect();
+        again.sort_unstable();
+        self.queue.extend(again.into_iter().map(|(_, pid)| pid));
+    }
+
+    /// The broadcast reached nobody; it is sent again after the watch.
+    fn broadcast_failed(&mut self) {
+        self.outranked = OUTRANKED_REFRESH;
     }
 
     /// Called on attach and at the one-second check. Let the first set of
@@ -287,20 +328,45 @@ impl IconRefresh {
             return RefreshAction::Wait;
         }
         if self.watch_until.is_none() {
-            self.outranked = 0;
-            self.watch_until = Some(now + WATCH_FOR);
-            return RefreshAction::Broadcast;
+            return self.broadcast(now);
         }
         if self.watching(now) {
             return RefreshAction::Wait;
         }
+        let lost = std::mem::take(&mut self.lost);
         if std::mem::take(&mut self.outranked) >= OUTRANKED_REFRESH {
-            // Replies to this broadcast settle like the first ones, so the
-            // targeted retries don't overlap slow replies.
-            self.watch_until = Some(now + WATCH_FOR);
-            return RefreshAction::Broadcast;
+            return self.broadcast(now);
+        }
+        if lost {
+            return RefreshAction::AskUnsettled;
         }
         RefreshAction::CheckCallbacks
+    }
+
+    fn broadcast(&mut self, now: Instant) -> RefreshAction {
+        self.outranked = 0;
+        self.lost = false;
+        self.queue.clear();
+        self.asks.clear();
+        self.watch_until = Some(now + WATCH_FOR);
+        RefreshAction::Broadcast
+    }
+
+    /// Queues processes to ask, each once.
+    fn ask(&mut self, pids: impl IntoIterator<Item = u32>) {
+        for pid in pids {
+            if !self.queue.contains(&pid) {
+                self.queue.push_back(pid);
+            }
+        }
+    }
+
+    /// The process to ask at this watch tick, if any.
+    fn next_ask(&mut self, now: Instant) -> Option<u32> {
+        let pid = self.queue.pop_front()?;
+        let entry = self.asks.entry(pid).or_insert((0, now));
+        *entry = (entry.0 + 1, now);
+        Some(pid)
     }
 }
 
@@ -316,6 +382,44 @@ fn missing_callback_windows(icons: &[super::Icon], asked: &mut HashSet<(u32, u32
         })
         .filter(|icon| asked.insert((icon.pid, icon.hwnd)))
         .map(|icon| (icon.hwnd, icon.pid))
+        .collect()
+}
+
+/// Every top-level window with its process.
+fn top_level_windows() -> Vec<(HWND, u32)> {
+    unsafe extern "system" fn collect(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let mut pid = 0;
+        unsafe {
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            (*(lparam.0 as *mut Vec<(HWND, u32)>)).push((hwnd, pid));
+        }
+        true.into()
+    }
+    let mut windows: Vec<(HWND, u32)> = Vec::new();
+    unsafe {
+        let _ = EnumWindows(Some(collect), LPARAM(&raw mut windows as isize));
+    }
+    windows
+}
+
+/// The processes with top-level windows whose registration may not have come
+/// through the proxy, each once, in window order, without those in `skip`.
+/// That is those with no icon here, or with an icon that lacks its callback
+/// message or still has version 0. A registration ends with `NIM_SETVERSION`,
+/// so an app whose icons have a version answered in full. Apps that never set
+/// a version are among those asked; their registration can't be told apart.
+fn unsettled_apps(windows: &[(HWND, u32)], icons: &[super::Icon], skip: &[u32]) -> Vec<u32> {
+    let mut settled: HashMap<u32, bool> = HashMap::new();
+    for icon in icons {
+        let complete = icon.callback != 0 && icon.version != 0;
+        *settled.entry(icon.pid).or_insert(true) &= complete;
+    }
+    let mut seen = HashSet::new();
+    windows
+        .iter()
+        .map(|&(_, pid)| pid)
+        .filter(|pid| *pid != 0 && !skip.contains(pid) && settled.get(pid) != Some(&true))
+        .filter(|pid| seen.insert(*pid))
         .collect()
 }
 
@@ -368,9 +472,19 @@ impl Host {
                 self.batch_icon_changes();
                 if let Err(error) = PostMessageW(Some(HWND_BROADCAST), self.taskbar_created, WPARAM(0), LPARAM(0)) {
                     eprintln!("Tray host: could not request tray icons: {error}");
-                    self.refresh.observe_loss(now);
+                    self.refresh.broadcast_failed();
                 }
             },
+            RefreshAction::AskUnsettled => {
+                let windows = top_level_windows();
+                let mut skip = vec![std::process::id()];
+                skip.extend(self.explorer.as_ref().map(|e| e.pid));
+                let pids = unsettled_apps(&windows, &lock(&self.shared.model).icons, &skip);
+                if !pids.is_empty() {
+                    self.refresh.ask(pids);
+                    self.batch_icon_changes();
+                }
+            }
             RefreshAction::CheckCallbacks => self.ask_missing_callbacks(),
         }
     }
@@ -393,6 +507,18 @@ impl Host {
         }
     }
 
+    /// Sends the request to each top-level window of one process, rather
+    /// than a second broadcast: the apps whose icons arrived would answer that
+    /// one too, and Explorer would show its taskbar again.
+    fn ask_app(&self, pid: u32) {
+        for (hwnd, owner) in top_level_windows() {
+            if owner == pid {
+                // Windows that refuse it, such as elevated ones, refuse the broadcast too.
+                let _ = unsafe { PostMessageW(Some(hwnd), self.taskbar_created, WPARAM(0), LPARAM(0)) };
+            }
+        }
+    }
+
     /// The watch timer publishes at most one snapshot per tick while apps
     /// answer. A later retry uses the same timer for its first batch of replies.
     fn batch_icon_changes(&self) {
@@ -404,11 +530,17 @@ impl Host {
     }
 
     /// If Explorer outranks the proxy while apps answer, some answers went to
-    /// it; `check` then asks apps again once the proxy is back in front.
+    /// it; `check` then queues the apps whose registration may be incomplete,
+    /// and each tick asks the next one once the proxy is back in front.
     fn watch_tick(&mut self) {
-        let watching = self.refresh.watching(Instant::now());
+        let now = Instant::now();
+        let watching = self.refresh.watching(now);
         if watching {
-            self.outrank();
+            if self.outrank()
+                && let Some(pid) = self.refresh.next_ask(now)
+            {
+                self.ask_app(pid);
+            }
         } else {
             unsafe {
                 let _ = KillTimer(Some(self.control), WATCH_TIMER);
@@ -976,7 +1108,7 @@ mod tests {
     }
 
     #[test]
-    fn multiple_startup_losses_need_only_one_recovery_broadcast() {
+    fn a_loss_while_apps_answer_asks_only_unsettled_apps_not_everyone() {
         let mut refresh = IconRefresh::new();
         let start = Instant::now();
         assert_eq!(refresh.next(start, true), RefreshAction::Broadcast);
@@ -986,28 +1118,78 @@ mod tests {
             // Wisp immediately repaired the order before the periodic check.
             assert_eq!(refresh.next(now, true), RefreshAction::Wait);
         }
+        // The loss that answering apps cause must not lead to another
+        // broadcast, which would cause the next loss (#189).
         let end = start + WATCH_FOR;
-        assert_eq!(refresh.next(end, false), RefreshAction::Wait);
-        let recovery = end + Duration::from_secs(1);
-        assert_eq!(refresh.next(recovery, true), RefreshAction::Broadcast);
-        assert_eq!(refresh.next(recovery, true), RefreshAction::Wait);
+        assert_eq!(refresh.next(end, true), RefreshAction::AskUnsettled);
+        assert_eq!(
+            refresh.next(end + Duration::from_secs(1), true),
+            RefreshAction::CheckCallbacks
+        );
     }
 
     #[test]
-    fn recovery_broadcast_settles_before_targeted_retries() {
+    fn apps_are_asked_one_per_tick_and_at_most_three_times_after_a_broadcast() {
         let mut refresh = IconRefresh::new();
         let start = Instant::now();
         assert_eq!(refresh.next(start, true), RefreshAction::Broadcast);
         refresh.observe_loss(start + Duration::from_secs(1));
-        let recovery = start + WATCH_FOR;
-        assert_eq!(refresh.next(recovery, true), RefreshAction::Broadcast);
-        // Slow replies to the recovery broadcast still arrive here.
-        for second in [1, 2] {
-            let now = recovery + Duration::from_secs(second);
-            assert!(refresh.watching(now));
-            assert_eq!(refresh.next(now, true), RefreshAction::Wait);
+        let mut now = start + WATCH_FOR;
+        assert_eq!(refresh.next(now, true), RefreshAction::AskUnsettled);
+        refresh.ask([7, 8, 7]);
+        assert!(refresh.watching(now));
+        assert_eq!(refresh.next_ask(now), Some(7));
+        assert_eq!(refresh.next_ask(now), Some(8));
+        assert_eq!(refresh.next_ask(now), None);
+        // Every request puts Explorer ahead again: each app is asked again,
+        // in order, until its limit.
+        let mut asked = vec![7, 8];
+        for _ in 0..10 {
+            now += Duration::from_millis(100);
+            refresh.observe_loss(now);
+            while let Some(pid) = refresh.next_ask(now) {
+                asked.push(pid);
+            }
         }
-        assert_eq!(refresh.next(recovery + WATCH_FOR, true), RefreshAction::CheckCallbacks);
+        assert_eq!(asked, [7, 8, 7, 8, 7, 8]);
+        // A loss long after the last request is not charged to anyone.
+        now += ASK_SETTLE;
+        assert!(!refresh.watching(now));
+        assert_eq!(refresh.next(now, true), RefreshAction::CheckCallbacks);
+    }
+
+    #[test]
+    fn unsettled_apps_are_those_without_a_complete_registration() {
+        let icon = |pid, callback, version| model::Icon::<Arc<super::super::OwnedIcon>> {
+            hwnd: pid,
+            uid: 1,
+            guid: None,
+            callback,
+            version,
+            state: 0,
+            tip: String::new(),
+            image: None,
+            revision: 0,
+            pid,
+            exes: Vec::new(),
+            promoted: None,
+            order: None,
+            accepted: true,
+        };
+        // 1: complete; 2: no version yet; 3: no callback; 4 and 5: no icon;
+        // 6: one complete and one cut-off icon; 9: skipped (Wisp, Explorer).
+        let icons = [
+            icon(1, 0x400, 4),
+            icon(2, 0x400, 0),
+            icon(3, 0, 4),
+            icon(6, 0x400, 4),
+            icon(6, 0x400, 0),
+        ];
+        let windows: Vec<(HWND, u32)> = [5, 1, 2, 3, 4, 5, 6, 9, 0]
+            .into_iter()
+            .map(|pid| (HWND::default(), pid))
+            .collect();
+        assert_eq!(unsettled_apps(&windows, &icons, &[9]), [5, 2, 3, 4, 6]);
     }
 
     #[test]
