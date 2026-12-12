@@ -1710,28 +1710,31 @@ impl RowLayout {
             )
     }
 
-    /// Adjacent standalone icons share a highlight. Keep the nearest icon for its tooltip.
-    pub fn icon_hover(self, along: f32, scale: f32) -> Option<(Part, f32, f32)> {
-        let mut start = None;
-        let mut hit: Option<(Part, f32, f32)> = None;
+    /// Bridge only the gap between adjacent icons, without expanding click targets.
+    pub fn icon_gap_hover(self, along: f32, cross: f32, scale: f32) -> Option<Part> {
+        let mut previous = None;
         for (section, left, width) in self.sections(scale) {
             let Section::Icon(item) = section else {
-                if along < left {
-                    break;
-                }
-                start = None;
-                hit = None;
+                previous = None;
                 continue;
             };
-            let first = *start.get_or_insert(left);
-            let right = left + width;
-            if along >= first && along >= left - self.own_inner_gap(scale) / 2.0 {
-                hit = Some((Part::Icon(item), first, right));
-            } else if let Some((_, _, end)) = &mut hit {
-                *end = right;
+            if along < left {
+                let (prev, end) = previous?;
+                if along < end {
+                    return None;
+                }
+                let part = if along - end < left - along {
+                    prev
+                } else {
+                    Part::Icon(item)
+                };
+                let extent = self.part_cross(part, scale);
+                let origin = self.cross_left(extent, scale);
+                return (origin..origin + extent).contains(&cross).then_some(part);
             }
+            previous = Some((Part::Icon(item), left + width));
         }
-        hit.filter(|&(_, _, end)| along < end)
+        None
     }
 
     pub fn part_hit(self, x: f32, y: f32, parts: impl IntoIterator<Item = Part>, scale: f32) -> Option<Part> {
@@ -2709,14 +2712,18 @@ mod tests {
             }
             let bt = row.section_left(Section::Icon(StatusItem::Bluetooth), scale).unwrap();
             let wifi = row.section_left(Section::Icon(StatusItem::Wifi), scale).unwrap();
-            let start = wifi.min(bt);
-            let end = wifi.max(bt) + 28.0 * scale;
-            for offset in [0.0, 27.5, 28.5, 29.5, 30.0, 57.0] {
-                let (_, left, right) = row.icon_hover(start + offset * scale, scale).unwrap();
-                assert_eq!((left, right), (start, end));
+            let cross = 28.0 * scale;
+            for offset in [0.5, 1.0, 1.5] {
+                let x = wifi.max(bt) - offset * scale;
+                assert_eq!(row.part_hit(x, cross, row.parts(), scale), None);
+                let nearest = if offset > 1.0 { wifi.min(bt) } else { wifi.max(bt) };
+                assert_eq!(
+                    row.icon_gap_hover(x, cross, scale),
+                    row.part_hit(nearest, cross, row.parts(), scale)
+                );
             }
-            assert_eq!(row.icon_hover(start - scale, scale), None);
-            assert_eq!(row.icon_hover(end, scale), None);
+            assert_eq!(row.icon_gap_hover(wifi.min(bt) - scale, cross, scale), None);
+            assert_eq!(row.icon_gap_hover(wifi.max(bt) - scale, -scale, scale), None);
             assert_eq!(
                 row.section_target(Section::Icon(StatusItem::Wifi), bt + 14.0 * scale, scale),
                 Section::Icon(StatusItem::Bluetooth)
