@@ -1,6 +1,7 @@
-param([Parameter(Mandatory=$true)][string]$Exe,[Parameter(Mandatory=$true)][string]$Name,[switch]$Native,[int]$Wheel=0,[ValidateSet("general","appearance","search","about")][string]$Page="general",[switch]$Welcome,[switch]$Advanced,[switch]$Picker,[ValidateSet("none","latest","available","error")][string]$UpdateState="none",[int]$Tab=0)
+param([Parameter(Mandatory=$true)][string]$Exe,[Parameter(Mandatory=$true)][string]$Name,[switch]$Native,[int]$Wheel=0,[ValidateSet("general","dock","launcher","appearance","search","about")][string]$Page="general",[switch]$Welcome,[switch]$Advanced,[switch]$Picker,[ValidateSet("none","latest","available","error")][string]$UpdateState="none",[int]$Tab=0,[ValidateSet(0,96,144)][int]$Dpi=0)
 $ErrorActionPreference='Stop'
 Add-Type -AssemblyName System.Drawing
+if (-not ('SettingsWindowCapture' -as [type])) {
 Add-Type @'
 using System;
 using System.Runtime.InteropServices;
@@ -12,9 +13,12 @@ public static class SettingsWindowCapture {
  [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hwnd);
  [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hwnd,out Rect rect);
  [DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr hwnd,uint message,IntPtr wparam,IntPtr lparam);
+ [DllImport("user32.dll")] public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
+ [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr hwnd);
  [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr hwnd,IntPtr dc,uint flags);
 }
 '@
+}
 $shots=Join-Path $PSScriptRoot '../target/native-settings-shots'
 New-Item -ItemType Directory -Force $shots | Out-Null
 foreach($theme in 'dark','light') {
@@ -25,7 +29,7 @@ foreach($theme in 'dark','light') {
  $text=$text -replace '(?m)^theme\s*=.*$',"theme = `"$theme`""
  if($Page -eq 'appearance') {$text=$text -replace '(?m)^dock_color\s*=.*$', 'dock_color = "#1E3A8ABF"'}
  $text=$text -replace '(?m)^check_for_updates\s*=.*$','check_for_updates = false'
- Set-Content -LiteralPath $config -Value $text
+ [IO.File]::WriteAllText($config,$text)
  $start=New-Object Diagnostics.ProcessStartInfo
  $start.FileName=(Resolve-Path $Exe).Path
  $start.UseShellExecute=$false
@@ -33,6 +37,7 @@ foreach($theme in 'dark','light') {
  $start.EnvironmentVariables['APPDATA']=$root
  $start.EnvironmentVariables['WISP_RELEASE_URL']='file:///nonexistent-native-settings-fixture.json'
  $start.Arguments=if($Native) {"--settings --config `"$config`" --page $Page"} else {"--page $Page"}
+ if($Native -and $Dpi) {$start.Arguments += " --dpi $Dpi"}
  if($Welcome) {$start.Arguments += " --welcome"}
  if($UpdateState -ne 'none') {
   $fixture=Join-Path $root 'release.json'
@@ -44,13 +49,14 @@ foreach($theme in 'dark','light') {
   $start.EnvironmentVariables['WISP_SETTINGS_FIXTURE']='1'
  }
  $process=[Diagnostics.Process]::Start($start)
+ $previousDpiContext=[SettingsWindowCapture]::SetThreadDpiAwarenessContext([IntPtr](-4))
  try {
   Start-Sleep -Seconds $(if($Native) {1} else {12})
   $script:settingsCaptureHandle=[IntPtr]::Zero
   $ownedProcess=$process.Id
   [SettingsWindowCapture]::EnumWindows({param($h,$p) [uint32]$windowProcess=0;[void][SettingsWindowCapture]::GetWindowThreadProcessId($h,[ref]$windowProcess);if($windowProcess -eq $ownedProcess -and [SettingsWindowCapture]::IsWindowVisible($h)) {$script:settingsCaptureHandle=$h;return $false};return $true},[IntPtr]::Zero) | Out-Null
   if($script:settingsCaptureHandle -eq [IntPtr]::Zero) {if(!$process.HasExited) {$process.Kill();$process.WaitForExit()};throw "No Settings window for process $ownedProcess (exited=$($process.HasExited)). $($process.StandardError.ReadToEnd())"}
-  if($Advanced -and $Page -eq 'appearance') {
+  if($Advanced -and !$Native -and $Page -eq 'appearance') {
    # Messages go only to the window owned by the child process above.
    $x=400;$y=if($Native){290}else{250}
    $point=[IntPtr](($y -shl 16) -bor $x)
@@ -59,7 +65,8 @@ foreach($theme in 'dark','light') {
    Start-Sleep -Milliseconds 300
   }
   if($Picker -and $Native -and $Page -eq 'appearance') {
-   $point=[IntPtr]((480 -shl 16) -bor 400)
+   $scale=if($Dpi){$Dpi/96.0}else{[SettingsWindowCapture]::GetDpiForWindow($script:settingsCaptureHandle)/96.0}
+   $point=[IntPtr](([int](500 * $scale) -shl 16) -bor [int](450 * $scale))
    [void][SettingsWindowCapture]::PostMessageW($script:settingsCaptureHandle,0x0201,[IntPtr]1,$point)
    [void][SettingsWindowCapture]::PostMessageW($script:settingsCaptureHandle,0x0202,[IntPtr]0,$point)
    Start-Sleep -Milliseconds 300
@@ -76,11 +83,13 @@ foreach($theme in 'dark','light') {
   $graphics=[Drawing.Graphics]::FromImage($bitmap)
   $dc=$graphics.GetHdc()
   try {$ok=[SettingsWindowCapture]::PrintWindow($script:settingsCaptureHandle,$dc,2)} finally {$graphics.ReleaseHdc($dc)}
+  if(!$ok) {throw "PrintWindow failed for the Settings window owned by process $ownedProcess"}
   $path=Join-Path $shots "$Name-$theme.png"
   $bitmap.Save($path,[Drawing.Imaging.ImageFormat]::Png)
   $graphics.Dispose();$bitmap.Dispose()
   Write-Output "$path (PrintWindow=$ok)"
  } finally {
+  if($previousDpiContext -ne [IntPtr]::Zero) {[void][SettingsWindowCapture]::SetThreadDpiAwarenessContext($previousDpiContext)}
   if(!$process.HasExited -and $script:settingsCaptureHandle -ne [IntPtr]::Zero) {
    [void][SettingsWindowCapture]::PostMessageW($script:settingsCaptureHandle,0x10,[IntPtr]::Zero,[IntPtr]::Zero)
    $closed=$process.WaitForExit(3000)
