@@ -25,6 +25,8 @@ pub const WM_APP_FRAME: u32 = WM_APP + 8;
 pub const WM_APP_NOW_LEVEL: u32 = WM_APP + 11;
 /// A dock app shortcut, carrying the app number and Shift state.
 pub const WM_DOCK_NUMBER: u32 = WM_APP + 12;
+/// A preview in Wisp's frame started, is on screen or closed; WPARAM says which.
+pub const WM_APP_PREVIEW: u32 = WM_APP + 13;
 pub const NOW_VOLUME: usize = 0;
 pub const NOW_OUTPUT: usize = 1;
 pub const NOW_BRIGHTNESS: usize = 2;
@@ -71,6 +73,7 @@ mod tests {
             WM_APP_FRAME,
             WM_APP_NOW_LEVEL,
             WM_DOCK_NUMBER,
+            WM_APP_PREVIEW,
             crate::update_notice::MESSAGE,
             crate::channel::NATIVE_SETTINGS_MESSAGE,
             WM_SHOW_LAUNCHER,

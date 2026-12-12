@@ -276,6 +276,18 @@ pub struct Frame<'a> {
     pub opacity: f32,
     pub dock_opacity: f32,
     pub content_size: Option<(f32, f32)>,
+    /// The launcher is turning into a preview's frame.
+    pub cover: Option<Cover>,
+    /// The selected row can open in a preview.
+    pub preview_hint: bool,
+}
+
+/// A fill over the launcher as its window becomes a preview's frame.
+pub struct Cover {
+    /// The preview's background, as opaque as the frame is near.
+    pub fill: D2D1_COLOR_F,
+    /// Where the content stays, as the window grows around it.
+    pub origin: (f32, f32),
 }
 
 pub struct SurfaceFrame<'a> {
@@ -638,7 +650,10 @@ impl Renderer {
             crate::theme::paint_background_with(&rt, &target.brush, frame.palette, &mut target.rim);
             let size = rt.GetSize();
             let (width, height) = frame.content_size.unwrap_or((size.width, size.height));
-            let (x, y) = crate::morph::content_offset_on(frame.edge, size.width, size.height, width, height);
+            let (x, y) = match &frame.cover {
+                Some(cover) => cover.origin,
+                None => crate::morph::content_offset_on(frame.edge, size.width, size.height, width, height),
+            };
             let content = Content { x, y, width, height };
             let layer = |opacity| D2D1_LAYER_PARAMETERS {
                 contentBounds: rect(-10000., -10000., 10000., 10000.),
@@ -685,6 +700,10 @@ impl Renderer {
             rt.SetTransform(&Matrix3x2::identity());
             if frame.opacity > 0.0 && frame.opacity < 1.0 {
                 rt.PopLayer();
+            }
+            if let Some(cover) = &frame.cover {
+                target.brush.SetColor(&cover.fill);
+                rt.FillRectangle(&rect(0.0, 0.0, size.width, size.height), &target.brush);
             }
             let ended = {
                 let _span = crate::util::perf::Span::new("present");
@@ -989,6 +1008,8 @@ unsafe fn draw_frame(
         // Quiet key hints at the box's end, once there is something to move through.
         let keys = if f.surface.is_some() {
             "\u{2191}\u{2193} move    \u{2190}\u{2192} adjust    Esc close"
+        } else if f.rows > 0 && f.preview_hint {
+            "\u{2191}\u{2193} move    Ctrl+Y preview    Esc close"
         } else if f.rows > 0 {
             "\u{2191}\u{2193} move    Esc close"
         } else {

@@ -6,6 +6,7 @@ User-facing changes in each release. Each release on GitHub lists these notes an
 
 ### New
 
+- Press Ctrl+Y in the launcher to preview the selected file or folder in qlite or QuickLook. Wisp starts an installed previewer if needed. With qlite 0.1.9 or later, the launcher grows into the preview and back. (fixes #186)
 - A more compact dock. Apps sit closer together, with shorter dividers and a tighter status group. Side docks keep their spacing. The dock and launcher have a thin light border, brightest along the top. (#184)
 - A focus timer on the dock clock. Scroll over the clock to add or remove 5 minutes. The countdown replaces the time, and the clock lights up when it ends. (#185)
 - Rest the pointer on the clock to see this month's calendar and when the timer ends. Add cities to `clock_zones` to show their time there too. (#185)

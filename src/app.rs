@@ -29,7 +29,7 @@ use crate::drag::{self, Payload};
 use crate::files::{self, FileResults, FileSearch};
 use crate::history::History;
 use crate::indexer::{AppEntry, IconPixels, IndexEvent, Indexer};
-use crate::render::{Frame, Renderer, SurfaceFrame, layout};
+use crate::render::{Cover, Frame, Renderer, SurfaceFrame, layout};
 use crate::search::{self, Action, Drill, FileScope, Kind, ResultItem, Searcher};
 use crate::surface::nav::{self, Direction, Rect};
 use crate::surface::quick::Slot;
@@ -40,14 +40,15 @@ use crate::update_notice;
 use crate::{hotkey, launch, system, tray, util};
 
 use crate::messages::{
-    WM_APP_COMMANDS, WM_APP_FILES, WM_APP_FRAME, WM_APP_INDEX, WM_APP_NOW_LEVEL, WM_APP_QUIT, WM_APP_RELOAD,
-    WM_APP_SHOW, WM_DOCK_NUMBER, WM_DOCK_SPACE_PLACED,
+    WM_APP_COMMANDS, WM_APP_FILES, WM_APP_FRAME, WM_APP_INDEX, WM_APP_NOW_LEVEL, WM_APP_PREVIEW, WM_APP_QUIT,
+    WM_APP_RELOAD, WM_APP_SHOW, WM_DOCK_NUMBER, WM_DOCK_SPACE_PLACED,
 };
 
 /// Drives the scripted capture of the dock and the launcher.
 #[path = "app/capture.rs"]
 mod capture;
-
+#[path = "app/preview.rs"]
+mod preview;
 const CLASS_NAME: PCWSTR = crate::channel::LAUNCHER_CLASS;
 const HOTKEY_ID: i32 = 1;
 /// How far left of a slider's track, in DIPs, a press still grabs it.
@@ -64,6 +65,19 @@ const PEEK_TIMER: usize = 3;
 /// not have finished creating it.
 const TASKBAR_TIMER: usize = 4;
 const TASKBAR_RETRY_MS: u32 = 2000;
+/// Looks for a preview that has not said it is on screen: its word can
+/// come before its window, or not at all.
+const PREVIEW_TIMER: usize = 6;
+const PREVIEW_READY_MS: u32 = 100;
+/// How many such looks before Wisp gives a preview up.
+const PREVIEW_WAITS: u8 = 50;
+/// How many before a window that never said so counts as on screen.
+const PREVIEW_UNSAID: u8 = 10;
+/// How far inside the preview the launcher's window sits beneath it, in DIPs.
+const PREVIEW_TUCK: f32 = 12.0;
+/// Watches where the focus is while the preview has it.
+const FOCUS_TIMER: usize = 7;
+const FOCUS_MS: u32 = 60;
 const TASKBAR_ATTEMPTS: u32 = 5;
 /// File results shown after apps, and for a query that starts with `?`.
 const MIXED_FILE_RESULTS: usize = 5;
@@ -136,6 +150,7 @@ fn sync_frames() {
         l.morph.is_some()
             || l.surface.as_ref().is_some_and(|s| s.slides.iter().any(Option::is_some))
             || l.dock.as_ref().is_some_and(Dock::animating)
+            || l.preview_shape.as_ref().is_some_and(preview::host::Shape::animating)
     })
     .unwrap_or(false);
     PACER.with(|pacer| {
@@ -342,6 +357,10 @@ pub fn run() -> Result<()> {
             file_results: Vec::new(),
             file_query: None,
             selected: 0,
+            preview: None,
+            preview_host: None,
+            preview_shape: None,
+            preview_focused: false,
             scroll: 0,
             caret_visible: true,
             last_mouse: None,
@@ -498,6 +517,13 @@ struct Launcher {
     /// The file query sent to the worker, if the current query searches files.
     file_query: Option<String>,
     selected: usize,
+    preview: Option<PreviewSession>,
+    /// qlite's side of a preview shown in Wisp's frame, made at the first preview.
+    preview_host: Option<preview::host::Host>,
+    /// The launcher's window as that preview's frame, while it shows.
+    preview_shape: Option<preview::host::Shape>,
+    /// The focus is in that preview rather than the launcher.
+    preview_focused: bool,
     scroll: usize,
     caret_visible: bool,
     /// Last cursor position in screen pixels, independent of the launcher layout.
@@ -555,6 +581,16 @@ struct Launcher {
     outline: Option<RECT>,
     previous_foreground: HWND,
     previous_target: Option<commands::open_windows::Target>,
+}
+
+struct PreviewSession {
+    selection: Option<String>,
+}
+
+#[derive(PartialEq, Eq)]
+enum HideReason {
+    Dismissed,
+    FocusLost,
 }
 
 struct Morph {
@@ -711,8 +747,12 @@ impl Launcher {
         tray::add(self.hwnd, self.tray_icon, &self.tooltip());
         if !capture::active() {
             self.sync_win_key();
+        }
+        if !capture::active() || util::perf::hook_on("WISP_CAPTURE_HOTKEY") {
             self.register_hotkey(true);
         }
+        preview::host::reclaim();
+        preview::look_for_previewer();
         self.indexer.rescan();
         self.last_scan = Instant::now();
     }
@@ -1123,18 +1163,78 @@ impl Launcher {
     }
 
     fn toggle(&mut self) {
-        if self.visible { self.hide() } else { self.show() }
+        if self.preview_focused && self.preview_shape.is_some() {
+            // The hotkey from inside the preview comes back to the launcher.
+            self.take_focus();
+        } else if self.visible {
+            self.hide()
+        } else {
+            self.show()
+        }
+    }
+
+    fn take_focus(&self) {
+        // Windows lets the keyboard be taken from the preview by its own thread.
+        if let Some(window) = self.preview_shape.as_ref().and_then(|shape| shape.window.as_ref()) {
+            window.give_focus(self.hwnd);
+        }
+        unsafe {
+            let _ = SetForegroundWindow(self.hwnd);
+            let _ = SetFocus(Some(self.hwnd));
+        }
+    }
+
+    /// The launcher is no longer the active window. Into its preview the
+    /// focus may go: the preview is used there, and the launcher stays.
+    fn focus_lost(&mut self) {
+        let foreground = unsafe { GetForegroundWindow() };
+        let Some(window) = self.preview_shape.as_ref().and_then(|shape| shape.window.as_ref()) else {
+            return self.hide_with_reason(HideReason::FocusLost);
+        };
+        // Windows may not have named the new window yet: then the timer asks.
+        if foreground.is_invalid() || foreground == self.hwnd || window.owns(foreground) {
+            self.preview_focused = true;
+            unsafe {
+                SetTimer(Some(self.hwnd), FOCUS_TIMER, FOCUS_MS, None);
+            }
+        } else {
+            self.hide_with_reason(HideReason::FocusLost);
+        }
+    }
+
+    /// While the focus is in the preview: has it gone on elsewhere?
+    fn watch_focus(&mut self) {
+        let foreground = unsafe { GetForegroundWindow() };
+        let inside = self
+            .preview_shape
+            .as_ref()
+            .and_then(|shape| shape.window.as_ref())
+            .is_some_and(|window| window.owns(foreground));
+        if foreground.is_invalid() {
+            return;
+        }
+        // The keyboard stays the launcher's: its keys work whatever was clicked.
+        if inside {
+            return self.take_focus();
+        }
+        self.preview_focused = false;
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), FOCUS_TIMER);
+        }
+        if foreground != self.hwnd {
+            self.hide_with_reason(HideReason::FocusLost);
+        }
     }
 
     fn show(&mut self) {
         let _span = util::perf::Span::new("show");
         util::perf::input("show_to_content");
         self.reload_config_if_changed();
-        if !capture::active() {
+        if !capture::active() || util::perf::hook_on("WISP_CAPTURE_HOTKEY") {
             self.register_hotkey(false);
         }
         self.commands.refresh();
-        self.animations_enabled = crate::theme::animations_enabled();
+        self.animations_enabled = crate::theme::animations_enabled() && !util::perf::hook_on("WISP_REDUCED_MOTION");
         self.armed = None;
         self.leave_scope();
         self.radios.close();
@@ -1206,6 +1306,10 @@ impl Launcher {
     }
 
     fn hide(&mut self) {
+        self.hide_with_reason(HideReason::Dismissed);
+    }
+
+    fn hide_with_reason(&mut self, reason: HideReason) {
         // Hiding mid-press: the button-up may never come, so give the mouse back.
         if self.drag_press.take().is_some() | self.slider_drag.take().is_some() {
             unsafe {
@@ -1215,9 +1319,14 @@ impl Launcher {
         if !self.visible {
             return;
         }
+        if !self.drop_preview() && self.preview.is_some() && reason == HideReason::Dismissed {
+            preview::Message::Close.send("", None);
+        }
         let opacity = self.morph_opacity();
         self.trim_file_icons();
         self.visible = false;
+        // Ready by the next open.
+        preview::look_for_previewer();
         if let Some(open) = &mut self.surface {
             open.live = None;
             open.slides = [None; 2];
@@ -1237,12 +1346,18 @@ impl Launcher {
             // Last: without animations this ends the morph at once, and the
             // dock should resume with the previous app in front again.
             self.begin_morph(from, to, false, opacity);
+            // Keep the window below the preview until the dock takes it back.
+            self.preview = None;
             return;
         }
         unsafe {
             let _ = KillTimer(Some(self.hwnd), CARET_TIMER);
             let _ = KillTimer(Some(self.hwnd), SURFACE_TIMER);
             let _ = ShowWindow(self.hwnd, SW_HIDE);
+        }
+        if self.preview.take().is_some() && self.unified() {
+            // The dock's placement keeps the window's current z-order.
+            self.set_topmost(true);
         }
         self.morph = None;
         self.outline = None;
@@ -1436,6 +1551,10 @@ impl Launcher {
     }
 
     fn apply_size(&mut self) {
+        // The preview's frame has the window: it takes its size back after.
+        if self.preview_shape.is_some() {
+            return;
+        }
         let target = self.launcher_rect();
         if let Some(morph) = &mut self.morph {
             if morph.opening {
@@ -1491,22 +1610,17 @@ impl Launcher {
     fn place_bounds(&mut self, rect: RECT, raise: bool) {
         let _span = util::perf::Span::new("bounds");
         let (width, height) = (rect.right - rect.left, rect.bottom - rect.top);
+        let mut flags = SWP_NOACTIVATE;
+        if self.preview.is_some() {
+            flags |= SWP_NOZORDER;
+        }
+        if !raise {
+            // A morph frame draws the whole window next, so Windows
+            // needn't keep, erase or repaint the old pixels.
+            flags |= SWP_NOZORDER | SWP_NOCOPYBITS | SWP_NOREDRAW | SWP_DEFERERASE;
+        }
         unsafe {
-            let _ = SetWindowPos(
-                self.hwnd,
-                Some(HWND_TOPMOST),
-                rect.left,
-                rect.top,
-                width,
-                height,
-                if raise {
-                    SWP_NOACTIVATE
-                } else {
-                    // A morph frame draws the whole window next, so Windows
-                    // needn't keep, erase or repaint the old pixels.
-                    SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOCOPYBITS | SWP_NOREDRAW | SWP_DEFERERASE
-                },
-            );
+            let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), rect.left, rect.top, width, height, flags);
         }
         self.renderer.resize(width.max(1) as u32, height.max(1) as u32);
         // The dock tells other apps where its icons are once the morph ends.
@@ -1514,6 +1628,20 @@ impl Launcher {
             && let Some(dock) = &mut self.dock
         {
             dock.surface_rect(rect, false);
+        }
+    }
+
+    fn set_topmost(&self, topmost: bool) {
+        unsafe {
+            let _ = SetWindowPos(
+                self.hwnd,
+                Some(if topmost { HWND_TOPMOST } else { HWND_NOTOPMOST }),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
         }
     }
 
@@ -1635,6 +1763,10 @@ impl Launcher {
     }
 
     fn update_results(&mut self) {
+        self.update_results_at(0);
+    }
+
+    fn update_results_at(&mut self, selected: usize) {
         let _span = util::perf::Span::new("search");
         let height_before = self.window_h();
         if self.surface.is_some() {
@@ -1663,12 +1795,7 @@ impl Launcher {
             self.file_query = None;
             self.file_results.clear();
             self.merge_results();
-            self.selected = 0;
-            self.scroll = 0;
-            if self.window_h() != height_before {
-                self.apply_size();
-            }
-            self.invalidate();
+            self.finish_results_update(selected, height_before);
             return;
         }
         self.base_results = commands::search(self.editor.text(), &self.command_state);
@@ -1750,10 +1877,17 @@ impl Launcher {
         }
 
         self.merge_results();
-        self.selected = 0;
+        self.finish_results_update(selected, height_before);
+    }
+
+    fn finish_results_update(&mut self, selected: usize, height_before: f32) {
+        self.set_selection(selected.min(self.results.len().saturating_sub(1)));
         self.scroll = 0;
         if self.window_h() != height_before {
             self.apply_size();
+        }
+        if self.selected > 0 {
+            self.move_selection(0, false);
         }
         self.invalidate();
     }
@@ -1813,11 +1947,12 @@ impl Launcher {
         let web_selected = self.selected > 0 && self.results.get(self.selected).is_some_and(|r| r.kind == Kind::Web);
         self.file_results = hits.into_iter().map(search::file_result).collect();
         self.merge_results();
-        if web_selected {
-            self.selected = self.results.iter().position(|r| r.kind == Kind::Web).unwrap_or(0);
-        }
-        self.selected = self.selected.min(self.results.len().saturating_sub(1));
-        self.move_selection(0, false);
+        let selected = if web_selected {
+            self.results.iter().position(|r| r.kind == Kind::Web).unwrap_or(0)
+        } else {
+            self.selected
+        };
+        self.move_selection(selected as isize - self.selected as isize, false);
         if self.window_h() != height_before {
             self.apply_size();
         }
@@ -1827,16 +1962,18 @@ impl Launcher {
     fn move_selection(&mut self, delta: isize, wrap: bool) {
         let len = self.results.len() as isize;
         if len == 0 {
+            self.set_selection(0);
             return;
         }
         let old = (self.selected, self.scroll);
         let old_height = self.window_h();
         let target = self.selected as isize + delta;
-        self.selected = if wrap {
+        let selected = if wrap {
             target.rem_euclid(len)
         } else {
             target.clamp(0, len - 1)
         } as usize;
+        self.set_selection(selected);
         if self.selected < self.scroll {
             self.scroll = self.selected;
         }
@@ -1851,6 +1988,25 @@ impl Launcher {
         if (self.selected, self.scroll) != old {
             self.invalidate();
         }
+    }
+
+    fn set_selection(&mut self, selected: usize) {
+        self.selected = selected;
+        let Some(session) = &self.preview else {
+            return;
+        };
+        let path = self.selected_preview_path().map(str::to_owned);
+        if path == session.selection {
+            return;
+        }
+        if let Some(shape) = self.preview_shape.as_mut().filter(|shape| shape.window.is_none()) {
+            // qlite drops a switch that comes before its preview.
+            shape.held = true;
+        } else if let Some(path) = &path {
+            let host = self.preview_host.as_ref().filter(|_| self.preview_shape.is_some());
+            preview::Message::Switch.send(path, host.and_then(preview::host::Host::spec));
+        }
+        self.preview = Some(PreviewSession { selection: path });
     }
 
     fn activate(&mut self, admin: bool) {
@@ -1980,9 +2136,7 @@ impl Launcher {
             && self.armed.as_ref() != Some(&command)
         {
             self.armed = Some(command);
-            let selected = self.selected;
-            self.update_results();
-            self.move_selection(selected as isize, false);
+            self.update_results_at(self.selected);
             return;
         }
         self.armed = None;
@@ -2074,9 +2228,7 @@ impl Launcher {
             self.list = None;
             self.commands.list(drill);
         }
-        let selected = self.selected;
-        self.update_results();
-        self.move_selection(selected as isize, false);
+        self.update_results_at(self.selected);
     }
 
     /// Opens the selected result's list: a command's items or the result's actions.
@@ -2202,9 +2354,7 @@ impl Launcher {
             }
         }
         if changed && self.visible {
-            let selected = self.selected;
-            self.update_results();
-            self.move_selection(selected as isize, false);
+            self.update_results_at(self.selected);
         }
     }
 
@@ -2220,6 +2370,333 @@ impl Launcher {
         if let Some(path) = self.results.get(self.selected).and_then(ResultItem::path) {
             let _ = system::set_clipboard(self.hwnd, path);
         }
+    }
+
+    fn selected_preview_path(&self) -> Option<&str> {
+        self.results
+            .get(self.selected)
+            .filter(|item| self.surface.is_none() && matches!(item.kind, Kind::File | Kind::Folder))
+            .and_then(ResultItem::path)
+    }
+
+    fn toggle_preview(&mut self) {
+        // The launcher is the preview's frame: closing it is Wisp's to do.
+        if self.preview_shape.is_some() {
+            self.leave_preview(true);
+            return;
+        }
+        let Some(path) = self.selected_preview_path().map(str::to_owned) else {
+            return;
+        };
+        if self.preview.is_none() {
+            self.set_topmost(false);
+        }
+        let frame = self.preview_frame();
+        let colours = preview::host::Colours::of(&self.palette);
+        let hwnd = self.hwnd;
+        let host = self.preview_host.get_or_insert_with(|| preview::host::Host::new(hwnd));
+        preview::Message::Toggle.send(&path, frame.and_then(|frame| host.toggle(frame, colours)));
+        self.preview = Some(PreviewSession { selection: Some(path) });
+    }
+
+    /// Where a preview in Wisp's frame goes: around the launcher at its
+    /// tallest, on the launcher's monitor.
+    fn preview_frame(&self) -> Option<RECT> {
+        let mut launcher = self.launcher_rect();
+        let tallest = self.px(layout::height(self.list_rows()));
+        if self.bottom() {
+            launcher.top = launcher.top.min(launcher.bottom - tallest);
+        } else {
+            launcher.bottom = launcher.bottom.max(launcher.top + tallest);
+        }
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        unsafe {
+            let monitor = MonitorFromRect(&launcher, MONITOR_DEFAULTTONEAREST);
+            GetMonitorInfoW(monitor, &mut info).ok().ok()?;
+        }
+        Some(preview::host::frame(launcher, info.rcWork, self.dpi as f32 / 96.0))
+    }
+
+    /// News of the preview in Wisp's frame, from qlite or the preview worker.
+    fn on_preview(&mut self, what: usize) {
+        let Some(host) = &mut self.preview_host else {
+            return;
+        };
+        match what {
+            // A test of the wait for a preview that never says it is ready.
+            preview::host::READY if util::perf::hook_on("WISP_PREVIEW_DEAF") => {}
+            preview::host::STARTED => {
+                if let Some(frame) = host.started() {
+                    self.enter_preview(frame);
+                }
+            }
+            // Closed from qlite: the launcher is as it was before.
+            preview::host::CLOSED => {
+                if host.closed() {
+                    // Closed with the focus in it: the launcher has it back.
+                    if self.preview_focused {
+                        self.take_focus();
+                    }
+                    self.leave_preview(false);
+                }
+            }
+            _ => self.land_preview(what == preview::host::READY),
+        }
+    }
+
+    /// qlite is opening the preview, out of sight: the launcher's window
+    /// starts growing into its frame.
+    fn enter_preview(&mut self, frame: RECT) {
+        // A launcher still opening stops where it is.
+        self.finish_morph();
+        let from = self.outline.unwrap_or_else(|| self.current_rect());
+        let fill = preview::host::Colours::of(&self.palette).fill();
+        self.preview_shape = Some(preview::host::Shape::new(frame, fill, from));
+        unsafe {
+            SetTimer(Some(self.hwnd), PREVIEW_TIMER, PREVIEW_READY_MS, None);
+        }
+        self.step_preview();
+        request_frames();
+    }
+
+    /// qlite has shown the preview, or had its time to. Wisp brings it into
+    /// the frame, too faint to see, and mirrors it in the launcher's window.
+    fn land_preview(&mut self, signalled: bool) {
+        let Some(host) = &mut self.preview_host else {
+            return;
+        };
+        if host.unseen() {
+            // Closed before it showed: it showed out of sight, so close it there.
+            if let Some(window) = host.window() {
+                window.close();
+            }
+            return;
+        }
+        let Some(shape) = &mut self.preview_shape else {
+            return;
+        };
+        // A preview following the selection signals each file it shows.
+        if shape.window.is_some() || shape.stage == preview::host::Stage::Leaving {
+            return;
+        }
+        shape.ready |= signalled;
+        if !signalled {
+            shape.waits += 1;
+        }
+        // A window that has not said so may not have drawn its first frame.
+        let said = shape.ready || shape.waits >= PREVIEW_UNSAID;
+        let Some(mut window) = host.window().filter(|_| said) else {
+            if shape.waits >= PREVIEW_WAITS {
+                self.leave_preview(true);
+            }
+            return;
+        };
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), PREVIEW_TIMER);
+        }
+        window.veil(shape.frame);
+        if self.animations_enabled {
+            shape.mirror(preview::host::Mirror::new(self.hwnd, &window));
+        }
+        shape.window = Some(window);
+        if std::mem::take(&mut shape.held)
+            && let Some(path) = self.selected_preview_path()
+        {
+            let spec = self.preview_host.as_ref().and_then(preview::host::Host::spec);
+            preview::Message::Switch.send(path, spec);
+        }
+        self.step_preview();
+        request_frames();
+    }
+
+    /// One frame of the launcher's window as the preview's frame.
+    fn step_preview(&mut self) {
+        use preview::host::Stage;
+        let animated = self.animations_enabled;
+        let launcher = self.launcher_rect();
+        let Some(shape) = &mut self.preview_shape else {
+            return;
+        };
+        match shape.stage {
+            Stage::Landed => return,
+            // The preview has been on screen for a frame: its mirror can go.
+            Stage::Landing => return self.tuck_under_preview(),
+            // The mirror has been: the preview can.
+            Stage::Lifting => {
+                if let Some(window) = &shape.window {
+                    window.hide();
+                }
+                shape.leave(shape.frame);
+            }
+            Stage::Entering | Stage::Leaving => {}
+        }
+        let (rect, done) = shape.step(launcher, animated);
+        let leaving = shape.stage == Stage::Leaving;
+        if self.outline != Some(rect) {
+            self.outline = Some(rect);
+            self.place_bounds(rect, false);
+        }
+        let Some(shape) = &mut self.preview_shape else {
+            return;
+        };
+        shape.reflect((rect.right - rect.left, rect.bottom - rect.top), animated);
+        let arrived = shape.arrived(animated);
+        if arrived {
+            // The real preview takes its mirror's place, on top of it.
+            if let Some(window) = &shape.window {
+                window.show(shape.frame);
+            }
+            shape.stage = Stage::Landing;
+        }
+        self.paint();
+        unsafe {
+            let _ = ValidateRect(Some(self.hwnd), None);
+        }
+        if leaving && done {
+            self.end_preview();
+        } else if arrived && !animated {
+            self.tuck_under_preview();
+        }
+    }
+
+    /// The preview is on screen: the launcher's window stays beneath it for
+    /// the keyboard, smaller and with no shadow of its own.
+    fn tuck_under_preview(&mut self) {
+        let inset = self.px(PREVIEW_TUCK);
+        let Some(shape) = &mut self.preview_shape else {
+            return;
+        };
+        shape.mirror(None);
+        shape.stage = preview::host::Stage::Landed;
+        let frame = shape.frame;
+        crate::theme::round_corners(self.hwnd, false);
+        self.place_bounds(
+            RECT {
+                left: frame.left + inset,
+                top: frame.top + inset,
+                right: frame.right - inset,
+                bottom: frame.bottom - inset,
+            },
+            false,
+        );
+        self.paint();
+        unsafe {
+            let _ = ValidateRect(Some(self.hwnd), None);
+        }
+    }
+
+    /// Shrinks the frame back into the launcher. `ours` is whether Wisp
+    /// closes the preview, rather than qlite having closed it.
+    fn leave_preview(&mut self, ours: bool) {
+        use preview::host::Stage;
+        let animated = self.animations_enabled;
+        let Some(shape) = &mut self.preview_shape else {
+            return;
+        };
+        if matches!(shape.stage, Stage::Lifting | Stage::Leaving) {
+            return;
+        }
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), PREVIEW_TIMER);
+        }
+        let seen = shape.window.is_some();
+        if ours {
+            if let Some(host) = &mut self.preview_host {
+                host.close(seen);
+            }
+            if !seen {
+                preview::Message::Close.send("", None);
+            }
+        } else {
+            shape.mirror(None);
+            if let Some(window) = shape.window.take() {
+                window.restore();
+            }
+        }
+        let frame = shape.frame;
+        let landed = matches!(shape.stage, Stage::Landing | Stage::Landed);
+        if landed {
+            // Back to the frame's full shape, still beneath the preview.
+            crate::theme::round_corners(self.hwnd, true);
+            self.outline = Some(frame);
+            self.place_bounds(frame, false);
+        }
+        let from = self.outline.unwrap_or_else(|| self.current_rect());
+        let Some(shape) = &mut self.preview_shape else {
+            return;
+        };
+        match &shape.window {
+            // The preview shrinks as its mirror, once that has been on screen.
+            Some(window) if landed && animated => {
+                if !shape.mirrored() {
+                    shape.mirror(preview::host::Mirror::new(self.hwnd, window));
+                }
+                shape.stage = Stage::Lifting;
+                shape.reflect((frame.right - frame.left, frame.bottom - frame.top), animated);
+            }
+            _ => shape.leave(from),
+        }
+        self.paint();
+        unsafe {
+            let _ = ValidateRect(Some(self.hwnd), None);
+        }
+        if animated {
+            request_frames();
+        } else {
+            self.step_preview();
+        }
+    }
+
+    /// The frame is the launcher again.
+    fn end_preview(&mut self) {
+        let Some(mut shape) = self.preview_shape.take() else {
+            return;
+        };
+        shape.mirror(None);
+        if let Some(window) = shape.window.take() {
+            window.close();
+        }
+        self.preview = None;
+        self.set_topmost(true);
+        self.outline = None;
+        self.apply_size();
+        self.paint();
+    }
+
+    /// The launcher is going away: no way back for a preview in its frame.
+    /// Returns whether there was one.
+    fn drop_preview(&mut self) -> bool {
+        self.preview_focused = false;
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), PREVIEW_TIMER);
+            let _ = KillTimer(Some(self.hwnd), FOCUS_TIMER);
+        }
+        let shape = self.preview_shape.take();
+        let Some(host) = self
+            .preview_host
+            .as_mut()
+            .filter(|host| shape.is_some() || host.showing())
+        else {
+            return false;
+        };
+        match shape.and_then(|mut shape| shape.window.take()) {
+            Some(window) => {
+                host.close(true);
+                window.close();
+            }
+            None => {
+                host.close(false);
+                preview::Message::Close.send("", None);
+            }
+        }
+        crate::theme::round_corners(self.hwnd, true);
+        let rect = self.launcher_rect();
+        self.outline = Some(rect);
+        self.place_bounds(rect, false);
+        true
     }
 
     fn drain_index_events(&mut self) {
@@ -2241,26 +2718,35 @@ impl Launcher {
             self.update_dock_apps();
         }
         if apps_changed && self.visible {
-            let selected = self.selected;
-            self.update_results();
-            self.move_selection(selected as isize, false);
+            self.update_results_at(self.selected);
         } else if icons_changed {
             self.invalidate();
         }
     }
 
-    fn on_key(&mut self, vk: VIRTUAL_KEY) -> bool {
+    fn on_key(&mut self, vk: VIRTUAL_KEY, repeated: bool) -> bool {
         let down = |key: VIRTUAL_KEY| unsafe { GetKeyState(key.0 as i32) < 0 };
         let (ctrl, shift) = (down(VK_CONTROL), down(VK_SHIFT));
         if self.surface.is_some() && self.on_surface_key(vk, ctrl, shift) {
             self.restart_caret();
             return true;
         }
+        // The preview is read from the launcher, which keeps the keyboard.
+        let reads =
+            matches!(vk, VK_PRIOR | VK_NEXT | VK_HOME | VK_END) || (ctrl && !shift && matches!(vk, VK_A | VK_C));
+        if let Some(window) = self.preview_shape.as_ref().and_then(|shape| shape.window.as_ref())
+            && reads
+        {
+            window.key(vk);
+            return true;
+        }
         let page = self.list_rows() as isize;
         let mut edited = false;
         match vk {
             VK_ESCAPE => {
-                if !self.leave_scope() {
+                if self.preview_shape.is_some() {
+                    self.leave_preview(true);
+                } else if !self.leave_scope() {
                     self.hide();
                 }
                 return true;
@@ -2304,10 +2790,17 @@ impl Launcher {
                 self.reveal_selected();
                 return true;
             }
+            VK_Y if ctrl && !shift && !down(VK_MENU) => {
+                if !repeated {
+                    self.toggle_preview();
+                }
+                return true;
+            }
             _ => return false,
         }
         if edited {
             self.armed = None;
+            self.leave_preview(true);
             self.update_results();
         }
         // Also draws the launcher again.
@@ -2348,6 +2841,7 @@ impl Launcher {
         }
         if self.editor.push_utf16(unit) {
             self.armed = None;
+            self.leave_preview(true);
             self.update_results();
             self.restart_caret();
         }
@@ -2404,7 +2898,7 @@ impl Launcher {
         if let Some(row) = self.row_at(y)
             && row != self.selected
         {
-            self.selected = row;
+            self.set_selection(row);
             self.invalidate();
         }
     }
@@ -2420,7 +2914,7 @@ impl Launcher {
             return;
         }
         if let Some(row) = self.row_at(y) {
-            self.selected = row;
+            self.set_selection(row);
             self.activate(false);
         }
     }
@@ -2443,14 +2937,40 @@ impl Launcher {
         let _span = util::perf::Span::new("paint");
         let (dock_opacity, opacity) = crate::morph::fades(self.morph_opacity());
         let sections = self.visible_sections();
-        let content_size = self.morph.as_ref().map(|_| {
-            let height = if self.surface.is_some() {
-                self.window_h()
-            } else {
-                self.search_height(&sections)
-            };
-            (self.launcher_width, height)
+        let cover = self.preview_shape.as_ref().map(|shape| {
+            // The content stays where the launcher is, as the window grows around it.
+            let (at, home) = (
+                self.outline.unwrap_or_else(|| self.current_rect()),
+                self.launcher_rect(),
+            );
+            let scale = self.dpi as f32 / 96.0;
+            Cover {
+                fill: windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F {
+                    a: shape.shown,
+                    ..shape.fill
+                },
+                origin: ((home.left - at.left) as f32 / scale, (home.top - at.top) as f32 / scale),
+            }
         });
+        // Under an opaque cover there is nothing to draw.
+        let opacity = if cover.as_ref().is_some_and(|cover| cover.fill.a >= 1.0) {
+            0.0
+        } else {
+            opacity
+        };
+        let content_size = self
+            .morph
+            .as_ref()
+            .map(|_| ())
+            .or(cover.as_ref().map(|_| ()))
+            .map(|()| {
+                let height = if self.surface.is_some() {
+                    self.window_h()
+                } else {
+                    self.search_height(&sections)
+                };
+                (self.launcher_width, height)
+            });
         let edge = self.dock_edge();
         let text = self.editor.text();
         let frame = Frame {
@@ -2490,6 +3010,10 @@ impl Launcher {
             opacity,
             dock_opacity,
             content_size,
+            cover,
+            preview_hint: preview::available()
+                && self.preview_shape.is_none()
+                && self.selected_preview_path().is_some(),
         };
         // Only called while the dock still shows through.
         if let Err(e) = self.renderer.draw(self.hwnd, &frame, |rt| {
@@ -2636,6 +3160,7 @@ impl Launcher {
         }
         self.editor.set_text("");
         self.results.clear();
+        self.set_selection(self.selected);
         self.update_surface();
         if self.window_h() != height_before {
             self.apply_size();
@@ -3167,6 +3692,10 @@ impl Launcher {
     /// them apart.
     fn shutdown(&mut self) {
         crate::minimize::clear();
+        // qlite gets its window back as it made it.
+        if let Some(window) = self.preview_shape.take().and_then(|mut shape| shape.window.take()) {
+            window.close();
+        }
         self.surface = None;
         if let Err(error) = self.commands.shutdown() {
             eprintln!("Could not restore Power saver: {error}");
@@ -3347,6 +3876,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     | WM_APP_FILES
                     | WM_APP_COMMANDS
                     | WM_APP_NOW_LEVEL
+                    | WM_APP_PREVIEW
                     | WM_APP_FRAME
                     | update_notice::MESSAGE
                     | crate::channel::NATIVE_SETTINGS_MESSAGE
@@ -3437,6 +3967,24 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
     if dock_message {
         return with_launcher(|l| l.dock.as_ref().unwrap().dispatch(msg, wparam, lparam)).unwrap_or(LRESULT(0));
     }
+    // A launcher that is a preview's frame has nothing to point at.
+    if matches!(
+        msg,
+        WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONUP | WM_MOUSEWHEEL | WM_MOUSEHWHEEL
+    ) && with_launcher(|l| {
+        let Some(shape) = &l.preview_shape else {
+            return false;
+        };
+        // With Windows set to scroll only the active window, the wheel comes here.
+        if let (WM_MOUSEWHEEL | WM_MOUSEHWHEEL, Some(window)) = (msg, &shape.window) {
+            window.wheel(msg, wparam, lparam);
+        }
+        true
+    })
+    .unwrap_or(false)
+    {
+        return LRESULT(0);
+    }
     match msg {
         // DWM needs the frame styles for acrylic. Make the full window client area.
         WM_NCCALCSIZE if wparam.0 != 0 => return LRESULT(0),
@@ -3516,9 +4064,14 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                 if let Some(dock) = &mut l.dock {
                     dock.frame();
                 }
+                l.step_preview();
             });
             // Also inside a modal loop, where the main loop doesn't run.
             sync_frames();
+        }
+        WM_APP_PREVIEW => with_launcher_or_requeue(hwnd, msg, wparam, lparam, |l| l.on_preview(wparam.0)),
+        WM_TIMER if wparam.0 == PREVIEW_TIMER => {
+            with_launcher(|l| l.on_preview(preview::host::WAITED));
         }
         WM_APP_INDEX => with_launcher_or_requeue(hwnd, msg, wparam, lparam, Launcher::drain_index_events),
         WM_APP_FILES => with_launcher_or_requeue(hwnd, msg, wparam, lparam, Launcher::drain_file_results),
@@ -3541,7 +4094,10 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             });
         }
         WM_ACTIVATE if loword(wparam.0) == WA_INACTIVE => {
-            with_launcher_or_requeue(hwnd, msg, wparam, lparam, Launcher::hide)
+            with_launcher_or_requeue(hwnd, msg, wparam, lparam, Launcher::focus_lost)
+        }
+        WM_TIMER if wparam.0 == FOCUS_TIMER => {
+            with_launcher(Launcher::watch_focus);
         }
         WM_DPICHANGED => {
             with_launcher(|l| {
@@ -3563,7 +4119,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             {
                 return LRESULT(0);
             }
-            if with_launcher(|l| l.on_key(VIRTUAL_KEY(wparam.0 as u16))) == Some(true) {
+            if with_launcher(|l| l.on_key(VIRTUAL_KEY(wparam.0 as u16), lparam.0 & (1 << 30) != 0)) == Some(true) {
                 return LRESULT(0);
             }
         }

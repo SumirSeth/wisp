@@ -549,6 +549,16 @@ fn backdrop_call_succeeded(accent: bool, system: bool, composition: bool) -> boo
     if accent { composition } else { system }
 }
 
+/// Square corners carry no shadow: a window tucked beneath another shows
+/// none of its own.
+pub fn round_corners(hwnd: windows::Win32::Foundation::HWND, round: bool) {
+    use windows::Win32::Graphics::Dwm::*;
+    let corners = if round { DWMWCP_ROUND } else { DWMWCP_DONOTROUND };
+    unsafe {
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, (&raw const corners.0).cast(), 4);
+    }
+}
+
 /// The shared tint and hairline, in device-independent coordinates. The
 /// surface keeps its rim's brush in `rim` from one frame to the next, instead
 /// of making it again each time.
