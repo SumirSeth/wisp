@@ -1161,7 +1161,11 @@ fn separator(target: &Target, frame: &Frame, x: f32) {
     let hairline = frame.hairline();
     let x = frame.snap(x - hairline / 2.0);
     let center = frame.layout.cross(frame.layout_scale) / 2.0;
-    let half = 6.0 * frame.layout_scale;
+    let half = if frame.layout.apps.spacing == logic::Spacing::Classic {
+        11.0
+    } else {
+        6.0
+    } * frame.layout_scale;
     unsafe {
         target.brush.SetColor(&D2D1_COLOR_F {
             a: if frame.palette.text.r > 0.5 { 0.14 } else { 0.12 },
@@ -1198,7 +1202,7 @@ unsafe fn draw(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
                 target,
                 frame,
                 frame.layout.left(frame.layout.apps.pinned + 1, frame.layout_scale)
-                    - logic::separator_width(frame.layout_scale) / 2.0,
+                    - frame.layout.apps.spacing.separator(frame.layout_scale) / 2.0,
             );
         }
         let foreground = GetForegroundWindow().0 as isize;
@@ -1506,9 +1510,33 @@ fn draw_status(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
     let mut previous_right = None;
     for (_, left, width) in frame.layout.sections(frame.layout_scale) {
         if previous_right.is_some_and(|right| left - right > frame.layout.own_inner_gap(frame.layout_scale) + 0.01) {
-            separator(target, frame, left - logic::separator_width(frame.layout_scale) / 2.0);
+            separator(
+                target,
+                frame,
+                left - frame.layout.apps.spacing.separator(frame.layout_scale) / 2.0,
+            );
         }
         previous_right = Some(left + width);
+    }
+    let scale = frame.layout_scale;
+    if let Some(Part::Icon(item)) = *hover_part
+        && let Some((start, end)) = frame.layout.icon_span(item, scale)
+    {
+        let mut color = p.row_selected;
+        color.a *= crate::ease::smoothstep(*hover_part_level);
+        if frame.edge.vertical() {
+            let inset = TILE_TOP * scale;
+            let side = frame.layout.cross(scale);
+            tile_span(
+                target,
+                frame,
+                (inset, start + inset),
+                (side - inset, end - inset),
+                &color,
+            );
+        } else {
+            tile(target, frame, start + 2.0 * scale, end - 2.0 * scale, &color);
+        }
     }
     for part in frame.layout.parts() {
         let Some(left) = frame.layout.part_left(part, frame.layout_scale) else {
@@ -1522,7 +1550,14 @@ fn draw_status(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
                     .and_then(|motion| motion.inline);
                 (
                     shown,
-                    motion::inline_slot(left, index, frame.edge, frame.layout_scale, transition, frame.now),
+                    motion::inline_slot(
+                        left,
+                        index,
+                        frame.layout.apps.spacing,
+                        frame.layout_scale,
+                        transition,
+                        frame.now,
+                    ),
                 )
             })
         } else {
@@ -1560,7 +1595,11 @@ fn draw_status(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
             }
         };
         let open_chevron = part == Part::Chevron && frame.flyout_open;
-        if *hover_part == Some(part) && *hover_part_level > 0.0 && !(open_chevron && frame.edge.vertical()) {
+        if !matches!(part, Part::Icon(_))
+            && *hover_part == Some(part)
+            && *hover_part_level > 0.0
+            && !(open_chevron && frame.edge.vertical())
+        {
             let mut color = p.row_selected;
             color.a *= crate::ease::smoothstep(*hover_part_level) * opacity;
             highlight(&color);
@@ -1628,7 +1667,7 @@ fn draw_status(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
                         Part::Icon(item) => logic::STATUS_ITEMS.map(|candidate| candidate == item),
                         _ => frame.layout.status.group,
                     };
-                    for (item, mut x, y, size) in logic::status_cells(group, frame.edge) {
+                    for (item, mut x, y, size) in logic::status_cells(group, frame.layout.apps.spacing) {
                         let own = matches!(part, Part::Icon(_));
                         if own {
                             x = ((right - left) / frame.layout_scale - size) / 2.0;
@@ -1659,7 +1698,7 @@ fn draw_status(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
                             continue;
                         }
                         let (glyph, present, low) = cells[i];
-                        let full = size > logic::status_cell_size(frame.edge);
+                        let full = size > logic::status_cell_size(frame.layout.apps.spacing);
                         let detail = size / 20.0;
                         let scale = frame.layout_scale;
                         let mut color = if low { p.warning } else { p.icon };
@@ -1780,8 +1819,11 @@ fn draw_status(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
         }
     }
     if let Some(base) = frame.layout.section_left(logic::Section::Tray, frame.layout_scale) {
-        let chevron = frame.layout.tray.map_or(0.0, |tray| tray.chevron_width(frame.edge));
-        let tray_width = Part::Tray(0).width(frame.edge);
+        let chevron = frame
+            .layout
+            .tray
+            .map_or(0.0, |tray| tray.chevron_width(frame.layout.apps.spacing));
+        let tray_width = Part::Tray(0).width(frame.layout.apps.spacing);
         for exit in frame.tray_exits {
             let Some(inline) = exit.motion.inline else { continue };
             let (position, opacity, _) = inline.value(frame.now);

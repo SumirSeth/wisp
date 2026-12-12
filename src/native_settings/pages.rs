@@ -151,6 +151,12 @@ impl Settings {
                         Kind::Toggle(c.now_card_backgrounds),
                     );
                     add(
+                        "dock_classic_spacing",
+                        "Classic dock spacing",
+                        "Use the wider spacing from v0.10.1 on the bottom dock.",
+                        Kind::Toggle(c.dock_classic_spacing),
+                    );
+                    add(
                         "dock_margin",
                         if edge.vertical() {
                             "Gap beside the dock"

@@ -43,14 +43,14 @@ pub(super) fn app_slot(
 pub(super) fn inline_slot(
     left: f32,
     index: usize,
-    edge: super::logic::Edge,
+    spacing: super::logic::Spacing,
     scale: f32,
     transition: Option<Motion>,
     now: Instant,
 ) -> (f32, f32) {
     transition.map_or((left, 1.0), |transition| {
         let (position, opacity, _) = transition.value(now);
-        let width = super::logic::Part::Tray(index).width(edge);
+        let width = super::logic::Part::Tray(index).width(spacing);
         (left + (position - index as f32) * width * scale, opacity)
     })
 }

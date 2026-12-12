@@ -538,6 +538,7 @@ struct State {
     dark: bool,
     material: Option<crate::theme::MaterialKey>,
     window_list_mode: WindowListMode,
+    classic_spacing: bool,
     app_icon_size: f32,
     renderer: render::Renderer,
     dpi: u32,
@@ -867,6 +868,7 @@ pub fn chosen_screen() -> Option<RECT> {
 /// Dock settings prepared before entering the state mutation.
 #[derive(Clone)]
 pub struct DockConfig {
+    classic_spacing: bool,
     win_number_keys: bool,
     clock_zones: Vec<String>,
     placement: logic::StatusPlacement,
@@ -894,6 +896,7 @@ impl From<&crate::config::Config> for DockConfig {
         let margin = (config.dock_margin as f32).min(logic::MAX_MARGIN);
         let edge = logic::Edge::parse(&config.dock_edge);
         Self {
+            classic_spacing: config.dock_classic_spacing,
             win_number_keys: config.win_number_keys,
             clock_zones: config.clock_zones.clone(),
             placement,
@@ -967,6 +970,7 @@ impl Dock {
             dark: true,
             material: None,
             window_list_mode: WindowListMode::default(),
+            classic_spacing: false,
             app_icon_size: logic::DEFAULT_APP_ICON_SIZE,
             renderer: render::Renderer::new()?,
             dpi: 96,
@@ -1454,6 +1458,7 @@ impl Dock {
 
     pub fn configure(&mut self, config: &DockConfig) {
         let DockConfig {
+            classic_spacing,
             win_number_keys,
             clock_zones,
             placement,
@@ -1483,6 +1488,7 @@ impl Dock {
             }
             if s.status_placement == placement
                 && s.order == order
+                && s.classic_spacing == classic_spacing
                 && s.app_icon_size == size
                 && s.window_list_mode == mode
                 && s.search_button == search
@@ -1512,6 +1518,7 @@ impl Dock {
             }
             s.status_placement = placement;
             s.order = order;
+            s.classic_spacing = classic_spacing;
             s.app_icon_size = size;
             s.window_list_mode = mode;
             s.search_button = search;
@@ -2584,7 +2591,7 @@ impl State {
             apps: logic::AppLayout {
                 count: self.count(),
                 pinned: self.pinned.len().saturating_sub(self.scroll).min(self.count()),
-                edge: self.edge,
+                spacing: logic::Spacing::new(self.edge, self.classic_spacing),
             },
             order: self.order,
             status: self.status_placement,
@@ -2767,12 +2774,12 @@ impl State {
         fixed.apps = logic::AppLayout {
             count: 1,
             pinned: 0,
-            edge: self.edge,
+            ..fixed.apps
         };
         let slot_along = fixed.apps.step(layout_scale);
         let available = available - fixed.width(layout_scale) + slot_along
             - if !self.pinned.is_empty() && self.items.len() > self.pinned.len() {
-                logic::separator_width(layout_scale)
+                fixed.apps.spacing.separator(layout_scale)
             } else {
                 0.0
             };
@@ -2852,7 +2859,7 @@ impl State {
         let band = if self.edge.vertical() {
             logic::dock_cross(self.edge, layout_scale)
         } else {
-            logic::slot(layout_scale)
+            self.row_layout().apps.step(layout_scale)
         };
         let band = (band * dpi as f32 / 96.0).round() as i32;
         crate::minimize::set(monitor, crate::minimize::target_rect(self.edge, dock, band));
@@ -3052,7 +3059,7 @@ impl State {
         Some(motion::inline_slot(
             left,
             position,
-            row.edge,
+            row.apps.spacing,
             scale,
             transition,
             self.motion_sample,

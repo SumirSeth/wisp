@@ -115,6 +115,7 @@ pub struct Config {
     pub dock_margin: u32,
     pub dock_dodge_windows: bool,
     pub dock_search_button: bool,
+    pub dock_classic_spacing: bool,
     pub dock_icon_size: usize,
     pub dock_order: Vec<String>,
     pub dock_status_group: Vec<String>,

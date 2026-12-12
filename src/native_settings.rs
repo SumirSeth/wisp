@@ -2233,6 +2233,9 @@ mod tests {
         assert!(s.config.now_card_backgrounds);
         activate(&mut s, "now_card_backgrounds", 1);
         assert!(!s.store.load().unwrap().now_card_backgrounds);
+        assert!(!s.config.dock_classic_spacing);
+        activate(&mut s, "dock_classic_spacing", 1);
+        assert!(s.store.load().unwrap().dock_classic_spacing);
         activate(&mut s, "dock_margin", 99);
         activate(&mut s, "custom-color", 1);
         activate(&mut s, "picker", 1);
@@ -2322,6 +2325,7 @@ mod tests {
                 "highlight_color",
                 "advanced",
                 "now_card_backgrounds",
+                "dock_classic_spacing",
                 "dock_margin",
                 "custom-color",
                 "picker",
