@@ -892,7 +892,7 @@ impl Launcher {
     /// to match the config.
     fn sync_shell(&mut self) {
         let side = Edge::parse(&self.config.dock_edge).vertical();
-        let needs_minimize_hook = self.config.dock && side;
+        let needs_minimize_hook = self.config.dock;
         if !needs_minimize_hook && let Some(hook) = self.minimize_hook.take() {
             crate::minimize::clear();
             hook.close();

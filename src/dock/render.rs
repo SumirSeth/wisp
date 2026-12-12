@@ -1311,13 +1311,10 @@ unsafe fn draw(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
                 0.0
             };
             let icon_size = *app_icon_size * motion::zoom(opacity);
-            let icon_top = ICON_CENTER_Y * frame.layout_scale - icon_size / 2.0 - lift * frame.layout_scale;
-            let icon_rect = frame.snap_rect(
-                draw_x + (slot - icon_size) / 2.0,
-                icon_top,
-                draw_x + (slot + icon_size) / 2.0,
-                icon_top + icon_size,
-            );
+            let [left, top, right, bottom] = frame
+                .layout
+                .app_icon_bounds(draw_x, frame.layout_scale, icon_size, lift);
+            let icon_rect = frame.snap_rect(left, top, right, bottom);
             let Some(item) = item else {
                 // A quiet search affordance leaves the accent to the running indicator.
                 target.brush.SetColor(&p.icon);

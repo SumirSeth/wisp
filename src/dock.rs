@@ -1647,6 +1647,8 @@ impl Dock {
             s.stop_slide();
             if restore_bounds {
                 s.place();
+            } else if !s.revealed {
+                s.sync_minimize_target();
             }
             if active_attention {
                 s.scroll_to_attention = true;
@@ -2297,6 +2299,9 @@ impl State {
         if !draw {
             // The dock keeps its old length until it is laid out again.
             self.layout_stale = true;
+            if !same_apps_and_windows(&old_items, &self.items) {
+                self.sync_minimize_target();
+            }
             return;
         }
         let previous = self
@@ -2827,7 +2832,17 @@ impl State {
         row.fit_side(available, scale, scroll)
     }
 
-    fn side_rect(&self, bounds: RECT, along: i32, cross: i32, margin: i32) -> RECT {
+    fn dock_rect(&self, bounds: RECT, along: i32, cross: i32, margin: i32) -> RECT {
+        if self.edge == logic::Edge::Bottom {
+            let left = bounds.left + (bounds.right - bounds.left - along) / 2;
+            let bottom = bounds.bottom - margin;
+            return RECT {
+                left,
+                top: bottom - cross,
+                right: left + along,
+                bottom,
+            };
+        }
         let strip = space::reserved_rect(self.edge, bounds).unwrap_or(bounds);
         let left = if self.edge == logic::Edge::Left {
             strip.left + margin
@@ -2843,12 +2858,9 @@ impl State {
         }
     }
 
-    /// Updates the enabled side dock's resting target even when it is hidden
+    /// Updates the dock's resting target even when it is hidden
     /// or the launcher owns the shared surface.
     fn sync_minimize_target(&self) {
-        if !self.edge.vertical() {
-            return;
-        }
         unsafe {
             let monitor = if let Some(fixed) = self.fixed {
                 MonitorFromRect(&fixed, MONITOR_DEFAULTTOPRIMARY)
@@ -2865,26 +2877,62 @@ impl State {
             let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut dpi_y);
             let dpi = self.held_dpi.unwrap_or(dpi).max(96);
             let bounds = info.rcMonitor;
-            let (_, _, along, cross, _) = self.dimensions(bounds.bottom - bounds.top, dpi, self.scroll);
+            let available = if self.edge.vertical() {
+                bounds.bottom - bounds.top
+            } else {
+                bounds.right - bounds.left
+            };
+            let (capacity, scroll, along, cross, inline) = self.dimensions(available, dpi, self.scroll);
+            let mut row = self.row_layout();
+            row.apps.count = self.items.len().saturating_sub(scroll).min(capacity);
+            row.apps.pinned = self.pinned.len().saturating_sub(scroll).min(row.apps.count);
+            if self.edge.vertical()
+                && let Some(tray) = &mut row.tray
+            {
+                tray.inline = inline;
+                tray.overflow = inline < self.tray.len() || self.flyout_open;
+            }
             let margin = (logic::margin(self.margin, self.layout_scale()) * dpi as f32 / 96.0).round() as i32;
-            self.publish_minimize_target(monitor, self.side_rect(bounds, along, cross, margin), dpi);
+            self.publish_minimize_target(monitor, self.dock_rect(bounds, along, cross, margin), dpi, scroll, row);
         }
     }
 
-    fn publish_minimize_target(&self, monitor: HMONITOR, dock: RECT, dpi: u32) {
-        let layout_scale = self.layout_scale();
+    fn publish_minimize_target(&self, monitor: HMONITOR, dock: RECT, dpi: u32, scroll: usize, row: logic::RowLayout) {
+        let scale = self.layout_scale();
         let band = if self.edge.vertical() {
-            logic::dock_cross(self.edge, layout_scale)
+            logic::dock_cross(self.edge, scale)
         } else {
-            logic::slot(layout_scale)
+            logic::slot(scale)
         };
-        let band = (band * dpi as f32 / 96.0).round() as i32;
-        crate::minimize::set(monitor, crate::minimize::target_rect(self.edge, dock, band));
+        let Some(band) = crate::minimize::target_rect(self.edge, dock, logic::icon_pixels(dpi, band)) else {
+            crate::minimize::clear();
+            return;
+        };
+        let icons = self
+            .items
+            .iter()
+            .skip(scroll)
+            .take(row.apps.count)
+            .enumerate()
+            .filter(|(_, item)| !item.windows.is_empty())
+            .flat_map(|(index, item)| {
+                let rect = crate::minimize::icon_rect(row, dock, dpi, index + 1, self.app_icon_size);
+                item.windows.iter().map(move |window| (window.hwnd, rect))
+            })
+            .collect();
+        crate::minimize::set(monitor, band, icons);
+    }
+
+    /// Scrolling and dragging within a group can change the visible apps without placing the dock.
+    fn publish_scrolled_minimize_target(&self) {
+        let monitor = unsafe { MonitorFromRect(&self.monitor_bounds, MONITOR_DEFAULTTOPRIMARY) };
+        self.publish_minimize_target(monitor, self.resting_rect(), self.dpi, self.scroll, self.row_layout());
     }
 
     fn place(&mut self) {
         let previous = (self.dpi, self.left, self.top, self.width, self.scroll, self.capacity);
         if self.suspended {
+            self.sync_minimize_target();
             return;
         }
         self.layout_stale = false;
@@ -3023,21 +3071,13 @@ impl State {
             let margin_px = (logic::margin(self.margin, layout_scale) * scale).round() as i32;
             // One axis carries the row, the other is the dock's thickness.
             // The thickness is what slides off the edge when it hides.
-            let (x, y, window_width, window_height) = match self.edge {
-                logic::Edge::Bottom => {
-                    let x = info.rcMonitor.left + (monitor_width - along) / 2;
-                    let y = info.rcMonitor.bottom - cross - margin_px;
-                    (x, y, along, cross)
-                }
-                logic::Edge::Left | logic::Edge::Right => {
-                    let dock = self.side_rect(info.rcMonitor, along, cross, margin_px);
-                    self.publish_minimize_target(monitor, dock, self.dpi);
-                    (dock.left, dock.top, cross, along)
-                }
-            };
-            self.left = x;
-            self.top = y;
+            let dock = self.dock_rect(info.rcMonitor, along, cross, margin_px);
+            let window_width = dock.right - dock.left;
+            let window_height = dock.bottom - dock.top;
+            self.left = dock.left;
+            self.top = dock.top;
             self.width = window_width;
+            self.publish_minimize_target(monitor, dock, self.dpi, self.scroll, self.row_layout());
             let (slide_x, slide_y) = self.slid_origin(self.slide_value());
             let mut old = RECT::default();
             let known = GetWindowRect(self.hwnd, &mut old).is_ok();
@@ -3792,6 +3832,7 @@ impl State {
             if pins != old_pins {
                 self.place();
             } else {
+                self.publish_scrolled_minimize_target();
                 self.publish_rects();
             }
             unsafe {
@@ -4521,6 +4562,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
                         s.hover = s.hit(client);
                         s.animate_hover();
                     }
+                    s.publish_scrolled_minimize_target();
                     s.publish_rects();
                     let _ = InvalidateRect(Some(hwnd), None, false);
                     return LRESULT(0);

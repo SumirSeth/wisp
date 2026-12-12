@@ -1,10 +1,9 @@
 //! Points Windows' native minimize/restore animation at the dock.
 //!
-//! The system asks shell hook listeners where a window should shrink to. With
-//! the taskbar hidden, that answer still comes from the bottom taskbar, so a
-//! side dock's windows animate from the wrong edge. A hidden window on its own
-//! thread answers that one shell message with a band of the dock instead.
-//! Bottom is left alone: it already has the animation the user expects.
+//! A hidden window on its own thread answers HSHELL_GETMINRECT for windows on
+//! the dock's monitor. It uses the requesting window's icon rectangle from
+//! the most recent dock layout, or a centered band when the icon is absent
+//! or scrolled out of view.
 
 use std::sync::RwLock;
 use std::sync::mpsc;
@@ -18,16 +17,24 @@ use windows::Win32::System::Threading::{GetCurrentThreadId, GetCurrentThreadStac
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{Error, Result, w};
 
-use crate::dock::logic::Edge;
+use crate::dock::logic::{self, Edge, RowLayout};
 
 const HSHELL_GETMINRECT: usize = 5;
 
-/// The dock band a window shrinks into, in physical pixels. `None` leaves the
-/// system's own answer alone, which is right for the bottom taskbar.
-#[derive(Clone, Copy)]
+/// Resting screen rectangles in physical pixels, with icons sorted by HWND.
+#[derive(PartialEq)]
 struct Target {
-    rect: RECT,
+    band: RECT,
     monitor: usize,
+    icons: Vec<(isize, RECT)>,
+}
+
+impl Target {
+    fn rect_for(&self, hwnd: isize) -> RECT {
+        self.icons
+            .binary_search_by_key(&hwnd, |&(window, _)| window)
+            .map_or(self.band, |index| self.icons[index].1)
+    }
 }
 
 static TARGET: RwLock<Option<Target>> = RwLock::new(None);
@@ -37,36 +44,60 @@ thread_local! {
     static SHELL_MESSAGE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
-pub fn set(monitor: HMONITOR, rect: Option<RECT>) {
-    *TARGET.write().unwrap_or_else(|e| e.into_inner()) = rect.map(|rect| Target {
-        rect,
+pub fn set(monitor: HMONITOR, band: RECT, mut icons: Vec<(isize, RECT)>) {
+    icons.sort_unstable_by_key(|&(hwnd, _)| hwnd);
+    let next = Some(Target {
+        band,
         monitor: monitor.0 as usize,
+        icons,
     });
+    let mut target = TARGET.write().unwrap_or_else(|e| e.into_inner());
+    if *target != next {
+        *target = next;
+    }
 }
 
 pub fn clear() {
     *TARGET.write().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
-/// The band of `dock` a window shrinks into. Down a side it is one icon's
-/// thickness, centered on the column; across the bottom there is nothing to
-/// override.
+/// A centered band spanning the dock's thickness on any edge.
 pub fn target_rect(edge: Edge, dock: RECT, band: i32) -> Option<RECT> {
-    let thickness = dock.right - dock.left;
+    let width = dock.right - dock.left;
     let height = dock.bottom - dock.top;
-    if thickness <= 0 || height <= 0 {
+    if width <= 0 || height <= 0 {
         return None;
     }
-    let half = (band.min(height).max(1) / 2).min(height / 2);
-    let middle = dock.top + height / 2;
-    match edge {
-        Edge::Bottom => None,
-        Edge::Left | Edge::Right => Some(RECT {
-            left: dock.left,
-            top: middle - half,
-            right: dock.left + thickness,
-            bottom: middle + half + (band.min(height).max(1) % 2),
-        }),
+    let mut rect = dock;
+    if edge.vertical() {
+        let band = band.clamp(1, height);
+        rect.top += height / 2 - band / 2;
+        rect.bottom = rect.top + band;
+    } else {
+        let band = band.clamp(1, width);
+        rect.left += (width - band) / 2;
+        rect.right = rect.left + band;
+    }
+    Some(rect)
+}
+
+/// Matches the renderer's pixel snapping and side-band translation at rest.
+pub fn icon_rect(row: RowLayout, dock: RECT, dpi: u32, slot: usize, size: f32) -> RECT {
+    let scale = logic::layout_scale(size);
+    let px = |dip: f32| logic::icon_pixels(dpi, dip);
+    let along = row.left(slot, scale);
+    let [left, top, right, bottom] = row.app_icon_bounds(along, scale, size, 0.0);
+    let (x, y) = if row.edge.vertical() {
+        let cross = row.cross_left(row.apps.cross(scale), scale);
+        (dock.left + px(cross - along), dock.top + px(along))
+    } else {
+        (dock.left, dock.top)
+    };
+    RECT {
+        left: x + px(left),
+        top: y + px(top),
+        right: x + px(right),
+        bottom: y + px(bottom),
     }
 }
 
@@ -101,7 +132,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
         // Hold the target through the write so clearing it also ends use of the old rectangle.
         let target = TARGET.read().unwrap_or_else(|e| e.into_inner());
         let requesting = unsafe { std::ptr::addr_of!((*info).hwnd).read_unaligned() };
-        if let Some(target) = *target
+        if let Some(target) = target.as_ref()
             && target.monitor != 0
             && unsafe { IsWindow(Some(requesting)).as_bool() }
             && unsafe { MonitorFromWindow(requesting, MONITOR_DEFAULTTONULL).0 as usize == target.monitor }
@@ -111,7 +142,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                 top,
                 right,
                 bottom,
-            } = target.rect;
+            } = target.rect_for(requesting.0 as isize);
             unsafe {
                 std::ptr::addr_of_mut!((*info).rect).write_unaligned([
                     short(left),
@@ -296,8 +327,11 @@ mod tests {
     }
 
     #[test]
-    fn bottom_keeps_the_native_animation() {
-        assert_eq!(target_rect(Edge::Bottom, dock(0, 900, 1920, 960), 48), None);
+    fn bottom_target_is_a_band_of_the_dock_row() {
+        assert_eq!(
+            target_rect(Edge::Bottom, dock(-1920, 900, 0, 960), 48),
+            Some(dock(-984, 900, -936, 960))
+        );
     }
 
     #[test]
@@ -312,6 +346,66 @@ mod tests {
     fn a_band_larger_than_the_dock_stays_inside_it() {
         let rect = target_rect(Edge::Left, dock(0, 100, 56, 180), 480).unwrap();
         assert_eq!(rect, dock(0, 100, 56, 180));
+        let rect = target_rect(Edge::Bottom, dock(-10, 900, 10, 960), 48).unwrap();
+        assert_eq!(rect, dock(-10, 900, 10, 960));
+        assert_eq!(target_rect(Edge::Bottom, dock(0, 900, 0, 960), 48), None);
+    }
+
+    fn row(edge: Edge) -> RowLayout {
+        RowLayout {
+            launcher: true,
+            apps: logic::AppLayout {
+                count: 2,
+                pinned: 1,
+                edge,
+            },
+            order: logic::DEFAULT_ORDER,
+            tray: None,
+            status: logic::StatusPlacement {
+                group: [false; 4],
+                icons: [false; 4],
+            },
+            percent_width: 0.0,
+            edge,
+        }
+    }
+
+    #[test]
+    fn icon_rect_matches_bottom_layout_at_fractional_dpi() {
+        let row = row(Edge::Bottom);
+        let bar = dock(-400, 900, 0, 970);
+        assert_eq!(icon_rect(row, bar, 120, 1, 32.0), dock(-325, 913, -285, 953));
+        assert_eq!(icon_rect(row, bar, 120, 2, 32.0), dock(-264, 913, -224, 953));
+    }
+
+    #[test]
+    fn icon_rect_matches_side_layout_at_fractional_dpi() {
+        let left = dock(-1920, -200, -1860, 280);
+        let right = dock(-60, -200, 0, 280);
+        assert_eq!(
+            icon_rect(row(Edge::Left), left, 120, 1, 32.0),
+            dock(-1910, -104, -1870, -64)
+        );
+        assert_eq!(
+            icon_rect(row(Edge::Right), right, 120, 2, 32.0),
+            dock(-50, -28, -10, 12)
+        );
+    }
+
+    #[test]
+    fn windows_in_the_same_slot_share_a_rect_and_missing_windows_use_the_band() {
+        let first = dock(60, 910, 92, 942);
+        let second = dock(109, 910, 141, 942);
+        let band = dock(98, 900, 142, 956);
+        let target = Target {
+            band,
+            monitor: 1,
+            icons: vec![(10, first), (20, second), (30, first)],
+        };
+        assert_eq!(target.rect_for(10), first);
+        assert_eq!(target.rect_for(20), second);
+        assert_eq!(target.rect_for(30), first);
+        assert_eq!(target.rect_for(15), band);
     }
 
     #[test]
