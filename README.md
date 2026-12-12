@@ -126,6 +126,7 @@ The dock appears when the pointer touches its screen edge, and hides when you mo
 | Middle-click an app | Open a new window of it |
 | Hover an app | See previews of its windows. Click one to switch to it, middle-click to close it. |
 | Right-click an app | Pin or unpin it, minimize or close its windows, or open its Jump List |
+| Right-click the search button | Open the menu that <kbd>Win</kbd>+<kbd>X</kbd> or a right-click on Start opens |
 | <kbd>Win</kbd>+<kbd>1</kbd> to <kbd>Win</kbd>+<kbd>0</kbd> | Open or switch to the first ten apps. Add <kbd>Shift</kbd> for a new window. |
 | Drag an app sideways | Rearrange it; drop among pins to pin it, or among running apps to unpin it |
 | Drag the search button, a gap beside the apps, **⌄**, a status icon or the clock | Move that whole section |

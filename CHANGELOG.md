@@ -6,6 +6,7 @@ User-facing changes in each release. Each release on GitHub lists these notes an
 
 ### New
 
+- Right-click the dock's search button to open the menu that Win+X or a right-click on Start opens, with Device Manager, Terminal and the like. (#199, by @RayTrunk, fixes #183)
 - Press Ctrl+Y in the launcher to preview the selected file or folder in qlite or QuickLook. Wisp starts an installed previewer if needed. With qlite 0.1.9 or later, the launcher grows into the preview and back. (fixes #186)
 - A more compact dock. Apps sit closer together, with shorter dividers and a tighter status group. Side docks keep their spacing. The dock and launcher have a thin light border, brightest along the top. (#184)
 - A focus timer on the dock clock. Scroll over the clock to add or remove 5 minutes. The countdown replaces the time, and the clock lights up when it ends. (#185)

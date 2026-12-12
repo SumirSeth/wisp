@@ -275,8 +275,9 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
             }
         }
     }
-    // Injected desktop-switch chords (dock/desktops.rs) pass through unchanged
-    // and never change Tap, including their Win-down and Win-up events.
+    // Injected chords from the dock (dock/keys.rs), such as Ctrl+Win+Arrow and
+    // Win+X, pass through unchanged and never change Tap, including their
+    // Win-down and Win-up events.
     unsafe { CallNextHookEx(None, code, wparam, lparam) }
 }
 

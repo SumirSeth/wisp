@@ -21,6 +21,8 @@ mod focus;
 mod fullscreen;
 #[path = "dock/jump_lists.rs"]
 mod jump_lists;
+#[path = "dock/keys.rs"]
+mod keys;
 #[path = "dock/logic.rs"]
 pub(crate) mod logic;
 #[path = "dock/menu.rs"]
@@ -4409,7 +4411,12 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
                     s.close_flyout();
                     s.hide_windows();
                     let mut outside = None;
-                    if let Some(index) = s.hit(lp) {
+                    let hit = s.hit(lp);
+                    if hit == Some(0) {
+                        // The search button stands where Start would, so it
+                        // opens Start's right-click menu.
+                        keys::quick_link_menu();
+                    } else if let Some(index) = hit {
                         outside = s.menu_plan(index).map(|menu| Outside::AppMenu(Box::new(menu)));
                     } else {
                         match s.hit_part(lp) {
