@@ -366,7 +366,7 @@ impl Canvas<'_> {
         };
         self.draw_text(
             &heading,
-            rect(main, 22., width - INSET, 91.),
+            rect(main, 30., width - INSET, 118.),
             &self.fm.title,
             &p.text,
             None,
@@ -377,17 +377,17 @@ impl Canvas<'_> {
             for i in 0..3 {
                 let x = width - INSET - 74. + i as f32 * 26.;
                 self.fill(
-                    rect(x, 56., x + 22., 58.),
+                    rect(x, 66., x + 22., 68.),
                     1.,
                     if i <= step { &p.text } else { &p.divider },
                 );
             }
         } else {
-            self.draw_text("wisp.", rect(22., 17., 150., 49.), &self.fm.brand, &p.text, None, -1.08);
+            self.draw_text("wisp.", rect(24., 26., 160., 60.), &self.fm.brand, &p.text, None, -1.08);
             self.line(point(SIDEBAR - 0.5, 0.), point(SIDEBAR - 0.5, height), 1., &p.divider);
             self.text(
                 scene.footer,
-                rect(22., height - 45., 154., height - 12.),
+                rect(24., height - 52., 160., height - 18.),
                 &self.fm.hint,
                 &p.placeholder,
             );
