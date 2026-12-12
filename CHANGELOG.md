@@ -12,6 +12,10 @@ User-facing changes in each release. Each release on GitHub lists these notes an
 - Rest the pointer on the clock to see this month's calendar and when the timer ends. Add cities to `clock_zones` to show their time there too. (#185)
 - Bangs search a site from the launcher: type `!yt cats` or `cats !yt`. `!yt` alone opens YouTube, and typing `!g` lists the bangs that start with it. 57 common sites from Kagi's open list are built in, with Kagi's triggers. Add your own with `[[bangs]]` in the config, in Kagi's format; they win over the built-in ones. (#176, by @RayTrunk, fixes #95)
 
+### Fixes
+
+- Web apps installed from a Chromium browser, such as Helium, show their own icon in the dock instead of the browser's, also right after you install one. (fixes #194)
+
 ## 0.10.1 - 2026-12-10
 
 ### Fixes
