@@ -1757,8 +1757,11 @@ impl RowLayout {
             )
     }
 
-    /// Bounds of the uninterrupted run of standalone icons containing this item.
-    pub fn icon_span(self, item: StatusItem, scale: f32) -> Option<(f32, f32)> {
+    /// Only a hovered standalone icon activates its run's highlight and percentage labels.
+    pub fn hovered_icon_span(self, hover: Option<Part>, scale: f32) -> Option<(f32, f32)> {
+        let Some(Part::Icon(item)) = hover else {
+            return None;
+        };
         let mut start = None;
         let mut span = None;
         for (section, left, width) in self.sections(scale) {
@@ -2769,7 +2772,7 @@ mod tests {
                 let end = start + (2.0 * (28.0 + inner) + 2.0 * icon + 3.0 * inner) * scale;
                 for item in STATUS_ITEMS {
                     let part = Part::Icon(item);
-                    assert_eq!(row.icon_span(item, scale), Some((start, end)));
+                    assert_eq!(row.hovered_icon_span(Some(part), scale), Some((start, end)));
                     let left = row.part_left(part, scale).unwrap();
                     assert_eq!(row.part_hit(left, scale, row.parts(), scale), Some(part));
                     if left > start {
@@ -2825,6 +2828,11 @@ mod tests {
             }
             let bt = row.section_left(Section::Icon(StatusItem::Bluetooth), scale).unwrap();
             let wifi = row.section_left(Section::Icon(StatusItem::Wifi), scale).unwrap();
+            assert_eq!(row.hovered_icon_span(Some(Part::Status), scale), None);
+            assert!(
+                row.hovered_icon_span(Some(Part::Icon(StatusItem::Wifi)), scale)
+                    .is_some()
+            );
             let cross = 28.0 * scale;
             for offset in [0.5, 1.0, 1.5] {
                 let x = wifi.max(bt) - offset * scale;

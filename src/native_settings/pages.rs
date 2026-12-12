@@ -152,8 +152,8 @@ impl Settings {
                     );
                     add(
                         "dock_classic_spacing",
-                        "Classic dock spacing",
-                        "Use the wider spacing from v0.10.1 on the bottom dock.",
+                        "Wide dock spacing",
+                        "Add more space between icons on the bottom dock.",
                         Kind::Toggle(c.dock_classic_spacing),
                     );
                     add(

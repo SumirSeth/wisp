@@ -1519,9 +1519,8 @@ fn draw_status(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
         previous_right = Some(left + width);
     }
     let scale = frame.layout_scale;
-    if let Some(Part::Icon(item)) = *hover_part
-        && let Some((start, end)) = frame.layout.icon_span(item, scale)
-    {
+    let hovered_icons = frame.layout.hovered_icon_span(*hover_part, scale);
+    if let Some((start, end)) = hovered_icons {
         let mut color = p.row_selected;
         color.a *= crate::ease::smoothstep(*hover_part_level);
         if frame.edge.vertical() {
@@ -1633,7 +1632,7 @@ fn draw_status(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
         let upper = rect(left, UPPER.0 * frame.layout_scale, right, UPPER.1 * frame.layout_scale);
         let lower = rect(left, LOWER.0 * frame.layout_scale, right, LOWER.1 * frame.layout_scale);
         // Levels live in the glyphs; numbers appear on hover, or when they need attention.
-        let hovering = matches!(hover_part, Some(Part::Status | Part::Icon(_)));
+        let hovering = hovered_icons.is_some_and(|(start, end)| (start..end).contains(&left));
         let middle = rect(
             left,
             TILE_TOP * frame.layout_scale,

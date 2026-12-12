@@ -93,7 +93,7 @@ window_list = "thumbnails"
 # App icons in the dock, in DIPs (24 to 40).
 dock_icon_size = 32
 
-# Use the wider bottom dock spacing from v0.10.1.
+# Add more space between icons on the bottom dock.
 dock_classic_spacing = false
 
 # Sections from left to right. Drag a section in the dock to change this order.
