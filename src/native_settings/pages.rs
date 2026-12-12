@@ -169,7 +169,7 @@ impl Settings {
         let mut add_enabled = |id: &str, label: &str, hint: &str, kind, enabled| {
             rows.push(Control::new(id, label, hint, kind, enabled));
         };
-        add_enabled("group:where", "where", "", Kind::Heading, true);
+        add_enabled("group:where", "position", "", Kind::Heading, true);
         add_enabled("dock", "Show the dock", "", Kind::Toggle(c.dock), true);
         let edge_choices = [("bottom", "Bottom"), ("left", "Left"), ("right", "Right")];
         let edge_selected = edge_choices
@@ -222,11 +222,11 @@ impl Settings {
             Kind::Toggle(c.hide_taskbar),
             true,
         );
-        add_enabled("group:when", "when", "", Kind::Heading, true);
+        add_enabled("group:when", "visibility", "", Kind::Heading, true);
         add_enabled(
             "dock_autohide",
             "Keep the dock visible",
-            "Reserves space when the taskbar is hidden.",
+            "Windows won't cover the dock.",
             Kind::Toggle(!c.dock_autohide),
             c.dock,
         );
@@ -268,8 +268,8 @@ impl Settings {
         );
         add_enabled(
             "win_number_keys",
-            "Win+number for dock apps",
-            "Add Shift to start a new instance.",
+            "Win+number opens dock apps",
+            "Add Shift to open a new window.",
             Kind::Toggle(c.win_number_keys),
             c.dock,
         );
@@ -336,7 +336,7 @@ impl Settings {
             (
                 "backdrop",
                 "Backdrop",
-                "Solid appears at once.",
+                "",
                 vec![("acrylic", "Acrylic"), ("mica", "Mica"), ("solid", "Solid")],
                 c.backdrop.name(),
             ),
@@ -393,7 +393,7 @@ impl Settings {
         let color = self.shown_color();
         add(
             "preset",
-            "Dock color presets",
+            "Dock color",
             "",
             Kind::Select {
                 choices: PRESETS.iter().map(|s| (s.to_string(), s.to_string())).collect(),
@@ -410,8 +410,8 @@ impl Settings {
         );
         add(
             "picker",
-            "Custom dock color",
-            "Edit hex or RGBA. Opacity applies to Acrylic.",
+            "Custom color",
+            "Opacity applies to Acrylic.",
             Kind::Button(color.into()),
             tint_on,
         );
@@ -435,7 +435,7 @@ impl Settings {
                 );
             }
         }
-        add("group:spacing", "spacing", "", Kind::Heading, true);
+        add("group:spacing", "size", "", Kind::Heading, true);
         add(
             "dock_icon_size",
             "App icon size",
@@ -492,7 +492,7 @@ impl Settings {
             Kind::Toggle(c.clear_search),
             true,
         );
-        add("group:placement", "placement", "", Kind::Heading, true);
+        add("group:placement", "position", "", Kind::Heading, true);
         add(
             "position",
             "Launcher at the bottom",

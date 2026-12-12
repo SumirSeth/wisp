@@ -352,9 +352,9 @@ impl Canvas<'_> {
             paper.SetRadiusY((height * 0.9).max(1.));
             t.rt.FillRectangle(&bounds, paper);
         }
-        let (_, title, subtitle) = PAGES
+        let (_, title) = PAGES
             .iter()
-            .find(|&&(id, _, _)| id == scene.page)
+            .find(|&&(id, _)| id == scene.page)
             .copied()
             .unwrap_or(PAGES[0]);
         let heading = match scene.welcome {
@@ -364,13 +364,6 @@ impl Canvas<'_> {
             None if !self.query.is_empty() => "find.".into(),
             None => format!("{title}."),
         };
-        let sub = match scene.welcome {
-            Some(0) => "get started with wisp.",
-            Some(1) => "choose how to open wisp.",
-            Some(_) => "decide whether wisp starts with windows.",
-            None if !self.query.is_empty() => "settings that match your search.",
-            None => subtitle,
-        };
         self.draw_text(
             &heading,
             rect(main, 22., width - INSET, 91.),
@@ -379,13 +372,12 @@ impl Canvas<'_> {
             None,
             -2.9,
         );
-        self.text(sub, rect(main, 89., width - INSET, 111.), &self.fm.body, &p.subtext);
 
         if let Some(step) = scene.welcome {
             for i in 0..3 {
                 let x = width - INSET - 74. + i as f32 * 26.;
                 self.fill(
-                    rect(x, 99., x + 22., 101.),
+                    rect(x, 56., x + 22., 58.),
                     1.,
                     if i <= step { &p.text } else { &p.divider },
                 );
@@ -567,7 +559,7 @@ impl Canvas<'_> {
                 let knob = if self.dark && *on {
                     &p.background
                 } else if self.dark {
-                    &p.tile
+                    &p.subtext
                 } else {
                     &color(0xFFFFFF, 1.)
                 };

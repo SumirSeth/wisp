@@ -69,17 +69,17 @@ const LAUNCHER: usize = 2;
 const ABOUT: usize = 3;
 const WELCOME: usize = 4;
 const DOCK: usize = 5;
-const PAGES: [(usize, &str, &str); 5] = [
-    (GENERAL, "general", "shortcuts, startup, and updates."),
-    (DOCK, "dock", "the bar along the edge of your screen."),
-    (LAUNCHER, "launcher", "find apps, files, and more."),
-    (APPEARANCE, "appearance", "how the dock and launcher look."),
-    (ABOUT, "about", "version and project links."),
+const PAGES: [(usize, &str); 5] = [
+    (GENERAL, "general"),
+    (DOCK, "dock"),
+    (LAUNCHER, "launcher"),
+    (APPEARANCE, "appearance"),
+    (ABOUT, "about"),
 ];
 const SIDEBAR_COUNT: usize = PAGES.len() + 1;
 
 fn settings_page(id: usize) -> usize {
-    if PAGES.iter().any(|&(page, _, _)| page == id) {
+    if PAGES.iter().any(|&(page, _)| page == id) {
         id
     } else {
         GENERAL
@@ -101,8 +101,8 @@ pub fn page_arg(args: &[String]) -> usize {
             };
             PAGES
                 .iter()
-                .find(|&&(_, p, _)| p.eq_ignore_ascii_case(name))
-                .map(|&(id, _, _)| id)
+                .find(|&&(_, p)| p.eq_ignore_ascii_case(name))
+                .map(|&(id, _)| id)
         })
         .unwrap_or(GENERAL)
 }
@@ -438,7 +438,7 @@ impl Settings {
     fn rebuild(&mut self) {
         let mut sidebar = Vec::with_capacity(SIDEBAR_COUNT);
         sidebar.push(Control::new("find", "", "", Kind::Text(String::new()), true));
-        for (id, name, _) in PAGES {
+        for (id, name) in PAGES {
             sidebar.push(Control::new(
                 &format!("nav:{id}"),
                 name,
@@ -465,7 +465,7 @@ impl Settings {
             }
         }
         self.messages = messages;
-        for (index, (id, name, _)) in PAGES.into_iter().enumerate() {
+        for (index, (id, name)) in PAGES.into_iter().enumerate() {
             let mut rows = std::mem::take(&mut self.catalog[index]);
             rows.clear();
             if self.welcome.is_none() || index == 0 {
@@ -494,7 +494,7 @@ impl Settings {
         if self.welcome.is_some() {
             rows.extend(self.catalog[0].iter().skip(1).cloned());
         } else if query.is_empty() {
-            let index = PAGES.iter().position(|&(id, _, _)| id == self.page).unwrap_or(0);
+            let index = PAGES.iter().position(|&(id, _)| id == self.page).unwrap_or(0);
             rows.extend(self.catalog[index].iter().skip(1).cloned());
         } else {
             for catalog in &self.catalog {
@@ -1068,7 +1068,7 @@ impl Settings {
         let footer = if status.is_empty() {
             env!("CARGO_PKG_VERSION").into()
         } else {
-            format!("{} · {status}", env!("CARGO_PKG_VERSION"))
+            format!("{} Â· {status}", env!("CARGO_PKG_VERSION"))
         };
         let scene = visuals::Scene {
             size: (self.width, self.height),
@@ -1433,7 +1433,7 @@ mod tests {
         let index = s.config.file_search_exclude.iter().position(|v| v == "sample").unwrap();
         activate(&mut s, &format!("remove:{index}"), 1);
         assert!(!s.store.load().unwrap().file_search_exclude.contains(&"sample".into()));
-        for (page, _, _) in PAGES {
+        for (page, _) in PAGES {
             s.page = page;
             s.rebuild();
             let expected: Vec<_> = s
@@ -1718,7 +1718,7 @@ mod tests {
     }
     #[test]
     fn page_request_has_stable_bounded_wire_values() {
-        for (page, name, _) in PAGES {
+        for (page, name) in PAGES {
             assert_eq!(page_arg(&["--page".into(), name.to_uppercase()]), page);
             assert_eq!(settings_page(page), page);
         }
