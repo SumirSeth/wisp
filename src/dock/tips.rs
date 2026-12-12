@@ -4,6 +4,24 @@
 use super::*;
 
 impl State {
+    pub(super) fn over_card(&self, cursor: POINT) -> bool {
+        let mut rect = RECT::default();
+        self.card.is_some()
+            && unsafe { IsWindowVisible(self.tip) }.as_bool()
+            && unsafe { GetWindowRect(self.tip, &mut rect) }.is_ok()
+            && (rect.left..rect.right).contains(&cursor.x)
+            && (rect.top..rect.bottom).contains(&cursor.y)
+    }
+
+    pub(super) fn aiming_at_card(&self, now: Instant) -> bool {
+        let Some(clock) = self.part_rect(logic::Part::Clock) else {
+            return false;
+        };
+        let mut popup = RECT::default();
+        unsafe { GetWindowRect(self.tip, &mut popup) }.is_ok()
+            && self.card_aim.aiming_at_edge(now, clock, popup, self.scale(), self.edge)
+    }
+
     /// The pointer rests on `target`; its tooltip follows after a moment.
     pub(super) fn hover_tip(&mut self, target: Option<tray::Tip>) {
         // The open flyout already shows what the chevron's tooltip offers.
@@ -28,8 +46,11 @@ impl State {
     pub(super) fn hide_tip(&mut self) {
         self.tip_target = None;
         self.card = None;
+        self.card_hover = None;
+        self.card_aim.clear();
         self.desktop_pill = None;
         unsafe {
+            let _ = KillTimer(Some(self.hwnd), CARD_HIDE_TIMER);
             let _ = KillTimer(Some(self.hwnd), DESKTOP_TIMER);
             let _ = KillTimer(Some(self.hwnd), TIP_TIMER);
             let _ = ShowWindow(self.tip, SW_HIDE);
