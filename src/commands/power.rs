@@ -104,7 +104,14 @@ pub fn can_hibernate() -> bool {
 }
 
 fn supports_hibernate(capabilities: &SYSTEM_POWER_CAPABILITIES) -> bool {
-    capabilities.SystemS4 && capabilities.HiberFilePresent
+    // A reduced file only supports Fast Startup.
+    const HIBERFILE_TYPE_REDUCED: u8 = 1;
+    capabilities.SystemS4 && capabilities.HiberFilePresent && capabilities.HiberFileType != HIBERFILE_TYPE_REDUCED
+}
+
+pub(crate) fn can_sleep() -> bool {
+    let mut cap = SYSTEM_POWER_CAPABILITIES::default();
+    (unsafe { GetPwrCapabilities(&mut cap) }) && (cap.SystemS1 || cap.SystemS2 || cap.SystemS3 || cap.AoAc)
 }
 
 pub fn run(power: Power) -> Result<(), String> {
@@ -113,9 +120,7 @@ pub fn run(power: Power) -> Result<(), String> {
         match power {
             Power::Lock => LockWorkStation().map_err(error),
             Power::Sleep | Power::Hibernate => {
-                if power == Power::Hibernate {
-                    enable_shutdown_privilege()?;
-                }
+                enable_shutdown_privilege()?;
                 if SetSuspendState(power == Power::Hibernate, false, false) {
                     Ok(())
                 } else {
@@ -171,15 +176,17 @@ mod tests {
 
     #[test]
     fn hibernate_requires_s4_and_a_hibernation_file() {
-        for (system_s4, hiber_file_present, expected) in [
-            (false, false, false),
-            (false, true, false),
-            (true, false, false),
-            (true, true, true),
+        for (system_s4, hiber_file_present, file_type, expected) in [
+            (false, false, 0, false),
+            (false, true, 2, false),
+            (true, false, 0, false),
+            (true, true, 1, false),
+            (true, true, 2, true),
         ] {
             let capabilities = SYSTEM_POWER_CAPABILITIES {
                 SystemS4: system_s4,
                 HiberFilePresent: hiber_file_present,
+                HiberFileType: file_type,
                 ..Default::default()
             };
             assert_eq!(supports_hibernate(&capabilities), expected);

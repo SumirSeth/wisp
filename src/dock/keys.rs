@@ -3,17 +3,8 @@
 
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY,
-    VK_DOWN, VK_LEFT, VK_LWIN, VK_RIGHT, VK_RWIN, VK_UP, VK_X,
+    VK_DOWN, VK_LEFT, VK_LWIN, VK_RIGHT, VK_RWIN, VK_UP,
 };
-
-/// Opens Windows' Quick Link menu, the one Win+X or a right-click on Start
-/// opens. Explorer puts it where its Start button is, even while the taskbar
-/// is hidden.
-pub fn quick_link_menu() {
-    if let Err(error) = press(&[VK_LWIN, VK_X]) {
-        eprintln!("Dock Quick Link menu: {error}");
-    }
-}
 
 /// Presses `keys` in order and releases them in reverse. Fails while an
 /// elevated window has the focus, since Windows blocks the keys then.
@@ -70,10 +61,6 @@ mod tests {
         let none = KEYBD_EVENT_FLAGS::default();
         let ext = KEYEVENTF_EXTENDEDKEY;
         let up = KEYEVENTF_KEYUP;
-        assert_eq!(
-            keys(&chord(&[VK_LWIN, VK_X])),
-            [(VK_LWIN, ext), (VK_X, none), (VK_X, up), (VK_LWIN, ext | up)]
-        );
         assert_eq!(
             keys(&chord(&[VK_LCONTROL, VK_LWIN, VK_RIGHT])),
             [

@@ -173,7 +173,7 @@ fn is_other_file_manager(command: &str) -> bool {
 
 /// Uses an absolute path to avoid running a same-named executable in the
 /// current directory.
-fn system_tool(relative: &str) -> String {
+pub(crate) fn system_tool(relative: &str) -> String {
     let mut buf = [0u16; 260];
     let len = unsafe { GetWindowsDirectoryW(Some(&mut buf)) } as usize;
     let windows = if len > 0 && len < buf.len() {
@@ -184,7 +184,7 @@ fn system_tool(relative: &str) -> String {
     format!(r"{windows}\{relative}")
 }
 
-fn execute(file: &str, params: Option<&str>, admin: bool) -> Result<()> {
+pub(crate) fn execute(file: &str, params: Option<&str>, admin: bool) -> Result<()> {
     execute_with_verb(file, params, if admin { w!("runas") } else { w!("open") })
 }
 

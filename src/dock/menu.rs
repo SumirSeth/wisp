@@ -1,5 +1,4 @@
-//! The dock's menus: an app's right-click menu and the notification area's
-//! chevron menu. Both run with the dock's state released, see `Outside`.
+//! The dock's native popup menus run with its state released, see `Outside`.
 
 use windows::core::HSTRING;
 
@@ -15,6 +14,39 @@ const MENU_ADMIN: usize = 12;
 const MENU_LOCATION: usize = 13;
 const MENU_PROPERTIES: usize = 14;
 const MENU_END_TASK: usize = 15;
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum ContextHit {
+    QuickLink,
+    App(usize),
+    Part(logic::Part),
+}
+
+pub(super) fn context_hit(slot: Option<usize>, part: Option<logic::Part>) -> ContextHit {
+    match (slot, part) {
+        (Some(0), _) | (None, None) => ContextHit::QuickLink,
+        (Some(index), _) => ContextHit::App(index),
+        (None, Some(part)) => ContextHit::Part(part),
+    }
+}
+
+/// Returns the selected command and takes ownership of the menu and its submenus.
+pub(super) fn track_popup(hwnd: HWND, menu: HMENU, point: POINT, flags: TRACK_POPUP_MENU_FLAGS) -> usize {
+    unsafe {
+        let _ = SetForegroundWindow(hwnd);
+        let command = TrackPopupMenu(
+            menu,
+            TPM_RETURNCMD | TPM_NONOTIFY | flags,
+            point.x,
+            point.y,
+            None,
+            hwnd,
+            None,
+        );
+        let _ = DestroyMenu(menu);
+        command.0 as usize
+    }
+}
 
 /// An app's menu, built and ready to open.
 pub(super) struct AppMenu {
@@ -47,15 +79,7 @@ impl AppMenu {
             admin,
             owner,
         } = self;
-        let command = unsafe {
-            let point = cursor_pos().unwrap_or_default();
-            let _ = SetForegroundWindow(hwnd);
-            let command =
-                TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY, point.x, point.y, None, hwnd, None).0 as usize;
-            // DestroyMenu recursively destroys the attached submenu.
-            let _ = DestroyMenu(menu);
-            command
-        };
+        let command = track_popup(hwnd, menu, cursor_pos().unwrap_or_default(), TPM_LEFTBUTTON);
         match command {
             MENU_PIN => return Some(AfterMenu::TogglePin(id)),
             MENU_MINIMIZE => {
@@ -131,19 +155,7 @@ pub(super) fn chevron_track(hwnd: HWND, owner: HWND) {
         };
         let _ = AppendMenuW(menu, MF_STRING, 1, w!("Show taskbar"));
         let _ = AppendMenuW(menu, MF_STRING, 2, w!("Taskbar settings"));
-        let point = cursor_pos().unwrap_or_default();
-        let _ = SetForegroundWindow(hwnd);
-        let command = TrackPopupMenu(
-            menu,
-            TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
-            point.x,
-            point.y,
-            None,
-            hwnd,
-            None,
-        )
-        .0;
-        let _ = DestroyMenu(menu);
+        let command = track_popup(hwnd, menu, cursor_pos().unwrap_or_default(), TPM_RIGHTBUTTON);
         match command {
             1 => {
                 let _ = PostMessageW(Some(owner), WM_DOCK_SHOW_TASKBAR, WPARAM(0), LPARAM(0));
@@ -180,6 +192,21 @@ fn end_task_enabled() -> bool {
 }
 
 impl State {
+    pub(super) fn quick_link_menu(&mut self, mut point: POINT) -> Option<Outside> {
+        let mut rect = RECT::default();
+        // Ignore a right-button release outside the dock during mouse capture.
+        unsafe {
+            if GetClientRect(self.hwnd, &mut rect).is_err()
+                || !PtInRect(&rect, point).as_bool()
+                || !ClientToScreen(self.hwnd, &mut point).as_bool()
+            {
+                return None;
+            }
+        }
+        self.hide_tip();
+        Some(Outside::QuickLink { point, edge: self.edge })
+    }
+
     /// Closes what the chevron's menu would cover. The menu itself runs
     /// outside, see [`chevron_track`].
     pub(super) fn chevron_menu(&mut self) -> Outside {
@@ -328,6 +355,27 @@ impl State {
                     owner: self.owner,
                 })
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quick_link_uses_search_and_empty_space_without_stealing_other_hits() {
+        assert_eq!(context_hit(Some(0), None), ContextHit::QuickLink);
+        assert_eq!(context_hit(None, None), ContextHit::QuickLink);
+        assert_eq!(context_hit(Some(1), None), ContextHit::App(1));
+        for part in [
+            logic::Part::Status,
+            logic::Part::Clock,
+            logic::Part::Chevron,
+            logic::Part::Tray(0),
+        ] {
+            assert_eq!(context_hit(None, Some(part)), ContextHit::Part(part));
+            assert_eq!(context_hit(Some(1), Some(part)), ContextHit::App(1));
         }
     }
 }

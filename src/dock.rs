@@ -35,6 +35,8 @@ mod motion;
 pub(crate) mod pins;
 #[path = "dock/poll.rs"]
 mod poll;
+#[path = "dock/quick_link.rs"]
+mod quick_link;
 #[path = "dock/render.rs"]
 mod render;
 #[path = "dock/slide.rs"]
@@ -59,7 +61,7 @@ use fullscreen::{
     edge_blocked_by_fullscreen, fullscreen_foreground, is_fullscreen_on_monitor, is_shell_surface,
     sample_fullscreen_foreground, track_foreground, untrack_foreground,
 };
-use menu::{AppMenu, chevron_track};
+use menu::{AppMenu, ContextHit, chevron_track, context_hit};
 
 /// Reserved extent in DIPs at the default app icon size: a height across the
 /// bottom, a width down a side.
@@ -317,6 +319,7 @@ impl Item {
 enum Outside {
     AppMenu(Box<AppMenu>),
     Chevron { owner: HWND },
+    QuickLink { point: POINT, edge: logic::Edge },
     Launch(Launch),
 }
 
@@ -331,6 +334,10 @@ impl Outside {
             Outside::AppMenu(menu) => (*menu).track(hwnd),
             Outside::Chevron { owner } => {
                 chevron_track(hwnd, owner);
+                None
+            }
+            Outside::QuickLink { point, edge } => {
+                quick_link::track(hwnd, point, edge);
                 None
             }
             Outside::Launch(launch) => {
@@ -4498,26 +4505,22 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
                     s.finish_press(false);
                     s.close_flyout();
                     s.hide_windows();
-                    let mut outside = None;
-                    let hit = s.hit(lp);
-                    if hit == Some(0) {
-                        // The search button stands where Start would, so it
-                        // opens Start's right-click menu.
-                        keys::quick_link_menu();
-                    } else if let Some(index) = hit {
-                        outside = s.menu_plan(index).map(|menu| Outside::AppMenu(Box::new(menu)));
-                    } else {
-                        match s.hit_part(lp) {
-                            Some(part @ (logic::Part::Status | logic::Part::Icon(_))) => {
-                                if let Err(error) = crate::launch::open(s.status_items(part)[0].settings()) {
-                                    eprintln!("Dock sound settings: {error}");
-                                }
+                    let outside = match context_hit(s.hit(lp), s.hit_part(lp)) {
+                        ContextHit::QuickLink => s.quick_link_menu(lparam_point(lp)),
+                        ContextHit::App(index) => s.menu_plan(index).map(|menu| Outside::AppMenu(Box::new(menu))),
+                        ContextHit::Part(logic::Part::Chevron) => Some(s.chevron_menu()),
+                        ContextHit::Part(part @ (logic::Part::Status | logic::Part::Icon(_))) => {
+                            if let Err(error) = crate::launch::open(s.status_items(part)[0].settings()) {
+                                eprintln!("Dock sound settings: {error}");
                             }
-                            Some(logic::Part::Chevron) => outside = Some(s.chevron_menu()),
-                            Some(logic::Part::Tray(position)) => s.click_inline(position, Action::Menu),
-                            _ => {}
+                            None
                         }
-                    }
+                        ContextHit::Part(logic::Part::Tray(position)) => {
+                            s.click_inline(position, Action::Menu);
+                            None
+                        }
+                        ContextHit::Part(logic::Part::Clock) => None,
+                    };
                     s.finish_attention_scroll();
                     let target = s.hwnd;
                     drop(s);
