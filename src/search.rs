@@ -397,14 +397,20 @@ impl Searcher {
         // A bang takes over the query. `!` alone in a word stays the
         // matcher's "not" when it isn't a known bang.
         if let Some(found) = bangs::find(query, &config.bangs) {
-            results.push(bang_result(found.bang, &found.trigger, &found.query));
+            results.push(bang_result(
+                found.bang,
+                &found.trigger,
+                &found.query,
+                &config.search_url,
+            ));
             // A bang alone, such as `!g`, also lists the bangs that start with it.
             if found.query.is_empty() && !query.contains(char::is_whitespace) {
                 results.extend(
                     bangs::suggest(&found.trigger, &config.bangs, config.max_results)
                         .into_iter()
                         .filter(|(_, bang)| !std::ptr::eq(*bang, found.bang))
-                        .map(|(trigger, bang)| bang_result(bang, trigger, "")),
+                        .take(config.max_results.saturating_sub(1))
+                        .map(|(trigger, bang)| bang_result(bang, trigger, "", &config.search_url)),
                 );
             }
             return results;
@@ -417,7 +423,7 @@ impl Searcher {
             .map(|prefix| {
                 bangs::suggest(prefix, &config.bangs, BANG_SUGGESTIONS)
                     .into_iter()
-                    .map(|(trigger, bang)| bang_result(bang, trigger, ""))
+                    .map(|(trigger, bang)| bang_result(bang, trigger, "", &config.search_url))
                     .collect()
             })
             .unwrap_or_default();
@@ -492,9 +498,11 @@ impl Searcher {
 }
 
 /// Searches `bang`'s site for `query`, or opens the site without one.
-fn bang_result(bang: &Bang, trigger: &str, query: &str) -> ResultItem {
-    let url = bang.url(query);
-    let place = format!("!{trigger} \u{00B7} {}", host(&url).unwrap_or(&bang.d));
+fn bang_result(bang: &Bang, trigger: &str, query: &str, search_url: &str) -> ResultItem {
+    let url = bang.url(query, search_url);
+    // A site search names its site, not the search engine.
+    let site = if bang.searches_the_web() { None } else { host(&url) };
+    let place = format!("!{trigger} \u{00B7} {}", site.unwrap_or(&bang.d));
     if query.is_empty() {
         ResultItem::new(Kind::Bang, format!("Open {}", bang.name()), place, Action::Open(url)).verb("Open")
     } else {
@@ -791,7 +799,7 @@ mod tests {
             app("Visual Studio Code"),
             app("Windows Terminal"),
             app("Microsoft Edge"),
-            app("Edge Dev Tools"),
+            app("Edge Fixture Tools"),
         ];
         let mut searcher = Searcher::new();
         let mut titles = |query: &str| -> Vec<String> {
@@ -804,8 +812,8 @@ mod tests {
         };
         assert_eq!(titles("^vis"), ["Visual Studio Code"]);
         assert_eq!(titles("terminal$"), ["Windows Terminal"]);
-        assert_eq!(titles("'edge"), ["Microsoft Edge", "Edge Dev Tools"]);
-        assert_eq!(titles("'edge !dev"), ["Microsoft Edge"]);
+        assert_eq!(titles("'edge"), ["Microsoft Edge", "Edge Fixture Tools"]);
+        assert_eq!(titles("'edge !fixture"), ["Microsoft Edge"]);
     }
 
     #[test]
@@ -875,6 +883,16 @@ mod tests {
         assert_eq!(results[0].enter_label(), "Open");
         assert_eq!(results[0].action, Action::Open("https://www.google.com/".into()));
         assert!(results.len() > 1 && results[1..].iter().all(|r| r.title != "Open Google"));
+        // Yahoo owns the exact trigger, with YouTube first among suggestions.
+        let config = Config {
+            max_results: 2,
+            ..Config::default()
+        };
+        let results = searcher.search("!y", &[], &h, &config);
+        assert_eq!(
+            results.iter().map(|r| r.title.as_str()).collect::<Vec<_>>(),
+            ["Open Yahoo!", "Open YouTube"]
+        );
         // While a trigger is typed, matching bangs show.
         let results = searcher.search("!gm", &[], &h, &c);
         assert!(results.iter().any(|r| r.title == "Open Google Maps"));
