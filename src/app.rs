@@ -4044,6 +4044,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
         }
         WM_TIMER if capture::owns_timer(wparam.0) => capture::on_timer(hwnd, wparam.0),
         WM_APP_QUIT => unsafe {
+            crate::native_settings::close();
             let _ = DestroyWindow(hwnd);
         },
         WM_APP_RELOAD => {

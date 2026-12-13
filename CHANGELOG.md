@@ -18,6 +18,7 @@ User-facing changes in each release. Each release on GitHub lists these notes an
 ### Fixes
 
 - Windows minimize to and restore from their own dock icon on any dock edge, including the bottom. Windows without a visible icon animate to the middle of the dock.
+- Quitting, updating or installing Wisp while Settings is open takes a moment instead of about ten seconds. Installing from Settings no longer fails with "Wisp is still running".
 - Web apps installed from a Chromium browser, such as Helium, show their own icon in the dock instead of the browser's, also right after you install one. (fixes #194)
 - Adjacent standalone status icons share a hover highlight and keep their percentages visible across gaps. Hovering the grouped icons leaves standalone percentages hidden unless they need attention. (#197, by @lukas0711)
 - Settings comes to the foreground on the first click from Now. (#197, by @lukas0711)
