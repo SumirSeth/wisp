@@ -408,7 +408,7 @@ fn a_download_meets_an_installed_copy() {
 
 #[test]
 fn an_existing_copy_moves_into_the_install_folder() {
-    // Found by its settings, right after its own updater swapped it in place.
+    // Found by its startup entry, right after its own updater swapped it in place.
     let test = Sandbox::new();
     let settings = test.settings();
     let portable = test.copy(r"wisp-portable\wisp.exe", Some(NEWER));
@@ -466,17 +466,20 @@ fn an_existing_copy_moves_into_the_install_folder() {
     wait_for(|| !backup.exists());
     assert_eq!(fs::read_to_string(folder.join("notes.txt")).unwrap(), "mine");
 
-    // Settings without a startup entry: the move adds none, and an empty
-    // folder that was not made for Wisp stays.
+    // Settings alone outlive an uninstall, so they still get the dialog.
+    // Declined, Wisp opens from where it is.
     let test = Sandbox::new();
     test.settings();
     let portable = test.copy(r"Tools\wisp.exe", None);
     test.run(&portable, "cancel", &[]);
-    test.wait_for_log(&["start"]);
+    assert_eq!(test.log(), ["start"]);
+    assert!(portable.is_file() && !test.installed.exists() && !test.registered());
+    // Accepted, it installs without a startup entry and the copy stays.
+    test.run(&portable, "accept", &[]);
+    test.wait_for_log(&["start", "start"]);
+    assert!(test.installed.is_file() && test.registered());
     assert!(test.value("Run", w!("Wisp")).is_none());
-    wait_for(|| !portable.exists());
-    std::thread::sleep(Duration::from_secs(1));
-    assert!(portable.parent().unwrap().is_dir());
+    assert!(portable.is_file());
 }
 
 #[test]
@@ -613,7 +616,7 @@ fn uninstall_removes_only_what_the_install_added() {
     assert!(test.value("Run", w!("Wisp")).is_none());
     assert_eq!(fs::read_to_string(&settings).unwrap(), "keep me");
 
-    // With settings kept, the next download counts as an existing Wisp.
+    // With settings kept, the next download still asks.
     // Another copy that starts with Windows keeps doing so after an uninstall.
     let other = test.path("Another.exe");
     let stale = installed_dir.join("wisp-uninstall-4294001.exe");
@@ -621,7 +624,11 @@ fn uninstall_removes_only_what_the_install_added() {
     fs::write(&stale, "left behind").unwrap();
     let copy = test.copy("Copy.exe", None);
     test.run(&copy, "cancel", &[]);
-    test.wait_for_log(&["start", "start"]);
+    assert_eq!(test.log(), ["start", "start"]);
+    assert!(!test.registered());
+    test.run(&copy, "accept", &[]);
+    test.wait_for_log(&["start", "start", "start"]);
+    assert!(copy.is_file());
     assert!(!stale.exists());
     test.run_value(&other);
     test.run(&test.installed, "remove-settings", &["--uninstall"]);
@@ -632,7 +639,7 @@ fn uninstall_removes_only_what_the_install_added() {
 
     // Files the user put in the folder stay, and so does the folder.
     test.run(&test.download, "accept", &[]);
-    test.wait_for_log(&["start", "start", "start"]);
+    test.wait_for_log(&["start", "start", "start", "start"]);
     assert_eq!(test.value("Run", w!("Wisp")), Some(test.quoted_install()));
     fs::write(installed_dir.join("notes.txt"), "mine").unwrap();
     // A Start menu shortcut of the same name that opens another program stays as well.
