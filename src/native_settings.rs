@@ -160,6 +160,16 @@ pub fn record_hotkey(lp: LPARAM) -> bool {
         true
     })
 }
+/// Closes Settings as the person would, saving what is pending. Left open
+/// until the process ends, its window takes seconds to tear down.
+pub fn close() {
+    let hwnd = HANDLE.with(|h| h.get());
+    if !hwnd.is_invalid() {
+        unsafe {
+            let _ = SendMessageW(hwnd, WM_CLOSE, None, None);
+        }
+    }
+}
 pub fn open(page: usize) -> Result<()> {
     open_path(page, crate::config::Config::path(), None, false)
 }
