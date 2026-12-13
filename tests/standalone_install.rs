@@ -401,7 +401,8 @@ fn a_download_meets_an_installed_copy() {
     assert!(newer.is_file());
 
     // So does any copy with a version, over an installed file that has none.
-    fs::remove_file(test.installed.with_extension("exe.old")).unwrap();
+    // A copy started from the previous version may still be exiting.
+    wait_for(|| fs::remove_file(test.installed.with_extension("exe.old")).is_ok());
     fs::write(&test.installed, "not a program").unwrap();
     test.run(&older, "cancel", &[]);
     test.wait_for_log(&["start", "check", "check", "start", "start"]);
@@ -530,10 +531,20 @@ fn a_failed_install_restores_what_was_there() {
     let running = test.path("Running.exe");
     test.run_value(&running);
     fs::write(test.path("Programs"), "").unwrap();
-    let error = test.fail(&test.download, "accept", &running);
+    // Install was chosen in the question, so the error is shown and Wisp still opens.
+    let output = test
+        .command(&test.download, "accept", &[])
+        .env("WISP_INSTALL_TEST_RUNNING", &running)
+        .output()
+        .unwrap();
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{error}");
     assert!(error.contains("Cannot create the Start menu shortcut"), "{error}");
     // The Wisp that quit for the install is started again.
-    assert_eq!(test.log(), [format!("restart {}", running.display())]);
+    assert_eq!(
+        test.log(),
+        [format!("restart {}", running.display()), "start".to_owned()]
+    );
     assert!(!test.installed.parent().unwrap().exists() && !test.registered());
     assert_eq!(
         test.value("Run", w!("Wisp")),
@@ -568,11 +579,14 @@ fn a_failed_install_restores_what_was_there() {
 
 #[test]
 fn a_second_installer_exits_quietly() {
-    // Another installer holds the lock: nothing happens, and promptly.
+    // Another installer holds the lock: nothing is installed, and Wisp
+    // still opens promptly for someone who chose Install.
     let test = Sandbox::new();
     let lock = test.hold_lock();
     test.run_promptly(&test.download, "accept", &[]);
-    assert!(!test.installed.parent().unwrap().exists() && !test.registered() && test.log().is_empty());
+    assert!(!test.installed.parent().unwrap().exists() && !test.registered());
+    assert_eq!(test.log(), ["start"]);
+    fs::remove_file(test.path("launch.log")).unwrap();
     drop(lock);
 
     // Two launches at once end in one install.
@@ -803,6 +817,8 @@ fn promised(setup: Setup, start: Start, portable: bool, answer: &str, locked: bo
     // Only changes need the lock. Opening never waits for it.
     match wanted {
         Repairs => RunsUnrepaired,
+        // Someone who chose Install in the question still gets Wisp.
+        Installs if setup == Setup::Missing && start == Start::Plain => Runs,
         Installs | Uninstalls if start == Start::InstallButton => Refused,
         Installs | Uninstalls => Nothing,
         other => other,

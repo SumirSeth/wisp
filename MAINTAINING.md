@@ -49,7 +49,7 @@ Wisp uses [semantic versioning](https://semver.org). While the version is 0.x:
 
 To release:
 
-1. Open a release pull request that renames the `Unreleased` section of [CHANGELOG.md](CHANGELOG.md) to the version and date, adds a new empty `Unreleased` section, and bumps the version in `Cargo.toml`. Label it `release`.
+1. Open a release pull request that renames the `Unreleased` section of [CHANGELOG.md](CHANGELOG.md) to the version and date, adds a new empty `Unreleased` section, and bumps the version in `Cargo.toml` and `Cargo.lock`. Label it `release`. The release workflow stops if the tag doesn't match that version.
 2. Merge it once CI passes.
 3. Tag the merged commit on `main` and push the tag:
 

@@ -657,11 +657,18 @@ pub fn dispatch(args: &[String]) -> Result<bool, String> {
         }
         Launch::Repair | Launch::Install | Launch::Replace => {}
     }
+    // Someone who answered the question still gets a Wisp if installing fails.
+    let accepted = first == Launch::OfferInstall;
+    let busy = "Another install or update is running. Try again when it is done.";
     let Some(lock) = paths.lock(if first == Launch::Repair { 0 } else { LOCK_WAIT_MS }) else {
         // Another install or update is at work and will finish the job.
         return match first {
             Launch::Repair => paths.run_in_place(started),
-            _ if flag("--install") => Err("Another install or update is running. Try again when it is done.".into()),
+            _ if accepted => {
+                report_error(args, busy);
+                paths.run_in_place(started)
+            }
+            _ if flag("--install") => Err(busy.into()),
             _ => Ok(true),
         };
     };
@@ -674,7 +681,16 @@ pub fn dispatch(args: &[String]) -> Result<bool, String> {
             let _ = paths.register(state.own_version, true);
             return paths.run_in_place(started);
         }
-        Launch::Install => install(&paths, &source, state.own_version, Mode::Fresh)?,
+        Launch::Install => {
+            if let Err(error) = install(&paths, &source, state.own_version, Mode::Fresh) {
+                if !accepted {
+                    return Err(error);
+                }
+                report_error(args, &error);
+                drop(lock);
+                return paths.run_in_place(started);
+            }
+        }
         Launch::Replace => install(&paths, &source, state.own_version, Mode::Replace)?,
         // The installed copy went away while this one waited; nobody agreed to install.
         Launch::OfferInstall => {}
