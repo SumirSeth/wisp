@@ -47,6 +47,13 @@ Wisp uses [semantic versioning](https://semver.org). While the version is 0.x:
 - **Minor** (0.6.0) for new features or changed behavior.
 - **1.0** once the config and behavior are stable and Windows 10 is verified.
 
+Pace:
+
+- Aim for a minor release about every two weeks. Release a patch only for a real bug.
+- A minor release waits 3–5 days on Nightly first, with no changes to risky areas such as install, update or startup.
+- The release pull request only changes the version and changelog. Fixes land before it, and get their own time on Nightly.
+- Submit to winget and Scoop a day or two after a release, so a quick fix reaches package managers instead of the broken build.
+
 To release:
 
 1. Open a release pull request that renames the `Unreleased` section of [CHANGELOG.md](CHANGELOG.md) to the version and date, adds a new empty `Unreleased` section, and bumps the version in `Cargo.toml` and `Cargo.lock`. Label it `release`. The release workflow stops if the tag doesn't match that version.
