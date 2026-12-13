@@ -36,14 +36,27 @@ enum Installed {
     Elsewhere(Option<Version>),
 }
 
+/// What the person asked for by starting this copy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Intent {
+    /// A plain start, from a shortcut, the download or Windows sign-in.
+    Start,
+    /// A start with arguments, which serves a Wisp already running from here.
+    Open,
+    /// `--install`, from the button in Settings.
+    Install,
+    /// `--uninstall`, from Settings → Apps.
+    Uninstall,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Launch {
     Run,
     Repair,
     OfferInstall,
-    Migrate,
+    Install,
     Replace,
-    CheckForUpdates,
+    OpenInstalled,
     Uninstall,
     IgnoreUninstall,
 }
@@ -53,38 +66,37 @@ struct State {
     installed: Installed,
     registered: bool,
     own_version: Option<Version>,
-    /// Windows starts this copy with the user, or its own updater just
-    /// replaced it, so it moves without asking.
-    existing_user: bool,
-    /// The user chose to keep using this copy without installing it.
+    /// The person chose to use this copy without installing it.
     portable: bool,
 }
 
-fn decide(uninstall: bool, state: State) -> Launch {
-    match (uninstall, state.installed) {
-        (true, Installed::Here) => Launch::Uninstall,
-        (true, _) => Launch::IgnoreUninstall,
-        (false, Installed::Here) if state.registered => Launch::Run,
-        (false, Installed::Here) => Launch::Repair,
-        (false, Installed::Missing) if state.portable => Launch::Run,
-        (false, Installed::Missing) if state.existing_user => Launch::Migrate,
-        (false, Installed::Missing) => Launch::OfferInstall,
+/// Installing is always the person's choice: once a copy is installed it
+/// is the one that runs, and any other copy only hands over to it.
+fn decide(intent: Intent, state: State) -> Launch {
+    match (intent, state.installed) {
+        (Intent::Uninstall, Installed::Here) => Launch::Uninstall,
+        (Intent::Uninstall, _) => Launch::IgnoreUninstall,
+        (_, Installed::Here) if state.registered => Launch::Run,
+        (_, Installed::Here) => Launch::Repair,
+        (Intent::Open, _) => Launch::Run,
         // An installed copy with no readable version is replaced by one that has it.
-        (false, Installed::Elsewhere(installed))
+        (_, Installed::Elsewhere(installed))
             if state
                 .own_version
                 .is_some_and(|own| installed.is_none_or(|installed| own > installed)) =>
         {
             Launch::Replace
         }
-        (false, Installed::Elsewhere(_)) => Launch::CheckForUpdates,
+        (_, Installed::Elsewhere(_)) => Launch::OpenInstalled,
+        (Intent::Install, Installed::Missing) => Launch::Install,
+        (Intent::Start, Installed::Missing) if state.portable => Launch::Run,
+        (Intent::Start, Installed::Missing) => Launch::OfferInstall,
     }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
     Fresh,
-    Migrate,
     Replace,
 }
 
@@ -168,15 +180,6 @@ impl Locations {
         Ok(State {
             installed,
             registered: !uninstall && installed == Installed::Here && self.registered(own_version),
-            // Settings alone are not enough: they outlive an uninstall. Wisp
-            // 0.10 restarts an updated copy with no arguments, so the backup
-            // its update leaves is the only sign.
-            existing_user: !uninstall
-                && installed == Installed::Missing
-                && (self
-                    .run_target()
-                    .is_ok_and(|target| target.is_some_and(|target| same_path(&target, source)))
-                    || just_updated(source, own_version)),
             portable: !uninstall && installed == Installed::Missing && self.is_portable(source),
             own_version,
         })
@@ -488,15 +491,6 @@ fn same_path(a: &Path, b: &Path) -> bool {
             .is_some_and(|(a, b)| super::normalized(&a) == super::normalized(&b))
 }
 
-/// An in-place update leaves the previous, older Wisp beside the new one.
-fn just_updated(source: &Path, version: Option<Version>) -> bool {
-    let backup = suffixed(source, ".old");
-    fs::symlink_metadata(&backup).is_ok_and(|meta| meta.file_type().is_file())
-        && file_version(&backup)
-            .zip(version)
-            .is_some_and(|(backup, version)| backup < version)
-}
-
 fn suffixed(path: &Path, suffix: &str) -> PathBuf {
     let mut name = OsString::from(path);
     name.push(suffix);
@@ -538,6 +532,25 @@ pub fn report_error(args: &[String], error: &str) {
 
 /// Whether this exe runs from a folder an installer put it in: our own
 /// `Programs\Wisp*` folders, or Scoop and winget.
+/// Settings offers to install a copy that is not installed, when no
+/// installed copy exists yet.
+pub fn can_install() -> bool {
+    !cfg!(debug_assertions)
+        && !channel::NIGHTLY
+        && !installed_location()
+        && Locations::per_user().is_ok_and(|paths| !paths.exe.exists())
+}
+
+/// Installs the running copy from Settings. The new process closes this one.
+pub fn install_from_settings() -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    Command::new(exe)
+        .arg("--install")
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("Cannot start the install: {e}"))
+}
+
 pub fn installed_location() -> bool {
     if super::current_manager().is_some() {
         return true;
@@ -598,18 +611,25 @@ pub fn dispatch(args: &[String]) -> Result<bool, String> {
         _ => Locations::per_user()?,
     };
     let started = if flag("--check-updates-now") { "check" } else { "start" };
+    let mut intent = if uninstall {
+        Intent::Uninstall
+    } else if flag("--install") {
+        Intent::Install
+    } else if args.len() > 1 {
+        Intent::Open
+    } else {
+        Intent::Start
+    };
     // Decided without the lock, so a plain start never waits on an update
     // and no dialog is open while the lock is held.
-    let first = decide(uninstall, paths.state(&source, uninstall)?);
+    let first = decide(intent, paths.state(&source, uninstall)?);
     let mut remove_settings = false;
     match first {
         Launch::Run => return paths.run_in_place(started),
-        Launch::CheckForUpdates => return check_installed(&paths).map(|()| true),
+        Launch::OpenInstalled => return check_installed(&paths).map(|()| true),
         Launch::IgnoreUninstall => return Err("Run uninstall from the installed copy of Wisp.".into()),
-        // Opened with arguments, it serves a Wisp already running from here.
-        Launch::OfferInstall if args.len() > 1 => return paths.run_in_place(started),
         Launch::OfferInstall => match confirm_install(&paths)? {
-            Choice::Install => {}
+            Choice::Install => intent = Intent::Install,
             Choice::Portable => {
                 // Not being remembered only means the question comes back.
                 let _ = paths.keep_portable(&source);
@@ -628,42 +648,30 @@ pub fn dispatch(args: &[String]) -> Result<bool, String> {
                 None => return Ok(true),
             }
         }
-        // A copy opened with arguments, say for its Settings, belongs to a
-        // Wisp that is running from here. It moves on a plain start.
-        Launch::Migrate if args.len() > 1 => return paths.run_in_place(started),
-        Launch::Repair | Launch::Migrate | Launch::Replace => {}
+        Launch::Repair | Launch::Install | Launch::Replace => {}
     }
     let Some(lock) = paths.lock(if first == Launch::Repair { 0 } else { LOCK_WAIT_MS }) else {
-        // Another install or update is at work and will finish the job. A
-        // copy that is already someone's Wisp still opens.
+        // Another install or update is at work and will finish the job.
         return match first {
-            Launch::Repair | Launch::Migrate => paths.run_in_place(started),
+            Launch::Repair => paths.run_in_place(started),
+            _ if flag("--install") => Err("Another install or update is running. Try again when it is done.".into()),
             _ => Ok(true),
         };
     };
     // That other install may have changed everything while the dialog was open.
     let state = paths.state(&source, uninstall)?;
-    match decide(uninstall, state) {
+    match decide(intent, state) {
         Launch::Run => return paths.run_in_place(started),
         Launch::Repair => {
             // A Start menu or registry problem should not stop an installed Wisp from opening.
             let _ = paths.register(state.own_version, true);
             return paths.run_in_place(started);
         }
-        Launch::OfferInstall if first == Launch::OfferInstall => {
-            install(&paths, &source, state.own_version, Mode::Fresh)?;
-        }
+        Launch::Install => install(&paths, &source, state.own_version, Mode::Fresh)?,
+        Launch::Replace => install(&paths, &source, state.own_version, Mode::Replace)?,
         // The installed copy went away while this one waited; nobody agreed to install.
         Launch::OfferInstall => {}
-        Launch::Migrate => {
-            if migrate(&paths, &source, state.own_version).is_err() {
-                // An existing Wisp keeps working from its old folder.
-                drop(lock);
-                return paths.run_in_place("fallback");
-            }
-        }
-        Launch::Replace => install(&paths, &source, state.own_version, Mode::Replace)?,
-        Launch::CheckForUpdates => {
+        Launch::OpenInstalled => {
             // The installed app may need the lock for its own startup.
             drop(lock);
             check_installed(&paths)?;
@@ -678,9 +686,13 @@ fn install(paths: &Locations, source: &Path, version: Option<Version>, mode: Mod
     let folder = paths.exe.parent().unwrap();
     let mut source_file = fs::File::open(source).map_err(|e| format!("Cannot open the Wisp download: {e}"))?;
     let run_before = paths.run_command();
-    // Whichever copy is running, even one in another folder, makes way for the installed one.
-    let running = paths.quit_running()?;
     fs::create_dir_all(folder).map_err(|e| format!("Cannot create the Wisp folder: {e}"))?;
+    // Whichever copy is running, even one in another folder, makes way for the installed one.
+    let running = paths.quit_running().inspect_err(|_| {
+        if mode == Mode::Fresh {
+            let _ = fs::remove_dir(folder);
+        }
+    })?;
     let _ = stale_uninstallers(folder);
     let swapped = update::stage_and_swap(&paths.exe, |staged| io::copy(&mut source_file, staged).map(|_| ()));
     let result = swapped.clone().and_then(|()| {
@@ -695,41 +707,20 @@ fn install(paths: &Locations, source: &Path, version: Option<Version>, mode: Mod
         } else if swapped.is_ok() {
             // Nothing of a failed first install stays behind.
             let _ = paths.remove_registration();
-            if let Ok(Some(command)) = &run_before {
-                let _ = paths.set_run_command(command);
-            }
             let _ = remove_file(&paths.exe);
+        }
+        if let Ok(Some(command)) = &run_before {
+            let _ = paths.set_run_command(command);
+        }
+        if mode == Mode::Fresh {
             let _ = fs::remove_dir(folder);
         }
-        // The Wisp that made way comes back. A migrating copy opens itself instead.
-        if mode != Mode::Migrate
-            && let Some(exe) = &running
-        {
+        // The Wisp that made way comes back.
+        if let Some(exe) = &running {
             paths.restart_previous(exe);
         }
     }
     result
-}
-
-/// Moves an existing user's Wisp into the install folder, then removes the old copy.
-fn migrate(paths: &Locations, source: &Path, version: Option<Version>) -> Result<(), String> {
-    install(paths, source, version, Mode::Migrate)?;
-    // The installed copy is open now, so nothing left behind may fail this launch.
-    let _ = update::cleanup(source);
-    let mut leftover = vec![source.to_path_buf()];
-    for backup in [suffixed(source, ".old"), suffixed(source, ".new")] {
-        if fs::symlink_metadata(&backup).is_ok_and(|meta| meta.file_type().is_file()) && remove_file(&backup).is_err() {
-            leftover.push(backup);
-        }
-    }
-    // Only a folder made for Wisp goes, and only once it is empty.
-    let folder = source.parent().filter(|folder| {
-        folder
-            .file_name()
-            .is_some_and(|name| name.to_string_lossy().to_ascii_lowercase().starts_with("wisp"))
-    });
-    let _ = schedule_delete(&leftover, folder);
-    Ok(())
 }
 
 fn launcher() -> Result<Option<(HWND, Owned<HANDLE>, PathBuf)>, String> {
@@ -1030,59 +1021,54 @@ mod tests {
 
     #[test]
     fn launch_decision() {
+        use Intent::*;
         let own = Some([0, 10, 1, 0]);
         let older = Installed::Elsewhere(Some([0, 9, 99, 99]));
+        let same = Installed::Elsewhere(own);
         let newer = Installed::Elsewhere(Some([0, 10, 1, 1]));
-        for (uninstall, installed, registered, existing_user, expected) in [
-            (true, Installed::Here, false, false, Launch::Uninstall),
-            (true, Installed::Missing, false, true, Launch::IgnoreUninstall),
-            (true, Installed::Elsewhere(own), true, false, Launch::IgnoreUninstall),
-            (false, Installed::Here, true, false, Launch::Run),
-            (false, Installed::Here, false, true, Launch::Repair),
-            (false, Installed::Missing, false, false, Launch::OfferInstall),
-            (false, Installed::Missing, false, true, Launch::Migrate),
-            (false, older, true, false, Launch::Replace),
-            (false, older, true, true, Launch::Replace),
-            (false, Installed::Elsewhere(None), true, false, Launch::Replace),
-            (false, Installed::Elsewhere(own), true, true, Launch::CheckForUpdates),
-            (false, newer, true, false, Launch::CheckForUpdates),
+        let unknown = Installed::Elsewhere(None);
+        let missing = Installed::Missing;
+        let here = Installed::Here;
+        for (intent, installed, registered, portable, expected) in [
+            // Uninstall belongs to the installed copy.
+            (Uninstall, here, true, false, Launch::Uninstall),
+            (Uninstall, missing, false, true, Launch::IgnoreUninstall),
+            (Uninstall, same, false, false, Launch::IgnoreUninstall),
+            // The installed copy runs, whatever started it.
+            (Start, here, true, false, Launch::Run),
+            (Install, here, true, false, Launch::Run),
+            (Open, here, false, false, Launch::Repair),
+            // Arguments never install or hand over.
+            (Open, missing, false, false, Launch::Run),
+            (Open, older, false, false, Launch::Run),
+            // Another copy hands over to the installed one, updating it if newer.
+            (Start, older, false, false, Launch::Replace),
+            (Start, unknown, false, true, Launch::Replace),
+            (Install, older, false, false, Launch::Replace),
+            (Start, same, false, true, Launch::OpenInstalled),
+            (Install, newer, false, false, Launch::OpenInstalled),
+            // With nothing installed, only the person decides.
+            (Install, missing, false, true, Launch::Install),
+            (Start, missing, false, true, Launch::Run),
+            (Start, missing, false, false, Launch::OfferInstall),
         ] {
             let state = State {
                 installed,
                 registered,
                 own_version: own,
-                existing_user,
-                portable: false,
+                portable,
             };
-            assert_eq!(decide(uninstall, state), expected, "{state:?}");
+            assert_eq!(decide(intent, state), expected, "{intent:?} {state:?}");
         }
-        // A copy kept portable runs as it is, even when it starts with
-        // Windows, until an installed copy exists.
-        for (uninstall, installed, existing_user, expected) in [
-            (false, Installed::Missing, false, Launch::Run),
-            (false, Installed::Missing, true, Launch::Run),
-            (true, Installed::Missing, false, Launch::IgnoreUninstall),
-            (false, older, false, Launch::Replace),
-            (false, Installed::Elsewhere(own), false, Launch::CheckForUpdates),
-        ] {
+        // A copy with no readable version never replaces anything.
+        for installed in [same, unknown] {
             let state = State {
                 installed,
                 registered: false,
-                own_version: own,
-                existing_user,
-                portable: true,
-            };
-            assert_eq!(decide(uninstall, state), expected, "{state:?}");
-        }
-        for installed in [Installed::Elsewhere(own), Installed::Elsewhere(None)] {
-            let state = State {
-                installed,
-                registered: true,
                 own_version: None,
-                existing_user: false,
                 portable: false,
             };
-            assert_eq!(decide(false, state), Launch::CheckForUpdates);
+            assert_eq!(decide(Start, state), Launch::OpenInstalled);
         }
     }
 }
