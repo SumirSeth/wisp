@@ -585,6 +585,14 @@ impl Settings {
         if matches!(self.updates, Updates::Available(_)) {
             add("release-notes", "", "", Kind::Link("What's new".into()));
         }
+        if !self.preview && crate::install::standalone::can_install() {
+            add(
+                "install",
+                "Install Wisp",
+                "Adds Wisp to the Start menu and Settings → Apps.",
+                Kind::Button("Install".into()),
+            );
+        }
     }
     pub(super) fn shown_color(&self) -> &str {
         self.pending_color
@@ -729,6 +737,11 @@ impl Settings {
                     self.install_update();
                 } else if !self.preview {
                     self.check_updates();
+                }
+            }
+            "install" => {
+                if let Err(error) = crate::install::standalone::install_from_settings() {
+                    crate::util::error_box(&error);
                 }
             }
             "source" | "release-notes" => {
