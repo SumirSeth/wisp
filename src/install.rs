@@ -61,7 +61,17 @@ pub fn current_manager() -> Option<Manager> {
     let scoop = std::env::var_os("SCOOP").map(PathBuf::from);
     let detect = |path: &Path| manager(path, local.as_deref(), program_files.as_deref(), scoop.as_deref());
     // winget starts Wisp through a symlink in its Links folder, outside the package.
-    detect(&exe).or_else(|| detect(&std::fs::canonicalize(&exe).ok()?))
+    // A resolved exe path is long-form, so resolve the roots too: they may be
+    // 8.3 names or links themselves.
+    detect(&exe).or_else(|| {
+        let real = |root: &Option<PathBuf>| root.as_deref().and_then(|root| std::fs::canonicalize(root).ok());
+        manager(
+            &std::fs::canonicalize(&exe).ok()?,
+            real(&local).as_deref(),
+            real(&program_files).as_deref(),
+            real(&scoop).as_deref(),
+        )
+    })
 }
 
 /// Use Scoop's junction for Wisp autostart so upgrades can remove old versions.
