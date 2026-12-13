@@ -266,8 +266,11 @@ fn a_new_download_asks_before_it_installs() {
     let installed_dir = test.installed.parent().unwrap();
     let other = test.path("Another.exe");
     test.run_value(&other);
+    // Cancel opens Wisp this once and installs nothing.
     test.run(&test.download, "cancel", &[]);
-    assert!(!installed_dir.exists() && !test.shortcut().exists() && test.log().is_empty());
+    assert_eq!(test.log(), ["start"]);
+    assert!(!installed_dir.exists() && !test.shortcut().exists());
+    fs::remove_file(test.path("launch.log")).unwrap();
     assert_eq!(test.value("Run", w!("Wisp")), Some(format!("\"{}\"", other.display())));
     assert!(!test.registered());
 
@@ -421,8 +424,9 @@ fn an_existing_copy_asks_like_any_other() {
             test.run_value(&loose);
         }
         test.run(&loose, "cancel", &[]);
-        assert!(test.log().is_empty());
+        assert_eq!(test.log(), ["start"]);
         assert!(!test.installed.exists() && !test.registered());
+        fs::remove_file(test.path("launch.log")).unwrap();
 
         // Accepted, it installs; the copy, its folder and the settings stay.
         let original = fs::read(&loose).unwrap();
@@ -462,20 +466,21 @@ fn a_copy_used_without_installing_is_not_asked_again() {
         test.value("Run", w!("Wisp")),
         Some(format!("\"{}\"", portable.display()))
     );
-    // Another copy still asks.
+    // Another copy still asks; cancelled, it opens once and is not remembered.
     let other = test.copy(r"Downloads\wisp.exe", None);
     test.run(&other, "cancel", &[]);
-    assert_eq!(test.log(), ["start"; 4]);
+    assert_eq!(test.log(), ["start"; 5]);
+    assert_eq!(test.portable_list().trim(), portable.display().to_string());
 
     // Once Wisp is installed, the installed copy takes over: this newer
     // copy updates it, and one that is not newer asks it to check.
     test.run(&other, "accept", &[]);
-    test.wait_for_log(&["start"; 5]);
-    test.run(&portable, "cancel", &[]);
     test.wait_for_log(&["start"; 6]);
+    test.run(&portable, "cancel", &[]);
+    test.wait_for_log(&["start"; 7]);
     assert_eq!(fs::read(&test.installed).unwrap(), fs::read(&portable).unwrap());
     test.run(&other, "cancel", &[]);
-    test.wait_for_log(&["start", "start", "start", "start", "start", "start", "check"]);
+    test.wait_for_log(&["start", "start", "start", "start", "start", "start", "start", "check"]);
 }
 
 #[test]
@@ -624,10 +629,10 @@ fn uninstall_removes_only_what_the_install_added() {
     fs::write(&stale, "left behind").unwrap();
     let copy = test.copy("Copy.exe", None);
     test.run(&copy, "cancel", &[]);
-    assert_eq!(test.log(), ["start"]);
+    assert_eq!(test.log(), ["start", "start"]);
     assert!(!test.registered());
     test.run(&copy, "accept", &[]);
-    test.wait_for_log(&["start", "start"]);
+    test.wait_for_log(&["start", "start", "start"]);
     assert!(copy.is_file());
     assert!(!stale.exists());
     test.run_value(&other);
@@ -639,7 +644,7 @@ fn uninstall_removes_only_what_the_install_added() {
 
     // Files the user put in the folder stay, and so does the folder.
     test.run(&test.download, "accept", &[]);
-    test.wait_for_log(&["start", "start", "start"]);
+    test.wait_for_log(&["start", "start", "start", "start"]);
     assert_eq!(test.value("Run", w!("Wisp")), Some(test.quoted_install()));
     fs::write(installed_dir.join("notes.txt"), "mine").unwrap();
     // A Start menu shortcut of the same name that opens another program stays as well.
@@ -788,7 +793,8 @@ fn promised(setup: Setup, start: Start, portable: bool, answer: &str, locked: bo
         _ => match answer {
             "accept" => Installs,
             "portable" => KeptPortable,
-            _ => Nothing,
+            // Cancel opens Wisp this once, and remembers nothing.
+            _ => Runs,
         },
     };
     if !locked {
@@ -1052,22 +1058,23 @@ fn answer(test: &Sandbox, exe: &Path, args: &[&str], button: i32, tick: bool) {
 
 #[test]
 fn the_real_install_dialog_does_what_each_button_says() {
-    // Cancel, the close button and Esc: nothing opens, nothing changes.
+    // Cancel, the close button and Esc: Wisp opens this once; nothing is installed or remembered.
     let test = Sandbox::new();
     let loose = test.copy(r"Loose\wisp.exe", None);
     answer(&test, &loose, &[], 2, false);
-    assert!(test.log().is_empty() && !test.installed.exists() && test.portable_list().is_empty());
+    assert_eq!(test.log(), ["start"]);
+    assert!(!test.installed.exists() && test.portable_list().is_empty());
     // Use without installing: remembered, opens, and is not asked again.
     answer(&test, &loose, &[], 101, false);
-    assert_eq!(test.log(), ["start"]);
+    assert_eq!(test.log(), ["start", "start"]);
     assert!(!test.installed.exists());
     assert_eq!(test.portable_list().trim(), loose.display().to_string());
     test.run(&loose, "dialog", &[]);
-    assert_eq!(test.log(), ["start", "start"]);
+    assert_eq!(test.log(), ["start"; 3]);
     // Install, from another copy.
     let other = test.copy(r"Other\wisp.exe", None);
     answer(&test, &other, &[], 100, false);
-    test.wait_for_log(&["start", "start", "start"]);
+    test.wait_for_log(&["start"; 4]);
     assert!(test.registered() && test.installed.is_file());
 }
 

@@ -641,7 +641,8 @@ pub fn dispatch(args: &[String]) -> Result<bool, String> {
                 let _ = paths.keep_portable(&source);
                 return paths.run_in_place(started);
             }
-            Choice::Cancel => return Ok(true),
+            // Wisp still opens this once; the question comes back next time.
+            Choice::Cancel => return paths.run_in_place(started),
         },
         Launch::Uninstall => {
             let choice = if quiet(args) {
