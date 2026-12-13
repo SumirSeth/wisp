@@ -53,7 +53,7 @@ struct State {
     installed: Installed,
     registered: bool,
     own_version: Option<Version>,
-    /// This copy already ran as someone's Wisp, so it moves without asking.
+    /// Windows starts this copy with the user, so it moves without asking.
     existing_user: bool,
 }
 
@@ -164,12 +164,12 @@ impl Locations {
         Ok(State {
             installed,
             registered: !uninstall && installed == Installed::Here && self.registered(own_version),
+            // Settings alone are not enough: they outlive an uninstall.
             existing_user: !uninstall
                 && installed == Installed::Missing
-                && (self.settings.join("config.toml").is_file()
-                    || self
-                        .run_target()
-                        .is_ok_and(|target| target.is_some_and(|target| same_path(&target, source)))),
+                && self
+                    .run_target()
+                    .is_ok_and(|target| target.is_some_and(|target| same_path(&target, source))),
             own_version,
         })
     }
@@ -573,7 +573,12 @@ pub fn dispatch(args: &[String]) -> Result<bool, String> {
         Launch::IgnoreUninstall => return Err("Run uninstall from the installed copy of Wisp.".into()),
         Launch::OfferInstall => {
             if !confirm_install(&paths)? {
-                return Ok(true);
+                // Someone who already uses Wisp still gets it, just not installed.
+                return if paths.settings.join("config.toml").is_file() {
+                    paths.run_in_place(started)
+                } else {
+                    Ok(true)
+                };
             }
         }
         Launch::Uninstall => {
