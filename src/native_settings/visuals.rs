@@ -552,7 +552,8 @@ impl Canvas<'_> {
             Kind::Toggle(on) => {
                 let track = controls::right_field(&r, 34., 20.);
                 content_left = track.left;
-                let fill = if *on { fg } else { &p.divider };
+                let accent = if c.enabled { &p.accent } else { fg };
+                let fill = if *on { accent } else { &p.divider };
                 self.fill(track, 10., fill);
                 let x = if *on { track.right - 10. } else { track.left + 10. };
                 self.disc(x, mid + 1., 8.3, &color(0, 0.23));
@@ -678,7 +679,8 @@ impl Canvas<'_> {
             self.line(point(at, y + 7.), point(at, y + 11.), 1., &tick);
         }
         self.line(point(track.left, y), point(track.right, y), 2., &p.divider);
-        self.line(point(track.left, y), point(x, y), 2., &p.text);
+        let fill = if c.enabled { &p.accent } else { &p.placeholder };
+        self.line(point(track.left, y), point(x, y), 2., fill);
         self.disc(x, y + 1.5, 8.5, &color(0, 0.32));
         unsafe {
             self.target.metal.SetStartPoint(point(x - 6., y - 6.));
