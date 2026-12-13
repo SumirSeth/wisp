@@ -321,8 +321,14 @@ impl Locations {
             return quit(None);
         }
         #[cfg(any(debug_assertions, feature = "perf-trace"))]
-        if let Some(path) = std::env::var_os("WISP_INSTALL_TEST_RUNNING") {
-            return Ok(Some(PathBuf::from(path)));
+        {
+            if let Some(path) = std::env::var_os("WISP_INSTALL_TEST_RUNNING") {
+                return Ok(Some(PathBuf::from(path)));
+            }
+            // A stand-in Wisp window, quit for real, but only if it runs from this path.
+            if let Some(path) = std::env::var_os("WISP_INSTALL_TEST_QUIT") {
+                return quit(Some(Path::new(&path)));
+            }
         }
         Ok(None)
     }
@@ -530,8 +536,6 @@ pub fn report_error(args: &[String], error: &str) {
     }
 }
 
-/// Whether this exe runs from a folder an installer put it in: our own
-/// `Programs\Wisp*` folders, or Scoop and winget.
 /// Settings offers to install a copy that is not installed, when no
 /// installed copy exists yet.
 pub fn can_install() -> bool {
@@ -551,6 +555,8 @@ pub fn install_from_settings() -> Result<(), String> {
         .map_err(|e| format!("Cannot start the install: {e}"))
 }
 
+/// Whether this exe runs from a folder an installer put it in: our own
+/// `Programs\Wisp*` folders, or Scoop and winget.
 pub fn installed_location() -> bool {
     if super::current_manager().is_some() {
         return true;
@@ -915,7 +921,7 @@ enum Choice {
 }
 
 fn confirm_install(paths: &Locations) -> Result<Choice, String> {
-    let selected = if paths.test_root.is_some() {
+    let selected = if paths.test_root.is_some() && !test_shows_dialogs() {
         test_install_choice()
     } else {
         dialog(
@@ -945,7 +951,7 @@ fn test_install_choice() -> i32 {
 }
 
 fn confirm_uninstall(paths: &Locations) -> Result<Option<bool>, String> {
-    if paths.test_root.is_some() {
+    if paths.test_root.is_some() && !test_shows_dialogs() {
         return Ok(test_accepts());
     }
     let (selected, checked) = dialog(
@@ -956,6 +962,15 @@ fn confirm_uninstall(paths: &Locations) -> Result<Option<bool>, String> {
         w!("Also remove my Wisp settings"),
     )?;
     Ok((selected == CONFIRM).then_some(checked))
+}
+
+/// An isolated run that shows the real dialogs, for a test to answer.
+fn test_shows_dialogs() -> bool {
+    #[cfg(any(debug_assertions, feature = "perf-trace"))]
+    if std::env::var("WISP_INSTALL_TEST_ACTION").as_deref() == Ok("dialog") {
+        return true;
+    }
+    false
 }
 
 fn test_accepts() -> Option<bool> {
@@ -1018,6 +1033,89 @@ fn dialog(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every input there is, checked against the rules the flow promises.
+    #[test]
+    fn every_launch_keeps_the_promises() {
+        let own = [0, 10, 1, 0];
+        let installs = [
+            Installed::Here,
+            Installed::Missing,
+            Installed::Elsewhere(None),
+            Installed::Elsewhere(Some([0, 9, 99, 99])),
+            Installed::Elsewhere(Some(own)),
+            Installed::Elsewhere(Some([0, 10, 1, 1])),
+        ];
+        let mut checked = 0;
+        for intent in [Intent::Start, Intent::Open, Intent::Install, Intent::Uninstall] {
+            for installed in installs {
+                for (registered, portable, own_version) in [false, true]
+                    .into_iter()
+                    .flat_map(|r| [false, true].map(move |p| (r, p)))
+                    .flat_map(|(r, p)| [None, Some(own)].map(move |v| (r, p, v)))
+                {
+                    let state = State {
+                        installed,
+                        registered,
+                        own_version,
+                        portable,
+                    };
+                    let launch = decide(intent, state);
+                    let why = format!("{intent:?} {state:?} -> {launch:?}");
+                    let newer = match installed {
+                        Installed::Elsewhere(v) => own_version.is_some_and(|own| v.is_none_or(|v| own > v)),
+                        _ => false,
+                    };
+                    // Uninstall acts only from the installed copy, and only when asked.
+                    assert_eq!(
+                        launch == Launch::Uninstall,
+                        intent == Intent::Uninstall && installed == Installed::Here,
+                        "{why}"
+                    );
+                    if intent == Intent::Uninstall {
+                        assert!(matches!(launch, Launch::Uninstall | Launch::IgnoreUninstall), "{why}");
+                        continue;
+                    }
+                    // The installed copy always runs as itself.
+                    if installed == Installed::Here {
+                        let expected = if registered { Launch::Run } else { Launch::Repair };
+                        assert_eq!(launch, expected, "{why}");
+                        continue;
+                    }
+                    // Arguments never install, replace, ask or hand over.
+                    if intent == Intent::Open {
+                        assert_eq!(launch, Launch::Run, "{why}");
+                        continue;
+                    }
+                    // An installed copy is only ever replaced by a newer one, never downgraded.
+                    assert_eq!(launch == Launch::Replace, newer, "{why}");
+                    // Another copy otherwise hands over to the installed one.
+                    if matches!(installed, Installed::Elsewhere(_)) && !newer {
+                        assert_eq!(launch, Launch::OpenInstalled, "{why}");
+                    }
+                    // Nothing is installed fresh unless the person asked for it.
+                    assert_eq!(
+                        launch == Launch::Install,
+                        intent == Intent::Install && installed == Installed::Missing,
+                        "{why}"
+                    );
+                    // The question comes only for a plain start, nothing installed, not kept portable.
+                    assert_eq!(
+                        launch == Launch::OfferInstall,
+                        intent == Intent::Start && installed == Installed::Missing && !portable,
+                        "{why}"
+                    );
+                    // A copy kept portable runs as it is while nothing is installed.
+                    if intent == Intent::Start && installed == Installed::Missing && portable {
+                        assert_eq!(launch, Launch::Run, "{why}");
+                    }
+                    checked += 1;
+                }
+            }
+        }
+        // 4 intents x 6 install states x 8 combinations, minus those settled early.
+        assert_eq!(checked, 3 * 5 * 8 - 5 * 8);
+    }
 
     #[test]
     fn launch_decision() {
