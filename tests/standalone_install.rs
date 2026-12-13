@@ -12,10 +12,11 @@ use std::{
 
 use windows::{
     Win32::{
-        Foundation::{ERROR_FILE_NOT_FOUND, HANDLE},
-        System::{Registry::*, Threading::CreateMutexW},
+        Foundation::{ERROR_FILE_NOT_FOUND, HANDLE, HWND, LPARAM, LRESULT, WPARAM},
+        System::{LibraryLoader::GetModuleHandleW, Registry::*, Threading::CreateMutexW},
+        UI::WindowsAndMessaging::*,
     },
-    core::{HSTRING, Owned, PCWSTR, w},
+    core::{BOOL, HSTRING, Owned, PCWSTR, w},
 };
 
 struct Sandbox {
@@ -724,4 +725,465 @@ fn a_file_beside_the_download_is_not_loaded_as_a_system_dll() {
     assert!(output.status.success(), "{:?}", output.status);
     test.wait_for_log(&["start"]);
     assert_eq!(fs::read(&test.installed).unwrap(), fs::read(&download).unwrap());
+}
+
+// ---------------------------------------------------------------------------
+// Exhaustive matrix: every way Wisp can start, against every install state,
+// with and without a copy kept portable, with and without another install
+// holding the lock, and every dialog answer. Each case runs the real exe.
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Setup {
+    Missing,
+    Here,
+    HereUnregistered,
+    OlderElsewhere,
+    SameElsewhere,
+    NewerElsewhere,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Start {
+    Plain,
+    WithArguments,
+    InstallButton,
+    QuietUninstall,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Outcome {
+    /// Opens from where it is; nothing changes.
+    Runs,
+    /// Opens, after restoring its Apps entry.
+    Repairs,
+    /// Opens with its Apps entry left alone, because another install is busy.
+    RunsUnrepaired,
+    /// Remembered as portable, then opens.
+    KeptPortable,
+    /// This copy becomes the installed one, which then opens.
+    Installs,
+    /// The installed copy opens instead.
+    OpensInstalled,
+    Uninstalls,
+    /// Exits; nothing changes.
+    Nothing,
+    /// Exits with an error; nothing changes.
+    Refused,
+}
+
+/// The flow as the PR describes it, written out on its own.
+fn promised(setup: Setup, start: Start, portable: bool, answer: &str, locked: bool) -> Outcome {
+    use Outcome::*;
+    let installed_here = matches!(setup, Setup::Here | Setup::HereUnregistered);
+    let wanted = match start {
+        Start::QuietUninstall if installed_here => Uninstalls,
+        Start::QuietUninstall => Refused,
+        _ if setup == Setup::Here => Runs,
+        _ if setup == Setup::HereUnregistered => Repairs,
+        Start::WithArguments => Runs,
+        _ if setup == Setup::OlderElsewhere => Installs,
+        _ if matches!(setup, Setup::SameElsewhere | Setup::NewerElsewhere) => OpensInstalled,
+        Start::InstallButton => Installs,
+        _ if portable => Runs,
+        _ => match answer {
+            "accept" => Installs,
+            "portable" => KeptPortable,
+            _ => Nothing,
+        },
+    };
+    if !locked {
+        return wanted;
+    }
+    // Only changes need the lock. Opening never waits for it.
+    match wanted {
+        Repairs => RunsUnrepaired,
+        Installs | Uninstalls if start == Start::InstallButton => Refused,
+        Installs | Uninstalls => Nothing,
+        other => other,
+    }
+}
+
+impl Sandbox {
+    fn set_value(&self, key: &str, name: PCWSTR, value: &str) {
+        let value = HSTRING::from(value);
+        unsafe {
+            RegSetKeyValueW(
+                HKEY_CURRENT_USER,
+                &self.key(key),
+                name,
+                REG_SZ.0,
+                Some(value.as_ptr().cast()),
+                ((value.len() + 1) * 2) as u32,
+            )
+            .ok()
+            .unwrap();
+        }
+    }
+
+    fn portable_list(&self) -> String {
+        fs::read_to_string(self.path(r"settings\portable.txt")).unwrap_or_default()
+    }
+
+    /// Prepares an install state, and returns the copy to start.
+    fn prepare(&self, setup: Setup, portable: bool) -> PathBuf {
+        let loose = self.copy(r"Loose\wisp.exe", None);
+        match setup {
+            Setup::Missing => {}
+            Setup::Here | Setup::HereUnregistered => {
+                self.run(&self.download, "accept", &[]);
+                self.wait_for_log(&["start"]);
+                fs::remove_file(self.path("launch.log")).unwrap();
+                if setup == Setup::HereUnregistered {
+                    self.set_value("Uninstall", w!("DisplayVersion"), "0.0.0");
+                }
+            }
+            Setup::OlderElsewhere | Setup::SameElsewhere | Setup::NewerElsewhere => {
+                fs::create_dir_all(self.installed.parent().unwrap()).unwrap();
+                fs::copy(&self.download, &self.installed).unwrap();
+                // Registered as an install would, so opening it has nothing to repair.
+                let version = match setup {
+                    Setup::OlderElsewhere => {
+                        set_file_version(&self.installed, 0);
+                        "0.0.0"
+                    }
+                    Setup::NewerElsewhere => {
+                        set_file_version(&self.installed, NEWER);
+                        "999.0.0"
+                    }
+                    _ => env!("CARGO_PKG_VERSION"),
+                };
+                self.set_value("Uninstall", w!("DisplayName"), "Wisp");
+                self.set_value("Uninstall", w!("DisplayVersion"), version);
+            }
+        }
+        let source = if matches!(setup, Setup::Here | Setup::HereUnregistered) {
+            self.installed.clone()
+        } else {
+            loose
+        };
+        if portable {
+            fs::create_dir_all(self.path("settings")).unwrap();
+            fs::write(self.path(r"settings\portable.txt"), format!("{}\n", source.display())).unwrap();
+        }
+        source
+    }
+}
+
+fn run_case(setup: Setup, start: Start, portable: bool, answer: &str, locked: bool) {
+    let case = format!("{setup:?} {start:?} portable={portable} answer={answer} locked={locked}");
+    let test = Sandbox::new();
+    let source = test.prepare(setup, portable);
+    let source_bytes = fs::read(&source).unwrap();
+    let installed_before = fs::read(&test.installed).ok();
+    let registered_before = test.registered();
+    let portable_before = test.portable_list();
+    let args: &[&str] = match start {
+        Start::Plain => &[],
+        Start::WithArguments => &["--settings"],
+        Start::InstallButton => &["--install"],
+        Start::QuietUninstall => &["--uninstall", "--quiet"],
+    };
+    let lock = locked.then(|| test.hold_lock());
+    let output = test.command(&source, answer, args).output().unwrap();
+    drop(lock);
+    let outcome = promised(setup, start, portable, answer, locked);
+    assert_eq!(
+        output.status.success(),
+        outcome != Outcome::Refused,
+        "{case}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let unchanged = |test: &Sandbox| {
+        assert_eq!(
+            fs::read(&test.installed).ok(),
+            installed_before,
+            "{case}: installed copy"
+        );
+        assert_eq!(test.registered(), registered_before, "{case}: Apps entry");
+        assert_eq!(test.portable_list(), portable_before, "{case}: portable list");
+    };
+    match outcome {
+        Outcome::Runs | Outcome::RunsUnrepaired => {
+            assert_eq!(test.log(), ["start"], "{case}");
+            unchanged(&test);
+        }
+        Outcome::Repairs => {
+            assert_eq!(test.log(), ["start"], "{case}");
+            assert!(test.registered(), "{case}");
+        }
+        Outcome::KeptPortable => {
+            assert_eq!(test.log(), ["start"], "{case}");
+            assert!(!test.installed.exists(), "{case}");
+            assert_eq!(test.portable_list().trim(), source.display().to_string(), "{case}");
+        }
+        Outcome::Installs => {
+            test.wait_for_log(&["start"]);
+            assert_eq!(fs::read(&test.installed).unwrap(), source_bytes, "{case}");
+            assert!(
+                test.registered() && points_at(&test.shortcut(), &test.installed),
+                "{case}"
+            );
+            assert_eq!(test.portable_list(), portable_before, "{case}: portable list");
+        }
+        Outcome::OpensInstalled => {
+            test.wait_for_log(&["check"]);
+            unchanged(&test);
+        }
+        Outcome::Uninstalls => {
+            wait_for(|| !test.installed.exists());
+            assert!(!test.registered() && !test.shortcut().exists(), "{case}");
+        }
+        Outcome::Nothing | Outcome::Refused => {
+            std::thread::sleep(Duration::from_millis(300));
+            assert!(test.log().is_empty(), "{case}: {:?}", test.log());
+            unchanged(&test);
+        }
+    }
+    // No copy is ever moved or deleted, except the installed one by its own uninstall.
+    if source != test.installed {
+        assert_eq!(fs::read(&source).unwrap(), source_bytes, "{case}: source copy");
+    }
+    // Settings are never touched.
+    assert!(
+        !test.path(r"settings\config.toml").exists()
+            || fs::read_to_string(test.path(r"settings\config.toml")).unwrap() == "keep me"
+    );
+}
+
+#[test]
+fn every_launch_does_what_the_flow_promises() {
+    let setups = [
+        Setup::Missing,
+        Setup::Here,
+        Setup::HereUnregistered,
+        Setup::OlderElsewhere,
+        Setup::SameElsewhere,
+        Setup::NewerElsewhere,
+    ];
+    let starts = [
+        Start::Plain,
+        Start::WithArguments,
+        Start::InstallButton,
+        Start::QuietUninstall,
+    ];
+    let mut cases = Vec::new();
+    for setup in setups {
+        for start in starts {
+            for portable in [false, true] {
+                for locked in [false, true] {
+                    let asks = setup == Setup::Missing && start == Start::Plain && !portable;
+                    // A wrongly shown question would install with "accept", which the checks catch.
+                    let answers: &[&str] = if asks {
+                        &["accept", "portable", "cancel"]
+                    } else {
+                        &["accept"]
+                    };
+                    for &answer in answers {
+                        cases.push((setup, start, portable, answer, locked));
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(cases.len(), 6 * 4 * 2 * 2 + 2 * 2);
+    // Each case has its own folder, registry key and lock, so they run side by side.
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..6 {
+            scope.spawn(|| {
+                while let Some(&(setup, start, portable, answer, locked)) =
+                    cases.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+                {
+                    run_case(setup, start, portable, answer, locked);
+                }
+            });
+        }
+    });
+}
+
+// ---------------------------------------------------------------------------
+// The real dialogs, answered by posting to the test's own dialog window.
+
+const TDM_CLICK_BUTTON: u32 = WM_USER + 102;
+const TDM_CLICK_VERIFICATION: u32 = WM_USER + 113;
+
+fn dialog_of(pid: u32) -> Option<HWND> {
+    struct Search(u32, Option<HWND>);
+    unsafe extern "system" fn each(hwnd: HWND, data: LPARAM) -> BOOL {
+        let search = unsafe { &mut *(data.0 as *mut Search) };
+        let mut owner = 0;
+        unsafe { GetWindowThreadProcessId(hwnd, Some(&mut owner)) };
+        let mut class = [0u16; 16];
+        let len = unsafe { GetClassNameW(hwnd, &mut class) } as usize;
+        if owner == search.0
+            && unsafe { IsWindowVisible(hwnd) }.as_bool()
+            && class[..len] == *"#32770".encode_utf16().collect::<Vec<_>>()
+        {
+            search.1 = Some(hwnd);
+            return false.into();
+        }
+        true.into()
+    }
+    let mut search = Search(pid, None);
+    unsafe {
+        let _ = EnumWindows(Some(each), LPARAM(&raw mut search as isize));
+    }
+    search.1
+}
+
+/// Starts a copy that shows its real dialog, answers it, and waits for the copy to exit.
+fn answer(test: &Sandbox, exe: &Path, args: &[&str], button: i32, tick: bool) {
+    let mut child = test.command(exe, "dialog", args).spawn().unwrap();
+    let mut found = None;
+    wait_for(|| {
+        found = dialog_of(child.id());
+        found.is_some()
+    });
+    let hwnd = found.unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    unsafe {
+        if tick {
+            PostMessageW(Some(hwnd), TDM_CLICK_VERIFICATION, WPARAM(1), LPARAM(0)).unwrap();
+        }
+        PostMessageW(Some(hwnd), TDM_CLICK_BUTTON, WPARAM(button as usize), LPARAM(0)).unwrap();
+    }
+    assert!(child.wait().unwrap().success());
+}
+
+#[test]
+fn the_real_install_dialog_does_what_each_button_says() {
+    // Cancel, the close button and Esc: nothing opens, nothing changes.
+    let test = Sandbox::new();
+    let loose = test.copy(r"Loose\wisp.exe", None);
+    answer(&test, &loose, &[], 2, false);
+    assert!(test.log().is_empty() && !test.installed.exists() && test.portable_list().is_empty());
+    // Use without installing: remembered, opens, and is not asked again.
+    answer(&test, &loose, &[], 101, false);
+    assert_eq!(test.log(), ["start"]);
+    assert!(!test.installed.exists());
+    assert_eq!(test.portable_list().trim(), loose.display().to_string());
+    test.run(&loose, "dialog", &[]);
+    assert_eq!(test.log(), ["start", "start"]);
+    // Install, from another copy.
+    let other = test.copy(r"Other\wisp.exe", None);
+    answer(&test, &other, &[], 100, false);
+    test.wait_for_log(&["start", "start", "start"]);
+    assert!(test.registered() && test.installed.is_file());
+}
+
+#[test]
+fn the_real_uninstall_dialog_does_what_each_button_says() {
+    let test = Sandbox::new();
+    let settings = test.settings();
+    test.run(&test.download, "accept", &[]);
+    test.wait_for_log(&["start"]);
+    // Cancel keeps everything.
+    answer(&test, &test.installed, &["--uninstall"], 2, false);
+    assert!(test.installed.is_file() && test.registered());
+    // Uninstall keeps settings unless the box is ticked.
+    answer(&test, &test.installed, &["--uninstall"], 100, false);
+    wait_for(|| !test.installed.exists());
+    assert!(!test.registered() && settings.is_file());
+    test.run(&test.download, "accept", &[]);
+    test.wait_for_log(&["start", "start"]);
+    answer(&test, &test.installed, &["--uninstall"], 100, true);
+    wait_for(|| !test.installed.exists());
+    assert!(!settings.parent().unwrap().exists());
+}
+
+// ---------------------------------------------------------------------------
+// The real "close the running Wisp" step, against a stand-in Wisp window that
+// this test owns. The installer only closes a Wisp that runs from the path it
+// is told, so no real Wisp is ever touched.
+
+/// Run as its own process by the test below: a hidden Wisp launcher window
+/// that exits when asked to quit, as Wisp does.
+#[test]
+#[ignore = "helper process for a_running_wisp_is_closed_for_the_install"]
+fn stand_in_wisp() {
+    if std::env::var_os("WISP_STAND_IN").is_none() {
+        return;
+    }
+    const WM_APP_QUIT: u32 = WM_APP + 4;
+    unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+        if msg == WM_APP_QUIT {
+            unsafe { PostQuitMessage(0) };
+            return LRESULT(0);
+        }
+        unsafe { DefWindowProcW(hwnd, msg, w, l) }
+    }
+    unsafe {
+        let instance = GetModuleHandleW(None).unwrap();
+        let class = WNDCLASSW {
+            lpfnWndProc: Some(proc),
+            hInstance: instance.into(),
+            lpszClassName: w!("Wisp.Launcher"),
+            ..Default::default()
+        };
+        assert!(RegisterClassW(&class) != 0);
+        CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            w!("Wisp.Launcher"),
+            w!("stand-in"),
+            WS_POPUP,
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            Some(instance.into()),
+            None,
+        )
+        .unwrap();
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
+#[test]
+fn a_running_wisp_is_closed_for_the_install() {
+    // A real Stable Wisp would own the window class; never run beside one.
+    if unsafe { FindWindowW(w!("Wisp.Launcher"), None) }.is_ok() {
+        panic!("Quit Wisp (Stable) before running this test.");
+    }
+    let me = std::env::current_exe().unwrap();
+    let mut stand_in = Command::new(&me)
+        .args(["--exact", "stand_in_wisp", "--ignored", "--quiet"])
+        .env("WISP_STAND_IN", "1")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    wait_for(|| unsafe { FindWindowW(w!("Wisp.Launcher"), None) }.is_ok());
+
+    let test = Sandbox::new();
+    let portable = test.copy(r"USB\wisp.exe", None);
+    // Told about another path, the installer leaves the window alone.
+    let output = test
+        .command(&portable, "cancel", &["--install"])
+        .env("WISP_INSTALL_TEST_QUIT", test.path("Elsewhere.exe"))
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    test.wait_for_log(&["start"]);
+    assert!(
+        stand_in.try_wait().unwrap().is_none(),
+        "a Wisp from another folder was closed"
+    );
+
+    // The Settings button's install closes the Wisp it was started from first.
+    let test = Sandbox::new();
+    let portable = test.copy(r"USB\wisp.exe", None);
+    let output = test
+        .command(&portable, "cancel", &["--install"])
+        .env("WISP_INSTALL_TEST_QUIT", &me)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(stand_in.wait().unwrap().success());
+    test.wait_for_log(&["start"]);
+    assert!(test.registered() && test.installed.is_file());
 }
