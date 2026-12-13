@@ -4,12 +4,14 @@ User-facing changes in each release. Each release on GitHub lists these notes an
 
 ## Unreleased
 
+## 0.11.0 - 2026-12-14
+
 ### New
 
-- Run the download to install Wisp for your Windows account. Wisp appears in the Start menu and can be removed from **Settings → Apps**. Choose **Use without installing** to keep it where it is, and install it later from **Settings → General**. A Wisp you already use asks once after its update, and keeps its settings.
-- Settings has dedicated Dock and Launcher pages, a new light and dark design, and a search field that lets you change matching settings in place. Press / to open it.
+- Open the download to install Wisp for your Windows account. Wisp appears in the Start menu and can be removed from Windows **Settings → Apps**. Choose **Use without installing** to keep it where it is, and install it later from Wisp's **Settings → General**. A Wisp you already use asks once after this update, and keeps its settings. Opening a newer download updates the installed Wisp. (#204, #206, #208, #211)
+- Settings has dedicated Dock and Launcher pages, a new light and dark design, and a search field that lets you change matching settings in place. Press / to open it. Updates are under General. (#203)
 - Right-click the dock's search button or an empty spot on the dock to open the Win+X menu beside the dock, with Device Manager, Terminal and the like. (#199, by @RayTrunk, fixes #183)
-- Press Ctrl+Y in the launcher to preview the selected file or folder in qlite or QuickLook. Wisp starts an installed previewer if needed. With qlite 0.1.9 or later, the launcher grows into the preview and back. (fixes #186)
+- Press Ctrl+Y in the launcher to preview the selected file or folder in qlite or QuickLook. Wisp starts an installed previewer if needed. With qlite 0.1.9 or later, the launcher grows into the preview and back. (#196, fixes #186)
 - A more compact dock. Apps sit closer together, with shorter dividers and a tighter status group. Side docks keep their spacing. The dock and launcher have a thin light border, brightest along the top. (#184)
 - A focus timer on the dock clock. Scroll over the clock to add or remove 5 minutes. The countdown replaces the time, and the clock lights up when it ends. (#185)
 - Rest the pointer on the clock to see this month's calendar and when the timer ends. Add cities to `clock_zones` to show their time there too. (#185)
@@ -17,13 +19,21 @@ User-facing changes in each release. Each release on GitHub lists these notes an
 
 ### Fixes
 
-- Windows minimize to and restore from their own dock icon on any dock edge, including the bottom. Windows without a visible icon animate to the middle of the dock.
-- Quitting, updating or installing Wisp while Settings is open takes a moment instead of about ten seconds. Installing from Settings no longer fails with "Wisp is still running".
-- Web apps installed from a Chromium browser, such as Helium, show their own icon in the dock instead of the browser's, also right after you install one. (fixes #194)
+- Windows minimize to and restore from their own dock icon on any dock edge, including the bottom. Windows without a visible icon animate to the middle of the dock. (#201)
+- Quitting, updating or installing Wisp while Settings is open takes a moment instead of about ten seconds. Installing from Settings no longer fails with "Wisp is still running". (#210)
+- Web apps installed from a Chromium browser, such as Helium, show their own icon in the dock instead of the browser's, also right after you install one. (#198, fixes #194)
 - Adjacent standalone status icons share a hover highlight and keep their percentages visible across gaps. Hovering the grouped icons leaves standalone percentages hidden unless they need attention. (#197, by @lukas0711)
 - Settings comes to the foreground on the first click from Now. (#197, by @lukas0711)
 - Wide file extensions such as AZW3 fit inside their launcher icons. (#197, by @lukas0711)
 - The clock calendar stays open as you move the pointer to it and highlights the day under the pointer. (#197, by @lukas0711)
+- Tray icons no longer disappear and come back every few seconds for minutes after Wisp starts. (#191, based on a fix by @zohaib-a-ahmed, fixes #189)
+- Windows Search results no longer show the name or folder icon of the result above them. (#190)
+- A double-click in the launcher opens an app once, not twice. (#190)
+- Small touchpad scrolls add up in the launcher and dock instead of being lost. (#190)
+- The launcher's opening animation follows Windows' reduced motion setting. (#190)
+- Settings saves a slider when you pause or let go, and a text field when you press Enter or leave it. Rejected values show why. (#190)
+- **Start with Windows** works for Scoop installs. (#190)
+- Other Now actions no longer wait for a Wi-Fi scan. Config errors name the setting or line. (#190)
 
 ## 0.10.1 - 2026-12-10
 

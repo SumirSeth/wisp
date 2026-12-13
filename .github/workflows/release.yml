@@ -19,6 +19,14 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace
       - run: cargo build --release --workspace
+      # A tag that doesn't match the built version would publish a release that
+      # keeps offering itself as an update.
+      - name: Check the version
+        shell: pwsh
+        run: |
+          $tag = '${{ github.ref_name }}'.TrimStart('v')
+          $exe = (Get-Item target/release/wisp.exe).VersionInfo.ProductVersion
+          if ($exe -ne $tag) { throw "Tag ${{ github.ref_name }} does not match wisp.exe $exe. Bump Cargo.toml first." }
       # Releases are signed once the repository variable SIGNPATH_SIGNING_POLICY_SLUG
       # is set to the release policy, which uses the production certificate. It also
       # needs the variables SIGNPATH_ORGANIZATION_ID and SIGNPATH_PROJECT_SLUG, and the
@@ -80,7 +88,7 @@ jobs:
           $pulls = gh api "repos/${{ github.repository }}/releases/generate-notes" `
             -f tag_name="${{ github.ref_name }}" --jq .body
           $pulls = $pulls -join "`n"
-          $download = '**Download `wisp-${{ github.ref_name }}-x86_64.exe`** and run it. Settings is built in. The zip exists only for updates from 0.8.'
+          $download = '**Download `wisp-${{ github.ref_name }}-x86_64.exe`** and open it. Select **Install**, or **Use without installing** to keep it where it is. The zip is only for updating from Wisp 0.8.'
           "$download`n`n$section`n`n<details>`n<summary>Pull requests</summary>`n`n$pulls`n`n</details>`n" |
             Out-File -Encoding utf8 notes.md
       - name: Publish
