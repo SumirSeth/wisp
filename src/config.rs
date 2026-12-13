@@ -110,6 +110,7 @@ pub struct Config {
     pub hide_taskbar: bool,
     pub dock: bool,
     pub dock_autohide: bool,
+    pub dock_hotkey: String,
     pub dock_over_fullscreen: bool,
     /// The gap between the dock and its edge, 0 to 24 DIPs.
     pub dock_margin: u32,

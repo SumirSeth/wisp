@@ -148,7 +148,7 @@ impl State {
     /// Slides a hidden dock in to show the ended timer, unless a fullscreen
     /// app is in front. It stays while the clock is lit.
     fn reveal_for_timer(&mut self) {
-        if !self.visible || self.suspended || self.revealed {
+        if !self.visible || self.suspended || self.revealed || self.locked {
             return;
         }
         let cursor = (self.autohide && self.fixed.is_none()).then(|| cursor_pos().unwrap_or_default());

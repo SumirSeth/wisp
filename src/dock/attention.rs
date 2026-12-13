@@ -83,7 +83,7 @@ impl State {
     }
 
     pub(super) fn reveal_for_attention(&mut self, target: isize) {
-        if !self.visible || self.suspended {
+        if !self.visible || self.suspended || self.locked {
             self.attention_pulse = false;
             return;
         }

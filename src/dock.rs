@@ -603,6 +603,8 @@ struct State {
     /// Whether the dock hides until the pointer touches its screen edge. When
     /// false it stays on the primary screen.
     autohide: bool,
+    /// Locked hidden by the dock shortcut: does not reveal until unlocked.
+    locked: bool,
     over_fullscreen: bool,
     /// The gap between the dock and its screen edge, in DIPs at the default icon size.
     margin: f32,
@@ -936,6 +938,7 @@ pub struct Dock {
     state: Box<StateCell>,
     hooks: Vec<HWINEVENTHOOK>,
     autohide: Cell<bool>,
+    locked: Cell<bool>,
     app_icon_size: Cell<f32>,
     margin: Cell<f32>,
     edge: Cell<logic::Edge>,
@@ -1023,6 +1026,7 @@ impl Dock {
             listening: false,
             held: false,
             autohide: true,
+            locked: false,
             over_fullscreen: false,
             margin: logic::MARGIN,
             edge: logic::Edge::Bottom,
@@ -1144,6 +1148,7 @@ impl Dock {
             state,
             hooks: Vec::new(),
             autohide: Cell::new(true),
+            locked: Cell::new(false),
             app_icon_size: Cell::new(logic::DEFAULT_APP_ICON_SIZE),
             margin: Cell::new(logic::MARGIN),
             edge: Cell::new(logic::Edge::Bottom),
@@ -1559,7 +1564,7 @@ impl Dock {
             s.resolve_screen();
             s.sync_minimize_target();
             s.away = 0;
-            if !autohide && s.visible && !s.suspended && !s.revealed {
+            if !autohide && !s.locked && s.visible && !s.suspended && !s.revealed {
                 // Setting `revealed` alone would leave the slide hidden.
                 s.reveal();
             } else {
@@ -1644,7 +1649,7 @@ impl Dock {
             s.prune_attention();
             let active_attention = s.has_revealable_attention(None);
             // A dock that stays visible, or has an active-desktop prompt waiting, comes back in place.
-            s.revealed = !s.autohide || active_attention;
+            s.revealed = !s.locked && (!s.autohide || active_attention);
             if s.revealed {
                 s.anchor_reveal_screen();
             } else {
@@ -1715,7 +1720,48 @@ impl Dock {
     }
     /// Whether the dock stays on screen instead of auto-hiding.
     pub fn stays_visible(&self) -> bool {
-        !self.autohide.get()
+        !self.autohide.get() && !self.locked.get()
+    }
+
+    /// Toggles locking the dock hidden so it won't show up until unlocked.
+    pub fn toggle_locked(&mut self) -> bool {
+        let locked = !self.locked.get();
+        self.locked.set(locked);
+        self.update(Some("toggle_locked"), move |s| {
+            s.locked = locked;
+            if locked {
+                s.listen(false);
+                s.edge_previous = None;
+                s.edge_held = None;
+                s.reveal_at = None;
+                s.fullscreen_reveal = None;
+                s.attention_pulse = false;
+                if s.revealed || s.slide.is_some() {
+                    s.finish_press(false);
+                    s.close_flyout();
+                    s.hide_tip();
+                    s.hide_windows();
+                    s.hover = None;
+                    s.hover_part = None;
+                    s.revealed = false;
+                    s.radio_worker.hide();
+                    s.start_slide(1.0);
+                }
+                s.set_poll(QUIET_POLL_MS);
+            } else {
+                s.away = 0;
+                s.still_polls = 0;
+                s.start_poll(POLL_MS);
+                if s.visible && !s.suspended {
+                    if !s.autohide && !fullscreen_foreground() {
+                        s.reveal();
+                    } else if s.dodge_windows {
+                        s.update_dodge();
+                    }
+                }
+            }
+        });
+        locked
     }
 
     /// The room a dock that stays visible keeps along its edge of the primary
@@ -2639,7 +2685,7 @@ impl State {
 
     /// Slides the dock in once no window covers it. True when it revealed.
     fn update_dodge(&mut self) -> bool {
-        if !self.dodge_windows || self.suspended || !self.visible {
+        if !self.dodge_windows || self.suspended || !self.visible || self.locked {
             return false;
         }
         let rect = self.resting_rect();
@@ -2678,6 +2724,10 @@ impl State {
 
     /// The pointer moved while resting near the edge: follow it with the fast poll.
     fn wake(&mut self) {
+        if self.locked {
+            self.listen(false);
+            return;
+        }
         if self.listening {
             self.listen(false);
             self.still_polls = 0;
@@ -2687,6 +2737,9 @@ impl State {
 
     /// Shows the dock, or reverses an outgoing slide at its current position.
     fn reveal(&mut self) {
+        if self.locked {
+            return;
+        }
         let hidden = !self.revealed && self.slide.is_none();
         self.revealed = true;
         if hidden && !self.attention.is_empty() {

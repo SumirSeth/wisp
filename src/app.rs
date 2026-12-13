@@ -51,6 +51,7 @@ mod capture;
 mod preview;
 const CLASS_NAME: PCWSTR = crate::channel::LAUNCHER_CLASS;
 const HOTKEY_ID: i32 = 1;
+const DOCK_HOTKEY_ID: i32 = 2;
 /// How far left of a slider's track, in DIPs, a press still grabs it.
 const SLIDER_GRAB: f32 = 8.0;
 /// How far a notch of the wheel scrolls a surface, in DIPs.
@@ -342,6 +343,7 @@ pub fn run() -> Result<()> {
             config,
             config_mtime: Config::modified(),
             registered_hotkey: None,
+            registered_dock_hotkey: None,
             win_key_hook: None,
             tray_icon: small_icon,
             palette: Palette::new(true, true),
@@ -493,6 +495,8 @@ struct Launcher {
     config_mtime: Option<SystemTime>,
     /// Registered shortcut; may differ from `config.hotkey` if registration fails.
     registered_hotkey: Option<String>,
+    /// Registered dock lock shortcut; may differ from `config.dock_hotkey` if registration fails.
+    registered_dock_hotkey: Option<String>,
     win_key_hook: Option<crate::win_key::Hook>,
     tray_icon: HICON,
     palette: Palette,
@@ -760,6 +764,7 @@ impl Launcher {
         }
         if !capture::active() || util::perf::hook_on("WISP_CAPTURE_HOTKEY") {
             self.register_hotkey(true);
+            self.register_dock_hotkey(true);
         }
         preview::host::reclaim();
         preview::look_for_previewer();
@@ -832,6 +837,63 @@ impl Launcher {
         tray::set_tip(hwnd, &self.tooltip());
     }
 
+    fn register_dock_hotkey(&mut self, report_errors: bool) {
+        let spec = self.config.dock_hotkey.trim();
+        if !self.config.dock || spec.is_empty() {
+            if self.registered_dock_hotkey.take().is_some() {
+                unsafe {
+                    let _ = UnregisterHotKey(Some(self.hwnd), DOCK_HOTKEY_ID);
+                }
+            }
+            return;
+        }
+        if self.registered_dock_hotkey.as_deref() == Some(spec) {
+            return;
+        }
+        let wanted = match hotkey::parse(spec) {
+            Ok(hotkey) => hotkey,
+            Err(error) => {
+                if report_errors {
+                    tray::notify(self.hwnd, "Wisp config", &error, true);
+                }
+                return;
+            }
+        };
+        let hwnd = self.hwnd;
+        let register =
+            |hk: &hotkey::Hotkey| unsafe { RegisterHotKey(Some(hwnd), DOCK_HOTKEY_ID, hk.modifiers, hk.vk).is_ok() };
+
+        let previous = self.registered_dock_hotkey.take();
+        if previous.is_some() {
+            unsafe {
+                let _ = UnregisterHotKey(Some(hwnd), DOCK_HOTKEY_ID);
+            }
+        }
+        if register(&wanted) {
+            self.registered_dock_hotkey = Some(spec.to_owned());
+        } else {
+            if let Some(previous) = previous
+                && hotkey::parse(&previous).is_ok_and(|hk| register(&hk))
+            {
+                self.registered_dock_hotkey = Some(previous);
+            }
+            if report_errors {
+                let message = format!(
+                    "Windows could not register {spec}. Another app may use it. Change \"dock_hotkey\" in the config."
+                );
+                tray::notify(hwnd, "Could not register shortcut", &message, true);
+            }
+        }
+    }
+
+    fn toggle_dock_lock(&mut self) {
+        self.reload_config_if_changed();
+        if let Some(dock) = &mut self.dock {
+            dock.toggle_locked();
+            self.sync_reserve();
+        }
+    }
+
     fn sync_win_key(&mut self) {
         let options = (self.config.win_key, self.config.win_number_keys);
         if self.win_key_hook.as_ref().is_some_and(|hook| hook.options != options) {
@@ -883,6 +945,7 @@ impl Launcher {
         self.apply_theme();
         self.sync_win_key();
         self.register_hotkey(true);
+        self.register_dock_hotkey(true);
         // Search files again with the new settings.
         if file_search_changed {
             self.file_query = None;
@@ -1242,6 +1305,7 @@ impl Launcher {
         self.reload_config_if_changed();
         if !capture::active() || util::perf::hook_on("WISP_CAPTURE_HOTKEY") {
             self.register_hotkey(false);
+            self.register_dock_hotkey(false);
         }
         self.commands.refresh();
         self.animations_enabled = crate::theme::animations_enabled() && !util::perf::hook_on("WISP_REDUCED_MOTION");
@@ -3754,6 +3818,7 @@ impl Launcher {
         }
         unsafe {
             let _ = UnregisterHotKey(Some(self.hwnd), HOTKEY_ID);
+            let _ = UnregisterHotKey(Some(self.hwnd), DOCK_HOTKEY_ID);
         }
         let _span = util::perf::Span::new("quit_tray_icon");
         tray::remove(self.hwnd);
@@ -4020,9 +4085,13 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
         WM_NCACTIVATE => return unsafe { DefWindowProcW(hwnd, msg, wparam, LPARAM(-1)) },
         WM_NCHITTEST => return LRESULT(HTCLIENT as isize),
         WM_HOTKEY => {
-            util::perf::input("hotkey_to_content");
             if !crate::native_settings::record_hotkey(lparam) {
-                with_launcher(Launcher::toggle);
+                if wparam.0 as i32 == DOCK_HOTKEY_ID {
+                    with_launcher(Launcher::toggle_dock_lock);
+                } else {
+                    util::perf::input("hotkey_to_content");
+                    with_launcher(Launcher::toggle);
+                }
             }
         }
         WM_DOCK_NUMBER => {

@@ -69,6 +69,20 @@ impl State {
     /// `waiting`: a menu or a launch of the dock's is waiting on the user.
     pub(super) fn poll(&mut self, waiting: bool) {
         let _span = crate::util::perf::Span::new("dock_poll");
+        if self.locked {
+            self.listen(false);
+            self.edge_previous = None;
+            self.edge_held = None;
+            if self.revealed {
+                self.retract();
+                self.revealed = false;
+                unsafe {
+                    let _ = ShowWindow(self.hwnd, SW_HIDE);
+                }
+            }
+            self.set_poll(QUIET_POLL_MS);
+            return;
+        }
         let Some(mut cursor) = cursor_pos() else {
             self.edge_previous = None;
             return;
@@ -238,7 +252,7 @@ impl State {
     /// Checks sampled motion toward the dock's edge, with no hook or clipping.
     fn hold_edge_crossing(&mut self, cursor: &mut POINT) {
         let dragging = mouse_button_down();
-        if !self.visible || !self.autohide || self.suspended || self.held || dragging {
+        if !self.visible || !self.autohide || self.suspended || self.held || self.locked || dragging {
             self.edge_previous = None;
             self.edge_held = None;
             return;

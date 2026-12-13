@@ -66,6 +66,9 @@ dock = true
 # dock stays on the main screen and windows stop clear of it while the taskbar
 # is hidden.
 dock_autohide = true
+# Shortcut to lock the dock hidden so it won't show up, and press again to
+# unlock it. Leave empty to disable.
+dock_hotkey = "Alt+Shift+D"
 # Let the configured dock edge show the dock over fullscreen apps.
 dock_over_fullscreen = false
 # With autohide on, stay visible until a window overlaps the dock.

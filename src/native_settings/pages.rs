@@ -92,7 +92,7 @@ impl Settings {
             "",
             "",
             Kind::Button(
-                if self.recording {
+                if self.recording == Some("hotkey") {
                     "Press a shortcut..."
                 } else {
                     "Record"
@@ -242,6 +242,27 @@ impl Settings {
             "Show over fullscreen apps",
             "",
             Kind::Toggle(c.dock_over_fullscreen),
+            c.dock,
+        );
+        add_enabled(
+            "dock_hotkey",
+            "Lock hidden shortcut",
+            "Toggle hiding the dock so it won't show up. Leave empty to turn off.",
+            Kind::Text(c.dock_hotkey.clone()),
+            c.dock,
+        );
+        add_enabled(
+            "record_dock",
+            "",
+            "",
+            Kind::Button(
+                if self.recording == Some("dock_hotkey") {
+                    "Press a shortcut..."
+                } else {
+                    "Record"
+                }
+                .into(),
+            ),
             c.dock,
         );
         add_enabled("group:apps", "apps", "", Kind::Heading, true);
@@ -762,7 +783,7 @@ impl Settings {
                 }
             }
             "back" | "next" => {
-                self.recording = false;
+                self.recording = None;
                 if c.id == "next" && self.welcome == Some(2) {
                     unsafe {
                         let _ = PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
@@ -807,6 +828,11 @@ impl Settings {
         let text = self.editor.text().to_owned();
         match id.as_str() {
             "hotkey" => self.error = crate::hotkey::parse(&text).err(),
+            "dock_hotkey" => {
+                self.error = (!text.trim().is_empty())
+                    .then(|| crate::hotkey::parse(&text).err())
+                    .flatten();
+            }
             // Checked as it is typed, and saved when the field is left.
             "search_url" => self.error = crate::settings_config::validate_url(&text).err(),
             "dock_color_hex" | "red" | "green" | "blue" | "alpha" if !text.is_empty() => {
