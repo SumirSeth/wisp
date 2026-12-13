@@ -104,7 +104,7 @@ pub fn layout(controls: &mut [Control], width: f32, welcome: bool) -> f32 {
             continue;
         }
         if inline(&c.id) {
-            c.rect = if c.id == "record" {
+            c.rect = if matches!(c.id.as_str(), "record" | "record_dock") {
                 right_field(&previous, 120., 28.)
             } else {
                 rect(
@@ -195,7 +195,7 @@ pub fn slider_track(r: &D2D_RECT_F) -> D2D_RECT_F {
 pub fn text_field(c: &Control, r: &D2D_RECT_F) -> D2D_RECT_F {
     match c.id.as_str() {
         "find" => *r,
-        "hotkey" => {
+        "hotkey" | "dock_hotkey" => {
             let field = right_field(r, ((r.right - r.left) * 0.62).clamp(185., 280.), 28.);
             rect(field.left, field.top, field.right - 126., field.bottom)
         }
@@ -215,7 +215,7 @@ pub fn section(c: &Control) -> bool {
 }
 
 pub fn inline(id: &str) -> bool {
-    matches!(id, "record" | "add-folder")
+    matches!(id, "record" | "record_dock" | "add-folder")
 }
 
 pub fn is_channel(id: &str) -> bool {

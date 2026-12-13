@@ -124,6 +124,12 @@ fn validate_edit(key: &str, value: &Value) -> Result<(), String> {
         "hotkey" => {
             crate::hotkey::parse(value.as_str().ok_or("Shortcut must be text.")?)?;
         }
+        "dock_hotkey" => {
+            let spec = value.as_str().ok_or("Shortcut must be text.")?;
+            if !spec.trim().is_empty() {
+                crate::hotkey::parse(spec)?;
+            }
+        }
         "win_key" | "win_number_keys" if !value.is_bool() => return Err(format!("{key} must be true or false.")),
         "win_key" | "win_number_keys" => {}
         "search_url" => validate_url(value.as_str().ok_or("Search URL must be text.")?)?,
@@ -403,6 +409,7 @@ dock_apps = [\"old.app\"]
         let store = Store::new(dir.path().join("config.toml"));
         for (key, value) in [
             ("hotkey", Value::from("Ctrl")),
+            ("dock_hotkey", Value::from("Ctrl")),
             ("search_url", "https://example.com".into()),
             ("max_results", 0.into()),
             ("max_results", 21.into()),

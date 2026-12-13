@@ -121,7 +121,7 @@ struct Settings {
     extent: f32,
     page: usize,
     editor: Editor,
-    recording: bool,
+    recording: Option<&'static str>,
     dragging: Option<String>,
     error: Option<String>,
     autostart: bool,
@@ -150,7 +150,7 @@ struct Settings {
 pub fn record_hotkey(lp: LPARAM) -> bool {
     WINDOW.with(|w| {
         let Ok(mut w) = w.try_borrow_mut() else { return false };
-        let Some(s) = w.as_mut().filter(|s| s.recording) else {
+        let Some(s) = w.as_mut().filter(|s| s.recording.is_some()) else {
             return false;
         };
         s.key(((lp.0 as u32) >> 16) as u16);
@@ -263,7 +263,7 @@ fn open_path(page: usize, path: PathBuf, preview_dpi: Option<u32>, preview: bool
             extent: 0.,
             page: settings_page(page),
             editor: Editor::default(),
-            recording: false,
+            recording: None,
             dragging: None,
             error,
             autostart: system::autostart_enabled(),
@@ -659,8 +659,9 @@ impl Settings {
             // Leaving a field as it was saves nothing. With an error showing,
             // the save goes ahead, to clear the error or report it again.
             "hotkey" if text == self.config.hotkey && self.error.is_none() => {}
+            "dock_hotkey" if text == self.config.dock_hotkey && self.error.is_none() => {}
             "search_url" if text == self.config.search_url && self.error.is_none() => {}
-            "hotkey" | "search_url" => self.save(&id, text.into()),
+            "hotkey" | "dock_hotkey" | "search_url" => self.save(&id, text.into()),
             "folder" => {
                 self.folder = text;
                 self.rebuild();
@@ -690,7 +691,7 @@ impl Settings {
             self.page = p;
             self.filter.clear();
             self.scroll = 0.;
-            self.recording = false;
+            self.recording = None;
             self.rebuild();
             return;
         }
@@ -708,7 +709,11 @@ impl Settings {
                 }
             }
             "record" => {
-                self.recording = true;
+                self.recording = Some("hotkey");
+                self.rebuild();
+            }
+            "record_dock" => {
+                self.recording = Some("dock_hotkey");
                 self.rebuild();
             }
             "reload" => {
@@ -885,7 +890,7 @@ impl Settings {
         let next_id = next.and_then(|i| self.controls.get(i)).map(|c| c.id.clone());
         self.commit_text();
         let next = next_id.and_then(|id| self.controls.iter().position(|c| c.id == id && c.focusable()));
-        self.recording = false;
+        self.recording = None;
         self.focus = next;
         if let Some(c) = next.and_then(|i| self.controls.get(i)) {
             if c.id != "find"
@@ -908,9 +913,9 @@ impl Settings {
         let pressed = |key: VIRTUAL_KEY| unsafe { GetKeyState(key.0 as i32) < 0 };
         let shift = pressed(VK_SHIFT);
         let ctrl = pressed(VK_CONTROL);
-        if self.recording {
+        if let Some(target) = self.recording {
             if vk == VK_ESCAPE.0 {
-                self.recording = false;
+                self.recording = None;
                 self.rebuild();
                 return;
             }
@@ -958,8 +963,8 @@ impl Settings {
                 }
             }
             parts.push(key);
-            self.recording = false;
-            self.save("hotkey", parts.join("+").into());
+            self.recording = None;
+            self.save(target, parts.join("+").into());
             return;
         }
         if vk == VK_ESCAPE.0 && !self.filter.text().is_empty() {
@@ -1214,7 +1219,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             WM_ACTIVATE if wp.0 & 0xffff != WA_INACTIVE as usize => {
                 s.rebuild();
             }
-            WM_SYSKEYDOWN if !s.recording => return false,
+            WM_SYSKEYDOWN if s.recording.is_none() => return false,
             WM_KEYDOWN | WM_SYSKEYDOWN => s.key(wp.0 as u16),
             WM_CHAR => {
                 if s.focus
@@ -1229,7 +1234,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     .focus
                     .and_then(|i| s.controls.get(i))
                     .is_some_and(|c| matches!(c.kind, Kind::Text(_)));
-                if !s.recording {
+                if s.recording.is_none() {
                     if editing && s.active_editor().push_utf16(wp.0 as u16) {
                         s.text_changed();
                     } else if !editing && wp.0 == b'/' as usize && s.welcome.is_none() {
@@ -1297,7 +1302,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     .clamp(0., (s.extent - s.height).max(0.));
             }
             WM_KILLFOCUS => {
-                s.recording = false;
+                s.recording = None;
                 s.flush_slider();
                 s.commit_text();
             }
@@ -1363,7 +1368,7 @@ mod tests {
             extent: 0.,
             page: 0,
             editor: Editor::default(),
-            recording: false,
+            recording: None,
             dragging: None,
             error: None,
             autostart: false,
@@ -1740,6 +1745,25 @@ mod tests {
         s.commit_text();
         assert!(s.error.is_none());
         assert_eq!(s.store.load().unwrap().hotkey, "Ctrl+Shift+F12");
+        s.page = DOCK;
+        s.rebuild();
+        let i = s.controls.iter().position(|c| c.id == "dock_hotkey").unwrap();
+        s.focus_to(Some(i));
+        s.editor.select_all();
+        s.editor.insert("Ctrl");
+        s.commit_text();
+        assert!(s.error.is_some());
+        assert_eq!(s.store.load().unwrap().dock_hotkey, "Alt+Shift+D");
+        s.editor.select_all();
+        s.editor.insert("Ctrl+Alt+D");
+        s.commit_text();
+        assert!(s.error.is_none());
+        assert_eq!(s.store.load().unwrap().dock_hotkey, "Ctrl+Alt+D");
+        s.editor.select_all();
+        s.editor.insert("");
+        s.commit_text();
+        assert!(s.error.is_none());
+        assert_eq!(s.store.load().unwrap().dock_hotkey, "");
     }
     #[test]
     fn page_request_has_stable_bounded_wire_values() {
