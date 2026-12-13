@@ -53,8 +53,11 @@ struct State {
     installed: Installed,
     registered: bool,
     own_version: Option<Version>,
-    /// Windows starts this copy with the user, so it moves without asking.
+    /// Windows starts this copy with the user, or its own updater just
+    /// replaced it, so it moves without asking.
     existing_user: bool,
+    /// The user chose to keep using this copy without installing it.
+    portable: bool,
 }
 
 fn decide(uninstall: bool, state: State) -> Launch {
@@ -63,6 +66,7 @@ fn decide(uninstall: bool, state: State) -> Launch {
         (true, _) => Launch::IgnoreUninstall,
         (false, Installed::Here) if state.registered => Launch::Run,
         (false, Installed::Here) => Launch::Repair,
+        (false, Installed::Missing) if state.portable => Launch::Run,
         (false, Installed::Missing) if state.existing_user => Launch::Migrate,
         (false, Installed::Missing) => Launch::OfferInstall,
         // An installed copy with no readable version is replaced by one that has it.
@@ -164,14 +168,36 @@ impl Locations {
         Ok(State {
             installed,
             registered: !uninstall && installed == Installed::Here && self.registered(own_version),
-            // Settings alone are not enough: they outlive an uninstall.
+            // Settings alone are not enough: they outlive an uninstall. Wisp
+            // 0.10 restarts an updated copy with no arguments, so the backup
+            // its update leaves is the only sign.
             existing_user: !uninstall
                 && installed == Installed::Missing
-                && self
+                && (self
                     .run_target()
-                    .is_ok_and(|target| target.is_some_and(|target| same_path(&target, source))),
+                    .is_ok_and(|target| target.is_some_and(|target| same_path(&target, source)))
+                    || just_updated(source, own_version)),
+            portable: !uninstall && installed == Installed::Missing && self.is_portable(source),
             own_version,
         })
+    }
+
+    fn portable_list(&self) -> PathBuf {
+        self.settings.join("portable.txt")
+    }
+
+    fn is_portable(&self, source: &Path) -> bool {
+        fs::read_to_string(self.portable_list())
+            .is_ok_and(|list| list.lines().any(|line| same_path(Path::new(line.trim()), source)))
+    }
+
+    fn keep_portable(&self, source: &Path) -> io::Result<()> {
+        fs::create_dir_all(&self.settings)?;
+        let mut list = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.portable_list())?;
+        writeln!(list, "{}", source.display())
     }
 
     /// The Start menu shortcut is not part of this: once removed, it stays
@@ -462,6 +488,15 @@ fn same_path(a: &Path, b: &Path) -> bool {
             .is_some_and(|(a, b)| super::normalized(&a) == super::normalized(&b))
 }
 
+/// An in-place update leaves the previous, older Wisp beside the new one.
+fn just_updated(source: &Path, version: Option<Version>) -> bool {
+    let backup = suffixed(source, ".old");
+    fs::symlink_metadata(&backup).is_ok_and(|meta| meta.file_type().is_file())
+        && file_version(&backup)
+            .zip(version)
+            .is_some_and(|(backup, version)| backup < version)
+}
+
 fn suffixed(path: &Path, suffix: &str) -> PathBuf {
     let mut name = OsString::from(path);
     name.push(suffix);
@@ -571,16 +606,17 @@ pub fn dispatch(args: &[String]) -> Result<bool, String> {
         Launch::Run => return paths.run_in_place(started),
         Launch::CheckForUpdates => return check_installed(&paths).map(|()| true),
         Launch::IgnoreUninstall => return Err("Run uninstall from the installed copy of Wisp.".into()),
-        Launch::OfferInstall => {
-            if !confirm_install(&paths)? {
-                // Someone who already uses Wisp still gets it, just not installed.
-                return if paths.settings.join("config.toml").is_file() {
-                    paths.run_in_place(started)
-                } else {
-                    Ok(true)
-                };
+        // Opened with arguments, it serves a Wisp already running from here.
+        Launch::OfferInstall if args.len() > 1 => return paths.run_in_place(started),
+        Launch::OfferInstall => match confirm_install(&paths)? {
+            Choice::Install => {}
+            Choice::Portable => {
+                // Not being remembered only means the question comes back.
+                let _ = paths.keep_portable(&source);
+                return paths.run_in_place(started);
             }
-        }
+            Choice::Cancel => return Ok(true),
+        },
         Launch::Uninstall => {
             let choice = if quiet(args) {
                 Some(false)
@@ -880,29 +916,55 @@ const DELETE_SCRIPT: &str = r"
     }
 ";
 
-fn confirm_install(paths: &Locations) -> Result<bool, String> {
-    if paths.test_root.is_some() {
-        return Ok(test_accepts().is_some());
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Choice {
+    Install,
+    Portable,
+    Cancel,
+}
+
+fn confirm_install(paths: &Locations) -> Result<Choice, String> {
+    let selected = if paths.test_root.is_some() {
+        test_install_choice()
+    } else {
+        dialog(
+            w!("Install Wisp"),
+            w!("Wisp installs for your account. No admin rights needed."),
+            w!("Install"),
+            w!("Use without installing"),
+            PCWSTR::null(),
+        )?
+        .0
+    };
+    Ok(match selected {
+        CONFIRM => Choice::Install,
+        SECOND => Choice::Portable,
+        _ => Choice::Cancel,
+    })
+}
+
+fn test_install_choice() -> i32 {
+    #[cfg(any(debug_assertions, feature = "perf-trace"))]
+    match std::env::var("WISP_INSTALL_TEST_ACTION").as_deref() {
+        Ok("accept") => return CONFIRM,
+        Ok("portable") => return SECOND,
+        _ => {}
     }
-    dialog(
-        w!("Install Wisp"),
-        w!("Wisp installs for your account. No admin rights needed."),
-        w!("Install"),
-        PCWSTR::null(),
-    )
-    .map(|choice| choice.is_some())
+    IDCANCEL.0
 }
 
 fn confirm_uninstall(paths: &Locations) -> Result<Option<bool>, String> {
     if paths.test_root.is_some() {
         return Ok(test_accepts());
     }
-    dialog(
+    let (selected, checked) = dialog(
         w!("Uninstall Wisp"),
         PCWSTR::null(),
         w!("Uninstall"),
+        PCWSTR::null(),
         w!("Also remove my Wisp settings"),
-    )
+    )?;
+    Ok((selected == CONFIRM).then_some(checked))
 }
 
 fn test_accepts() -> Option<bool> {
@@ -915,12 +977,27 @@ fn test_accepts() -> Option<bool> {
     None
 }
 
-fn dialog(title: PCWSTR, content: PCWSTR, confirm: PCWSTR, checkbox: PCWSTR) -> Result<Option<bool>, String> {
-    const CONFIRM: i32 = 100;
-    let button = TASKDIALOG_BUTTON {
-        nButtonID: CONFIRM,
-        pszButtonText: confirm,
-    };
+const CONFIRM: i32 = 100;
+const SECOND: i32 = 101;
+
+/// Returns the button chosen and whether the checkbox was ticked.
+fn dialog(
+    title: PCWSTR,
+    content: PCWSTR,
+    confirm: PCWSTR,
+    second: PCWSTR,
+    checkbox: PCWSTR,
+) -> Result<(i32, bool), String> {
+    let buttons = [
+        TASKDIALOG_BUTTON {
+            nButtonID: CONFIRM,
+            pszButtonText: confirm,
+        },
+        TASKDIALOG_BUTTON {
+            nButtonID: SECOND,
+            pszButtonText: second,
+        },
+    ];
     let mut selected = 0;
     let mut checked = BOOL(0);
     unsafe {
@@ -936,15 +1013,15 @@ fn dialog(title: PCWSTR, content: PCWSTR, confirm: PCWSTR, checkbox: PCWSTR) -> 
             },
             pszMainInstruction: title,
             pszContent: content,
-            cButtons: 1,
-            pButtons: &button,
+            cButtons: if second.is_null() { 1 } else { 2 },
+            pButtons: buttons.as_ptr(),
             nDefaultButton: if checkbox.is_null() { CONFIRM } else { IDCANCEL.0 },
             pszVerificationText: checkbox,
             ..Default::default()
         };
         TaskDialogIndirect(&config, Some(&mut selected), None, Some(&mut checked)).map_err(|e| e.to_string())?;
     }
-    Ok((selected == CONFIRM).then_some(checked.as_bool()))
+    Ok((selected, checked.as_bool()))
 }
 
 #[cfg(test)]
@@ -975,6 +1052,25 @@ mod tests {
                 registered,
                 own_version: own,
                 existing_user,
+                portable: false,
+            };
+            assert_eq!(decide(uninstall, state), expected, "{state:?}");
+        }
+        // A copy kept portable runs as it is, even when it starts with
+        // Windows, until an installed copy exists.
+        for (uninstall, installed, existing_user, expected) in [
+            (false, Installed::Missing, false, Launch::Run),
+            (false, Installed::Missing, true, Launch::Run),
+            (true, Installed::Missing, false, Launch::IgnoreUninstall),
+            (false, older, false, Launch::Replace),
+            (false, Installed::Elsewhere(own), false, Launch::CheckForUpdates),
+        ] {
+            let state = State {
+                installed,
+                registered: false,
+                own_version: own,
+                existing_user,
+                portable: true,
             };
             assert_eq!(decide(uninstall, state), expected, "{state:?}");
         }
@@ -984,6 +1080,7 @@ mod tests {
                 registered: true,
                 own_version: None,
                 existing_user: false,
+                portable: false,
             };
             assert_eq!(decide(false, state), Launch::CheckForUpdates);
         }

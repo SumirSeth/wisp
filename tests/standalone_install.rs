@@ -466,20 +466,78 @@ fn an_existing_copy_moves_into_the_install_folder() {
     wait_for(|| !backup.exists());
     assert_eq!(fs::read_to_string(folder.join("notes.txt")).unwrap(), "mine");
 
-    // Settings alone outlive an uninstall, so they still get the dialog.
-    // Declined, Wisp opens from where it is.
+    // Found by the backup its own update left, with no startup entry: the
+    // move adds none.
     let test = Sandbox::new();
     test.settings();
-    let portable = test.copy(r"Tools\wisp.exe", None);
+    let portable = test.copy(r"wisp-portable\wisp.exe", Some(NEWER));
+    fs::copy(&test.download, portable.with_extension("exe.old")).unwrap();
     test.run(&portable, "cancel", &[]);
-    assert_eq!(test.log(), ["start"]);
-    assert!(portable.is_file() && !test.installed.exists() && !test.registered());
-    // Accepted, it installs without a startup entry and the copy stays.
-    test.run(&portable, "accept", &[]);
-    test.wait_for_log(&["start", "start"]);
+    test.wait_for_log(&["start"]);
     assert!(test.installed.is_file() && test.registered());
     assert!(test.value("Run", w!("Wisp")).is_none());
-    assert!(portable.is_file());
+    wait_for(|| !portable.parent().unwrap().exists());
+
+    // Settings alone outlive an uninstall, and a backup that is not older
+    // was not left by an update: both still ask. Cancel opens nothing.
+    let test = Sandbox::new();
+    test.settings();
+    let loose = test.copy(r"Tools\wisp.exe", None);
+    fs::copy(&test.download, loose.with_extension("exe.old")).unwrap();
+    test.run(&loose, "cancel", &[]);
+    assert!(test.log().is_empty());
+    assert!(loose.is_file() && !test.installed.exists() && !test.registered());
+    // Accepted, it installs without a startup entry and the copy stays.
+    test.run(&loose, "accept", &[]);
+    test.wait_for_log(&["start"]);
+    assert!(test.installed.is_file() && test.registered());
+    assert!(test.value("Run", w!("Wisp")).is_none());
+    assert!(loose.is_file());
+}
+
+#[test]
+fn a_copy_used_without_installing_is_not_asked_again() {
+    let test = Sandbox::new();
+    let portable = test.copy(r"USB\wisp.exe", None);
+    test.run(&portable, "portable", &[]);
+    assert_eq!(test.log(), ["start"]);
+    assert!(!test.installed.exists() && !test.registered());
+    // Not again, not when it starts with Windows, and not after an update.
+    test.run(&portable, "cancel", &[]);
+    test.run_value(&portable);
+    test.run(&portable, "cancel", &[]);
+    fs::copy(&test.download, portable.with_extension("exe.old")).unwrap();
+    set_file_version(&portable, NEWER);
+    test.run(&portable, "cancel", &[]);
+    assert_eq!(test.log(), ["start"; 4]);
+    assert!(portable.is_file() && !test.installed.exists());
+    assert_eq!(
+        test.value("Run", w!("Wisp")),
+        Some(format!("\"{}\"", portable.display()))
+    );
+    // Another copy still asks.
+    let other = test.copy(r"Downloads\wisp.exe", None);
+    test.run(&other, "cancel", &[]);
+    assert_eq!(test.log(), ["start"; 4]);
+
+    // Once Wisp is installed, the installed copy takes over: this newer
+    // copy updates it, and one that is not newer asks it to check.
+    test.run(&other, "accept", &[]);
+    test.wait_for_log(&["start"; 5]);
+    test.run(&portable, "cancel", &[]);
+    test.wait_for_log(&["start"; 6]);
+    assert_eq!(fs::read(&test.installed).unwrap(), fs::read(&portable).unwrap());
+    test.run(&other, "cancel", &[]);
+    test.wait_for_log(&["start", "start", "start", "start", "start", "start", "check"]);
+}
+
+#[test]
+fn a_copy_opened_with_arguments_never_asks() {
+    let test = Sandbox::new();
+    let loose = test.copy(r"Tools\wisp.exe", None);
+    test.run(&loose, "cancel", &["--settings"]);
+    assert_eq!(test.log(), ["start"]);
+    assert!(!test.installed.exists());
 }
 
 #[test]
@@ -624,10 +682,10 @@ fn uninstall_removes_only_what_the_install_added() {
     fs::write(&stale, "left behind").unwrap();
     let copy = test.copy("Copy.exe", None);
     test.run(&copy, "cancel", &[]);
-    assert_eq!(test.log(), ["start", "start"]);
+    assert_eq!(test.log(), ["start"]);
     assert!(!test.registered());
     test.run(&copy, "accept", &[]);
-    test.wait_for_log(&["start", "start", "start"]);
+    test.wait_for_log(&["start", "start"]);
     assert!(copy.is_file());
     assert!(!stale.exists());
     test.run_value(&other);
@@ -639,7 +697,7 @@ fn uninstall_removes_only_what_the_install_added() {
 
     // Files the user put in the folder stay, and so does the folder.
     test.run(&test.download, "accept", &[]);
-    test.wait_for_log(&["start", "start", "start", "start"]);
+    test.wait_for_log(&["start", "start", "start"]);
     assert_eq!(test.value("Run", w!("Wisp")), Some(test.quoted_install()));
     fs::write(installed_dir.join("notes.txt"), "mine").unwrap();
     // A Start menu shortcut of the same name that opens another program stays as well.
