@@ -41,7 +41,7 @@ Wisp is opinionated: the dock and the launcher are one window, the keyboard come
 - Calculates, runs commands and shows the time in any city.
 - Turns Wi-Fi, Bluetooth, Night Light and dark mode on or off, and controls volume, audio output, media and power.
 - Minimizes, maximizes or keeps on top the window you opened it over.
-- <kbd>Ctrl</kbd>+<kbd>Y</kbd> previews the selected file in qlite or QuickLook. Drag a result into another app to use it there.
+- <kbd>Ctrl</kbd>+<kbd>Y</kbd> previews the selected file in [qlite](https://github.com/DavidMoffatt-web/qlite) or QuickLook. Drag a result into another app to use it there.
 - Opens with the Windows key instead of Start, if you turn that on.
 
 ### Now
@@ -108,7 +108,7 @@ Apps you opened recently rank higher. With the box empty, the launcher shows the
 | <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Enter</kbd> | Run as administrator |
 | <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>E</kbd> | Show in File Explorer |
 | <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>C</kbd> | Copy the path |
-| <kbd>Ctrl</kbd>+<kbd>Y</kbd> | Preview the selected file or folder in qlite or QuickLook. Start an installed previewer if needed. |
+| <kbd>Ctrl</kbd>+<kbd>Y</kbd> | Preview the selected file or folder in [qlite](https://github.com/DavidMoffatt-web/qlite) or QuickLook. Start an installed previewer if needed. |
 | <kbd>Esc</kbd> | Close |
 
 To pin an app, select its result, press <kbd>Tab</kbd>, then choose **Pin to dock**.
