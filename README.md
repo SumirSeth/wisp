@@ -5,7 +5,7 @@
 <h1 align="center">Wisp</h1>
 
 <p align="center">
-  <b>A fast launcher for Windows, with a dock that can replace the taskbar.</b>
+  <b>A fast, lean, opinionated dock and launcher for Windows, in one 3 MB program.</b>
 </p>
 
 <p align="center">
@@ -19,24 +19,40 @@
   <img src="assets/dock-to-launcher.webp" width="700" alt="The dock slides up, then grows into the launcher">
 </p>
 
-Wisp is a keyboard launcher for Windows 11: press <kbd>Alt</kbd>+<kbd>Space</kbd>, type, press <kbd>Enter</kbd>. Its optional dock hides the taskbar and takes its place, and grows into the launcher when you open it.
+Wisp replaces the Windows taskbar with a dock. Press <kbd>Alt</kbd>+<kbd>Space</kbd> and the dock grows into a launcher: type to open an app, a file, a window, a setting or a web search, with bangs such as `!yt cats`.
 
-Wisp is one 2.9 MB executable, written in Rust with Win32 and Direct2D. It needs no .NET, web view or PowerToys.
+Wisp is opinionated: the dock and the launcher are one window, the keyboard comes first, and a feature ships only if Wisp stays fast. The 3 MB holds a dock, a launcher, the Now panel, file search, a calculator, 10,875 bangs, a focus timer and file previews. Wisp is written in Rust and needs no .NET, web view or PowerToys.
 
 ## Features
 
-- **Launcher**: finds apps, files and open windows, calculates, runs commands, and searches the web.
-- **File search**: file names from the Windows Search index, or from [Everything](https://www.voidtools.com/) on every drive when it's running.
-- **System commands**: Wi-Fi, Bluetooth, volume, audio output, media, Night Light, dark mode, power, and the window you opened the launcher over.
-- **Dock**: running and pinned apps, with window previews on hover and Jump Lists on right-click. It sits on the bottom, left or right edge, and autohides or stays visible.
-- **Status**: sound, battery, Wi-Fi and Bluetooth, grouped, as separate icons, or hidden.
-- **Clock**: a focus timer, and a card with this month's calendar and the time in other cities.
-- **Tray icons**: the same icons and clicks as on the taskbar.
-- **Arrange it**: drag apps and whole sections of the dock into any order.
-- **Now**: a panel for time, battery, Wi-Fi networks, Bluetooth devices, brightness, volume and media.
-- **Look**: light and dark themes, acrylic, mica or solid backdrops, and your own dock and highlight colors.
-- **Win key**: optionally opens Wisp instead of Start.
-- **Updates**: a daily check, and one-click updates from Settings.
+### Dock
+
+- Grows into the launcher and the Now panel.
+- Hides until the pointer reaches its edge, hides only when a window overlaps it, or stays visible and keeps maximized windows clear of it. It sits on the bottom, left or right edge.
+- Drag apps and whole sections, such as the tray, the status icons and the clock, into any order.
+- Shows sound, battery, Wi-Fi and Bluetooth in one group, or as separate icons.
+- Scroll over the clock to set a focus timer, over sound to change the volume, or anywhere else to switch virtual desktops.
+- Hover the clock to see this month's calendar and the time in other cities.
+- Highlights apps that need attention and background UAC prompts, and slides a hidden dock into view.
+
+### Launcher
+
+- Finds apps, files and open windows. With [Everything](https://www.voidtools.com/) running, it finds files on every drive.
+- Calculates, runs commands and shows the time in any city.
+- Turns Wi-Fi, Bluetooth, Night Light and dark mode on or off, and controls volume, audio output, media and power.
+- Minimizes, maximizes or keeps on top the window you opened it over.
+- <kbd>Ctrl</kbd>+<kbd>Y</kbd> previews the selected file in qlite or QuickLook. Drag a result into another app to use it there.
+- Opens with the Windows key instead of Start, if you turn that on.
+
+### Now
+
+**Now** shows Wi-Fi networks, Bluetooth devices, brightness, volume for each app, what's playing and power controls in one panel.
+
+### Appearance and settings
+
+- Light or dark theme, acrylic, mica or solid backdrop, your own colors, icon size and transparency.
+- Settings has search: press <kbd>/</kbd> to find a setting and change it in place.
+- Install Wisp for your account, or use it without installing.
 
 ## Install
 
