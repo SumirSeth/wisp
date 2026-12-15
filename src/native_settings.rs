@@ -1753,7 +1753,7 @@ mod tests {
         s.editor.insert("Ctrl");
         s.commit_text();
         assert!(s.error.is_some());
-        assert_eq!(s.store.load().unwrap().dock_hotkey, "Alt+Shift+D");
+        assert_eq!(s.store.load().unwrap().dock_hotkey, "");
         s.editor.select_all();
         s.editor.insert("Ctrl+Alt+D");
         s.commit_text();
@@ -1764,6 +1764,29 @@ mod tests {
         s.commit_text();
         assert!(s.error.is_none());
         assert_eq!(s.store.load().unwrap().dock_hotkey, "");
+        // The launcher's shortcut and Win+number keep their keys.
+        s.editor.select_all();
+        s.editor.insert("Ctrl+Shift+F12");
+        s.text_changed();
+        assert!(s.error.as_deref().is_some_and(|e| e.contains("launcher shortcut")));
+        s.commit_text();
+        assert_eq!(s.store.load().unwrap().dock_hotkey, "");
+        s.config.win_number_keys = true;
+        s.store.set("win_number_keys", true.into()).unwrap();
+        s.editor.select_all();
+        s.editor.insert("Win+2");
+        s.commit_text();
+        assert!(s.error.as_deref().is_some_and(|e| e.contains("dock app")));
+        assert_eq!(s.store.load().unwrap().dock_hotkey, "");
+        s.store.set("win_number_keys", false.into()).unwrap();
+        s.editor.select_all();
+        s.editor.insert("Win+2");
+        s.commit_text();
+        assert!(s.error.is_none());
+        assert_eq!(s.store.load().unwrap().dock_hotkey, "Win+2");
+        assert!(s.store.set("win_number_keys", true.into()).is_err());
+        // And the launcher can't take the dock's.
+        assert!(s.store.set("hotkey", "win+2".into()).is_err());
     }
     #[test]
     fn page_request_has_stable_bounded_wire_values() {

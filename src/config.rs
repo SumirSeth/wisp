@@ -435,6 +435,15 @@ mod tests {
     }
 
     #[test]
+    fn dock_lock_shortcut_is_opt_in() {
+        assert_eq!(Config::parse("").unwrap().dock_hotkey, "");
+        assert_eq!(
+            Config::parse("dock_hotkey = \"Alt+Shift+D\"").unwrap().dock_hotkey,
+            "Alt+Shift+D"
+        );
+    }
+
+    #[test]
     fn window_dodging_is_opt_in_and_keeps_autohide_compatible() {
         assert!(!Config::parse("").unwrap().dock_dodge_windows);
         let config = Config::parse("dock_autohide = false\ndock_dodge_windows = true").unwrap();

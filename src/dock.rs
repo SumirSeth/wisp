@@ -1439,7 +1439,15 @@ impl Dock {
             // The icons are back at rest, whether or not `refresh` lays out again.
             s.publish_rects();
             s.refresh();
-            s.start_poll(POLL_MS);
+            if s.locked {
+                // Locked while the launcher closed: slide away as a lock does.
+                s.revealed = false;
+                s.radio_worker.hide();
+                s.start_slide(1.0);
+                s.start_poll(QUIET_POLL_MS);
+            } else {
+                s.start_poll(POLL_MS);
+            }
         });
     }
 
@@ -1723,12 +1731,16 @@ impl Dock {
         !self.autohide.get() && !self.locked.get()
     }
 
-    /// Toggles locking the dock hidden so it won't show up until unlocked.
-    pub fn toggle_locked(&mut self) -> bool {
-        let locked = !self.locked.get();
-        self.locked.set(locked);
-        self.update(Some("toggle_locked"), move |s| {
+    /// Locks the dock hidden so it won't show up, or unlocks it. While the
+    /// launcher has the dock, nothing moves: the launcher stays as it is, and
+    /// the dock follows the lock once it is back.
+    pub fn set_locked(&mut self, locked: bool) {
+        if self.locked.replace(locked) == locked {
+            return;
+        }
+        self.update(Some("set_locked"), move |s| {
             s.locked = locked;
+            let active = s.visible && !s.suspended;
             if locked {
                 s.listen(false);
                 s.edge_previous = None;
@@ -1736,8 +1748,8 @@ impl Dock {
                 s.reveal_at = None;
                 s.fullscreen_reveal = None;
                 s.attention_pulse = false;
-                if s.revealed || s.slide.is_some() {
-                    s.finish_press(false);
+                s.finish_press(false);
+                if active && (s.revealed || s.slide.is_some()) {
                     s.close_flyout();
                     s.hide_tip();
                     s.hide_windows();
@@ -1747,21 +1759,20 @@ impl Dock {
                     s.radio_worker.hide();
                     s.start_slide(1.0);
                 }
-                s.set_poll(QUIET_POLL_MS);
-            } else {
+                if active {
+                    s.set_poll(QUIET_POLL_MS);
+                }
+            } else if active {
                 s.away = 0;
                 s.still_polls = 0;
                 s.start_poll(POLL_MS);
-                if s.visible && !s.suspended {
-                    if !s.autohide && !fullscreen_foreground() {
-                        s.reveal();
-                    } else if s.dodge_windows {
-                        s.update_dodge();
-                    }
+                if !s.autohide && !fullscreen_foreground() {
+                    s.reveal();
+                } else if s.dodge_windows {
+                    s.update_dodge();
                 }
             }
         });
-        locked
     }
 
     /// The room a dock that stays visible keeps along its edge of the primary
@@ -3802,6 +3813,9 @@ impl State {
     fn press(&mut self, lp: LPARAM) {
         self.finish_press(false);
         self.suppress_click = false;
+        if self.locked {
+            return;
+        }
         let scale = self.layout_scale();
         let x = self.along_coord(lp) as f32 * 96.0 / self.dpi as f32;
         let target = if let Some(item) = self.hit(lp).and_then(|slot| self.item_at(slot)) {
@@ -3840,6 +3854,10 @@ impl State {
         let x = self.along_coord(lp);
         let press = self.press.as_mut().unwrap();
         if !press.dragging {
+            // A locked dock is on its way out: a drag must not bring it back.
+            if self.locked {
+                return self.finish_press(false);
+            }
             let metric = if self.edge.vertical() { SM_CYDRAG } else { SM_CXDRAG };
             let threshold = unsafe { GetSystemMetricsForDpi(metric, self.dpi) }.max(1);
             if (x - press.x).abs() < threshold {

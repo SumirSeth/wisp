@@ -344,6 +344,7 @@ pub fn run() -> Result<()> {
             config_mtime: Config::modified(),
             registered_hotkey: None,
             registered_dock_hotkey: None,
+            dock_locked: false,
             win_key_hook: None,
             tray_icon: small_icon,
             palette: Palette::new(true, true),
@@ -497,6 +498,9 @@ struct Launcher {
     registered_hotkey: Option<String>,
     /// Registered dock lock shortcut; may differ from `config.dock_hotkey` if registration fails.
     registered_dock_hotkey: Option<String>,
+    /// The dock is locked hidden by its shortcut. Kept here so a rebuilt dock
+    /// stays locked, and only while a dock shortcut can unlock it.
+    dock_locked: bool,
     win_key_hook: Option<crate::win_key::Hook>,
     tray_icon: HICON,
     palette: Palette,
@@ -763,8 +767,8 @@ impl Launcher {
             self.sync_win_key();
         }
         if !capture::active() || util::perf::hook_on("WISP_CAPTURE_HOTKEY") {
-            self.register_hotkey(true);
             self.register_dock_hotkey(true);
+            self.register_hotkey(true);
         }
         preview::host::reclaim();
         preview::look_for_previewer();
@@ -837,13 +841,34 @@ impl Launcher {
         tray::set_tip(hwnd, &self.tooltip());
     }
 
+    /// Registers the dock lock shortcut. Runs before `register_hotkey`, so a
+    /// dock shortcut that now clashes lets go of the launcher's. With no dock
+    /// shortcut registered, the dock unlocks, since nothing else could.
     fn register_dock_hotkey(&mut self, report_errors: bool) {
+        self.try_register_dock_hotkey(report_errors);
+        if self.registered_dock_hotkey.is_none() {
+            self.set_dock_locked(false);
+        }
+    }
+
+    fn try_register_dock_hotkey(&mut self, report_errors: bool) {
+        let hwnd = self.hwnd;
+        let unregister = |registered: &mut Option<String>| {
+            if registered.take().is_some() {
+                unsafe {
+                    let _ = UnregisterHotKey(Some(hwnd), DOCK_HOTKEY_ID);
+                }
+            }
+        };
         let spec = self.config.dock_hotkey.trim();
         if !self.config.dock || spec.is_empty() {
-            if self.registered_dock_hotkey.take().is_some() {
-                unsafe {
-                    let _ = UnregisterHotKey(Some(self.hwnd), DOCK_HOTKEY_ID);
-                }
+            unregister(&mut self.registered_dock_hotkey);
+            return;
+        }
+        if let Some(clash) = hotkey::dock_clash(spec, &self.config.hotkey, self.config.win_number_keys) {
+            unregister(&mut self.registered_dock_hotkey);
+            if report_errors {
+                tray::notify(hwnd, "Dock lock shortcut is off", &clash, true);
             }
             return;
         }
@@ -853,13 +878,13 @@ impl Launcher {
         let wanted = match hotkey::parse(spec) {
             Ok(hotkey) => hotkey,
             Err(error) => {
+                unregister(&mut self.registered_dock_hotkey);
                 if report_errors {
-                    tray::notify(self.hwnd, "Wisp config", &error, true);
+                    tray::notify(hwnd, "Wisp config", &error, true);
                 }
                 return;
             }
         };
-        let hwnd = self.hwnd;
         let register =
             |hk: &hotkey::Hotkey| unsafe { RegisterHotKey(Some(hwnd), DOCK_HOTKEY_ID, hk.modifiers, hk.vk).is_ok() };
 
@@ -872,7 +897,9 @@ impl Launcher {
         if register(&wanted) {
             self.registered_dock_hotkey = Some(spec.to_owned());
         } else {
+            // The previous one still unlocks the dock, unless it now clashes.
             if let Some(previous) = previous
+                && hotkey::dock_clash(&previous, &self.config.hotkey, self.config.win_number_keys).is_none()
                 && hotkey::parse(&previous).is_ok_and(|hk| register(&hk))
             {
                 self.registered_dock_hotkey = Some(previous);
@@ -888,10 +915,21 @@ impl Launcher {
 
     fn toggle_dock_lock(&mut self) {
         self.reload_config_if_changed();
-        if let Some(dock) = &mut self.dock {
-            dock.toggle_locked();
-            self.sync_reserve();
+        if self.registered_dock_hotkey.is_some() && self.dock.is_some() {
+            self.set_dock_locked(!self.dock_locked);
         }
+    }
+
+    /// Locks the dock hidden or unlocks it. A locked dock keeps no screen space.
+    fn set_dock_locked(&mut self, locked: bool) {
+        if self.dock_locked == locked {
+            return;
+        }
+        self.dock_locked = locked;
+        if let Some(dock) = &mut self.dock {
+            dock.set_locked(locked);
+        }
+        self.sync_reserve();
     }
 
     fn sync_win_key(&mut self) {
@@ -944,8 +982,8 @@ impl Launcher {
         self.sync_shell();
         self.apply_theme();
         self.sync_win_key();
-        self.register_hotkey(true);
         self.register_dock_hotkey(true);
+        self.register_hotkey(true);
         // Search files again with the new settings.
         if file_search_changed {
             self.file_query = None;
@@ -990,6 +1028,8 @@ impl Launcher {
             }
         }
         if let Some(dock) = &mut self.dock {
+            // Before `configure`, which would otherwise show a dock that stays visible.
+            dock.set_locked(self.dock_locked);
             dock.set_apps(&self.apps, &self.icons);
             dock.configure(&dock::DockConfig::from(&self.config));
             // Notification icons need a home while the taskbar is hidden.
@@ -1304,8 +1344,8 @@ impl Launcher {
         util::perf::input("show_to_content");
         self.reload_config_if_changed();
         if !capture::active() || util::perf::hook_on("WISP_CAPTURE_HOTKEY") {
-            self.register_hotkey(false);
             self.register_dock_hotkey(false);
+            self.register_hotkey(false);
         }
         self.commands.refresh();
         self.animations_enabled = crate::theme::animations_enabled() && !util::perf::hook_on("WISP_REDUCED_MOTION");
@@ -1406,7 +1446,11 @@ impl Launcher {
             open.slides = [None; 2];
         }
         self.radios.close();
-        if self.morphed && self.unified() && !self.taskbar.as_ref().is_some_and(TaskbarWorker::is_peeking) {
+        if self.morphed
+            && !self.dock_locked
+            && self.unified()
+            && !self.taskbar.as_ref().is_some_and(TaskbarWorker::is_peeking)
+        {
             let to = self.dock.as_ref().unwrap().resting_rect();
             let from = self.outline.unwrap_or_else(|| self.current_rect());
             self.set_collapsed_style(true);
