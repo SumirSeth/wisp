@@ -4,6 +4,10 @@ User-facing changes in each release. Each release on GitHub lists these notes an
 
 ## Unreleased
 
+### New
+
+- Set a **Dock lock shortcut** under **Settings → Dock** to keep the dock hidden, even at the screen edge. Press it again to bring the dock back. It is off until you set one. (#207, by @dogancemd)
+
 ## 0.11.0 - 2026-12-14
 
 ### New
