@@ -246,8 +246,8 @@ impl Settings {
         );
         add_enabled(
             "dock_hotkey",
-            "Lock hidden shortcut",
-            "Toggle hiding the dock so it won't show up. Leave empty to turn off.",
+            "Dock lock shortcut",
+            "Press again to unlock. Leave blank to turn off.",
             Kind::Text(c.dock_hotkey.clone()),
             c.dock,
         );
@@ -827,11 +827,16 @@ impl Settings {
             .unwrap_or_default();
         let text = self.editor.text().to_owned();
         match id.as_str() {
-            "hotkey" => self.error = crate::hotkey::parse(&text).err(),
+            "hotkey" => {
+                self.error = crate::hotkey::parse(&text)
+                    .err()
+                    .or_else(|| crate::settings_config::shortcut_clash(&id, &text, &self.config));
+            }
             "dock_hotkey" => {
                 self.error = (!text.trim().is_empty())
                     .then(|| crate::hotkey::parse(&text).err())
-                    .flatten();
+                    .flatten()
+                    .or_else(|| crate::settings_config::shortcut_clash(&id, &text, &self.config));
             }
             // Checked as it is typed, and saved when the field is left.
             "search_url" => self.error = crate::settings_config::validate_url(&text).err(),

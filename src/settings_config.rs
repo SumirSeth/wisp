@@ -78,6 +78,18 @@ impl Store {
         let text = self.text()?;
         // Refuse to replace a config the launcher cannot read.
         let current = parse(&text)?;
+        if let Some(clash) = value.as_str().and_then(|text| shortcut_clash(key, text, &current)) {
+            return Err(clash);
+        }
+        if key == "win_number_keys"
+            && value.as_bool() == Some(true)
+            && crate::hotkey::dock_clash(&current.dock_hotkey, &current.hotkey, true).is_some()
+        {
+            return Err(format!(
+                "The dock lock shortcut {} would open a dock app. Change it first.",
+                current.dock_hotkey.trim()
+            ));
+        }
         let mut doc: DocumentMut = text
             .parse()
             .map_err(|error| format!("Cannot parse config.toml: {error}"))?;
@@ -100,6 +112,17 @@ impl Store {
         let config = parse(&doc.to_string())?;
         write::save(&self.path, &doc)?;
         Ok(config)
+    }
+}
+
+/// Whether a new launcher or dock lock shortcut `text` for `key` would clash
+/// with the other one in `config`.
+pub fn shortcut_clash(key: &str, text: &str, config: &Config) -> Option<String> {
+    match key {
+        "dock_hotkey" => crate::hotkey::dock_clash(text, &config.hotkey, config.win_number_keys),
+        "hotkey" => crate::hotkey::dock_clash(&config.dock_hotkey, text, false)
+            .map(|_| format!("{} is already the dock lock shortcut. Choose another.", text.trim())),
+        _ => None,
     }
 }
 
