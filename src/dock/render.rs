@@ -166,6 +166,7 @@ pub struct Frame<'a> {
     pub dpi: u32,
     pub palette: &'a Palette,
     pub items: &'a [Item],
+    pub(super) buttons: Option<&'a [super::presenter::Button]>,
     pub(super) app_motion: &'a HashMap<Option<String>, motion::Motion>,
     pub(super) app_exits: &'a [AppExit],
     pub icons: &'a HashMap<String, Arc<IconPixels>>,
@@ -175,7 +176,6 @@ pub struct Frame<'a> {
     pub hover_levels: &'a [f32],
     pub app_icon_size: f32,
     pub layout_scale: f32,
-    pub capacity: usize,
     pub scroll: usize,
     pub status: &'a Status,
     pub radios: &'a super::status::Radios,
@@ -334,10 +334,6 @@ fn create_formats(dw: &IDWriteFactory, text: PCWSTR, display: PCWSTR, icons: PCW
 }
 
 impl Frame<'_> {
-    fn count(&self) -> usize {
-        self.items.len().saturating_sub(self.scroll).min(self.capacity)
-    }
-
     /// Down a side, draws a compact part (the chevron or a tray icon) that
     /// runs `run` DIPs from `along`: its bottom-dock tile centre lands on the
     /// part's centre, `left` lands on `cross`.
@@ -1230,7 +1226,7 @@ unsafe fn draw(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
         if frame.edge.vertical() {
             target.rt.GetTransform(&mut base);
         }
-        let running = frame.count();
+        let running = frame.layout.apps.count;
         if frame.layout.apps.divider() {
             separator(
                 target,
@@ -1242,43 +1238,54 @@ unsafe fn draw(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
         let foreground = GetForegroundWindow().0 as isize;
         let now = frame.now;
         let has_attention = !frame.attention.is_empty();
-        let (root_foreground, pulse_now, slowdown) = if has_attention {
-            (
-                crate::commands::open_windows::root_owner(foreground),
-                Instant::now(),
-                crate::util::perf::slowdown(),
-            )
+        let root_foreground = if has_attention || frame.buttons.is_some() {
+            crate::commands::open_windows::root_owner(foreground)
         } else {
-            (0, now, 1.0)
+            0
+        };
+        let (pulse_now, slowdown) = if has_attention {
+            (Instant::now(), crate::util::perf::slowdown())
+        } else {
+            (now, 1.0)
         };
         target.bitmaps.retain(|key, _| icons.contains_key(key));
-        let cross = frame
-            .layout
-            .cross_left(frame.layout.apps.cross(frame.layout_scale), frame.layout_scale);
-        let slot = if frame.edge.vertical() {
-            frame.layout.apps.cross(frame.layout_scale)
-        } else {
-            frame.layout.apps.step(frame.layout_scale)
-        };
         for index in usize::from(!frame.layout.launcher)..=running {
-            let item = index.checked_sub(1).and_then(|i| items.get(i + scroll));
+            let button = index
+                .checked_sub(1)
+                .and_then(|i| super::presenter::ButtonView::at(items, frame.buttons, i + scroll));
+            let item = button.map(|button| button.item);
+            let windows = button.map_or(&[][..], super::presenter::ButtonView::windows);
+            let labelled = frame.buttons.is_some() && item.is_some();
             let transition = item.and_then(|item| frame.app_motion.get(&item.key));
             let (draw_x, opacity) = motion::app_slot(frame.layout, index, *scroll, frame.layout_scale, transition, now);
-            if frame.edge.vertical() {
+            let [_, cross, _, _] = frame.layout.button_rect(index, frame.layout_scale);
+            let slot = if frame.edge.vertical() {
                 target.rt.SetTransform(&frame.band(base, draw_x, cross));
+                frame.layout.button_cross(index, frame.layout_scale)
+            } else {
+                frame.layout.button_step(index, frame.layout_scale)
+            };
+            let active = windows
+                .iter()
+                .any(|window| window.hwnd == foreground || (labelled && window.hwnd == root_foreground));
+            if labelled && active {
+                tile(
+                    target,
+                    frame,
+                    draw_x + 2.0 * frame.layout_scale,
+                    draw_x + slot - 2.0 * frame.layout_scale,
+                    &p.tile,
+                );
             }
-            let active = item.is_some_and(|item| item.windows.iter().any(|window| window.hwnd == foreground));
             let attention = if has_attention {
-                item.and_then(|item| {
-                    frame.attention.pulse_at(
-                        item.windows
-                            .iter()
-                            .map(|window| window.hwnd)
-                            .filter(|&hwnd| hwnd != foreground && hwnd != root_foreground),
-                        pulse_now,
-                        slowdown,
-                    )
-                })
+                frame.attention.pulse_at(
+                    windows
+                        .iter()
+                        .map(|window| window.hwnd)
+                        .filter(|&hwnd| hwnd != foreground && hwnd != root_foreground),
+                    pulse_now,
+                    slowdown,
+                )
             } else {
                 None
             };
@@ -1311,16 +1318,18 @@ unsafe fn draw(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
                 0.0
             };
             let icon_size = *app_icon_size * motion::zoom(opacity);
-            let [left, top, right, bottom] = frame
-                .layout
-                .app_icon_bounds(draw_x, frame.layout_scale, icon_size, lift);
+            let [left, top, right, bottom] =
+                frame
+                    .layout
+                    .app_icon_bounds(index, draw_x, frame.layout_scale, icon_size, lift);
             let icon_rect = frame.snap_rect(left, top, right, bottom);
-            let Some(item) = item else {
+            let Some(button) = button else {
                 // A quiet search affordance leaves the accent to the running indicator.
                 target.brush.SetColor(&p.icon);
                 text(&target.rt, &target.brush, &formats.search, "\u{E721}", icon_rect);
                 continue;
             };
+            let item = button.item;
             let icon = if item.is_uac {
                 frame.shield.as_ref().map(|pixels| (None, pixels))
             } else {
@@ -1342,12 +1351,24 @@ unsafe fn draw(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
                 let initial = initial(&item.app.name);
                 text(&target.rt, &target.brush, &formats.letter, initial.as_str(), icon_rect);
             }
-            if !item.windows.is_empty() {
+            if labelled {
+                let padding = super::presenter::PADDING * frame.layout_scale;
+                let label_left = right + padding;
+                let label_right = draw_x + slot - padding;
+                if label_right > label_left {
+                    target.brush.SetColor(&p.text);
+                    let area = frame.snap_rect(label_left, 0.0, label_right, logic::height(frame.layout_scale));
+                    target.rt.PushAxisAlignedClip(&area, D2D1_ANTIALIAS_MODE_ALIASED);
+                    text(&target.rt, &target.brush, &formats.thumb_row, button.title(), area);
+                    target.rt.PopAxisAlignedClip();
+                }
+            }
+            if !windows.is_empty() {
                 // A dot for running apps, an amber pill when waiting on the user, a longer
                 // accent dash for the foreground one, and a second mark for extra windows.
                 const GAP: f32 = 2.0;
                 let mut marks_buf = [(0.0f32, p.indicator); 2];
-                let marks: &[(f32, D2D1_COLOR_F)] = match (active, attention.is_some(), item.windows.len() > 1) {
+                let marks: &[(f32, D2D1_COLOR_F)] = match (active, attention.is_some(), windows.len() > 1) {
                     (true, true, _) => {
                         marks_buf = [(11.0, p.accent), (8.0, p.warning)];
                         &marks_buf
@@ -1378,7 +1399,12 @@ unsafe fn draw(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
                     }
                 };
                 let total = marks.iter().map(|&(w, _)| w).sum::<f32>() + GAP * (marks.len() - 1) as f32;
-                let mut left = draw_x + slot / 2.0 - total / 2.0 * frame.layout_scale;
+                let center = if labelled {
+                    (left + right) / 2.0
+                } else {
+                    draw_x + slot / 2.0
+                };
+                let mut left = center - total / 2.0 * frame.layout_scale;
                 for &(width, mut indicator) in marks {
                     indicator.a *= opacity;
                     target.brush.SetColor(&indicator);
@@ -1398,6 +1424,14 @@ unsafe fn draw(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
                 }
             }
         }
+        let cross = frame
+            .layout
+            .cross_left(frame.layout.apps.cross(frame.layout_scale), frame.layout_scale);
+        let slot = if frame.edge.vertical() {
+            frame.layout.apps.cross(frame.layout_scale)
+        } else {
+            frame.layout.apps.step(frame.layout_scale)
+        };
         for exit in frame.app_exits {
             let (position, opacity, _) = exit.motion.value(now);
             if opacity <= 0.0 || position - (*scroll as f32) < -1.0 || position - *scroll as f32 > running as f32 {

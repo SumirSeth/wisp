@@ -1167,6 +1167,7 @@ mod attention_tests {
         use super::{AppLayout, DEFAULT_ORDER, Edge, RowLayout, scroll_side_into_view};
         let row = RowLayout {
             launcher: false,
+            button_width: None,
             apps: AppLayout {
                 count: 10,
                 pinned: 5,
@@ -1513,6 +1514,7 @@ pub fn move_section(order: &mut [Section; 9], section: Section, target: Section)
 pub struct RowLayout {
     /// The search button in slot 0. Without it the apps start at slot 1 and nothing is hit at 0.
     pub launcher: bool,
+    pub button_width: Option<f32>,
     pub apps: AppLayout,
     pub order: [Section; 9],
     pub tray: Option<TrayLayout>,
@@ -1535,7 +1537,7 @@ impl RowLayout {
         self.order.into_iter().filter_map(move |section| {
             let width = match section {
                 Section::Launcher if self.launcher => self.apps.step(1.0),
-                Section::Apps => self.apps.count as f32 * self.apps.step(1.0) + self.apps.gap(),
+                Section::Apps => self.apps.count as f32 * self.button_step(1, 1.0) + self.apps.gap(),
                 Section::Tray => self.tray.map_or(0.0, |tray| {
                     tray.chevron_width(self.edge) + tray.inline.min(MAX_INLINE) as f32 * Part::Tray(0).width(self.edge)
                 }),
@@ -1600,7 +1602,33 @@ impl RowLayout {
 
     /// The bar's height across the bottom or its thickness down a side.
     pub fn cross(self, scale: f32) -> f32 {
-        dock_cross(self.edge, scale)
+        if self.edge.vertical() {
+            self.button_cross(1, scale)
+        } else {
+            dock_cross(self.edge, scale)
+        }
+    }
+
+    pub fn button_step(self, index: usize, scale: f32) -> f32 {
+        match self.button_width {
+            Some(width) if index != 0 && !self.edge.vertical() => width * scale,
+            _ => self.apps.step(scale),
+        }
+    }
+
+    pub fn button_cross(self, index: usize, scale: f32) -> f32 {
+        match self.button_width {
+            Some(width) if index != 0 && self.edge.vertical() => width * scale,
+            _ => self.apps.cross(scale),
+        }
+    }
+
+    /// The button's rectangle in the dock's along/cross axes.
+    pub fn button_rect(self, index: usize, scale: f32) -> [f32; 4] {
+        let along = self.left(index, scale);
+        let cross = self.button_cross(index, scale);
+        let left = self.cross_left(cross, scale);
+        [along, left, along + self.button_step(index, scale), left + cross]
     }
 
     /// Where a block `width` DIPs wide starts across the dock.
@@ -1621,24 +1649,46 @@ impl RowLayout {
         if index == 0 {
             return self.section_left(Section::Launcher, scale).unwrap_or(pad(scale));
         }
-        self.section_left(Section::Apps, scale).unwrap_or(pad(scale)) + self.apps.left(index, scale)
-            - self.first_app(scale)
+        let start = self.section_left(Section::Apps, scale).unwrap_or(pad(scale));
+        if self.button_width.is_some() && !self.edge.vertical() {
+            let gap = if index > self.apps.pinned {
+                self.apps.gap() * scale
+            } else {
+                0.0
+            };
+            start + (index - 1) as f32 * self.button_step(index, scale) + gap
+        } else {
+            start + self.apps.left(index, scale) - self.first_app(scale)
+        }
     }
 
     /// Icon bounds in the drawing band, before DPI snapping and translation.
-    pub fn app_icon_bounds(self, along: f32, scale: f32, size: f32, lift: f32) -> [f32; 4] {
+    pub fn app_icon_bounds(self, index: usize, along: f32, scale: f32, size: f32, lift: f32) -> [f32; 4] {
         let slot = if self.edge.vertical() {
             self.apps.cross(scale)
         } else {
             self.apps.step(scale)
         };
+        let labelled = index != 0 && self.button_width.is_some();
+        let size = if labelled {
+            let width = if self.edge.vertical() {
+                self.button_cross(index, scale)
+            } else {
+                self.button_step(index, scale)
+            };
+            // Let a narrow button give the title some room beside its icon.
+            size.min((width - (3.0 * super::presenter::PADDING + 12.0) * scale).max(20.0 * scale))
+        } else {
+            size
+        };
+        let (left, right) = if labelled {
+            let left = along + super::presenter::PADDING * scale;
+            (left, left + size)
+        } else {
+            (along + (slot - size) / 2.0, along + (slot + size) / 2.0)
+        };
         let top = ICON_CENTER_Y * scale - size / 2.0 - lift * scale;
-        [
-            along + (slot - size) / 2.0,
-            top,
-            along + (slot + size) / 2.0,
-            top + size,
-        ]
+        [left, top, right, top + size]
     }
 
     pub fn app_exit_left(self, position: f32, scroll: usize, scale: f32) -> f32 {
@@ -1653,14 +1703,8 @@ impl RowLayout {
 
     /// `x` runs along the dock; `y` crosses it, from its own near edge.
     pub fn hit(self, x: f32, y: f32, scale: f32) -> Option<usize> {
-        let within = y - self.cross_left(self.apps.cross(scale), scale);
-        if !(0.0..self.apps.cross(scale)).contains(&within) {
-            return None;
-        }
-        (usize::from(!self.launcher)..=self.apps.count).find(|&index| {
-            let left = self.left(index, scale);
-            (left..left + self.apps.step(scale)).contains(&x)
-        })
+        (usize::from(!self.launcher)..=self.apps.count)
+            .find(|&index| super::motion::contains(self.button_rect(index, scale), x, y))
     }
 
     pub fn part_left(self, part: Part, scale: f32) -> Option<f32> {
@@ -2447,6 +2491,7 @@ mod tests {
     fn short_side_rows_overflow_tray_icons_before_reducing_app_slots() {
         let row = RowLayout {
             launcher: true,
+            button_width: None,
             apps: AppLayout {
                 count: 1,
                 pinned: 0,
@@ -2489,6 +2534,7 @@ mod tests {
     fn side_rows_run_down_in_bands_and_hit_by_cross_coordinate() {
         let row = RowLayout {
             launcher: true,
+            button_width: None,
             apps: AppLayout {
                 count: 2,
                 pinned: 0,
@@ -2631,6 +2677,7 @@ mod tests {
     fn own_fixed_widths_drive_all_pointer_geometry() {
         let row = RowLayout {
             launcher: true,
+            button_width: None,
             apps: AppLayout {
                 count: 1,
                 pinned: 0,
@@ -2711,6 +2758,7 @@ mod tests {
     fn own_icons_cluster_in_visible_order_and_keep_individual_targets() {
         let row = RowLayout {
             launcher: true,
+            button_width: None,
             percent_width: 28.0,
             edge: Edge::Bottom,
             apps: AppLayout {
@@ -2794,6 +2842,7 @@ mod tests {
         ] {
             let row = RowLayout {
                 launcher: true,
+                button_width: None,
                 percent_width: 28.0,
                 edge: Edge::Bottom,
                 apps: AppLayout {
@@ -2824,6 +2873,7 @@ mod tests {
                 let icons = std::array::from_fn(|i| !group[i] && icons_mask & (1 << i) != 0);
                 let row = RowLayout {
                     launcher: true,
+                    button_width: None,
                     percent_width: 28.0,
                     edge: Edge::Bottom,
                     apps: AppLayout {
@@ -2936,6 +2986,7 @@ mod tests {
                     for (count, pinned) in [(0, 0), (4, 0), (4, 2), (4, 4)] {
                         let row = RowLayout {
                             launcher: true,
+                            button_width: None,
                             percent_width: 28.0,
                             edge: Edge::Bottom,
                             status: StatusPlacement::default(),
@@ -2986,6 +3037,7 @@ mod tests {
             for target in DEFAULT_ORDER {
                 let mut row = RowLayout {
                     launcher: true,
+                    button_width: None,
                     percent_width: 28.0,
                     edge: Edge::Bottom,
                     status: StatusPlacement {
@@ -3021,6 +3073,7 @@ mod tests {
         for scale in [0.75, 1.0, 1.25, 2.0] {
             let row = RowLayout {
                 launcher: true,
+                button_width: None,
                 percent_width: 28.0,
                 edge: Edge::Bottom,
                 status: StatusPlacement::default(),
@@ -3448,6 +3501,7 @@ mod tests {
     fn hidden_search_button_takes_no_space_and_no_hit() {
         let row = |launcher| RowLayout {
             launcher,
+            button_width: None,
             percent_width: 28.0,
             edge: Edge::Bottom,
             status: StatusPlacement::default(),
@@ -3489,6 +3543,7 @@ mod tests {
             for scale in [small, normal, large] {
                 let row = RowLayout {
                     launcher: true,
+                    button_width: None,
                     percent_width: 28.0,
                     edge,
                     status: StatusPlacement::default(),
@@ -3765,6 +3820,7 @@ mod tests {
         );
         let row = RowLayout {
             launcher: true,
+            button_width: None,
             percent_width: 28.0,
             edge: Edge::Bottom,
             status: StatusPlacement::default(),
@@ -3822,6 +3878,7 @@ mod tests {
     fn tray_without_overflow_has_no_chevron_or_extra_gap() {
         let row = |inline, overflow| RowLayout {
             launcher: false,
+            button_width: None,
             apps: AppLayout {
                 count: 0,
                 pinned: 0,

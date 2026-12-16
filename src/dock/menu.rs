@@ -218,7 +218,7 @@ impl State {
 
     /// Builds an app's menu from the state. It opens outside, see [`AppMenu::track`].
     pub(super) fn menu_plan(&mut self, index: usize) -> Option<AppMenu> {
-        let item = index.checked_sub(1).and_then(|i| self.items.get(i + self.scroll))?;
+        let item = self.item_at(index)?;
         if item.is_uac {
             return None;
         }
