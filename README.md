@@ -207,7 +207,7 @@ To add your own panel, put a TOML file in `%APPDATA%\wisp\surfaces`. See [`src/s
 
 ## Speed
 
-Wisp from main (December 2026) against PowerToys Run 0.94 on the same PC, median of 30 runs. The PowerToys Run numbers are from October 2026, on the same version:
+Wisp against PowerToys Run 0.94 on the same PC, median of 30 runs:
 
 | | Wisp | PowerToys Run |
 | --- | --- | --- |
