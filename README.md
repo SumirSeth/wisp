@@ -5,7 +5,7 @@
 <h1 align="center">Wisp</h1>
 
 <p align="center">
-  <b>A fast, lean, opinionated dock and launcher for Windows, in one 3 MB program.</b>
+  <b>A fast, lean, opinionated dock and launcher for Windows, in one 3.5 MB program.</b>
 </p>
 
 <p align="center">
@@ -21,7 +21,7 @@
 
 Wisp replaces the Windows taskbar with a dock. Press <kbd>Alt</kbd>+<kbd>Space</kbd> and the dock grows into a launcher: type to open an app, a file, a window, a setting or a web search, with bangs such as `!yt cats`.
 
-Wisp is opinionated: the dock and the launcher are one window, the keyboard comes first, and a feature ships only if Wisp stays fast. The 3 MB holds a dock, a launcher, the Now panel, file search, a calculator, 10,875 bangs, a focus timer and file previews. Wisp is written in Rust and needs no .NET, web view or PowerToys.
+Wisp is opinionated: the dock and the launcher are one window, the keyboard comes first, and a feature ships only if Wisp stays fast. The 3.5 MB holds a dock, a launcher, the Now panel, file search, a calculator, 10,875 bangs, a focus timer and file previews. Wisp is written in Rust and needs no .NET, Visual C++ runtime, web view or PowerToys.
 
 ## Features
 

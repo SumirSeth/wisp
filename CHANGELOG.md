@@ -10,6 +10,7 @@ User-facing changes in each release. Each release on GitHub lists these notes an
 
 ### Fixes
 
+- Wisp no longer needs the Visual C++ runtime, so it starts on a fresh Windows install. The program is 0.14 MB larger.
 - Number keys no longer open dock apps after you release Win. (#219, reported by @SorbetMango)
 
 ## 0.11.0 - 2026-12-14
