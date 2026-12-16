@@ -18,21 +18,47 @@ fn action() -> impl Strategy<Value = Action> {
     prop_oneof![Just(Action::OpenNow), any::<u16>().prop_map(Action::Plugin)]
 }
 
+fn art() -> impl Strategy<Value = Art> {
+    (1..=6_usize).prop_flat_map(|side| {
+        proptest::collection::vec(any::<u8>(), side * side * 3).prop_map(move |rgb| Art::new(side, &rgb).unwrap())
+    })
+}
+
+fn card() -> impl Strategy<Value = Card> {
+    (
+        text(),
+        proptest::option::of(text()),
+        proptest::option::of(text()),
+        proptest::option::of(art()),
+        proptest::option::of(action()),
+    )
+        .prop_map(|(title, subtitle, app, art, action)| Card {
+            title,
+            subtitle,
+            app,
+            art,
+            action,
+        })
+}
+
 fn view() -> impl Strategy<Value = DockView> {
     let icon = prop_oneof![
         Just(Icon::Music),
         Just(Icon::Play),
         Just(Icon::Pause),
+        Just(Icon::Previous),
+        Just(Icon::Next),
         text().prop_map(Icon::App)
     ];
     let button = (icon, proptest::option::of(action())).prop_map(|(icon, action)| Button { icon, action });
     let item = (text(), action()).prop_map(|(label, action)| MenuItem { label, action });
     (
         text(),
+        proptest::option::of(card()),
         proptest::collection::vec(button, 1..=MAX_BUTTONS),
         proptest::collection::vec(item, 0..=MAX_MENU),
     )
-        .prop_map(|(tooltip, buttons, menu)| {
+        .prop_map(|(tooltip, card, buttons, menu)| {
             let mut buttons_list = Buttons::default();
             let mut menu_list = Menu::default();
             for button in buttons {
@@ -41,7 +67,9 @@ fn view() -> impl Strategy<Value = DockView> {
             for item in menu {
                 menu_list.push(item).unwrap();
             }
-            DockView::new(tooltip, buttons_list, menu_list).unwrap()
+            let mut view = DockView::new(tooltip, buttons_list, menu_list).unwrap();
+            view.card = card;
+            view
         })
 }
 
@@ -100,7 +128,15 @@ fn exact_frame_limit_includes_a_full_dock_view() {
         })
         .unwrap();
     }
-    let view = DockView::new(Text::new(&"c".repeat(MAX_TOOLTIP)).unwrap(), buttons, menu).unwrap();
+    let mut view = DockView::new(Text::new(&"c".repeat(MAX_TOOLTIP)).unwrap(), buttons, menu).unwrap();
+    let title = || Text::new(&"d".repeat(MAX_TITLE)).unwrap();
+    view.card = Some(Card {
+        title: title(),
+        subtitle: Some(title()),
+        app: Some(Text::new(&"e".repeat(MAX_APP_ID)).unwrap()),
+        art: Some(Art::new(MAX_ART_SIDE, &[7; MAX_ART_SIDE * MAX_ART_SIDE * 3]).unwrap()),
+        action: Some(Action::Plugin(u16::MAX)),
+    });
     let message = Message::V01(Route::DockView {
         revision: Number::MAX,
         view: Some(view),
@@ -175,4 +211,30 @@ fn the_default_menu_item_opens_now() {
     let item = MenuItem::default();
     assert_eq!(item.label.as_str(), "Open Now");
     assert_eq!(item.action, Action::OpenNow);
+}
+
+#[test]
+fn card_parts_come_before_the_buttons() {
+    let mut buttons = Buttons::default();
+    buttons
+        .push(Button {
+            icon: Icon::Pause,
+            action: Some(Action::Plugin(2)),
+        })
+        .unwrap();
+    let mut view = DockView::new(Text::new("Track").unwrap(), buttons, Menu::default()).unwrap();
+    assert_eq!((view.parts(), view.action_at(0)), (1, Some(Action::Plugin(2))));
+    view.card = Some(Card {
+        title: Text::new("Track").unwrap(),
+        subtitle: None,
+        app: None,
+        art: None,
+        action: Some(Action::OpenNow),
+    });
+    assert_eq!(view.parts(), 2);
+    assert_eq!(view.action_at(0), Some(Action::OpenNow));
+    assert_eq!(view.action_at(1), Some(Action::Plugin(2)));
+    assert_eq!(view.action_at(2), None);
+    assert!(Art::new(MAX_ART_SIDE + 1, &[]).is_err());
+    assert!(Art::new(2, &[0; 11]).is_err());
 }

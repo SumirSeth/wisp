@@ -89,14 +89,15 @@ The codec uses fixed-capacity values and caller-owned buffers. It has no runtime
 A present view carries these fields in order.
 
 1. Tooltip text, up to 384 bytes.
-2. One-byte button count, either 1 or 2.
-3. The buttons, in dock order. Each has an icon followed by an action. Icon byte 0 is Music, 1 is Play, 2 is Pause, and 3 carries an additional app ID text field of up to 256 bytes. Wisp uses the app icon if it is already available, and uses Music as a fallback.
-4. One-byte menu item count, from 0 to 6.
-5. The menu items, in display order. Each has label text of up to 80 bytes followed by a nonempty action.
+2. Card presence byte, 0 or 1. A card is a title of up to 128 bytes, then a presence byte and an optional second line of up to 128 bytes, a presence byte and an optional app ID of up to 256 bytes, a presence byte and an optional image, and an action. An image is one byte for its side, from 1 to 64 pixels, then that many rows of RGB bytes. It is opaque.
+3. One-byte button count, from 1 to 3.
+4. The buttons, in dock order. Each has an icon followed by an action. Icon byte 0 is Music, 1 is Play, 2 is Pause, 4 is Previous, 5 is Next, and 3 carries an additional app ID text field of up to 256 bytes. Wisp uses the app icon if it is already available, and uses Music as a fallback.
+5. One-byte menu item count, from 0 to 6.
+6. The menu items, in display order. Each has label text of up to 80 bytes followed by a nonempty action.
 
-An action byte of 0 means no action and is allowed only on buttons. Byte 1 opens Wisp's Now surface. Byte 2 carries a u16 command number to send back through the activate route. Wisp determines the placement, color, hit rectangles and tooltips for each button and draws the menu. On a side dock the buttons run down the dock. A view with presence 0 hides the section. When space is tight, Wisp gives room to its built-in controls and one app before placing optional sections.
+An action byte of 0 means no action and is allowed only on buttons. Byte 1 opens Wisp's Now surface. Byte 2 carries a u16 command number to send back through the activate route. Wisp determines the placement, color, hit rectangles and tooltips for each button and draws the menu. The card comes first: the image with rounded corners, the title, and the second line in a quieter color, cut short with an ellipsis. Its width is fixed, so the dock does not move when the text changes. Without an image the card shows the app icon, then a note. On a side dock only the image fits, and the buttons run down the dock. A view with presence 0 hides the section. When space is tight, Wisp gives room to its built-in controls and one app before placing optional sections.
 
-The media companion reads the current Windows media session. It listens for changes to the current session, media properties and playback state. When a session is playing or paused, it shows an app button and a play/pause button. The title and artist appear on hover. The app button opens Now. The right-click menu shows the available previous and next commands and Open Now.
+The media companion reads the current Windows media session. It listens for changes to the current session, media properties and playback state. When a session is playing or paused, it shows a card with the album art, title and artist, then previous, play/pause and next buttons. Previous and next appear when the app allows them. The card opens Now. The right-click menu shows the available previous and next commands and Open Now.
 
 ## State machines and checks
 

@@ -1278,6 +1278,8 @@ pub const MAX_MARGIN: f32 = 24.0;
 pub const SLOT: f32 = 44.0;
 pub const SIDE_SLOT: f32 = 48.0;
 pub const OWN_ICON_W: f32 = 28.0;
+/// A plugin's card along the bottom dock: its image, then two lines of text.
+pub const CARD_W: f32 = 156.0;
 
 /// Reserve the widest percentage at every value, including missing hardware.
 pub fn own_icon_width(item: StatusItem, percent_width: f32, edge: Edge) -> f32 {
@@ -1527,7 +1529,7 @@ pub struct RowLayout<'a> {
     pub icon_only: u64,
     pub apps: AppLayout,
     pub order: &'a [Section],
-    pub plugins: &'a [(crate::plugins::Id, u8)],
+    pub plugins: &'a [crate::plugins::Slots],
     pub plugin_budget: f32,
     pub tray: Option<TrayLayout>,
     pub status: StatusPlacement,
@@ -1558,13 +1560,7 @@ impl RowLayout<'_> {
                 Section::Status if self.status.group.contains(&true) => self.part_along(Part::Status, 1.0),
                 Section::Icon(item) if self.status.icons[item as usize] => self.part_along(Part::Icon(item), 1.0),
                 Section::Clock => self.part_along(Part::Clock, 1.0),
-                Section::Plugin(id) => self
-                    .plugins
-                    .iter()
-                    .find(|&&(key, _)| key == id)
-                    .map_or(0.0, |&(_, buttons)| {
-                        f32::from(buttons) * self.part_along(Part::Plugin(id, 0), 1.0)
-                    }),
+                Section::Plugin(id) => self.plugin_offset(id, u8::MAX),
                 _ => 0.0,
             } * scale;
             if width > 0.0 && matches!(section, Section::Plugin(_)) {
@@ -1776,8 +1772,8 @@ impl RowLayout<'_> {
             Part::Status => (Section::Status, 0.0),
             Part::Icon(item) => (Section::Icon(item), 0.0),
             Part::Clock => (Section::Clock, 0.0),
-            Part::Plugin(id, index) if self.plugins.iter().any(|&(key, count)| key == id && index < count) => {
-                (Section::Plugin(id), f32::from(index) * self.part_along(part, 1.0))
+            Part::Plugin(id, index) if self.plugins.iter().any(|slots| slots.id == id && index < slots.parts) => {
+                (Section::Plugin(id), self.plugin_offset(id, index))
             }
             Part::Plugin(..) => return None,
         };
@@ -1789,6 +1785,7 @@ impl RowLayout<'_> {
     pub fn part_width(self, part: Part, scale: f32) -> f32 {
         match part {
             Part::Icon(item) => own_icon_width(item, self.percent_width, self.edge) * scale,
+            Part::Plugin(id, 0) if !self.edge.vertical() && self.has_card(id) => CARD_W * scale,
             _ => part.width(self.edge) * scale,
         }
     }
@@ -1805,6 +1802,24 @@ impl RowLayout<'_> {
 
     /// How far a part runs along the dock: its own width across the bottom
     /// and for the tray down a side, one band for the other side parts.
+    /// Whether the plugin section starts with a card.
+    pub fn has_card(self, id: crate::plugins::Id) -> bool {
+        self.plugins.iter().any(|slots| slots.id == id && slots.card)
+    }
+
+    /// DIPs from a plugin section's start to its part `index`; past the last
+    /// part, the section's width.
+    fn plugin_offset(self, id: crate::plugins::Id, index: u8) -> f32 {
+        let parts = self
+            .plugins
+            .iter()
+            .find(|slots| slots.id == id)
+            .map_or(0, |slots| slots.parts);
+        (0..index.min(parts))
+            .map(|index| self.part_along(Part::Plugin(id, index), 1.0))
+            .sum()
+    }
+
     pub fn part_along(self, part: Part, scale: f32) -> f32 {
         if self.edge.vertical() && !matches!(part, Part::Chevron | Part::Tray(_)) {
             height(scale)
@@ -1829,7 +1844,7 @@ impl RowLayout<'_> {
             .chain(
                 self.plugins
                     .iter()
-                    .flat_map(|&(id, count)| (0..count).map(move |index| Part::Plugin(id, index))),
+                    .flat_map(|slots| (0..slots.parts).map(move |index| Part::Plugin(slots.id, index))),
             )
     }
 
@@ -3140,7 +3155,11 @@ mod tests {
                         edge,
                     },
                     order: &order,
-                    plugins: &[(media, 2)],
+                    plugins: &[crate::plugins::Slots {
+                        id: media,
+                        parts: 2,
+                        card: false,
+                    }],
                     plugin_budget: f32::INFINITY,
                     tray: None,
                     status: StatusPlacement::default(),

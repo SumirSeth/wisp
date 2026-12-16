@@ -131,6 +131,24 @@ pub(crate) fn resolve(config: &BTreeMap<String, bool>, data: &Path) -> (BTreeMap
     (sections, presenters)
 }
 
+/// A dock section's parts: its card, if it has one, then its buttons.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Slots {
+    pub id: Id,
+    pub parts: u8,
+    pub card: bool,
+}
+
+impl Slots {
+    fn of(id: Id, body: &DockView) -> Self {
+        Self {
+            id,
+            parts: body.parts() as u8,
+            card: body.card.is_some(),
+        }
+    }
+}
+
 pub(crate) struct View {
     pub revision: Revision,
     pub body: DockView,
@@ -243,7 +261,7 @@ pub(crate) struct Host {
     workers: BTreeMap<Id, Worker>,
     closing: BTreeMap<Id, Worker>,
     waiting: BTreeMap<Id, PathBuf>,
-    sections: Vec<(Id, u8)>,
+    sections: Vec<Slots>,
     /// A fixed view for screenshots, shown without a companion.
     still: Option<(Id, View)>,
     failed_starts: BTreeSet<Id>,
@@ -287,7 +305,7 @@ impl Host {
         let len = self.sections.len();
         let still = self.still.as_ref().map(|(id, _)| *id);
         self.sections
-            .retain(|(id, _)| self.workers.contains_key(id) || still == Some(*id));
+            .retain(|slots| self.workers.contains_key(&slots.id) || still == Some(slots.id));
         let root = std::cell::OnceCell::new();
         let mut data = Some(data);
         for id in wanted {
@@ -333,21 +351,21 @@ impl Host {
                 changed |= value.as_ref().map(|view| &view.body) != worker.view.as_ref().map(|view| &view.body);
                 worker.view = value;
             }
-            let count = worker.view.as_ref().map_or(0, |view| view.body.buttons().len() as u8);
-            match self.sections.iter().position(|(key, _)| key == id) {
-                Some(index) if count == 0 => {
+            let slots = worker.view.as_ref().map(|view| Slots::of(*id, &view.body));
+            match (self.sections.iter().position(|section| section.id == *id), slots) {
+                (Some(index), None) => {
                     self.sections.remove(index);
                     layout = true;
                 }
-                Some(index) => {
-                    layout |= self.sections[index].1 != count;
-                    self.sections[index].1 = count;
+                (Some(index), Some(slots)) => {
+                    layout |= self.sections[index] != slots;
+                    self.sections[index] = slots;
                 }
-                None if count > 0 => {
-                    self.sections.push((*id, count));
+                (None, Some(slots)) => {
+                    self.sections.push(slots);
                     layout = true;
                 }
-                None => {}
+                (None, None) => {}
             }
         }
         (changed, layout)
@@ -365,7 +383,7 @@ impl Host {
             .collect()
     }
 
-    pub(crate) fn sections(&self) -> &[(Id, u8)] {
+    pub(crate) fn sections(&self) -> &[Slots] {
         &self.sections
     }
 
@@ -378,15 +396,15 @@ impl Host {
 
     /// Shows `body` for `id` without starting a companion. Screenshot runs only.
     pub(crate) fn show_still(&mut self, id: Id, body: DockView) -> bool {
-        let count = body.buttons().len() as u8;
+        let slots = Slots::of(id, &body);
         let revision = Revision {
             generation: 0,
             number: wisp_plugin_api::Number::MIN,
         };
         self.still = Some((id, View { revision, body }));
-        let fresh = !self.sections.iter().any(|(key, _)| *key == id);
+        let fresh = !self.sections.iter().any(|section| section.id == id);
         if fresh {
-            self.sections.push((id, count));
+            self.sections.push(slots);
         }
         fresh
     }

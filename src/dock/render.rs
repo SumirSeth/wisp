@@ -45,6 +45,8 @@ struct Target {
     shield_bitmap: Option<(Arc<IconPixels>, ID2D1Bitmap)>,
     /// Notification-area icons, by their tray identity.
     tray: HashMap<Key, (Arc<IconPixels>, ID2D1Bitmap)>,
+    /// Card images, by plugin and view revision.
+    art: HashMap<crate::plugins::Id, (crate::plugins::Revision, ID2D1BitmapBrush)>,
     size: D2D_SIZE_U,
 }
 
@@ -73,6 +75,9 @@ struct Formats {
     thumb_row: IDWriteTextFormat,
     /// The clock card's month, its weekday headings and its right-hand column.
     card_title: IDWriteTextFormat,
+    /// A plugin card's two lines, cut short with an ellipsis.
+    plugin_title: IDWriteTextFormat,
+    plugin_subtitle: IDWriteTextFormat,
     card_head: IDWriteTextFormat,
     card_right: IDWriteTextFormat,
 }
@@ -314,7 +319,16 @@ fn create_formats(dw: &IDWriteFactory, text: PCWSTR, display: PCWSTR, icons: PCW
             format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
             Ok(format)
         };
+        let trimmed = |weight, size: f32| -> Result<IDWriteTextFormat> {
+            let format = centered_format(dw, text, weight, size * scale)?;
+            format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING)?;
+            let ellipsis = dw.CreateEllipsisTrimmingSign(&format)?;
+            format.SetTrimming(&trimming, &ellipsis)?;
+            Ok(format)
+        };
         Ok(Formats {
+            plugin_title: trimmed(DWRITE_FONT_WEIGHT_SEMI_BOLD, 12.5)?,
+            plugin_subtitle: trimmed(DWRITE_FONT_WEIGHT_NORMAL, 11.0)?,
             card_title: line(DWRITE_FONT_WEIGHT_SEMI_BOLD, 12.5, DWRITE_TEXT_ALIGNMENT_LEADING)?,
             card_head: line(DWRITE_FONT_WEIGHT_NORMAL, 10.0, DWRITE_TEXT_ALIGNMENT_CENTER)?,
             card_right: line(DWRITE_FONT_WEIGHT_NORMAL, 11.5, DWRITE_TEXT_ALIGNMENT_TRAILING)?,
@@ -422,6 +436,7 @@ impl Renderer {
                 bitmaps: HashMap::new(),
                 shield_bitmap: None,
                 tray: HashMap::new(),
+                art: HashMap::new(),
                 size: D2D_SIZE_U::default(),
             });
         }
@@ -975,6 +990,7 @@ impl Renderer {
                     bitmaps: HashMap::new(),
                     shield_bitmap: None,
                     tray: HashMap::new(),
+                    art: HashMap::new(),
                     size,
                 });
             }
@@ -1675,6 +1691,8 @@ fn draw_plugin_button(
         Icon::Music | Icon::App(_) => "\u{E8D6}",
         Icon::Play => "\u{F5B0}",
         Icon::Pause => "\u{F8AE}",
+        Icon::Previous => "\u{F8AC}",
+        Icon::Next => "\u{F8AD}",
     };
     unsafe { target.brush.SetColor(&frame.palette.icon) };
     text(
@@ -1685,6 +1703,154 @@ fn draw_plugin_button(
         rect(left, top, right, bottom),
     );
     Ok(())
+}
+
+/// A plugin's card: its image, then a title over a quieter second line. Down
+/// a side only the image fits.
+#[allow(clippy::too_many_arguments)]
+fn draw_plugin_card(
+    target: &mut Target,
+    formats: &Formats,
+    frame: &Frame,
+    id: crate::plugins::Id,
+    view: &crate::plugins::View,
+    card: &wisp_plugin_api::Card,
+    left: f32,
+    right: f32,
+) -> Result<()> {
+    let scale = frame.layout_scale;
+    let p = frame.palette;
+    let side = ART * scale;
+    let middle = (TILE_TOP + TILE_BOTTOM) / 2.0 * scale;
+    let x = if frame.edge.vertical() {
+        frame.snap((left + right) / 2.0 - side / 2.0)
+    } else {
+        frame.snap(left + ART_INSET * scale)
+    };
+    let y = frame.snap(middle - side / 2.0);
+    let area = rect(x, y, x + side, y + side);
+    let corner = rounded(area, 6.0 * scale);
+    if let Some(art) = &card.art {
+        let brush = art_brush(target, id, view.revision, art)?.clone();
+        let zoom = side / art.side() as f32;
+        unsafe {
+            brush.SetTransform(&(Matrix3x2::scale(zoom, zoom) * Matrix3x2::translation(x, y)));
+            target.rt.FillRoundedRectangle(&corner, &brush);
+        }
+    } else {
+        // No image: the app's icon on a quiet tile, or a note.
+        unsafe {
+            target.brush.SetColor(&D2D1_COLOR_F { a: 0.08, ..p.text });
+            target.rt.FillRoundedRectangle(&corner, &target.brush);
+        }
+        let known = card.app.as_ref().and_then(|app| {
+            frame.icons.get_key_value(app.as_str()).or_else(|| {
+                frame
+                    .icons
+                    .iter()
+                    .find(|(key, _)| key.eq_ignore_ascii_case(app.as_str()))
+            })
+        });
+        if let Some((key, pixels)) = known {
+            let inset = (side - 20.0 * scale) / 2.0;
+            let icon = rect(
+                frame.snap(x + inset),
+                frame.snap(y + inset),
+                frame.snap(x + side - inset),
+                frame.snap(y + side - inset),
+            );
+            draw_app_bitmap(target, Some(key), pixels, icon, 1.0)?;
+        } else {
+            unsafe { target.brush.SetColor(&p.icon) };
+            text(&target.rt, &target.brush, &formats.chevron, "\u{E8D6}", area);
+        }
+    }
+    if frame.edge.vertical() {
+        return Ok(());
+    }
+    let start = x + side + 9.0 * scale;
+    let end = right - 6.0 * scale;
+    let (rt, brush) = (&target.rt, &target.brush);
+    unsafe { brush.SetColor(&p.text) };
+    match &card.subtitle {
+        Some(subtitle) => {
+            text(
+                rt,
+                brush,
+                &formats.plugin_title,
+                card.title.as_str(),
+                rect(start, y - 2.0 * scale, end, middle + 1.0 * scale),
+            );
+            unsafe { brush.SetColor(&p.subtext) };
+            text(
+                rt,
+                brush,
+                &formats.plugin_subtitle,
+                subtitle.as_str(),
+                rect(start, middle, end, y + side + 2.0 * scale),
+            );
+        }
+        None => text(
+            rt,
+            brush,
+            &formats.plugin_title,
+            card.title.as_str(),
+            rect(start, y, end, y + side),
+        ),
+    }
+    Ok(())
+}
+
+/// A card's image size, in DIPs, and its gap from the card's start.
+const ART: f32 = 32.0;
+const ART_INSET: f32 = 5.0;
+
+/// The card image's brush, rebuilt when its view changes.
+fn art_brush<'a>(
+    target: &'a mut Target,
+    id: crate::plugins::Id,
+    revision: crate::plugins::Revision,
+    art: &wisp_plugin_api::Art,
+) -> Result<&'a ID2D1BitmapBrush> {
+    if target.art.get(&id).is_none_or(|(old, _)| *old != revision) {
+        let side = art.side() as u32;
+        let bgra: Vec<u8> = art
+            .rgb()
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .flat_map(|&[r, g, b]| [b, g, r, 255])
+            .collect();
+        let brush = unsafe {
+            let bitmap = target.rt.CreateBitmap(
+                D2D_SIZE_U {
+                    width: side,
+                    height: side,
+                },
+                Some(bgra.as_ptr().cast()),
+                side * 4,
+                &D2D1_BITMAP_PROPERTIES {
+                    pixelFormat: D2D1_PIXEL_FORMAT {
+                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                    },
+                    dpiX: 96.0,
+                    dpiY: 96.0,
+                },
+            )?;
+            target.rt.CreateBitmapBrush(
+                &bitmap,
+                Some(&D2D1_BITMAP_BRUSH_PROPERTIES {
+                    extendModeX: D2D1_EXTEND_MODE_CLAMP,
+                    extendModeY: D2D1_EXTEND_MODE_CLAMP,
+                    interpolationMode: D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                }),
+                None,
+            )?
+        };
+        target.art.insert(id, (revision, brush));
+    }
+    Ok(&target.art[&id].1)
 }
 
 /// A separator, the status matrix and the two-line clock.
@@ -1813,12 +1979,17 @@ fn draw_status(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
                 continue;
             }
             Part::Plugin(id, index) => {
-                if let Some(button) = frame
-                    .plugins
-                    .view(id)
-                    .and_then(|view| view.body.buttons().get(usize::from(index)))
-                {
-                    draw_plugin_button(target, formats, frame, button, left, right)?;
+                let Some(view) = frame.plugins.view(id) else {
+                    continue;
+                };
+                let card = usize::from(view.body.card.is_some());
+                match (&view.body.card, usize::from(index)) {
+                    (Some(card), 0) => draw_plugin_card(target, formats, frame, id, view, card, left, right)?,
+                    (_, index) => {
+                        if let Some(button) = view.body.buttons().get(index - card) {
+                            draw_plugin_button(target, formats, frame, button, left, right)?;
+                        }
+                    }
                 }
                 continue;
             }

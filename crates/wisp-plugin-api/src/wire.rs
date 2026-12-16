@@ -2,9 +2,20 @@ use super::*;
 
 pub const HEADER: usize = 4;
 /// Largest 0.1 payload: the version and route, revision, option tag, and a
-/// view with its largest tooltip, two app buttons and six menu items.
-pub const MAX_FRAME: usize =
-    2 + 8 + 1 + 2 + MAX_TOOLTIP + 1 + MAX_BUTTONS * (1 + 2 + MAX_APP_ID + 3) + 1 + MAX_MENU * (2 + MAX_LABEL + 3);
+/// view with its largest tooltip and card, three app buttons and six menu items.
+pub const MAX_FRAME: usize = 2
+    + 8
+    + 1
+    + 2
+    + MAX_TOOLTIP
+    + CARD
+    + 1
+    + MAX_BUTTONS * (1 + 2 + MAX_APP_ID + 3)
+    + 1
+    + MAX_MENU * (2 + MAX_LABEL + 3);
+
+/// A card's tag, title, subtitle, app, image and action.
+const CARD: usize = 1 + (2 + MAX_TITLE) + (1 + 2 + MAX_TITLE) + (1 + 2 + MAX_APP_ID) + (1 + 1 + ART_BYTES) + 3;
 
 pub fn payload_len(header: [u8; HEADER]) -> Result<usize, Error> {
     let value = u32::from_le_bytes(header);
@@ -151,8 +162,31 @@ impl<'a> Input<'a> {
         }
     }
 
+    fn card(&mut self) -> Result<Card, Error> {
+        let title = self.text()?;
+        let subtitle = if self.boolean()? { Some(self.text()?) } else { None };
+        let app = if self.boolean()? { Some(self.text()?) } else { None };
+        let art = if self.boolean()? {
+            let side = usize::from(self.byte()?);
+            if !(1..=MAX_ART_SIDE).contains(&side) {
+                return Err(Error::Count);
+            }
+            Some(Art::new(side, self.take(side * side * 3)?)?)
+        } else {
+            None
+        };
+        Ok(Card {
+            title,
+            subtitle,
+            app,
+            art,
+            action: self.action()?,
+        })
+    }
+
     fn view(&mut self) -> Result<DockView, Error> {
         let tooltip = self.text()?;
+        let card = if self.boolean()? { Some(self.card()?) } else { None };
         let count = usize::from(self.byte()?);
         if !(1..=MAX_BUTTONS).contains(&count) {
             return Err(Error::Count);
@@ -164,6 +198,8 @@ impl<'a> Input<'a> {
                 1 => Icon::Play,
                 2 => Icon::Pause,
                 3 => Icon::App(self.text()?),
+                4 => Icon::Previous,
+                5 => Icon::Next,
                 _ => return Err(Error::Tag),
             };
             buttons.push(Button {
@@ -182,7 +218,9 @@ impl<'a> Input<'a> {
                 action: self.action()?.ok_or(Error::Tag)?,
             })?;
         }
-        DockView::new(tooltip, buttons, menu)
+        let mut view = DockView::new(tooltip, buttons, menu)?;
+        view.card = card;
+        Ok(view)
     }
 }
 
@@ -226,8 +264,29 @@ impl Output<'_> {
         }
     }
 
+    fn optional(&mut self, value: Option<&str>) -> Result<(), Error> {
+        self.byte(u8::from(value.is_some()))?;
+        value.map_or(Ok(()), |value| self.text(value))
+    }
+
+    fn card(&mut self, card: &Card) -> Result<(), Error> {
+        self.text(card.title.as_str())?;
+        self.optional(card.subtitle.as_ref().map(Text::as_str))?;
+        self.optional(card.app.as_ref().map(Text::as_str))?;
+        self.byte(u8::from(card.art.is_some()))?;
+        if let Some(art) = &card.art {
+            self.byte(art.side() as u8)?;
+            self.put(art.rgb())?;
+        }
+        self.action(card.action)
+    }
+
     fn view(&mut self, view: &DockView) -> Result<(), Error> {
         self.text(view.tooltip.as_str())?;
+        self.byte(u8::from(view.card.is_some()))?;
+        if let Some(card) = &view.card {
+            self.card(card)?;
+        }
         self.byte(view.buttons().len() as u8)?;
         for button in view.buttons() {
             match &button.icon {
@@ -238,6 +297,8 @@ impl Output<'_> {
                     self.byte(3)?;
                     self.text(id.as_str())?;
                 }
+                Icon::Previous => self.byte(4)?,
+                Icon::Next => self.byte(5)?,
             }
             self.action(button.action)?;
         }

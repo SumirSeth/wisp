@@ -10,11 +10,15 @@ pub use wire::{HEADER, MAX_FRAME, decode, encode, payload_len};
 
 pub const API: &str = "0.1";
 pub const MAX_ID: usize = 48;
-pub const MAX_BUTTONS: usize = 2;
+pub const MAX_BUTTONS: usize = 3;
 pub const MAX_MENU: usize = 6;
 pub const MAX_TOOLTIP: usize = 384;
 pub const MAX_LABEL: usize = 80;
 pub const MAX_APP_ID: usize = 256;
+pub const MAX_TITLE: usize = 128;
+/// The longest side of a card's image, in pixels.
+pub const MAX_ART_SIDE: usize = 64;
+const ART_BYTES: usize = MAX_ART_SIDE * MAX_ART_SIDE * 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -167,6 +171,57 @@ pub enum Icon {
     Play,
     Pause,
     App(Text<MAX_APP_ID>),
+    Previous,
+    Next,
+}
+
+/// A square, opaque image: rows of RGB bytes, top row first.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Art {
+    side: u8,
+    pixels: [u8; ART_BYTES],
+}
+
+impl Art {
+    pub fn new(side: usize, rgb: &[u8]) -> Result<Self, Error> {
+        if !(1..=MAX_ART_SIDE).contains(&side) {
+            return Err(Error::Count);
+        }
+        if rgb.len() != side * side * 3 {
+            return Err(Error::Length);
+        }
+        let mut pixels = [0; ART_BYTES];
+        pixels[..rgb.len()].copy_from_slice(rgb);
+        Ok(Self {
+            side: side as u8,
+            pixels,
+        })
+    }
+
+    pub fn side(&self) -> usize {
+        usize::from(self.side)
+    }
+
+    pub fn rgb(&self) -> &[u8] {
+        &self.pixels[..self.side() * self.side() * 3]
+    }
+}
+
+impl fmt::Debug for Art {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Art({0}x{0})", self.side)
+    }
+}
+
+/// What a section is showing, such as the playing track: a title, an optional
+/// second line and an image. Without an image, the app's icon stands in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Card {
+    pub title: Text<MAX_TITLE>,
+    pub subtitle: Option<Text<MAX_TITLE>>,
+    pub app: Option<Text<MAX_APP_ID>>,
+    pub art: Option<Art>,
+    pub action: Option<Action>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -205,6 +260,8 @@ impl Default for MenuItem {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DockView {
     pub tooltip: Text<MAX_TOOLTIP>,
+    /// Drawn before the buttons.
+    pub card: Option<Card>,
     buttons: Buttons,
     pub menu: Menu,
 }
@@ -214,15 +271,35 @@ impl DockView {
         if buttons.is_empty() {
             return Err(Error::Count);
         }
-        Ok(Self { tooltip, buttons, menu })
+        Ok(Self {
+            tooltip,
+            card: None,
+            buttons,
+            menu,
+        })
     }
 
     pub fn buttons(&self) -> &[Button] {
         &self.buttons
     }
 
+    /// The card, if any, then each button.
+    pub fn parts(&self) -> usize {
+        usize::from(self.card.is_some()) + self.buttons.len()
+    }
+
+    /// The action of the part at `index`, counted as in [`DockView::parts`].
+    pub fn action_at(&self, index: usize) -> Option<Action> {
+        match (&self.card, index) {
+            (Some(card), 0) => card.action,
+            (Some(_), index) => self.buttons.get(index - 1)?.action,
+            (None, index) => self.buttons.get(index)?.action,
+        }
+    }
+
     pub fn has_action(&self, action: Action) -> bool {
-        self.buttons.iter().any(|button| button.action == Some(action))
+        self.card.as_ref().is_some_and(|card| card.action == Some(action))
+            || self.buttons.iter().any(|button| button.action == Some(action))
             || self.menu.iter().any(|item| item.action == action)
     }
 }

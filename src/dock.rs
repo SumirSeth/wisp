@@ -3881,11 +3881,7 @@ impl State {
             }
             logic::Part::Plugin(id, index) => {
                 if let Some(view) = self.plugins.view(id)
-                    && let Some(action) = view
-                        .body
-                        .buttons()
-                        .get(usize::from(index))
-                        .and_then(|button| button.action)
+                    && let Some(action) = view.body.action_at(usize::from(index))
                 {
                     self.activate_plugin(id, view.revision, action);
                 }
