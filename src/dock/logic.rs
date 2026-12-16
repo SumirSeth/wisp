@@ -2234,8 +2234,8 @@ impl Part {
             Part::Chevron => CHEVRON_W,
             Part::Tray(_) => TRAY_W,
             Part::Status => STATUS_W,
-            Part::Icon(_) => OWN_ICON_W,
-            Part::Plugin(..) => 32.0,
+            // Plugin buttons sit with the status icons, so they match their width.
+            Part::Icon(_) | Part::Plugin(..) => OWN_ICON_W,
             Part::Clock => CLOCK_W,
         }
     }

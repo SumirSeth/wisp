@@ -1581,7 +1581,16 @@ impl Dock {
                     crate::win_key::DOCK_SLOTS.store(0, Ordering::Relaxed);
                 }
             }
-            let plugins_changed = s.plugins.configure(s.hwnd, &plugins, crate::util::data_path);
+            let still = mock::on().then(mock::media).flatten();
+            let mut plugins = plugins;
+            if let Some((id, _)) = &still {
+                // The still view stands in for the companion.
+                plugins.remove(id.as_str());
+            }
+            let mut plugins_changed = s.plugins.configure(s.hwnd, &plugins, crate::util::data_path);
+            if let Some((id, view)) = still {
+                plugins_changed |= s.plugins.show_still(id, view);
+            }
             if !plugins_changed
                 && s.presenter == presenter
                 && s.status_placement == placement
@@ -1798,6 +1807,12 @@ impl Dock {
                 Some("volume" | "battery" | "status") => Some(logic::Part::Status),
                 Some("clock" | "clock-timer" | "clock-done") => Some(logic::Part::Clock),
                 Some("chevron") => Some(logic::Part::Chevron),
+                // "media0" and "media1" hover the still media view's buttons.
+                Some(part) if part.starts_with("media") => part
+                    .strip_prefix("media")
+                    .and_then(|i| i.parse().ok())
+                    .zip(mock::media())
+                    .map(|(index, (id, _))| logic::Part::Plugin(id, index)),
                 Some(part) => part
                     .strip_prefix("tray")
                     .and_then(|i| i.parse().ok())

@@ -96,3 +96,25 @@ pub fn tray() -> Vec<Icon> {
         })
         .collect()
 }
+
+/// A playing track in the media plugin's section, as `media@wisp` draws it.
+pub fn media() -> Option<(crate::plugins::Id, wisp_plugin_api::DockView)> {
+    use wisp_plugin_api::{Action, Button, Buttons, DockView, Icon, Menu, MenuItem, Text};
+    let mut buttons = Buttons::default();
+    buttons
+        .push(Button {
+            icon: Icon::App(Text::new(PINNED[1].0).ok()?),
+            action: Some(Action::OpenNow),
+        })
+        .ok()?;
+    buttons
+        .push(Button {
+            icon: Icon::Pause,
+            action: Some(Action::Plugin(2)),
+        })
+        .ok()?;
+    let mut menu = Menu::default();
+    menu.push(MenuItem::default()).ok()?;
+    let view = DockView::new(Text::new("Midnight City \u{2014} M83").ok()?, buttons, menu).ok()?;
+    Some((crate::plugins::Id::parse("media@wisp")?, view))
+}

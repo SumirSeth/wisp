@@ -1670,10 +1670,11 @@ fn draw_plugin_button(
             );
         }
     }
+    // Filled play and pause, as in the Windows media controls.
     let glyph = match &button.icon {
-        Icon::Music | Icon::App(_) => "\u{EC4F}",
-        Icon::Play => "\u{E768}",
-        Icon::Pause => "\u{E769}",
+        Icon::Music | Icon::App(_) => "\u{E8D6}",
+        Icon::Play => "\u{F5B0}",
+        Icon::Pause => "\u{F8AE}",
     };
     unsafe { target.brush.SetColor(&frame.palette.icon) };
     text(

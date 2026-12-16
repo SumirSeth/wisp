@@ -147,6 +147,8 @@ pub(crate) struct Host {
     closing: BTreeMap<Id, Worker>,
     waiting: BTreeMap<Id, PathBuf>,
     sections: Vec<(Id, u8)>,
+    /// A fixed view for screenshots, shown without a companion.
+    still: Option<(Id, View)>,
 }
 
 impl Host {
@@ -184,7 +186,9 @@ impl Host {
             }
         }
         let len = self.sections.len();
-        self.sections.retain(|(id, _)| self.workers.contains_key(id));
+        let still = self.still.as_ref().map(|(id, _)| *id);
+        self.sections
+            .retain(|(id, _)| self.workers.contains_key(id) || still == Some(*id));
         let root = std::cell::OnceCell::new();
         let mut data = Some(data);
         for id in wanted {
@@ -251,7 +255,25 @@ impl Host {
     }
 
     pub(crate) fn view(&self, id: Id) -> Option<&View> {
-        self.workers.get(&id)?.view.as_ref()
+        match self.workers.get(&id) {
+            Some(worker) => worker.view.as_ref(),
+            None => self.still.as_ref().filter(|(key, _)| *key == id).map(|(_, view)| view),
+        }
+    }
+
+    /// Shows `body` for `id` without starting a companion. Screenshot runs only.
+    pub(crate) fn show_still(&mut self, id: Id, body: DockView) -> bool {
+        let count = body.buttons().len() as u8;
+        let revision = Revision {
+            generation: 0,
+            number: wisp_plugin_api::Number::MIN,
+        };
+        self.still = Some((id, View { revision, body }));
+        let fresh = !self.sections.iter().any(|(key, _)| *key == id);
+        if fresh {
+            self.sections.push((id, count));
+        }
+        fresh
     }
 
     pub(crate) fn activate(&self, id: Id, revision: Revision, action: Action) -> bool {
