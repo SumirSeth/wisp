@@ -667,6 +667,20 @@ impl Morph {
         }
     }
 
+    // A new result count can arrive late in the ease-out. Reusing that
+    // progress would skip straight to nearly the new height.
+    fn retarget(&mut self, outline: Option<RECT>, target: RECT) {
+        if !self.opening || self.to == target {
+            return;
+        }
+        // While opening from the dock, keep the original fade deadline.
+        if self.opacity() < 1.0 {
+            self.to = target;
+        } else {
+            *self = Self::new(outline.unwrap_or(self.from), target, true, self.opacity());
+        }
+    }
+
     /// 0 is the dock, 1 the launcher.
     fn opacity(&self) -> f32 {
         let target = if self.opening { 1.0 } else { 0.0 };
@@ -1869,9 +1883,7 @@ impl Launcher {
         }
         let target = self.launcher_rect();
         if let Some(morph) = &mut self.morph {
-            if morph.opening {
-                morph.to = target;
-            }
+            morph.retarget(self.outline, target);
             return;
         }
         if self.unified()
@@ -2028,7 +2040,6 @@ impl Launcher {
         };
         util::perf::event("morph_frame");
         let timing = util::perf::hook_on("WISP_FRAME_TIMING").then(|| (Instant::now(), morph.start.elapsed()));
-        let clock = morph.clock(self.animations_enabled);
         if morph.opening {
             capture::type_during_morph(self);
         }
@@ -2036,6 +2047,7 @@ impl Launcher {
         let Some(morph) = &mut self.morph else {
             return;
         };
+        let clock = morph.clock(self.animations_enabled);
         let opacity = morph.opacity();
         morph.progress = clock.fade;
         // The open launcher changing size has nothing to fade.
@@ -5581,6 +5593,46 @@ mod tests {
         assert!(!duplicates_app(&editor, &[]));
         assert!(duplicates_app(&editor, std::slice::from_ref(&app)));
         assert!(!duplicates_app(&file(r"C:\Downloads\Editor.exe"), &[app]));
+    }
+
+    #[test]
+    fn search_results_keep_the_opening_fade_on_schedule() {
+        let dock = RECT::default();
+        let short = RECT { top: -80, ..dock };
+        let tall = RECT { top: -300, ..dock };
+        let mut morph = super::Morph::new(dock, short, true, 0.25);
+        morph.progress = 0.5;
+        let start = morph.start;
+        morph.retarget(Some(short), tall);
+        assert_eq!(morph.start, start);
+        assert_eq!(morph.from, dock);
+        assert_eq!(morph.to, tall);
+        assert_eq!(morph.opacity(), 0.625);
+        morph.progress = crate::morph::clock(crate::morph::OPEN_MS, true).fade;
+        assert_eq!(morph.opacity(), 1.0);
+    }
+
+    #[test]
+    fn search_resize_continues_from_the_displayed_frame() {
+        let short = RECT {
+            left: 10,
+            top: 700,
+            right: 610,
+            bottom: 800,
+        };
+        let tall = RECT { top: 300, ..short };
+        let mut morph = super::Morph::new(short, tall, true, 1.0);
+        for target in [short, tall] {
+            let frame = crate::morph::bounds(morph.from, morph.to, 0.9);
+            morph.retarget(Some(frame), target);
+            assert_eq!(crate::morph::bounds(morph.from, morph.to, 0.0), frame);
+            assert_eq!(crate::morph::bounds(morph.from, morph.to, 0.5).bottom, 800);
+            assert_eq!(morph.to, target);
+            assert_eq!(morph.opacity(), 1.0);
+            let start = morph.start;
+            morph.retarget(Some(frame), target);
+            assert_eq!(morph.start, start);
+        }
     }
 
     #[test]
