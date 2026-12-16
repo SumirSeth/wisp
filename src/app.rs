@@ -960,15 +960,18 @@ impl Launcher {
         if mtime == self.config_mtime {
             return;
         }
-        self.config_mtime = mtime;
         let (config, warning) = match Config::read() {
             Ok(loaded) => loaded,
+            // Another program is still saving the file: read it again on the next check.
+            Err(error) if error.retry => return,
             Err(error) => {
                 // Keep the last valid config so a read or parse error does not change it.
-                tray::notify(self.hwnd, "Wisp config", &error, true);
+                self.config_mtime = mtime;
+                tray::notify(self.hwnd, "Wisp config", &error.message, true);
                 return;
             }
         };
+        self.config_mtime = mtime;
         // One value that cannot be used falls back to its default; the rest applies.
         if let Some(warning) = warning {
             tray::notify(self.hwnd, "Wisp config", &warning, true);

@@ -12,6 +12,8 @@ User-facing changes in each release. Each release on GitHub lists these notes an
 
 - Wisp no longer needs the Visual C++ runtime, so it starts on a fresh Windows install. The program is 0.14 MB larger.
 - Number keys no longer open dock apps after you release Win. (#219, reported by @SorbetMango)
+- A change to `config.toml` is no longer skipped when another program is still saving the file.
+- The Settings footer shows "·" between the version and the update status, not "Â·".
 
 ## 0.11.0 - 2026-12-14
 
