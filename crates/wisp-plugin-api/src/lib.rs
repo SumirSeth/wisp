@@ -65,11 +65,6 @@ impl<const N: usize> Text<N> {
         Ok(Self { bytes, len: text.len() })
     }
 
-    /// Fills unused list slots, which `List` never exposes.
-    const fn placeholder() -> Self {
-        Self { bytes: [0; N], len: 0 }
-    }
-
     pub fn as_str(&self) -> &str {
         core::str::from_utf8(&self.bytes[..self.len]).expect("Text is constructed from UTF-8")
     }
@@ -186,10 +181,22 @@ pub struct MenuItem {
     pub action: Action,
 }
 
+/// The menu item that opens Now. Built without validation, since the text is fixed.
+fn open_now() -> Text<MAX_LABEL> {
+    const OPEN_NOW: &[u8] = b"Open Now";
+    const _: () = assert!(OPEN_NOW.len() <= MAX_LABEL);
+    let mut bytes = [0; MAX_LABEL];
+    bytes[..OPEN_NOW.len()].copy_from_slice(OPEN_NOW);
+    Text {
+        bytes,
+        len: OPEN_NOW.len(),
+    }
+}
+
 impl Default for MenuItem {
     fn default() -> Self {
         Self {
-            label: Text::placeholder(),
+            label: open_now(),
             action: Action::OpenNow,
         }
     }

@@ -168,3 +168,11 @@ fn wire_cost() {
     let decode_ns = started.elapsed().as_nanos() / RUNS as u128;
     eprintln!("Media view: {len} bytes including header, encode {encode_ns} ns, decode {decode_ns} ns");
 }
+
+// Companions push `MenuItem::default()` as their Open Now entry.
+#[test]
+fn the_default_menu_item_opens_now() {
+    let item = MenuItem::default();
+    assert_eq!(item.label.as_str(), "Open Now");
+    assert_eq!(item.action, Action::OpenNow);
+}
