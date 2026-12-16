@@ -1694,7 +1694,16 @@ fn draw_plugin_button(
         Icon::Previous => "\u{F8AC}",
         Icon::Next => "\u{F8AD}",
     };
-    unsafe { target.brush.SetColor(&frame.palette.icon) };
+    // A button the app does not allow right now stays in place, dimmed.
+    let color = if button.action.is_some() {
+        frame.palette.icon
+    } else {
+        D2D1_COLOR_F {
+            a: frame.palette.icon.a * 0.35,
+            ..frame.palette.icon
+        }
+    };
+    unsafe { target.brush.SetColor(&color) };
     text(
         &target.rt,
         &target.brush,

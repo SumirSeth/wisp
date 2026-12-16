@@ -237,13 +237,26 @@ fn windows_live_media_companion() {
     let child_on = cpu_ticks(*child);
     thread::sleep(Duration::from_secs(3));
     eprintln!(
-        "Media generation {}, view visible {}, 3 s idle CPU 100 ns ticks: host off {off}, host on {}, child {}; child private bytes {}",
+        "Media generation {}, view visible {}, card {:?}, 3 s idle CPU 100 ns ticks: host off {off}, host on {}, child {}; child private bytes {}",
         revision.generation,
         body.is_some(),
+        body.as_ref().and_then(|body| body.card.as_ref()).map(|card| (
+            card.title.as_str().len(),
+            card.subtitle.is_some(),
+            card.app.is_some(),
+            card.art.as_ref().map(wisp_plugin_api::Art::side)
+        )),
         cpu_ticks(this) - on,
         cpu_ticks(*child) - child_on,
         private_bytes(*child)
     );
+    // Saves the card's image as raw RGB rows to look at by hand.
+    if let (Ok(path), Some(art)) = (
+        std::env::var("WISP_PLUGIN_TEST_ART_OUT"),
+        body.as_ref().and_then(|body| body.card.as_ref()?.art.as_ref()),
+    ) {
+        std::fs::write(path, art.rgb()).unwrap();
+    }
     drop(child);
     stop(worker);
     settled(&baseline);
@@ -252,7 +265,8 @@ fn windows_live_media_companion() {
 #[test]
 #[ignore = "requires a separately started, muted MediaPlayer fixture and isolated APPDATA"]
 fn windows_media_pause_and_resume() {
-    use wisp_plugin_api::{Action, Icon};
+    use wisp_plugin_api::Action;
+    use wisp_plugin_api::Icon;
 
     let expected = std::env::var("WISP_PLUGIN_TEST_MEDIA_SOURCE").unwrap();
     let (root, id) = package("media@wisp", "WISP_PLUGIN_TEST_MEDIA");
@@ -265,12 +279,15 @@ fn windows_media_pause_and_resume() {
                 let Update::View(revision, Some(body)) = worker.mailbox.take()? else {
                     return None;
                 };
-                if !body.buttons().iter().any(|button| {
-                matches!(&button.icon, Icon::App(id) if
-                    id.as_str().rsplit(['\\', '/', '!']).next().is_some_and(|name| name.eq_ignore_ascii_case(&expected)))
-            }) {
-                return None;
-            }
+                let app = body.card.as_ref()?.app.as_ref()?;
+                if !app
+                    .as_str()
+                    .rsplit(['\\', '/', '!'])
+                    .next()
+                    .is_some_and(|name| name.eq_ignore_ascii_case(&expected))
+                {
+                    return None;
+                }
                 let action = body.buttons().iter().find(|button| button.icon == icon)?.action?;
                 let Action::Plugin(action) = action else { return None };
                 Some((revision, action))
