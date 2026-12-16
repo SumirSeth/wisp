@@ -90,6 +90,26 @@ pub fn has_shortcut_conflict(shortcut: &str, powertoys_enabled: bool) -> bool {
     powertoys_enabled && crate::hotkey::parse(shortcut).ok() == crate::hotkey::parse("Alt+Space").ok()
 }
 
+pub fn open_plugins_folder(data: &Path) -> Result<(), String> {
+    let path =
+        crate::plugins::create_plugins_dir(data).map_err(|error| format!("Cannot open the plugins folder: {error}"))?;
+    let path_wide = wide(path);
+    let result = unsafe {
+        ShellExecuteW(
+            None,
+            w!("explore"),
+            PCWSTR(path_wide.as_ptr()),
+            None,
+            None,
+            SW_SHOWNORMAL,
+        )
+    };
+    if result.0 as isize <= 32 {
+        return Err("Cannot open the plugins folder.".into());
+    }
+    Ok(())
+}
+
 pub fn open_config(path: &Path) -> Result<(), String> {
     let path_wide = wide(path);
     let result = unsafe { ShellExecuteW(None, w!("open"), PCWSTR(path_wide.as_ptr()), None, None, SW_SHOWNORMAL) };

@@ -18,14 +18,9 @@ Build or obtain a package folder named for its ID. Copy it into the `plugins` fo
 
 For Nightly, use the Nightly data directory (`wisp-nightly`). The script leaves an existing package in place. To replace a package, disable it, quit Wisp, remove or move its old folder, and install the new one.
 
-Add this table to `config.toml` in the same data directory. If the file already has a `[plugins]` table, add the entry there.
+Open **Settings > Plugins** and turn on the package. **Open plugins folder** creates the folder if needed and opens it in Explorer. You can also set the package's ID to `true` under `[plugins]` in `config.toml`. Wisp applies these changes on config reload. Set the value to `false` or remove the entry to disable the plugin.
 
-```toml
-[plugins]
-"media@wisp" = true
-```
-
-Wisp applies changes on config reload. You can also restart Wisp. Set the value to `false` or remove the entry to disable the plugin. Start a fresh Wisp instance with `--no-plugins` to skip all plugins for that run. For isolated testing, use the `launcher_demo` example with a separate `APPDATA` and configure `wisp-demo` with `hide_taskbar = false` and `check_for_updates = false`.
+Start a fresh Wisp instance with `--no-plugins` to skip all plugins for that run. For isolated testing, use the `launcher_demo` example with a separate `APPDATA` and configure `wisp-demo` with `hide_taskbar = false` and `check_for_updates = false`.
 
 A dock section starts at the end of the order when its ID has no saved position. Drag it like a built-in section, or add its ID to `dock_order` at the root of the config. Wisp saves well-formed plugin IDs even if their package is absent or their view is hidden. A hidden section takes no space and adds no gap.
 
@@ -35,6 +30,8 @@ A package contributes one extension. A dock section names its executable:
 
 ```toml
 id = "media@wisp"
+name = "Media"
+description = "Media controls for the dock"
 api = "0.1"
 extension = "dock-section"
 executable = "wisp-media.exe"
@@ -57,13 +54,13 @@ presentation = "labelled"
 max-width = 160
 ```
 
-The file is named `plugin.toml` and has a 4 KiB limit. The ID matches the folder name, is at most 48 ASCII bytes, and has the form `name@publisher`. Each half starts with a lowercase letter, ends with a letter or digit, and can contain lowercase letters, digits and hyphens. An executable is a single filename within the package folder. The name before `.exe` can use up to 64 ASCII letters, digits, hyphens and underscores. Windows device names and redirected package paths are rejected.
+The file is named `plugin.toml` and has a 4 KiB limit. For the Settings page, a package may specify a `name` (up to 40 UTF-8 bytes) and a `description` (up to 120 UTF-8 bytes). Both are single-line text without control characters. Settings uses the ID when there is no name. The ID matches the folder name, is at most 48 ASCII bytes, and has the form `name@publisher`. Each half starts with a lowercase letter, ends with a letter or digit, and can contain lowercase letters, digits and hyphens. An executable is a single filename within the package folder. The name before `.exe` can use up to 64 ASCII letters, digits, hyphens and underscores. Windows device names and redirected package paths are rejected.
 
 API 0.x is experimental. Wisp requires an exact match between the manifest version, the version it requests, and the version the companion accepts. A package built for a different version stays hidden. The shared Rust types and frame helpers live in `crates/wisp-plugin-api`.
 
 ## Lifecycle and limits
 
-Wisp looks for enabled packages by ID on a worker. With no plugins enabled, it does no plugin directory I/O and creates no plugin process, pipe, thread or timer. When the dock is disabled, its plugin host stops. Up to eight enabled packages run at once, selected in ID order.
+Wisp looks for enabled packages by ID on a worker. With no plugins enabled, the dock host does no plugin directory I/O and creates no plugin process, pipe, thread or timer. When the dock is disabled, its plugin host stops. Up to eight enabled packages run at once, selected in ID order.
 
 The host creates a byte-mode named pipe and starts the executable in its package folder with `--pipe <name>`. The pipe accepts a local connection from the current user and verifies the connected process ID. The child starts inside a job that permits one process, limits its committed memory to 128 MiB, and kills it when Wisp closes the job. A plugin runs with the user's privileges. Install packages from publishers you trust.
 

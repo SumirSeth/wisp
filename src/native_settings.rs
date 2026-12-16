@@ -8,11 +8,13 @@ mod visuals;
 use crate::{
     config::{Backdrop, Config, Position, Theme},
     editor::Editor,
+    plugins::{self, Id as PluginId, InstalledPackage, Status as PluginStatus},
     settings_config::Store,
     settings_system as system,
 };
 use controls::{Control, Kind};
 use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use windows::Win32::{
     Foundation::*,
@@ -69,11 +71,13 @@ const LAUNCHER: usize = 2;
 const ABOUT: usize = 3;
 const WELCOME: usize = 4;
 const DOCK: usize = 5;
-const PAGES: [(usize, &str); 5] = [
+const PLUGINS: usize = 6;
+const PAGES: [(usize, &str); 6] = [
     (GENERAL, "general"),
     (DOCK, "dock"),
     (LAUNCHER, "launcher"),
     (APPEARANCE, "appearance"),
+    (PLUGINS, "plugins"),
     (ABOUT, "about"),
 ];
 const SIDEBAR_COUNT: usize = PAGES.len() + 1;
@@ -111,6 +115,8 @@ struct Settings {
     renderer: crate::render::Renderer,
     store: Store,
     config: Config,
+    installed_plugins: Option<BTreeMap<String, InstalledPackage>>,
+    plugin_failures: BTreeMap<PluginId, PluginStatus>,
     controls: Vec<Control>,
     catalog: [Vec<Control>; PAGES.len()],
     sidebar: Vec<Control>,
@@ -184,12 +190,9 @@ fn open_path(page: usize, path: PathBuf, preview_dpi: Option<u32>, preview: bool
             if let Ok(mut w) = w.try_borrow_mut()
                 && let Some(s) = w.as_mut()
             {
-                s.filter.clear();
-                s.page = settings_page(page);
-                s.welcome = (page == WELCOME).then_some(0);
-                s.scroll = 0.;
+                PENDING_PAGE.with(Cell::take);
+                s.show_page(page);
                 s.load_available_release();
-                s.rebuild();
             }
         });
         unsafe {
@@ -253,6 +256,8 @@ fn open_path(page: usize, path: PathBuf, preview_dpi: Option<u32>, preview: bool
             renderer,
             store,
             config,
+            installed_plugins: None,
+            plugin_failures: BTreeMap::new(),
             controls: Vec::new(),
             catalog: Default::default(),
             sidebar: Vec::new(),
@@ -266,7 +271,7 @@ fn open_path(page: usize, path: PathBuf, preview_dpi: Option<u32>, preview: bool
             recording: None,
             dragging: None,
             error,
-            autostart: system::autostart_enabled(),
+            autostart: !preview && system::autostart_enabled(),
             conflict: system::powertoys_run_enabled().unwrap_or(false),
             preview,
             preview_dpi,
@@ -460,7 +465,28 @@ impl Settings {
             self.check_updates();
         }
     }
+    fn show_page(&mut self, page: usize) {
+        self.page = settings_page(page);
+        self.welcome = (page == WELCOME).then_some(0);
+        self.filter.clear();
+        self.scroll = 0.;
+        if self.page == PLUGINS {
+            self.installed_plugins = None;
+        }
+        self.rebuild();
+    }
+
+    fn plugins_data(&self) -> &std::path::Path {
+        self.store.path.parent().unwrap_or_else(|| std::path::Path::new("."))
+    }
+
     fn rebuild(&mut self) {
+        if self.page == PLUGINS || !self.filter.text().trim().is_empty() {
+            if self.installed_plugins.is_none() {
+                self.installed_plugins = Some(plugins::installed(self.plugins_data()));
+            }
+            self.plugin_failures = crate::app::plugin_failures();
+        }
         let mut sidebar = Vec::with_capacity(SIDEBAR_COUNT);
         sidebar.push(Control::new("find", "", "", Kind::Text(String::new()), true));
         for (id, name) in PAGES {
@@ -582,7 +608,11 @@ impl Settings {
         self.scroll = 0.;
         self.hover = None;
         self.pressed = None;
-        self.layout_rows();
+        if self.installed_plugins.is_none() && !self.filter.text().trim().is_empty() {
+            self.rebuild();
+        } else {
+            self.layout_rows();
+        }
     }
 
     fn active_editor(&mut self) -> &mut Editor {
@@ -634,7 +664,13 @@ impl Settings {
             self.flush_slider();
         }
         self.cancel_slider();
-        match self.store.set(key, value) {
+        let saved = match key.strip_prefix("plugin:") {
+            Some(id) => self
+                .store
+                .set_plugin(id, value.as_bool().expect("plugin switch uses a boolean")),
+            None => self.store.set(key, value),
+        };
+        match saved {
             Ok(c) => {
                 self.config = c;
                 self.error = None;
@@ -687,12 +723,9 @@ impl Settings {
             return;
         };
         if let Some(p) = c.id.strip_prefix("nav:").and_then(|s| s.parse::<usize>().ok()) {
-            self.autostart = system::autostart_enabled();
-            self.page = p;
-            self.filter.clear();
-            self.scroll = 0.;
+            self.autostart = !self.preview && system::autostart_enabled();
             self.recording = None;
-            self.rebuild();
+            self.show_page(p);
             return;
         }
         if self.page_action(&c, delta, popup, choice) {
@@ -729,6 +762,13 @@ impl Settings {
                 self.style();
                 self.rebuild();
             }
+            "open-plugins" => match system::open_plugins_folder(self.plugins_data()) {
+                Ok(()) => self.installed_plugins = None,
+                Err(error) => {
+                    self.error = Some(error);
+                    self.rebuild();
+                }
+            },
             "open-config" => {
                 if let Err(e) = system::open_config(&self.store.path) {
                     self.error = Some(e);
@@ -1063,11 +1103,7 @@ impl Settings {
     }
     fn paint(&mut self) -> Result<()> {
         if let Some(page) = PENDING_PAGE.with(Cell::take) {
-            self.filter.clear();
-            self.page = settings_page(page);
-            self.welcome = (page == WELCOME).then_some(0);
-            self.scroll = 0.;
-            self.rebuild();
+            self.show_page(page);
         }
         let mut rect = RECT::default();
         unsafe {
@@ -1358,6 +1394,8 @@ mod tests {
             renderer: crate::render::Renderer::new().unwrap(),
             store,
             config,
+            installed_plugins: None,
+            plugin_failures: BTreeMap::new(),
             controls: Vec::new(),
             catalog: Default::default(),
             sidebar: Vec::new(),
@@ -1499,6 +1537,7 @@ mod tests {
                 "nav:5",
                 "nav:2",
                 "nav:1",
+                "nav:6",
                 "nav:3",
                 "theme",
                 "backdrop",
@@ -1799,6 +1838,32 @@ mod tests {
         assert_eq!(page_arg(&["--page".into(), "unknown".into()]), 0);
         assert_eq!(page_arg(&["--page".into()]), 0);
     }
+    #[test]
+    fn plugin_search_loads_packages_and_switches_save_to_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let package = dir.path().join("plugins/tray@wisp");
+        std::fs::create_dir_all(&package).unwrap();
+        std::fs::write(
+            package.join("plugin.toml"),
+            "id = 'tray@wisp'\napi = '0.1'\nextension = 'tray-flyout'\npresentation = 'list'\nname = 'Tray List'\ndescription = 'Label hidden tray icons'",
+        )
+        .unwrap();
+        let mut s = fixture(dir.path().join("config.toml"));
+        assert!(s.installed_plugins.is_none());
+        s.filter.insert("hidden tray");
+        s.filter_changed();
+        let plugin = s.controls.iter().find(|c| c.id == "plugin:tray@wisp").unwrap();
+        assert!(matches!(plugin.kind, Kind::Toggle(false)));
+        activate(&mut s, "plugin:tray@wisp", 1);
+        assert!(s.store.load().unwrap().plugins["tray@wisp"]);
+        s.show_page(PLUGINS);
+        let plugin = s.controls.iter().find(|c| c.id == "plugin:tray@wisp").unwrap();
+        assert!(matches!(plugin.kind, Kind::Toggle(true)));
+        s.filter.insert("open plugins folder");
+        s.filter_changed();
+        assert!(s.controls.iter().any(|c| c.id == "open-plugins" && c.focusable()));
+    }
+
     #[test]
     fn filtering_finds_labels_hints_and_groups_and_keeps_results_editable() {
         let dir = tempfile::tempdir().unwrap();

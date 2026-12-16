@@ -185,6 +185,15 @@ pub fn update_state() -> update_notice::State {
     })
 }
 
+pub(crate) fn plugin_failures() -> std::collections::BTreeMap<crate::plugins::Id, crate::plugins::Status> {
+    LAUNCHER.with(|cell| {
+        cell.try_borrow()
+            .ok()
+            .and_then(|l| l.as_ref()?.dock.as_ref().map(Dock::plugin_failures))
+            .unwrap_or_default()
+    })
+}
+
 /// Runs `f`, or posts the message again once the launcher is free.
 fn with_launcher_or_requeue(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM, f: impl FnOnce(&mut Launcher)) {
     if with_launcher(f).is_none() {

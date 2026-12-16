@@ -57,7 +57,12 @@ impl Control {
             Kind::Button(s) | Kind::Link(s) if self.label.is_empty() => s,
             _ => &self.label,
         };
-        matched(caption, query).is_some() || matched(&self.hint, query).is_some()
+        matched(caption, query).is_some()
+            || matched(&self.hint, query).is_some()
+            || self
+                .id
+                .strip_prefix("plugin:")
+                .is_some_and(|id| matched(id, query).is_some())
     }
 
     pub fn set_slider_value(&mut self, value: i64) {
@@ -131,6 +136,7 @@ pub fn layout(controls: &mut [Control], width: f32, welcome: bool) -> f32 {
         let height = match c.kind {
             Kind::Heading if c.label.len() > 100 => 74.,
             Kind::Text(_) if matches!(c.id.as_str(), "search_url" | "folder") => 84.,
+            _ if c.hint.contains('\n') => 90.,
             _ if !c.hint.is_empty() => 72.,
             _ => 54.,
         };

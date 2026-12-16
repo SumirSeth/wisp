@@ -22,6 +22,7 @@ impl Settings {
             DOCK => self.dock_rows(rows),
             LAUNCHER => self.launcher_rows(rows),
             APPEARANCE => self.appearance_rows(rows),
+            PLUGINS => self.plugin_rows(rows),
             ABOUT => self.about_rows(rows),
             _ => {}
         }
@@ -555,6 +556,53 @@ impl Settings {
                 c.file_search,
             );
         }
+    }
+
+    fn plugin_rows(&self, rows: &mut Vec<Control>) {
+        if plugins::disabled() {
+            rows.push(Control::new(
+                "plugins-off",
+                "Plugins are off for this run.",
+                "",
+                Kind::Heading,
+                true,
+            ));
+        }
+        if let Some(installed) = &self.installed_plugins {
+            let listing = plugins::listing(installed, &self.config.plugins, &self.plugin_failures);
+            if listing.is_empty() {
+                rows.push(Control::new(
+                    "plugins-empty",
+                    "No plugins installed.",
+                    "",
+                    Kind::Heading,
+                    true,
+                ));
+            }
+            for plugin in listing {
+                let mut hint = plugin.description.to_owned();
+                if let Some(status) = plugin.status {
+                    if !hint.is_empty() {
+                        hint.push('\n');
+                    }
+                    hint.push_str(status.message());
+                }
+                rows.push(Control::new(
+                    &format!("plugin:{}", plugin.id),
+                    plugin.name,
+                    &hint,
+                    Kind::Toggle(plugin.enabled),
+                    true,
+                ));
+            }
+        }
+        rows.push(Control::new(
+            "open-plugins",
+            "",
+            "",
+            Kind::Button("Open plugins folder".into()),
+            true,
+        ));
     }
 
     fn about_rows(&self, rows: &mut Vec<Control>) {

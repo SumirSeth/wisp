@@ -353,7 +353,7 @@ impl Config {
                 let mut doc: toml_edit::DocumentMut =
                     text.parse().map_err(|error: toml_edit::TomlError| error.to_string())?;
                 if doc.get(key).is_some_and(&is_old) {
-                    write::replace(&mut doc, key, new);
+                    write::replace(doc.as_table_mut(), key, new);
                     write::save(path, &doc)?;
                 }
             }
@@ -378,7 +378,7 @@ impl Config {
         let mut doc: toml_edit::DocumentMut = text.parse().map_err(|error: toml_edit::TomlError| error.to_string())?;
         let order = crate::dock::logic::section_order(names.iter().copied());
         let array: toml_edit::Array = order.iter().map(|section| section.name()).collect();
-        write::replace(&mut doc, "dock_order", array.into());
+        write::replace(doc.as_table_mut(), "dock_order", array.into());
         write::save(path, &doc)
     }
 }

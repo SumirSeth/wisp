@@ -1533,6 +1533,13 @@ impl Dock {
         s.resting_rect()
     }
 
+    pub(crate) fn plugin_failures(&self) -> std::collections::BTreeMap<crate::plugins::Id, crate::plugins::Status> {
+        self.state
+            .try_borrow()
+            .map(|s| s.plugins.failures())
+            .unwrap_or_default()
+    }
+
     /// Call after index or icon batches.
     pub fn set_apps(&mut self, apps: &[AppEntry], icons: &HashMap<String, Arc<IconPixels>>) {
         // Usually the state is free: update it from the borrowed lists, and

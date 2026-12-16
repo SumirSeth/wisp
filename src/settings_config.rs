@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use toml_edit::{DocumentMut, Value};
+use toml_edit::{DocumentMut, Item, Table, Value};
 
 use crate::config::{Config, DEFAULT_CONFIG};
 use crate::config_write as write;
@@ -106,11 +106,29 @@ impl Store {
                 .filter(|name| !next.iter().any(|v| v.as_str() == Some(name.as_str())))
                 .map(String::as_str)
                 .collect();
-            write::replace(&mut doc, other_key, remaining.into());
+            write::replace(doc.as_table_mut(), other_key, remaining.into());
         }
-        write::replace(&mut doc, key, value);
+        write::replace(doc.as_table_mut(), key, value);
+        self.save_document(&doc)
+    }
+
+    pub fn set_plugin(&self, id: &str, enabled: bool) -> Result<Config, String> {
+        let text = self.text()?;
+        parse(&text)?;
+        let mut doc: DocumentMut = text
+            .parse()
+            .map_err(|error| format!("Cannot parse config.toml: {error}"))?;
+        let plugins = doc.entry("plugins").or_insert_with(|| Item::Table(Table::new()));
+        let table = plugins
+            .as_table_like_mut()
+            .ok_or("The plugins setting must be a table.")?;
+        write::replace(table, id, enabled.into());
+        self.save_document(&doc)
+    }
+
+    fn save_document(&self, doc: &DocumentMut) -> Result<Config, String> {
         let config = parse(&doc.to_string())?;
-        write::save(&self.path, &doc)?;
+        write::save(&self.path, doc)?;
         Ok(config)
     }
 }
@@ -375,6 +393,33 @@ dock_apps = [\"old.app\"]
         assert!(std::fs::read_to_string(&store.path).unwrap().contains("custom = 99"));
         assert!(!store.load().unwrap().show_recent);
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn plugin_toggle_keeps_comments_and_other_plugins() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().join("config.toml"));
+        std::fs::write(
+            &store.path,
+            "# Keep this\n[plugins] # Plugin settings\n'media@wisp' = false # Media controls\n'other@wisp' = true\n",
+        )
+        .unwrap();
+        assert!(store.set_plugin("media@wisp", true).unwrap().plugins["media@wisp"]);
+        assert!(!store.set_plugin("media@wisp", false).unwrap().plugins["media@wisp"]);
+        assert!(store.set_plugin("tray-list@wisp", true).unwrap().plugins["other@wisp"]);
+        let saved = std::fs::read_to_string(&store.path).unwrap();
+        assert!(saved.contains("# Keep this\n[plugins] # Plugin settings"));
+        assert!(saved.contains("'media@wisp' = false # Media controls"));
+        assert!(saved.contains("\"tray-list@wisp\" = true"));
+
+        std::fs::write(&store.path, "plugins = { 'other@wisp' = true } # Keep inline\n").unwrap();
+        let config = store.set_plugin("media@wisp", true).unwrap();
+        assert!(config.plugins["media@wisp"] && config.plugins["other@wisp"]);
+        assert!(std::fs::read_to_string(&store.path).unwrap().contains("# Keep inline"));
+
+        std::fs::write(&store.path, "# No table yet\n").unwrap();
+        assert!(store.set_plugin("media@wisp", true).unwrap().plugins["media@wisp"]);
+        assert!(std::fs::read_to_string(&store.path).unwrap().contains("[plugins]"));
     }
 
     #[test]
