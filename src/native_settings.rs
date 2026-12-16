@@ -1098,7 +1098,7 @@ impl Settings {
         let footer = if status.is_empty() {
             env!("CARGO_PKG_VERSION").into()
         } else {
-            format!("{} Â· {status}", env!("CARGO_PKG_VERSION"))
+            format!("{} · {status}", env!("CARGO_PKG_VERSION"))
         };
         let scene = visuals::Scene {
             size: (self.width, self.height),

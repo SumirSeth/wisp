@@ -157,6 +157,14 @@ impl Default for Config {
     }
 }
 
+/// Why config.toml could not be used.
+#[derive(Debug)]
+pub struct ReadError {
+    pub message: String,
+    /// The file is locked for a moment, so reading it again later may work.
+    pub retry: bool,
+}
+
 impl Config {
     /// The dock's color, or `None` for the theme's colors.
     pub fn dock_tint(&self) -> Option<crate::theme::Tint> {
@@ -184,17 +192,17 @@ impl Config {
     /// Creates the default config on first run. Returns defaults and an error
     /// if the file cannot be read or parsed.
     pub fn load() -> (Config, Option<String>) {
-        Self::read().unwrap_or_else(|error| (Config::default(), Some(error)))
+        Self::read().unwrap_or_else(|error| (Config::default(), Some(error.message)))
     }
 
     /// Reads the config, creating the default one on first run. `Err` means
     /// the file cannot be read or parsed. A warning comes with a config that
     /// is usable, where one value fell back to its default.
-    pub fn read() -> Result<(Config, Option<String>), String> {
+    pub fn read() -> Result<(Config, Option<String>), ReadError> {
         Self::read_at(&Self::path())
     }
 
-    fn read_at(path: &std::path::Path) -> Result<(Config, Option<String>), String> {
+    fn read_at(path: &std::path::Path) -> Result<(Config, Option<String>), ReadError> {
         let text = match std::fs::read_to_string(path) {
             Ok(text) => text,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -202,9 +210,18 @@ impl Config {
                 DEFAULT_CONFIG.to_string()
             }
             // Preserve unreadable files, including locked files and invalid UTF-8.
-            Err(e) => return Err(format!("config.toml: {e}")),
+            Err(e) => {
+                return Err(ReadError {
+                    message: format!("config.toml: {e}"),
+                    // ERROR_SHARING_VIOLATION or ERROR_LOCK_VIOLATION: another program is saving it.
+                    retry: matches!(e.raw_os_error(), Some(32 | 33)),
+                });
+            }
         };
-        let mut config = Self::parse(&text).map_err(|error| format!("config.toml: {error}"))?;
+        let mut config = Self::parse(&text).map_err(|error| ReadError {
+            message: format!("config.toml: {error}"),
+            retry: false,
+        })?;
         let warnings: Vec<String> = [
             config.drop_unusable_color(),
             config.drop_unusable_edge(),
@@ -401,6 +418,16 @@ fn unusable_color(key: &str, value: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_invalid_config_is_reported_once_and_not_retried() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "hotkey = [").unwrap();
+        let error = Config::read_at(&path).unwrap_err();
+        assert!(!error.retry);
+        assert!(error.message.starts_with("config.toml: "));
+    }
 
     #[test]
     fn update_flag_survives_an_unusable_dock_color() {
