@@ -604,10 +604,17 @@ impl Renderer {
         &mut self,
         hwnd: HWND,
         frame: &Frame,
+        bounds: Option<RECT>,
         dock: impl FnOnce(&ID2D1HwndRenderTarget) -> Result<()>,
     ) -> Result<()> {
         if self.target.is_none() {
             self.target = Some(self.create_target(hwnd)?);
+        }
+        if let Some(rect) = bounds {
+            self.resize(
+                (rect.right - rect.left).max(1) as u32,
+                (rect.bottom - rect.top).max(1) as u32,
+            );
         }
         let target = self.target.as_mut().unwrap();
         // Direct2D requires EndDraw after BeginDraw even if drawing fails.
@@ -675,7 +682,9 @@ impl Renderer {
             }
             let ended = {
                 let _span = crate::util::perf::Span::new("present");
-                rt.EndDraw(None, None)
+                let presented = present_layered(hwnd, &rt, bounds);
+                let end = rt.EndDraw(None, None);
+                end.and(presented)
             };
             if ended.is_ok() && drawn.is_ok() && frame.opacity > 0.0 {
                 crate::util::perf::present();
@@ -707,6 +716,7 @@ impl Renderer {
                 // At this window size, software rendering takes about 1 ms per frame.
                 // Avoiding the GPU driver saves about 30 MB of private memory.
                 r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+                usage: D2D1_RENDER_TARGET_USAGE_GDI_COMPATIBLE,
                 pixelFormat: D2D1_PIXEL_FORMAT {
                     format: DXGI_FORMAT_B8G8R8A8_UNORM,
                     alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
@@ -1919,4 +1929,40 @@ unsafe fn bitmap(
     }
     cache.insert(key.to_string(), bitmap.clone());
     Some(bitmap)
+}
+
+// Borrow the software back buffer before EndDraw. UpdateLayeredWindow
+// commits its pixels and screen position as one update, including on growth.
+pub fn present_layered(hwnd: HWND, rt: &ID2D1HwndRenderTarget, bounds: Option<RECT>) -> Result<()> {
+    use windows::Win32::Foundation::{COLORREF, POINT, SIZE};
+    use windows::Win32::Graphics::Gdi::{AC_SRC_ALPHA, BLENDFUNCTION};
+    use windows::Win32::UI::WindowsAndMessaging::{ULW_ALPHA, UpdateLayeredWindow};
+    unsafe {
+        let size = rt.GetPixelSize();
+        let size = SIZE {
+            cx: size.width as i32,
+            cy: size.height as i32,
+        };
+        let pos = bounds.map(|r| POINT { x: r.left, y: r.top });
+        let blend = BLENDFUNCTION {
+            SourceConstantAlpha: 255,
+            AlphaFormat: AC_SRC_ALPHA as u8,
+            ..Default::default()
+        };
+        let interop: ID2D1GdiInteropRenderTarget = rt.cast()?;
+        let dc = interop.GetDC(D2D1_DC_INITIALIZE_MODE_COPY)?;
+        let result = UpdateLayeredWindow(
+            hwnd,
+            None,
+            pos.as_ref().map(std::ptr::from_ref),
+            Some(&size),
+            Some(dc),
+            Some(&POINT::default()),
+            COLORREF(0),
+            Some(&blend),
+            ULW_ALPHA,
+        );
+        let release = interop.ReleaseDC(None);
+        result.and(release)
+    }
 }

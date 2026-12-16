@@ -408,7 +408,12 @@ impl Renderer {
         self.ensure_side_time(frame)?;
         self.paint(hwnd, frame.dpi, frame.palette, |target, formats| {
             background(target, frame.palette);
-            unsafe { draw(target, formats, frame) }.and_then(|()| draw_status(target, formats, frame))
+            unsafe { draw(target, formats, frame) }.and_then(|()| draw_status(target, formats, frame))?;
+            use windows::Win32::UI::WindowsAndMessaging::{GWL_EXSTYLE, GetWindowLongPtrW, WS_EX_LAYERED};
+            if unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } & WS_EX_LAYERED.0 as isize != 0 {
+                crate::render::present_layered(hwnd, &target.rt, None)?;
+            }
+            Ok(())
         })
     }
 
@@ -914,6 +919,7 @@ impl Renderer {
                 let rt = self.shared.factory.CreateHwndRenderTarget(
                     &D2D1_RENDER_TARGET_PROPERTIES {
                         r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+                        usage: D2D1_RENDER_TARGET_USAGE_GDI_COMPATIBLE,
                         pixelFormat: D2D1_PIXEL_FORMAT {
                             format: DXGI_FORMAT_B8G8R8A8_UNORM,
                             alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
