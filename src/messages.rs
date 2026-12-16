@@ -47,6 +47,8 @@ pub const WM_FLYOUT_MENU: u32 = WM_APP + 31;
 pub const WM_DOCK_DODGE: u32 = WM_APP + 32;
 /// A window names an app the index doesn't list yet, such as a new web app.
 pub const WM_DOCK_RESCAN: u32 = WM_APP + 33;
+/// The latest plugin views are ready to consume.
+pub const WM_PLUGINS_CHANGED: u32 = WM_APP + 34;
 pub const WM_TASKBAR_SHOW: u32 = WM_APP + 40;
 pub const WM_RECOVERY_DONE: u32 = WM_APP + 41;
 /// The taskbar thread finished a job.
@@ -91,6 +93,7 @@ mod tests {
             WM_DOCK_STATUS,
             WM_DOCK_DODGE,
             WM_DOCK_RESCAN,
+            WM_PLUGINS_CHANGED,
             WM_FLYOUT_MENU,
             WM_TASKBAR_SHOW,
             WM_RECOVERY_DONE,

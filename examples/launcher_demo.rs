@@ -50,6 +50,8 @@ mod migration;
 mod minimize;
 #[path = "../src/morph.rs"]
 mod morph;
+#[path = "../src/plugins/mod.rs"]
+mod plugins;
 #[path = "../src/render.rs"]
 mod render;
 #[path = "../src/screens.rs"]

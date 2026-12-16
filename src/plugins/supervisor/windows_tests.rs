@@ -1,0 +1,287 @@
+use super::*;
+use std::path::{Path, PathBuf};
+use tempfile::TempDir;
+use windows::Win32::Foundation::{FILETIME, HANDLE};
+use windows::Win32::System::{
+    Diagnostics::ToolHelp::*,
+    ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX},
+    Threading::{
+        GetCurrentProcess, GetProcessHandleCount, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        PROCESS_VM_READ,
+    },
+};
+use windows::core::Owned;
+
+const RETRY: Duration = Duration::from_millis(30);
+
+fn package(id: &str, executable_var: &str) -> (TempDir, Id) {
+    let exe = PathBuf::from(std::env::var_os(executable_var).expect(executable_var));
+    let root = tempfile::tempdir().unwrap();
+    let package = root.path().join("plugins").join(id);
+    std::fs::create_dir_all(&package).unwrap();
+    std::fs::copy(exe, package.join("companion.exe")).unwrap();
+    std::fs::write(
+        package.join("plugin.toml"),
+        format!("id = '{id}'\napi = '0.1'\nextension = 'dock-section'\nexecutable = 'companion.exe'\n"),
+    )
+    .unwrap();
+    (root, Id::parse(id).unwrap())
+}
+
+fn wait_for<T>(step: &str, timeout: Duration, mut check: impl FnMut() -> Option<T>) -> T {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(result) = check() {
+            return result;
+        }
+        assert!(Instant::now() < deadline, "plugin test timed out: {step}");
+        // Sample the test harness only. The worker and companion block on events.
+        thread::sleep(Duration::from_millis(2));
+    }
+}
+
+fn view(worker: &Worker, after: u64) -> (Revision, Option<wisp_plugin_api::DockView>) {
+    let step = if after == 0 { "first view" } else { "view after restart" };
+    wait_for(step, STARTUP + Duration::from_secs(5), || match worker.mailbox.take() {
+        Some(Update::View(revision, value)) if revision.generation > after => Some((revision, value)),
+        _ => None,
+    })
+}
+
+fn stop(mut worker: Worker) {
+    worker.stop();
+    wait_for("stop and release resources", Duration::from_secs(10), || {
+        worker.finished().then_some(())
+    });
+    worker.thread.take().unwrap().join().unwrap();
+}
+
+fn start(root: &Path, id: Id) -> Worker {
+    Worker::start_with(HWND::default(), root, id, RETRY).unwrap()
+}
+
+fn children() -> Vec<u32> {
+    unsafe {
+        let processes = Owned::new(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).unwrap());
+        let mut process = PROCESSENTRY32W {
+            dwSize: size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        Process32FirstW(*processes, &mut process).unwrap();
+        let mut children = Vec::new();
+        loop {
+            if process.th32ParentProcessID == std::process::id() {
+                children.push(process.th32ProcessID);
+            }
+            if Process32NextW(*processes, &mut process).is_err() {
+                break;
+            }
+        }
+        children
+    }
+}
+
+fn thread_count() -> usize {
+    unsafe {
+        let threads = Owned::new(CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0).unwrap());
+        let mut thread = THREADENTRY32 {
+            dwSize: size_of::<THREADENTRY32>() as u32,
+            ..Default::default()
+        };
+        Thread32First(*threads, &mut thread).unwrap();
+        let mut count = 0;
+        loop {
+            count += usize::from(thread.th32OwnerProcessID == std::process::id());
+            thread.dwSize = size_of::<THREADENTRY32>() as u32;
+            if Thread32Next(*threads, &mut thread).is_err() {
+                break;
+            }
+        }
+        count
+    }
+}
+
+fn private_bytes(process: HANDLE) -> usize {
+    let mut value = PROCESS_MEMORY_COUNTERS_EX {
+        cb: size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32,
+        ..Default::default()
+    };
+    unsafe {
+        K32GetProcessMemoryInfo(process, (&raw mut value).cast::<PROCESS_MEMORY_COUNTERS>(), value.cb)
+            .ok()
+            .unwrap()
+    };
+    value.PrivateUsage
+}
+
+fn cpu_ticks(process: HANDLE) -> u64 {
+    let (mut created, mut exited, mut kernel, mut user) = (
+        FILETIME::default(),
+        FILETIME::default(),
+        FILETIME::default(),
+        FILETIME::default(),
+    );
+    unsafe { GetProcessTimes(process, &mut created, &mut exited, &mut kernel, &mut user).unwrap() };
+    let ticks = |time: FILETIME| (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime);
+    ticks(kernel) + ticks(user)
+}
+
+#[derive(Debug)]
+struct Resources {
+    handles: u32,
+    threads: usize,
+    children: Vec<u32>,
+    private_bytes: usize,
+}
+
+fn resources() -> Resources {
+    let process = unsafe { GetCurrentProcess() };
+    let mut handles = 0;
+    unsafe { GetProcessHandleCount(process, &mut handles).unwrap() };
+    Resources {
+        handles,
+        threads: thread_count(),
+        children: children(),
+        private_bytes: private_bytes(process),
+    }
+}
+
+fn settled(baseline: &Resources) -> Resources {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let live = resources();
+        if live.handles <= baseline.handles + 2
+            && live.threads <= baseline.threads
+            && live.children == baseline.children
+        {
+            // These are the actual Wisp-owned job, process, pipe, cancellation
+            // and event handles. The total process count can also include
+            // transient Windows runtime and test-runner handles.
+            assert_eq!(super::super::transport::live_handles(), 0);
+            return live;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "resources did not settle: {baseline:?} -> {live:?}"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+#[ignore = "requires an isolated APPDATA and the built plugin_test_companion example"]
+fn windows_plugin_soak() {
+    let (root, id) = package("fixture@wisp", "WISP_PLUGIN_TEST_FIXTURE");
+    let cycle = |crash| {
+        let worker = start(root.path(), id);
+        let (first, body) = view(&worker, 0);
+        assert_eq!(body.unwrap().tooltip.as_str(), "Fixture playing");
+        if crash {
+            worker.activate(first, 1);
+            assert!(view(&worker, first.generation).1.is_some());
+        }
+        stop(worker);
+    };
+    for _ in 0..24 {
+        cycle(true);
+    }
+    let baseline = resources();
+    let mut peak = baseline.private_bytes;
+    for index in 0..240 {
+        cycle(true);
+        if index % 20 == 19 {
+            let live = settled(&baseline);
+            peak = peak.max(live.private_bytes);
+            // Windows' allocator may keep freed pages committed. Bound retained
+            // high water after warming the allocator and check again at every batch.
+            assert!(
+                live.private_bytes <= baseline.private_bytes + 2 * 1024 * 1024,
+                "baseline {baseline:?}, now {live:?}"
+            );
+        }
+    }
+    let worker = start(root.path(), id);
+    let (first, _) = view(&worker, 0);
+    worker.activate(first, 2);
+    assert!(view(&worker, first.generation).1.is_some());
+    stop(worker);
+    let after = settled(&baseline);
+    eprintln!(
+        "240 crash/restart and disable cycles. Baseline {baseline:?}, final {:?}, sampled private peak {peak} bytes",
+        after
+    );
+}
+
+#[test]
+#[ignore = "requires an isolated APPDATA and the separately built media companion"]
+fn windows_live_media_companion() {
+    let (root, id) = package("media@wisp", "WISP_PLUGIN_TEST_MEDIA");
+    let this = unsafe { GetCurrentProcess() };
+    let warm = start(root.path(), id);
+    view(&warm, 0);
+    stop(warm);
+    let baseline = resources();
+    let off = cpu_ticks(this);
+    thread::sleep(Duration::from_secs(3));
+    let off = cpu_ticks(this) - off;
+    let worker = start(root.path(), id);
+    let (revision, body) = view(&worker, 0);
+    let child_ids = children();
+    let id = child_ids
+        .into_iter()
+        .find(|id| !baseline.children.contains(id))
+        .unwrap();
+    let child =
+        unsafe { Owned::new(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, false, id).unwrap()) };
+    let on = cpu_ticks(this);
+    let child_on = cpu_ticks(*child);
+    thread::sleep(Duration::from_secs(3));
+    eprintln!(
+        "Media generation {}, view visible {}, 3 s idle CPU 100 ns ticks: host off {off}, host on {}, child {}; child private bytes {}",
+        revision.generation,
+        body.is_some(),
+        cpu_ticks(this) - on,
+        cpu_ticks(*child) - child_on,
+        private_bytes(*child)
+    );
+    drop(child);
+    stop(worker);
+    settled(&baseline);
+}
+
+#[test]
+#[ignore = "requires a separately started, muted MediaPlayer fixture and isolated APPDATA"]
+fn windows_media_pause_and_resume() {
+    use wisp_plugin_api::{Action, Icon};
+
+    let expected = std::env::var("WISP_PLUGIN_TEST_MEDIA_SOURCE").unwrap();
+    let (root, id) = package("media@wisp", "WISP_PLUGIN_TEST_MEDIA");
+    let worker = start(root.path(), id);
+    let control = |icon| {
+        wait_for(
+            "expected control on the muted media fixture",
+            Duration::from_secs(6),
+            || {
+                let Update::View(revision, Some(body)) = worker.mailbox.take()? else {
+                    return None;
+                };
+                if !body.buttons().iter().any(|button| {
+                matches!(&button.icon, Icon::App(id) if
+                    id.as_str().rsplit(['\\', '/', '!']).next().is_some_and(|name| name.eq_ignore_ascii_case(&expected)))
+            }) {
+                return None;
+            }
+                let action = body.buttons().iter().find(|button| button.icon == icon)?.action?;
+                let Action::Plugin(action) = action else { return None };
+                Some((revision, action))
+            },
+        )
+    };
+    let (playing, pause) = control(Icon::Pause);
+    worker.activate(playing, pause);
+    let (paused, play) = control(Icon::Play);
+    assert!(paused.number > playing.number);
+    worker.activate(paused, play);
+    assert!(control(Icon::Pause).0.number > paused.number);
+    stop(worker);
+}

@@ -55,6 +55,7 @@ struct Formats {
     side_time: std::cell::OnceCell<IDWriteTextFormat>,
     /// Measures the status slots, so their widths stay as they were.
     small: IDWriteTextFormat,
+    tray_label: std::cell::OnceCell<IDWriteTextFormat>,
     /// The date and the status values: 11 px.
     value: IDWriteTextFormat,
     /// Segoe Fluent Icons, for the search button and the status glyphs.
@@ -161,11 +162,13 @@ pub struct Renderer {
 
 pub struct Frame<'a> {
     pub(super) now: Instant,
-    pub layout: logic::RowLayout,
+    pub layout: logic::RowLayout<'a>,
+    pub plugins: &'a crate::plugins::Host,
     pub edge: logic::Edge,
     pub dpi: u32,
     pub palette: &'a Palette,
     pub items: &'a [Item],
+    pub(super) buttons: Option<&'a [super::presenter::Button]>,
     pub(super) app_motion: &'a HashMap<Option<String>, motion::Motion>,
     pub(super) app_exits: &'a [AppExit],
     pub icons: &'a HashMap<String, Arc<IconPixels>>,
@@ -175,7 +178,6 @@ pub struct Frame<'a> {
     pub hover_levels: &'a [f32],
     pub app_icon_size: f32,
     pub layout_scale: f32,
-    pub capacity: usize,
     pub scroll: usize,
     pub status: &'a Status,
     pub radios: &'a super::status::Radios,
@@ -202,13 +204,14 @@ pub struct Focus {
     pub done: bool,
 }
 
-/// The notification-area flyout's grid.
+/// The notification-area flyout.
 pub struct FlyoutFrame<'a> {
     pub dpi: u32,
     pub palette: &'a Palette,
     pub tray: &'a [Shown],
     /// Indices into `tray` of the icons missing from the dock row.
     pub hidden: &'a [usize],
+    pub(super) labels: &'a [(String, f32)],
     pub(super) tray_motion: &'a HashMap<Key, TrayMotion>,
     pub(super) tray_exits: &'a [TrayExit],
     pub hover: Option<usize>,
@@ -319,6 +322,7 @@ fn create_formats(dw: &IDWriteFactory, text: PCWSTR, display: PCWSTR, icons: PCW
             time: format(text, DWRITE_FONT_WEIGHT_SEMI_BOLD, 14.0)?,
             side_time: Default::default(),
             small: format(text, DWRITE_FONT_WEIGHT_NORMAL, 12.5)?,
+            tray_label: Default::default(),
             value: format(text, DWRITE_FONT_WEIGHT_NORMAL, 11.0)?,
             search: format(icons, DWRITE_FONT_WEIGHT_NORMAL, 21.0)?,
             chevron: format(icons, DWRITE_FONT_WEIGHT_NORMAL, 12.0)?,
@@ -334,10 +338,6 @@ fn create_formats(dw: &IDWriteFactory, text: PCWSTR, display: PCWSTR, icons: PCW
 }
 
 impl Frame<'_> {
-    fn count(&self) -> usize {
-        self.items.len().saturating_sub(self.scroll).min(self.capacity)
-    }
-
     /// Down a side, draws a compact part (the chevron or a tray icon) that
     /// runs `run` DIPs from `along`: its bottom-dock tile centre lands on the
     /// part's centre, `left` lands on `cross`.
@@ -453,7 +453,14 @@ impl Renderer {
     }
 
     pub fn draw_flyout(&mut self, hwnd: HWND, frame: &FlyoutFrame) -> Result<()> {
-        self.paint(hwnd, frame.dpi, frame.palette, |target, _| draw_flyout(target, frame))
+        let label = if frame.geometry.is_list() {
+            Some(self.tray_label_format()?.clone())
+        } else {
+            None
+        };
+        self.paint(hwnd, frame.dpi, frame.palette, |target, _| {
+            draw_flyout(target, frame, label.as_ref())
+        })
     }
 
     pub fn draw_tip(&mut self, hwnd: HWND, dpi: u32, palette: &Palette, tip: &str) -> Result<()> {
@@ -469,6 +476,40 @@ impl Renderer {
                 rect(TIP_PAD.0, TIP_PAD.1, size.width - TIP_PAD.0, size.height),
             );
             Ok(())
+        })
+    }
+
+    fn tray_label_format(&self) -> Result<&IDWriteTextFormat> {
+        if let Some(format) = self.formats.tray_label.get() {
+            return Ok(format);
+        }
+        unsafe {
+            let dw = &self.shared.dw;
+            let format = centered_format(dw, self.shared.text_font, DWRITE_FONT_WEIGHT_NORMAL, 13.0)?;
+            format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING)?;
+            format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+            let ellipsis = dw.CreateEllipsisTrimmingSign(&format)?;
+            format.SetTrimming(
+                &DWRITE_TRIMMING {
+                    granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                    ..Default::default()
+                },
+                &ellipsis,
+            )?;
+            Ok(self.formats.tray_label.get_or_init(|| format))
+        }
+    }
+
+    pub(super) fn measure_tray_label(&self, label: &str) -> Result<f32> {
+        let format = self.tray_label_format()?;
+        with_utf16(label, |wide| unsafe {
+            let layout = self
+                .shared
+                .dw
+                .CreateTextLayout(wide, format, 16_384.0, motion::LIST_ROW)?;
+            let mut metrics = DWRITE_TEXT_METRICS::default();
+            layout.GetMetrics(&mut metrics)?;
+            Ok(metrics.width.ceil())
         })
     }
 
@@ -1150,9 +1191,9 @@ fn draw_app_bitmap(
     Ok(())
 }
 
-fn draw_flyout(target: &mut Target, frame: &FlyoutFrame) -> Result<()> {
+fn draw_flyout(target: &mut Target, frame: &FlyoutFrame, label_format: Option<&IDWriteTextFormat>) -> Result<()> {
     background(target, frame.palette);
-    let shown = || frame.hidden.iter().filter_map(|&index| frame.tray.get(index));
+    let shown = || frame.hidden.iter().map(|&index| &frame.tray[index]);
     target.tray.retain(|key, _| {
         shown().any(|shown| shown.icon.key() == *key)
             || frame.tray_exits.iter().any(|exit| exit.shown.icon.key() == *key)
@@ -1161,10 +1202,13 @@ fn draw_flyout(target: &mut Target, frame: &FlyoutFrame) -> Result<()> {
     let snap = |dip: f32| (dip * scale).round() / scale;
     let zoom = frame.geometry.zoom;
     for (index, icon) in shown().enumerate() {
-        let ([hl, ht, hr, hb], opacity) =
-            frame
-                .geometry
-                .cell(index, frame.tray_motion.get(&icon.icon.key()), frame.now);
+        let cell = frame
+            .geometry
+            .cell(index, frame.tray_motion.get(&icon.icon.key()), frame.now);
+        if frame.geometry.published_icon(&cell).is_none() {
+            continue;
+        }
+        let [hl, ht, hr, hb] = cell.row;
         if frame.hover == Some(index) {
             unsafe {
                 target.brush.SetColor(&frame.palette.row_selected);
@@ -1177,21 +1221,55 @@ fn draw_flyout(target: &mut Target, frame: &FlyoutFrame) -> Result<()> {
                 );
             }
         }
-        tray_icon(target, frame.dpi, icon, (hl + hr) / 2.0, (ht + hb) / 2.0, opacity, zoom)?;
+        draw_flyout_icon(target, frame, icon, &cell)?;
+        if let (Some(format), Some([left, top, right, bottom]), Some((label, _))) =
+            (label_format, cell.label, frame.labels.get(frame.hidden[index]))
+        {
+            let mut base = Matrix3x2::identity();
+            unsafe {
+                target.rt.GetTransform(&mut base);
+                target.rt.SetTransform(&Matrix3x2 {
+                    M11: zoom,
+                    M22: zoom,
+                    M31: left,
+                    M32: top,
+                    ..Matrix3x2::identity()
+                });
+                target.brush.SetColor(&D2D1_COLOR_F {
+                    a: frame.palette.text.a * cell.opacity,
+                    ..frame.palette.text
+                });
+            }
+            text(
+                &target.rt,
+                &target.brush,
+                format,
+                label,
+                rect(0.0, 0.0, (right - left) / zoom, (bottom - top) / zoom),
+            );
+            unsafe { target.rt.SetTransform(&base) };
+        }
     }
     for exit in frame.tray_exits.iter().filter(|exit| exit.motion.cell.is_some()) {
-        let ([left, top, right, bottom], opacity) = frame.geometry.cell(0, Some(&exit.motion), frame.now);
-        tray_icon(
-            target,
-            frame.dpi,
-            &exit.shown,
-            (left + right) / 2.0,
-            (top + bottom) / 2.0,
-            opacity,
-            zoom,
-        )?;
+        let cell = frame.geometry.cell(0, Some(&exit.motion), frame.now);
+        if frame.geometry.published_icon(&cell).is_some() {
+            draw_flyout_icon(target, frame, &exit.shown, &cell)?;
+        }
     }
     Ok(())
+}
+
+fn draw_flyout_icon(target: &mut Target, frame: &FlyoutFrame, icon: &Shown, cell: &motion::FlyoutCell) -> Result<()> {
+    let [left, top, right, bottom] = cell.icon;
+    tray_icon(
+        target,
+        frame.dpi,
+        icon,
+        (left + right) / 2.0,
+        (top + bottom) / 2.0,
+        cell.opacity,
+        frame.geometry.zoom,
+    )
 }
 
 /// A one-pixel rule across the row at `x`, turning with the dock's edge.
@@ -1230,7 +1308,7 @@ unsafe fn draw(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
         if frame.edge.vertical() {
             target.rt.GetTransform(&mut base);
         }
-        let running = frame.count();
+        let running = frame.layout.apps.count;
         if frame.layout.apps.divider() {
             separator(
                 target,
@@ -1242,43 +1320,54 @@ unsafe fn draw(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
         let foreground = GetForegroundWindow().0 as isize;
         let now = frame.now;
         let has_attention = !frame.attention.is_empty();
-        let (root_foreground, pulse_now, slowdown) = if has_attention {
-            (
-                crate::commands::open_windows::root_owner(foreground),
-                Instant::now(),
-                crate::util::perf::slowdown(),
-            )
+        let root_foreground = if has_attention || frame.buttons.is_some() {
+            crate::commands::open_windows::root_owner(foreground)
         } else {
-            (0, now, 1.0)
+            0
+        };
+        let (pulse_now, slowdown) = if has_attention {
+            (Instant::now(), crate::util::perf::slowdown())
+        } else {
+            (now, 1.0)
         };
         target.bitmaps.retain(|key, _| icons.contains_key(key));
-        let cross = frame
-            .layout
-            .cross_left(frame.layout.apps.cross(frame.layout_scale), frame.layout_scale);
-        let slot = if frame.edge.vertical() {
-            frame.layout.apps.cross(frame.layout_scale)
-        } else {
-            frame.layout.apps.step(frame.layout_scale)
-        };
         for index in usize::from(!frame.layout.launcher)..=running {
-            let item = index.checked_sub(1).and_then(|i| items.get(i + scroll));
+            let button = index
+                .checked_sub(1)
+                .and_then(|i| super::presenter::ButtonView::at(items, frame.buttons, i + scroll));
+            let item = button.map(|button| button.item);
+            let windows = button.map_or(&[][..], super::presenter::ButtonView::windows);
+            let labelled = frame.buttons.is_some() && item.is_some() && !frame.layout.icon_only(index);
             let transition = item.and_then(|item| frame.app_motion.get(&item.key));
             let (draw_x, opacity) = motion::app_slot(frame.layout, index, *scroll, frame.layout_scale, transition, now);
-            if frame.edge.vertical() {
+            let [_, cross, _, _] = frame.layout.button_rect(index, frame.layout_scale);
+            let slot = if frame.edge.vertical() {
                 target.rt.SetTransform(&frame.band(base, draw_x, cross));
+                frame.layout.button_cross(index, frame.layout_scale)
+            } else {
+                frame.layout.button_step(index, frame.layout_scale)
+            };
+            let active = windows
+                .iter()
+                .any(|window| window.hwnd == foreground || (labelled && window.hwnd == root_foreground));
+            if labelled && active {
+                tile(
+                    target,
+                    frame,
+                    draw_x + 2.0 * frame.layout_scale,
+                    draw_x + slot - 2.0 * frame.layout_scale,
+                    &p.tile,
+                );
             }
-            let active = item.is_some_and(|item| item.windows.iter().any(|window| window.hwnd == foreground));
             let attention = if has_attention {
-                item.and_then(|item| {
-                    frame.attention.pulse_at(
-                        item.windows
-                            .iter()
-                            .map(|window| window.hwnd)
-                            .filter(|&hwnd| hwnd != foreground && hwnd != root_foreground),
-                        pulse_now,
-                        slowdown,
-                    )
-                })
+                frame.attention.pulse_at(
+                    windows
+                        .iter()
+                        .map(|window| window.hwnd)
+                        .filter(|&hwnd| hwnd != foreground && hwnd != root_foreground),
+                    pulse_now,
+                    slowdown,
+                )
             } else {
                 None
             };
@@ -1311,16 +1400,18 @@ unsafe fn draw(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
                 0.0
             };
             let icon_size = *app_icon_size * motion::zoom(opacity);
-            let [left, top, right, bottom] = frame
-                .layout
-                .app_icon_bounds(draw_x, frame.layout_scale, icon_size, lift);
+            let [left, top, right, bottom] =
+                frame
+                    .layout
+                    .app_icon_bounds(index, draw_x, frame.layout_scale, icon_size, lift);
             let icon_rect = frame.snap_rect(left, top, right, bottom);
-            let Some(item) = item else {
+            let Some(button) = button else {
                 // A quiet search affordance leaves the accent to the running indicator.
                 target.brush.SetColor(&p.icon);
                 text(&target.rt, &target.brush, &formats.search, "\u{E721}", icon_rect);
                 continue;
             };
+            let item = button.item;
             let icon = if item.is_uac {
                 frame.shield.as_ref().map(|pixels| (None, pixels))
             } else {
@@ -1342,12 +1433,24 @@ unsafe fn draw(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
                 let initial = initial(&item.app.name);
                 text(&target.rt, &target.brush, &formats.letter, initial.as_str(), icon_rect);
             }
-            if !item.windows.is_empty() {
+            if labelled {
+                let padding = super::presenter::PADDING * frame.layout_scale;
+                let label_left = right + padding;
+                let label_right = draw_x + slot - padding;
+                if label_right > label_left {
+                    target.brush.SetColor(&p.text);
+                    let area = frame.snap_rect(label_left, 0.0, label_right, logic::height(frame.layout_scale));
+                    target.rt.PushAxisAlignedClip(&area, D2D1_ANTIALIAS_MODE_ALIASED);
+                    text(&target.rt, &target.brush, &formats.thumb_row, button.title(), area);
+                    target.rt.PopAxisAlignedClip();
+                }
+            }
+            if !windows.is_empty() {
                 // A dot for running apps, an amber pill when waiting on the user, a longer
                 // accent dash for the foreground one, and a second mark for extra windows.
                 const GAP: f32 = 2.0;
                 let mut marks_buf = [(0.0f32, p.indicator); 2];
-                let marks: &[(f32, D2D1_COLOR_F)] = match (active, attention.is_some(), item.windows.len() > 1) {
+                let marks: &[(f32, D2D1_COLOR_F)] = match (active, attention.is_some(), windows.len() > 1) {
                     (true, true, _) => {
                         marks_buf = [(11.0, p.accent), (8.0, p.warning)];
                         &marks_buf
@@ -1378,7 +1481,12 @@ unsafe fn draw(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
                     }
                 };
                 let total = marks.iter().map(|&(w, _)| w).sum::<f32>() + GAP * (marks.len() - 1) as f32;
-                let mut left = draw_x + slot / 2.0 - total / 2.0 * frame.layout_scale;
+                let center = if labelled {
+                    (left + right) / 2.0
+                } else {
+                    draw_x + slot / 2.0
+                };
+                let mut left = center - total / 2.0 * frame.layout_scale;
                 for &(width, mut indicator) in marks {
                     indicator.a *= opacity;
                     target.brush.SetColor(&indicator);
@@ -1398,6 +1506,14 @@ unsafe fn draw(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
                 }
             }
         }
+        let cross = frame
+            .layout
+            .cross_left(frame.layout.apps.cross(frame.layout_scale), frame.layout_scale);
+        let slot = if frame.edge.vertical() {
+            frame.layout.apps.cross(frame.layout_scale)
+        } else {
+            frame.layout.apps.step(frame.layout_scale)
+        };
         for exit in frame.app_exits {
             let (position, opacity, _) = exit.motion.value(now);
             if opacity <= 0.0 || position - (*scroll as f32) < -1.0 || position - *scroll as f32 > running as f32 {
@@ -1519,6 +1635,55 @@ fn volume_glyph(percent: u32, muted: bool) -> &'static str {
 fn battery_glyph(percent: u32, charging: bool) -> Option<char> {
     let first = if charging { 0xEBAB } else { 0xEBA0 };
     char::from_u32(first + (percent.min(100) + 5) / 10)
+}
+
+fn draw_plugin_button(
+    target: &mut Target,
+    formats: &Formats,
+    frame: &Frame,
+    button: &wisp_plugin_api::Button,
+    left: f32,
+    right: f32,
+) -> Result<()> {
+    use wisp_plugin_api::Icon;
+    let scale = frame.layout_scale;
+    let top = TILE_TOP * scale;
+    let bottom = TILE_BOTTOM * scale;
+    if let Icon::App(id) = &button.icon {
+        // Only use icons Wisp already knows. Never resolve a path from a view.
+        let pixels = frame.icons.get_key_value(id.as_str()).or_else(|| {
+            frame
+                .icons
+                .iter()
+                .find(|(key, _)| key.eq_ignore_ascii_case(id.as_str()))
+        });
+        if let Some((key, pixels)) = pixels {
+            let half = 9.0 * scale;
+            let x = frame.snap((left + right) / 2.0 - half);
+            let y = frame.snap((top + bottom) / 2.0 - half);
+            return draw_app_bitmap(
+                target,
+                Some(key),
+                pixels,
+                rect(x, y, x + 2.0 * half, y + 2.0 * half),
+                1.0,
+            );
+        }
+    }
+    let glyph = match &button.icon {
+        Icon::Music | Icon::App(_) => "\u{EC4F}",
+        Icon::Play => "\u{E768}",
+        Icon::Pause => "\u{E769}",
+    };
+    unsafe { target.brush.SetColor(&frame.palette.icon) };
+    text(
+        &target.rt,
+        &target.brush,
+        &formats.chevron,
+        glyph,
+        rect(left, top, right, bottom),
+    );
+    Ok(())
 }
 
 /// A separator, the status matrix and the two-line clock.
@@ -1643,6 +1808,16 @@ fn draw_status(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
                 if let Some((shown, _)) = tray_icon_at {
                     let middle = (TILE_TOP + TILE_BOTTOM) / 2.0 * frame.layout_scale;
                     tray_icon(target, frame.dpi, shown, (left + right) / 2.0, middle, opacity, 1.0)?;
+                }
+                continue;
+            }
+            Part::Plugin(id, index) => {
+                if let Some(button) = frame
+                    .plugins
+                    .view(id)
+                    .and_then(|view| view.body.buttons().get(usize::from(index)))
+                {
+                    draw_plugin_button(target, formats, frame, button, left, right)?;
                 }
                 continue;
             }
@@ -1833,7 +2008,7 @@ fn draw_status(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
                         text(rt, brush, &formats.value, date, lower);
                     }
                 }
-                Part::Chevron | Part::Tray(_) => {}
+                Part::Chevron | Part::Tray(_) | Part::Plugin(..) => {}
             }
         }
     }

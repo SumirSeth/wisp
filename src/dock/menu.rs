@@ -48,6 +48,22 @@ pub(super) fn track_popup(hwnd: HWND, menu: HMENU, point: POINT, flags: TRACK_PO
     }
 }
 
+/// The host draws the menu. Labels from the companion are plain text.
+pub(super) fn track_plugin(hwnd: HWND, items: &[wisp_plugin_api::MenuItem]) -> Option<wisp_plugin_api::Action> {
+    unsafe {
+        let menu = CreatePopupMenu().ok()?;
+        for (index, item) in items.iter().enumerate() {
+            let label = HSTRING::from(item.label.as_str().replace('&', "&&"));
+            if AppendMenuW(menu, MF_STRING, index + 1, &label).is_err() {
+                let _ = DestroyMenu(menu);
+                return None;
+            }
+        }
+        let picked = track_popup(hwnd, menu, cursor_pos().unwrap_or_default(), TPM_LEFTBUTTON);
+        items.get(picked.checked_sub(1)?).map(|item| item.action)
+    }
+}
+
 /// An app's menu, built and ready to open.
 pub(super) struct AppMenu {
     menu: HMENU,
@@ -218,7 +234,7 @@ impl State {
 
     /// Builds an app's menu from the state. It opens outside, see [`AppMenu::track`].
     pub(super) fn menu_plan(&mut self, index: usize) -> Option<AppMenu> {
-        let item = index.checked_sub(1).and_then(|i| self.items.get(i + self.scroll))?;
+        let item = self.item_at(index)?;
         if item.is_uac {
             return None;
         }

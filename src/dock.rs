@@ -15,6 +15,9 @@ mod desktops;
 mod flyout;
 #[path = "dock/flyout_menu.rs"]
 mod flyout_menu;
+#[path = "dock/flyout_presenter.rs"]
+mod flyout_presenter;
+pub(crate) use flyout_presenter::Presenter as TrayFlyoutPresenter;
 #[path = "dock/focus.rs"]
 mod focus;
 #[path = "dock/fullscreen.rs"]
@@ -35,6 +38,8 @@ mod motion;
 pub(crate) mod pins;
 #[path = "dock/poll.rs"]
 mod poll;
+#[path = "dock/presenter.rs"]
+mod presenter;
 #[path = "dock/quick_link.rs"]
 mod quick_link;
 #[path = "dock/render.rs"]
@@ -119,9 +124,9 @@ use crate::messages::WM_RADIOS;
 use crate::messages::WM_REFRESH;
 pub use crate::messages::WM_SHOW_LAUNCHER;
 pub use crate::messages::WM_SHOW_NOW;
-/// The tray host's icons changed.
-use crate::messages::WM_TRAY_CHANGED;
 use crate::messages::{WM_DOCK_DODGE, WM_DOCK_NUMBER, WM_DOCK_STATUS};
+/// The tray host's icons changed.
+use crate::messages::{WM_PLUGINS_CHANGED, WM_TRAY_CHANGED};
 /// Shows a notification icon's tooltip after a short hover.
 const TIP_TIMER: usize = 104;
 const TIP_MS: u32 = 450;
@@ -307,10 +312,6 @@ impl Item {
             title => title.to_string(),
         }
     }
-
-    fn window_rows(&self) -> Vec<String> {
-        self.windows.iter().map(|window| self.window_row(window)).collect()
-    }
 }
 
 /// Work that waits on the user or another program: menus and launches,
@@ -318,20 +319,34 @@ impl Item {
 /// keeps painting and updating, and Windows can't reenter a borrowed state.
 enum Outside {
     AppMenu(Box<AppMenu>),
-    Chevron { owner: HWND },
-    QuickLink { point: POINT, edge: logic::Edge },
+    PluginMenu(
+        crate::plugins::Id,
+        crate::plugins::Revision,
+        Vec<wisp_plugin_api::MenuItem>,
+    ),
+    Chevron {
+        owner: HWND,
+    },
+    QuickLink {
+        point: POINT,
+        edge: logic::Edge,
+    },
     Launch(Launch),
 }
 
 /// What a menu choice asks of the dock's state afterwards.
 enum AfterMenu {
     TogglePin(String),
+    Plugin(crate::plugins::Id, crate::plugins::Revision, wisp_plugin_api::Action),
 }
 
 impl Outside {
     fn run(self, hwnd: HWND) -> Option<AfterMenu> {
         match self {
             Outside::AppMenu(menu) => (*menu).track(hwnd),
+            Outside::PluginMenu(id, revision, items) => {
+                menu::track_plugin(hwnd, &items).map(|action| AfterMenu::Plugin(id, revision, action))
+            }
             Outside::Chevron { owner } => {
                 chevron_track(hwnd, owner);
                 None
@@ -447,7 +462,7 @@ enum PressTarget {
 
 struct Press {
     target: PressTarget,
-    sections: [logic::Section; 9],
+    sections: Vec<logic::Section>,
     x: i32,
     dragging: bool,
     order: Vec<Option<String>>,
@@ -485,14 +500,14 @@ fn tray_positions(
     shown: &[tray::Shown],
     inline: &[usize],
     hidden: &[usize],
-    columns: usize,
+    layout: motion::FlyoutLayout,
 ) -> HashMap<tray_host::Key, TrayPosition> {
     inline
         .iter()
         .enumerate()
         .map(|(rank, &index)| (shown[index].icon.key(), TrayPosition::Inline(rank as f32)))
         .chain(hidden.iter().enumerate().map(|(rank, &index)| {
-            let (x, y) = logic::flyout_cell_with_columns(rank, columns);
+            let (x, y) = layout.origin(rank);
             (shown[index].icon.key(), TrayPosition::Hidden(x, y))
         }))
         .collect()
@@ -535,8 +550,13 @@ struct State {
     shield: Option<Arc<IconPixels>>,
     artwork: artwork::Artwork,
     items: Vec<Item>,
+    presenter: Option<presenter::Labelled>,
+    buttons: Vec<presenter::Button>,
+    button_width: f32,
+    window_order: presenter::WindowOrder,
+    labelled_foreground: isize,
     pinned: Vec<AppEntry>,
-    order: [logic::Section; 9],
+    order: Vec<logic::Section>,
     press: Option<Press>,
     suppress_click: bool,
     motion_sample: Instant,
@@ -578,7 +598,7 @@ struct State {
     /// there.
     last_cursor: POINT,
     still_polls: u8,
-    /// Separate from idle polling: valid only since the last eligible poll.
+    /// Labelled from idle polling: valid only since the last eligible poll.
     edge_previous: Option<(POINT, Instant)>,
     /// Where the pointer revealed the dock: it stays on that screen while it
     /// shows, even if the pointer carries on to the screen below.
@@ -637,6 +657,8 @@ struct State {
     surface_rect: Option<RECT>,
     /// Hosts the notification area while the taskbar is hidden.
     tray_host: Option<TrayHost>,
+    plugins: crate::plugins::Host,
+    plugin_budget: f32,
     tray: Vec<tray::Shown>,
     tray_motion: HashMap<tray_host::Key, TrayMotion>,
     tray_exits: Vec<TrayExit>,
@@ -652,6 +674,10 @@ struct State {
     flyout_hover: Option<usize>,
     flyout_columns: usize,
     flyout_limit: usize,
+    flyout_presenter: TrayFlyoutPresenter,
+    flyout_scroll: f32,
+    flyout_list_size: (f32, f32),
+    flyout_labels: Vec<(String, f32)>,
     /// The process whose menu was opened from the flyout. The flyout stays
     /// open beside it, and closes when the menu closes or on a click outside both.
     flyout_menu: Option<ProcessIdentity>,
@@ -756,15 +782,20 @@ impl StateCell {
 
     /// Runs `outside` with the state released, then applies what it asks of the state.
     fn run_outside(&self, hwnd: HWND, outside: Outside) {
+        let refresh = !matches!(&outside, Outside::PluginMenu(..));
         self.modal.set(self.modal.get() + 1);
         let after = outside.run(hwnd);
         self.modal.set(self.modal.get() - 1);
         self.run(None, move |s| {
-            if let Some(AfterMenu::TogglePin(id)) = &after {
-                s.toggle_pin(id);
+            match &after {
+                Some(AfterMenu::TogglePin(id)) => s.toggle_pin(id),
+                Some(AfterMenu::Plugin(id, revision, action)) => s.activate_plugin(*id, *revision, *action),
+                None => {}
             }
-            // The menu's choice may have closed, started or ended apps.
-            s.refresh();
+            if refresh {
+                // The menu's choice may have closed, started or ended apps.
+                s.refresh();
+            }
         });
         if self.modal.get() == 0 {
             for (owner, msg, wp, lp) in self.owner_messages.take() {
@@ -829,6 +860,7 @@ pub(crate) fn retain_message(msg: u32) -> bool {
             | WM_DOCK_STATUS
             | WM_DOCK_NUMBER
             | WM_TRAY_CHANGED
+            | WM_PLUGINS_CHANGED
             | WM_RADIOS
             | WM_CLOSE_FLYOUT
             | WM_FLYOUT_MENU
@@ -885,10 +917,13 @@ pub fn chosen_screen() -> Option<RECT> {
 /// Dock settings prepared before entering the state mutation.
 #[derive(Clone)]
 pub struct DockConfig {
+    presenter: Option<presenter::Labelled>,
+    tray: TrayFlyoutPresenter,
     win_number_keys: bool,
     clock_zones: Vec<String>,
     placement: logic::StatusPlacement,
-    order: [logic::Section; 9],
+    order: Vec<logic::Section>,
+    plugins: std::collections::BTreeMap<String, bool>,
     size: f32,
     mode: WindowListMode,
     search: bool,
@@ -902,7 +937,14 @@ pub struct DockConfig {
 impl From<&crate::config::Config> for DockConfig {
     fn from(config: &crate::config::Config) -> Self {
         let placement = logic::StatusPlacement::new(&config.dock_status_group, &config.dock_status_icons);
-        let order = logic::section_order(config.dock_order.iter().map(String::as_str));
+        let mut order = logic::section_order(config.dock_order.iter().map(String::as_str));
+        let (plugins, presenters) = crate::plugins::resolve(&config.plugins, &crate::util::data_path());
+        for id in crate::plugins::enabled_ids(&plugins) {
+            let section = logic::Section::Plugin(id);
+            if !order.contains(&section) {
+                order.push(section);
+            }
+        }
         let size = (config.dock_icon_size as f32).clamp(logic::MIN_APP_ICON_SIZE, logic::MAX_APP_ICON_SIZE);
         let mode = config.window_list;
         let search = config.dock_search_button;
@@ -912,10 +954,17 @@ impl From<&crate::config::Config> for DockConfig {
         let margin = (config.dock_margin as f32).min(logic::MAX_MARGIN);
         let edge = logic::Edge::parse(&config.dock_edge);
         Self {
+            presenter: presenters.labelled_icons.map(presenter::Labelled::new),
+            tray: if presenters.tray_list {
+                TrayFlyoutPresenter::List
+            } else {
+                TrayFlyoutPresenter::Grid
+            },
             win_number_keys: config.win_number_keys,
             clock_zones: config.clock_zones.clone(),
             placement,
             order,
+            plugins,
             size,
             mode,
             search,
@@ -940,6 +989,7 @@ pub struct Dock {
     autohide: Cell<bool>,
     locked: Cell<bool>,
     app_icon_size: Cell<f32>,
+    presenter: Cell<Option<presenter::Labelled>>,
     margin: Cell<f32>,
     edge: Cell<logic::Edge>,
 }
@@ -972,8 +1022,13 @@ impl Dock {
             shield: None,
             artwork: artwork::Artwork::default(),
             items: Vec::new(),
+            presenter: None,
+            buttons: Vec::new(),
+            button_width: 0.0,
+            window_order: presenter::WindowOrder::default(),
+            labelled_foreground: 0,
             pinned: load_pins(),
-            order: logic::DEFAULT_ORDER,
+            order: logic::DEFAULT_ORDER.to_vec(),
             press: None,
             suppress_click: false,
             motion_sample: Instant::now(),
@@ -1050,6 +1105,8 @@ impl Dock {
             width: 0,
             surface_rect: None,
             tray_host: None,
+            plugins: crate::plugins::Host::default(),
+            plugin_budget: f32::INFINITY,
             tray: Vec::new(),
             tray_motion: HashMap::new(),
             tray_exits: Vec::new(),
@@ -1061,6 +1118,10 @@ impl Dock {
             flyout_hover: None,
             flyout_columns: logic::FLYOUT_COLUMNS,
             flyout_limit: usize::MAX,
+            flyout_presenter: TrayFlyoutPresenter::Grid,
+            flyout_scroll: 0.0,
+            flyout_list_size: (0.0, 0.0),
+            flyout_labels: Vec::new(),
             flyout_menu: None,
             flyout_kin: Vec::new(),
             flyout_menus: Vec::new(),
@@ -1150,6 +1211,7 @@ impl Dock {
             autohide: Cell::new(true),
             locked: Cell::new(false),
             app_icon_size: Cell::new(logic::DEFAULT_APP_ICON_SIZE),
+            presenter: Cell::new(None),
             margin: Cell::new(logic::MARGIN),
             edge: Cell::new(logic::Edge::Bottom),
         };
@@ -1330,6 +1392,7 @@ impl Dock {
                     | WM_ARTWORK
                     | WM_DOCK_STATUS
                     | WM_TRAY_CHANGED
+                    | WM_PLUGINS_CHANGED
                     | WM_RADIOS
                     | WM_INPUT
                     | WM_DOCK_DRAIN
@@ -1486,10 +1549,13 @@ impl Dock {
 
     pub fn configure(&mut self, config: &DockConfig) {
         let DockConfig {
+            presenter,
+            tray,
             win_number_keys,
             clock_zones,
             placement,
             order,
+            plugins,
             size,
             mode,
             search,
@@ -1501,6 +1567,8 @@ impl Dock {
             edge,
         } = config.clone();
         self.app_icon_size.set(size);
+        self.presenter.set(presenter);
+        self.set_tray_flyout_presenter(tray);
         self.autohide.set(autohide);
         self.margin.set(margin);
         self.edge.set(edge);
@@ -1513,7 +1581,10 @@ impl Dock {
                     crate::win_key::DOCK_SLOTS.store(0, Ordering::Relaxed);
                 }
             }
-            if s.status_placement == placement
+            let plugins_changed = s.plugins.configure(s.hwnd, &plugins, crate::util::data_path);
+            if !plugins_changed
+                && s.presenter == presenter
+                && s.status_placement == placement
                 && s.order == order
                 && s.app_icon_size == size
                 && s.window_list_mode == mode
@@ -1542,6 +1613,18 @@ impl Dock {
                 s.radio_worker.hide();
                 s.radios = status::Radios::default();
             }
+            if s.presenter != presenter {
+                s.presenter = presenter;
+                s.window_order = presenter::WindowOrder::default();
+                s.button_width = presenter.map_or(0.0, presenter::Labelled::preferred_width);
+                s.scroll = 0;
+                s.scroll_wheel = 0;
+                s.app_motion.clear();
+                s.app_exits.clear();
+                s.sync_name_hook();
+                s.project_buttons();
+                s.layout_stale = true;
+            }
             s.status_placement = placement;
             s.order = order;
             s.app_icon_size = size;
@@ -1557,14 +1640,14 @@ impl Dock {
             s.margin = margin;
             if s.edge != edge {
                 s.close_flyout();
-                let old = tray_positions(&s.tray, &s.inline, s.flyout_icons(), s.flyout_columns);
+                let old = tray_positions(&s.tray, &s.inline, s.flyout_icons(), s.flyout_layout());
                 s.flyout_columns = logic::FLYOUT_COLUMNS;
                 s.flyout_limit = usize::MAX;
                 if !edge.vertical() {
                     s.inline = tray::inline_indices(&s.tray).collect();
                     s.hidden = tray::hidden_indices(s.tray.len(), &s.inline);
                 }
-                let next = tray_positions(&s.tray, &s.inline, &s.hidden, s.flyout_columns);
+                let next = tray_positions(&s.tray, &s.inline, &s.hidden, s.flyout_layout());
                 s.update_tray_motion(&[], old, &next);
             }
             s.edge = edge;
@@ -1605,6 +1688,29 @@ impl Dock {
         self.update(Some("apply_theme"), move |s| {
             s.finish_press(false);
             s.apply_material(dark, backdrop, tint);
+        });
+    }
+
+    /// Applies the tray-flyout presenter chosen by the plugin host.
+    pub(crate) fn set_tray_flyout_presenter(&self, presenter: TrayFlyoutPresenter) {
+        self.update(Some("set_tray_flyout_presenter"), move |s| {
+            if s.flyout_presenter == presenter {
+                return;
+            }
+            let reopen = s.flyout_open;
+            s.close_flyout();
+            s.flyout_presenter = presenter;
+            s.flyout_columns = logic::FLYOUT_COLUMNS;
+            s.flyout_limit = usize::MAX;
+            for transition in s.tray_motion.values_mut() {
+                transition.cell = None;
+            }
+            for exit in &mut s.tray_exits {
+                exit.motion.cell = None;
+            }
+            if reopen {
+                s.open_flyout();
+            }
         });
     }
 
@@ -1781,7 +1887,11 @@ impl Dock {
         let scale = logic::layout_scale(self.app_icon_size.get());
         let margin = self.margin.get();
         // On the edge, the dock needs no room below it, and none above.
-        logic::dock_cross(self.edge.get(), scale)
+        let cross = self.presenter.get().filter(|_| self.edge.get().vertical()).map_or_else(
+            || logic::dock_cross(self.edge.get(), scale),
+            |presenter| presenter.preferred_width() * scale,
+        );
+        cross
             + if margin > 0.0 {
                 2.0 * logic::margin(margin, scale)
             } else {
@@ -1815,6 +1925,7 @@ impl Drop for Dock {
             }
             s.finish_press(false);
             s.listen(false);
+            s.presenter = None;
             s.hide_windows();
             if let Some(timer) = s.focus.take() {
                 timer.carry();
@@ -2093,10 +2204,14 @@ impl State {
         };
         let hwnd = self.hwnd;
         let now = self.motion_sample;
-        let layout = self.row_layout();
+        let metrics = self.row_metrics();
+        let separate = self.presenter.is_some();
         let State {
             renderer,
+            order,
+            plugins,
             items,
+            buttons,
             app_motion,
             app_exits,
             icons,
@@ -2107,7 +2222,6 @@ impl State {
             dpi,
             hover_levels,
             app_icon_size,
-            capacity,
             scroll,
             status,
             radios,
@@ -2122,11 +2236,17 @@ impl State {
         } = self;
         let frame = &render::Frame {
             now,
-            layout,
+            layout: logic::RowLayout {
+                order,
+                plugins: plugins.sections(),
+                ..metrics
+            },
+            plugins,
             edge: self.edge,
             dpi: *dpi,
             palette,
             items,
+            buttons: separate.then_some(buttons.as_slice()),
             app_motion,
             app_exits,
             icons,
@@ -2136,7 +2256,6 @@ impl State {
             hover_levels,
             app_icon_size: *app_icon_size,
             layout_scale: logic::layout_scale(*app_icon_size),
-            capacity: *capacity,
             scroll: *scroll,
             status,
             radios,
@@ -2347,12 +2466,18 @@ impl State {
         }
         // A slot may now belong to another app, or contain different windows.
         let old_items = std::mem::take(&mut self.items);
+        let old_buttons = std::mem::take(&mut self.buttons);
         self.items = logic::stable_order(&old_items, items, |old, new| old.key == new.key);
-        // Preserve first-seen window order only for preview mode. The live
-        // z-order was collected separately, before rearranging the columns.
-        if self.window_list_mode == WindowListMode::Thumbnails {
+        // Preserve first-seen window order for labelled buttons and preview
+        // columns. The live z-order was collected separately for activation.
+        if self.presenter.is_some() || self.window_list_mode == WindowListMode::Thumbnails {
             for item in &mut self.items {
-                if let Some(old) = old_items.iter().find(|old| old.key == item.key) {
+                let old = old_items.iter().find(|old| old.key == item.key);
+                if self.presenter.is_some() {
+                    self.window_order
+                        .sort_new(old.map_or(&[], |old| old.windows.as_slice()), &mut item.windows);
+                }
+                if let Some(old) = old {
                     item.windows = logic::stable_order(&old.windows, std::mem::take(&mut item.windows), |old, new| {
                         old.hwnd == new.hwnd
                     });
@@ -2368,11 +2493,27 @@ impl State {
             }
             return;
         }
-        let previous = self
-            .windows_slot
-            .and_then(|slot| slot.checked_sub(1))
-            .and_then(|index| old_items.get(index + self.scroll));
-        self.update_app_motion(&old_items);
+        let scroll = self.scroll;
+        let separate = self.presenter.is_some();
+        let old_button = |slot: usize| {
+            presenter::ButtonView::at(
+                &old_items,
+                separate.then_some(old_buttons.as_slice()),
+                slot.checked_sub(1)? + scroll,
+            )
+        };
+        let previous = self.windows_slot.and_then(old_button);
+        if self.presenter.is_none() {
+            self.update_app_motion(&old_items);
+        } else if let Some(slot) = self.hover.filter(|&slot| slot != 0)
+            && !old_button(slot).zip(self.button_at(slot)).is_some_and(|(old, new)| {
+                old.item.key == new.item.key
+                    && old.window.map(|window| window.hwnd) == new.window.map(|window| window.hwnd)
+            })
+        {
+            self.hover = None;
+            self.hover_levels.clear();
+        }
         if attention_changed {
             unsafe {
                 if IsWindowVisible(self.windows).as_bool() {
@@ -2381,17 +2522,18 @@ impl State {
             }
         }
         if let Some(slot) = self.windows_slot
-            && self.item_at(slot).is_none_or(|item| {
-                !logic::show_window_list(self.window_list_mode, item.windows.len())
+            && self.button_at(slot).is_none_or(|button| {
+                !self.show_button_windows(button)
                     || previous.is_none_or(|old| {
-                        old.key != item.key
-                            || old.app.name != item.app.name
+                        old.item.key != button.item.key
+                            || old.item.app.name != button.item.app.name
+                            || old.window.map(|window| window.hwnd) != button.window.map(|window| window.hwnd)
                             || (self.window_list_mode != WindowListMode::Thumbnails
-                                && (old.windows.len() != item.windows.len()
+                                && (old.windows().len() != button.windows().len()
                                     || old
-                                        .windows
+                                        .windows()
                                         .iter()
-                                        .any(|old| !item.windows.iter().any(|new| old.hwnd == new.hwnd))))
+                                        .any(|old| !button.windows().iter().any(|new| old.hwnd == new.hwnd))))
                     })
             })
         {
@@ -2399,6 +2541,19 @@ impl State {
         }
         let status = status::read(self.status_placement);
         let unchanged = may_skip && same_apps_and_windows(&old_items, &self.items) && status == self.status;
+        let active_changed = self.presenter.is_some() && {
+            let foreground = open_windows::root_owner(unsafe { GetForegroundWindow() }.0 as isize);
+            std::mem::replace(&mut self.labelled_foreground, foreground) != foreground
+        };
+        let labels_changed = self.presenter.is_some()
+            && old_items.iter().zip(&self.items).any(|(old, new)| {
+                old.app.name != new.app.name
+                    || old
+                        .windows
+                        .iter()
+                        .zip(&new.windows)
+                        .any(|(old, new)| old.title != new.title)
+            });
         self.status = status;
         let old_scroll = self.scroll;
         if !unchanged || self.attention_scroll_ready() {
@@ -2435,7 +2590,8 @@ impl State {
                 self.attention_pulse = false;
             }
             let _ = ShowWindow(self.hwnd, if shown { SW_SHOWNOACTIVATE } else { SW_HIDE });
-            if unchanged && !attention_changed && !scrolled && shown && was_shown {
+            if unchanged && !labels_changed && !active_changed && !attention_changed && !scrolled && shown && was_shown
+            {
                 // Nothing to draw: the same apps, windows and status.
             } else if shown && !was_shown {
                 // Layout no longer reorders the dock; come back above other
@@ -2493,6 +2649,7 @@ impl State {
             self.apps = apps.to_vec();
             self.app_matches.clear();
             self.migrate_pins();
+            self.refresh_flyout_labels();
         }
         for (id, pixels) in icons {
             if !self.icons.contains_key(id) {
@@ -2524,6 +2681,7 @@ impl State {
                 |a, b| a.key == b.key,
             );
         }
+        self.project_buttons();
         if self.win_number_keys {
             crate::win_key::DOCK_SLOTS.store(self.items.len(), Ordering::Relaxed);
         }
@@ -2633,6 +2791,9 @@ impl State {
         let raw_hwnd = lp.0;
         match wp.0 {
             HSHELL_WINDOWDESTROYED => {
+                if self.presenter.is_some() {
+                    self.window_order.closed(raw_hwnd);
+                }
                 if raw_hwnd != 0 && self.attention.remove_window(raw_hwnd) {
                     self.attention_cleared();
                 }
@@ -2647,6 +2808,9 @@ impl State {
                 }
             }
             HSHELL_WINDOWCREATED => {
+                if self.presenter.is_some() {
+                    self.window_order.opened(raw_hwnd);
+                }
                 self.on_uac_shown(raw_hwnd);
             }
             HSHELL_FLASH => {
@@ -2671,15 +2835,33 @@ impl State {
         }
     }
 
-    fn row_layout(&self) -> logic::RowLayout {
+    fn row_layout(&self) -> logic::RowLayout<'_> {
+        logic::RowLayout {
+            order: &self.order,
+            plugins: self.plugins.sections(),
+            ..self.row_metrics()
+        }
+    }
+
+    fn row_metrics(&self) -> logic::RowLayout<'static> {
         logic::RowLayout {
             launcher: self.search_button,
+            button_width: self.presenter.map(|presenter| {
+                if self.edge.vertical() {
+                    presenter.preferred_width()
+                } else {
+                    self.button_width
+                }
+            }),
+            icon_only: self.icon_only(self.scroll),
             apps: logic::AppLayout {
                 count: self.count(),
-                pinned: self.pinned.len().saturating_sub(self.scroll).min(self.count()),
+                pinned: self.pinned_buttons().saturating_sub(self.scroll).min(self.count()),
                 edge: self.edge,
             },
-            order: self.order,
+            order: &[],
+            plugins: &[],
+            plugin_budget: self.plugin_budget,
             status: self.status_placement,
             percent_width: self.percent_width,
             edge: self.edge,
@@ -2691,7 +2873,62 @@ impl State {
     }
 
     fn count(&self) -> usize {
-        self.items.len().saturating_sub(self.scroll).min(self.capacity)
+        self.button_count().saturating_sub(self.scroll).min(self.capacity)
+    }
+
+    fn project_buttons(&mut self) {
+        if self.presenter.is_some() {
+            presenter::Button::project(&self.items, &mut self.buttons);
+        } else {
+            self.buttons.clear();
+        }
+    }
+
+    fn button_count(&self) -> usize {
+        if self.presenter.is_some() {
+            self.buttons.len()
+        } else {
+            self.items.len()
+        }
+    }
+
+    /// Bits for visible buttons (from index 1) that show only an icon.
+    fn icon_only(&self, scroll: usize) -> u64 {
+        if self.presenter.is_none() {
+            return 0;
+        }
+        let pins = self.pinned_buttons();
+        self.buttons[..pins]
+            .iter()
+            .enumerate()
+            .skip(scroll)
+            .take(63)
+            .filter(|(_, button)| button.icon_only())
+            .fold(0, |mask, (index, _)| mask | 1 << (index - scroll + 1))
+    }
+
+    fn pinned_buttons(&self) -> usize {
+        if self.presenter.is_some() {
+            self.buttons.partition_point(|button| button.app < self.pinned.len())
+        } else {
+            self.pinned.len()
+        }
+    }
+
+    fn button(&self, index: usize) -> Option<presenter::ButtonView<'_>> {
+        presenter::ButtonView::at(&self.items, self.presenter.map(|_| self.buttons.as_slice()), index)
+    }
+
+    fn button_at(&self, slot: usize) -> Option<presenter::ButtonView<'_>> {
+        self.button(slot.checked_sub(1)? + self.scroll)
+    }
+
+    fn show_button_windows(&self, button: presenter::ButtonView<'_>) -> bool {
+        if button.window.is_some() && self.window_list_mode == WindowListMode::Multiple {
+            true
+        } else {
+            logic::show_window_list(self.window_list_mode, button.windows().len())
+        }
     }
 
     /// Slides the dock in once no window covers it. True when it revealed.
@@ -2776,7 +3013,7 @@ impl State {
 
     fn animate_hover(&mut self) {
         if !self.animations_enabled {
-            self.hover_levels.resize(self.items.len() + 1, 0.0);
+            self.hover_levels.resize(self.button_count() + 1, 0.0);
             self.hover_levels.fill(0.0);
             if let Some(index) = self.hover
                 && let Some(level) = self.hover_levels.get_mut(index)
@@ -2802,7 +3039,7 @@ impl State {
         let step = self.hover_tick.replace(now).map_or(1.0, |last| {
             now.duration_since(last).as_secs_f32() * 1000.0 / crate::util::perf::slowdown() / HOVER_MS
         });
-        self.hover_levels.resize(self.items.len() + 1, 0.0);
+        self.hover_levels.resize(self.button_count() + 1, 0.0);
         let mut moving = false;
         for (index, level) in self.hover_levels.iter_mut().enumerate() {
             let goal = if self.hover == Some(index) { 1.0 } else { 0.0 };
@@ -2812,8 +3049,14 @@ impl State {
         let part_goal = if self.hover_part.is_some() { 1.0 } else { 0.0 };
         self.hover_part_level += (part_goal - self.hover_part_level).clamp(-step, step);
         moving |= self.hover_part_level != part_goal;
+        let publish_list = self.flyout_open
+            && self.flyout_presenter == TrayFlyoutPresenter::List
+            && (self.flyout_settle.is_some() || !self.tray_motion.is_empty());
         moving |= self.step_collection_motion();
         moving |= self.step_flyout_settle();
+        if publish_list {
+            self.publish_rects();
+        }
         unsafe {
             let _ = InvalidateRect(Some(self.hwnd), None, false);
             if self.flyout_open {
@@ -2840,14 +3083,14 @@ impl State {
     /// bottom, the column's width down a side.
     fn cross_px(&self) -> i32 {
         let scale = self.scale();
-        (logic::dock_cross(self.edge, self.layout_scale()) * scale).round() as i32
+        (self.row_layout().cross(self.layout_scale()) * scale).round() as i32
     }
 
     /// The same capacity and rounding for placement and a prospective edge hold.
-    fn dimensions(&self, available_px: i32, dpi: u32, scroll: usize) -> (usize, usize, i32, i32, usize) {
+    fn dimensions(&self, available_px: i32, dpi: u32, scroll: usize) -> (usize, usize, i32, i32, usize, f32) {
         let scale = dpi as f32 / 96.0;
         let layout_scale = self.layout_scale();
-        let cross = (logic::dock_cross(self.edge, layout_scale) * scale).round() as i32;
+        let cross = (self.row_layout().cross(layout_scale) * scale).round() as i32;
         let available = available_px as f32 / scale - 8.0 * layout_scale;
         if self.edge.vertical() {
             let row = self.fit_side(
@@ -2858,9 +3101,16 @@ impl State {
                 scroll,
             );
             let capacity = row.apps.count;
-            let scroll = scroll.min(self.items.len() - capacity);
+            let scroll = scroll.min(self.button_count() - capacity);
             let along = (row.width(layout_scale) * scale).ceil() as i32;
-            return (capacity, scroll, along, cross, row.tray.map_or(0, |tray| tray.inline));
+            return (
+                capacity,
+                scroll,
+                along,
+                cross,
+                row.tray.map_or(0, |tray| tray.inline),
+                self.button_width,
+            );
         }
 
         let mut fixed = self.row_layout();
@@ -2869,20 +3119,38 @@ impl State {
             pinned: 0,
             edge: self.edge,
         };
-        let slot_along = fixed.apps.step(layout_scale);
+        fixed = fixed.with_plugin_budget(available, layout_scale);
+        let slot_along = fixed.button_step(1, layout_scale);
+        let count = self.button_count();
+        let pins = self.pinned_buttons();
         let available = available - fixed.width(layout_scale) + slot_along
-            - if !self.pinned.is_empty() && self.items.len() > self.pinned.len() {
+            - if pins > 0 && count > pins {
                 logic::separator_width(layout_scale)
             } else {
                 0.0
             };
-        let capacity = ((available / slot_along) as usize).max(1);
-        let scroll = scroll.min(self.items.len().saturating_sub(capacity));
+        let (capacity, width) = self.presenter.map_or_else(
+            || (((available / slot_along) as usize).max(1), 0.0),
+            |presenter| {
+                // Scrolled-off pins take no room.
+                let icons = self
+                    .buttons
+                    .iter()
+                    .skip(scroll)
+                    .filter(|button| button.icon_only())
+                    .count();
+                presenter.fit(count, icons, slot_along / layout_scale, available / layout_scale)
+            },
+        );
+        let scroll = scroll.min(count.saturating_sub(capacity));
         let mut row = self.row_layout();
-        row.apps.count = self.items.len().saturating_sub(scroll).min(capacity);
-        row.apps.pinned = self.pinned.len().saturating_sub(scroll).min(row.apps.count);
+        row.plugin_budget = fixed.plugin_budget;
+        row.button_width = self.presenter.map(|_| width);
+        row.icon_only = self.icon_only(scroll);
+        row.apps.count = count.saturating_sub(scroll).min(capacity);
+        row.apps.pinned = pins.saturating_sub(scroll).min(row.apps.count);
         let along = (row.width(layout_scale) * scale).ceil() as i32;
-        (capacity, scroll, along, cross, self.inline.len())
+        (capacity, scroll, along, cross, self.inline.len(), width)
     }
 
     fn fit_side(
@@ -2892,15 +3160,16 @@ impl State {
         shown: &[tray::Shown],
         inline: usize,
         scroll: usize,
-    ) -> logic::RowLayout {
+    ) -> logic::RowLayout<'_> {
         let mut row = self.row_layout();
-        row.apps.count = self.items.len();
-        row.apps.pinned = self.pinned.len().min(row.apps.count);
+        row.apps.count = self.button_count();
+        row.apps.pinned = self.pinned_buttons().min(row.apps.count);
         row.tray = self.has_tray().then_some(logic::TrayLayout {
             inline,
             overflow: inline < shown.len() || self.flyout_open,
         });
-        row.fit_side(available, scale, scroll)
+        row.with_plugin_budget(available, scale)
+            .fit_side(available, scale, scroll)
     }
 
     fn dock_rect(&self, bounds: RECT, along: i32, cross: i32, margin: i32) -> RECT {
@@ -2953,16 +3222,23 @@ impl State {
             } else {
                 bounds.right - bounds.left
             };
-            let (capacity, scroll, along, cross, inline) = self.dimensions(available, dpi, self.scroll);
+            let (capacity, scroll, along, cross, inline, width) = self.dimensions(available, dpi, self.scroll);
             let mut row = self.row_layout();
-            row.apps.count = self.items.len().saturating_sub(scroll).min(capacity);
-            row.apps.pinned = self.pinned.len().saturating_sub(scroll).min(row.apps.count);
+            if !self.edge.vertical() {
+                row.button_width = self.presenter.map(|_| width);
+                row.icon_only = self.icon_only(scroll);
+            }
+            row.apps.count = self.button_count().saturating_sub(scroll).min(capacity);
+            row.apps.pinned = self.pinned_buttons().saturating_sub(scroll).min(row.apps.count);
             if self.edge.vertical()
                 && let Some(tray) = &mut row.tray
             {
                 tray.inline = inline;
                 tray.overflow = inline < self.tray.len() || self.flyout_open;
             }
+            let layout_scale = self.layout_scale();
+            let room = available as f32 * 96.0 / dpi as f32 - 8.0 * layout_scale;
+            row = row.with_plugin_budget(room, layout_scale);
             let margin = (logic::margin(self.margin, self.layout_scale()) * dpi as f32 / 96.0).round() as i32;
             self.publish_minimize_target(monitor, self.dock_rect(bounds, along, cross, margin), dpi, scroll, row);
         }
@@ -2970,25 +3246,21 @@ impl State {
 
     fn publish_minimize_target(&self, monitor: HMONITOR, dock: RECT, dpi: u32, scroll: usize, row: logic::RowLayout) {
         let scale = self.layout_scale();
-        let band = if self.edge.vertical() {
+        let band = if self.edge.vertical() && self.presenter.is_none() {
             logic::dock_cross(self.edge, scale)
         } else {
-            logic::slot(scale)
+            row.button_step(1, scale)
         };
         let Some(band) = crate::minimize::target_rect(self.edge, dock, logic::icon_pixels(dpi, band)) else {
             crate::minimize::clear();
             return;
         };
-        let icons = self
-            .items
-            .iter()
-            .skip(scroll)
-            .take(row.apps.count)
-            .enumerate()
-            .filter(|(_, item)| !item.windows.is_empty())
-            .flat_map(|(index, item)| {
-                let rect = crate::minimize::icon_rect(row, dock, dpi, index + 1, self.app_icon_size);
-                item.windows.iter().map(move |window| (window.hwnd, rect))
+        let icons = (0..row.apps.count)
+            .filter_map(|index| Some((index + 1, self.button(index + scroll)?)))
+            .filter(|(_, button)| !button.windows().is_empty())
+            .flat_map(|(slot, button)| {
+                let rect = crate::minimize::icon_rect(row, dock, dpi, slot, self.app_icon_size);
+                button.windows().iter().map(move |window| (window.hwnd, rect))
             })
             .collect();
         crate::minimize::set(monitor, band, icons);
@@ -3091,15 +3363,20 @@ impl State {
             } else {
                 monitor_width
             };
+            let room = available as f32 / scale - 8.0 * layout_scale;
+            let mut row = self.row_layout();
+            row.apps.count = self.items.len().max(usize::from(!self.edge.vertical()));
+            row.apps.pinned = 0;
+            self.plugin_budget = row.with_plugin_budget(room, layout_scale).plugin_budget;
             let dimensions = |offset| self.dimensions(available, self.dpi, offset);
-            let (mut capacity, mut scroll, mut along, mut cross, mut inline) = dimensions(self.scroll);
+            let (mut capacity, mut scroll, mut along, mut cross, mut inline, mut width) = dimensions(self.scroll);
             if self.attention_scroll_ready() {
                 let foreground = GetForegroundWindow().0 as isize;
-                let windows = self
-                    .items
-                    .iter()
-                    .enumerate()
-                    .flat_map(|(slot, item)| item.windows.iter().map(move |window| (slot, window.hwnd)));
+                let windows = (0..self.button_count()).flat_map(|slot| {
+                    self.button(slot)
+                        .into_iter()
+                        .flat_map(move |button| button.windows().iter().map(move |window| (slot, window.hwnd)))
+                });
                 if let Some(target) = self
                     .attention
                     .newest_slot(windows, |hwnd| open_windows::is_attention_satisfied(foreground, hwnd))
@@ -3110,21 +3387,22 @@ impl State {
                             (start, count)
                         })
                     } else {
-                        logic::scroll_into_view(scroll, capacity, target, self.items.len())
+                        logic::scroll_into_view(scroll, capacity, target, self.button_count())
                     };
                     if next_scroll != scroll {
-                        (capacity, scroll, along, cross, inline) = dimensions(next_scroll);
+                        (capacity, scroll, along, cross, inline, width) = dimensions(next_scroll);
                     }
                 }
                 self.scroll_to_attention = false;
             }
             self.capacity = capacity;
             self.scroll = scroll;
+            self.button_width = width;
             if self.edge.vertical() && inline != self.inline.len() {
-                let old = tray_positions(&self.tray, &self.inline, self.flyout_icons(), self.flyout_columns);
+                let old = tray_positions(&self.tray, &self.inline, self.flyout_icons(), self.flyout_layout());
                 self.inline = tray::inline_indices(&self.tray).take(inline).collect();
                 self.hidden = tray::hidden_indices(self.tray.len(), &self.inline);
-                let next = tray_positions(&self.tray, &self.inline, self.flyout_icons(), self.flyout_columns);
+                let next = tray_positions(&self.tray, &self.inline, self.flyout_icons(), self.flyout_layout());
                 self.update_tray_motion(&[], old, &next);
                 self.flyout_hover = None;
                 if matches!(self.hover_part, Some(logic::Part::Tray(_))) {
@@ -3213,13 +3491,8 @@ impl State {
         let scale = self.layout_scale();
         let row = self.row_layout();
         let (left, _) = self.item_position(row, slot, scale);
-        let cross_extent = row.apps.cross(scale);
-        self.span_rect(
-            left,
-            row.apps.step(scale),
-            row.cross_left(cross_extent, scale),
-            cross_extent,
-        )
+        let [_, cross, _, _] = row.button_rect(slot, scale);
+        self.span_rect(left, row.button_step(slot, scale), cross, row.button_cross(slot, scale))
     }
 
     /// A span of the dock's row on screen: where it starts and how far it runs
@@ -3282,10 +3555,12 @@ impl State {
             }
         }
         if self.flyout_open {
+            let geometry = self.flyout_geometry();
+            let window = self.flyout_window_rect();
             for (position, &index) in self.flyout_icons().iter().enumerate() {
-                rects
-                    .icons
-                    .insert(self.tray[index].icon.key(), self.cell_rect(position));
+                if let Some(rect) = self.cell_rect(&geometry, window, position) {
+                    rects.icons.insert(self.tray[index].icon.key(), rect);
+                }
             }
         }
         host.set_rects(rects);
@@ -3305,7 +3580,7 @@ impl State {
         };
         let size = tray::icon_size(self.dpi);
         let old_tray = std::mem::take(&mut self.tray);
-        let old_positions = tray_positions(&old_tray, &self.inline, self.flyout_icons(), self.flyout_columns);
+        let old_positions = tray_positions(&old_tray, &self.inline, self.flyout_icons(), self.flyout_layout());
         let (next_tray, mut next_inline, mut next_hidden) = tray::update(&old_tray, icons, size);
         if self.edge.vertical() && self.monitor_bounds != RECT::default() {
             let scale = self.layout_scale();
@@ -3321,11 +3596,12 @@ impl State {
             }
         }
         let shown = &next_hidden[..next_hidden.len().min(self.flyout_limit)];
-        let next_positions = tray_positions(&next_tray, &next_inline, shown, self.flyout_columns);
+        let next_positions = tray_positions(&next_tray, &next_inline, shown, self.flyout_layout());
         self.update_tray_motion(&old_tray, old_positions, &next_positions);
         self.tray = next_tray;
         self.inline = next_inline;
         self.hidden = next_hidden;
+        self.refresh_flyout_labels();
         if self.flyout_hover.is_some_and(|i| i >= self.hidden.len()) {
             self.flyout_hover = None;
         }
@@ -3334,14 +3610,18 @@ impl State {
             Some(tray::Tip::Flyout(i)) => i >= self.hidden.len(),
             Some(tray::Tip::Chevron) => self.tray_host.is_none() || self.hidden.is_empty(),
             Some(tray::Tip::Clock) => false,
-            Some(tray::Tip::Status(_)) => false,
+            Some(tray::Tip::Status(_) | tray::Tip::Plugin(..)) => false,
             // The desktop pill has nothing to do with the tray.
             None => false,
         };
         if stale {
             self.hide_tip();
         }
-        if self.tray_host.is_none() || self.flyout_size() == (0.0, 0.0) {
+        let flyout_empty = match self.flyout_presenter {
+            TrayFlyoutPresenter::Grid => self.flyout_size() == (0.0, 0.0),
+            TrayFlyoutPresenter::List => self.hidden.is_empty(),
+        };
+        if self.tray_host.is_none() || flyout_empty {
             self.close_flyout();
         }
         self.place();
@@ -3474,7 +3754,7 @@ impl State {
 
     /// The item in a visible slot.
     fn item_at(&self, slot: usize) -> Option<&Item> {
-        slot.checked_sub(1).and_then(|i| self.items.get(i + self.scroll))
+        self.button_at(slot).map(|button| button.item)
     }
 
     fn part_tip(part: Option<logic::Part>) -> Option<tray::Tip> {
@@ -3483,6 +3763,7 @@ impl State {
             Some(logic::Part::Chevron) => Some(tray::Tip::Chevron),
             Some(logic::Part::Clock) => Some(tray::Tip::Clock),
             Some(logic::Part::Tray(i)) => Some(tray::Tip::Inline(i)),
+            Some(logic::Part::Plugin(id, index)) => Some(tray::Tip::Plugin(id, index)),
             _ => None,
         }
     }
@@ -3541,19 +3822,8 @@ impl State {
         }
         (usize::from(!row.launcher)..=row.apps.count).rev().find(|&index| {
             let (left, opacity) = self.item_position(row, index, scale);
-            let extent = row.apps.step(scale);
-            let cross_extent = row.apps.cross(scale);
-            opacity > 0.0
-                && motion::contains(
-                    [
-                        left,
-                        row.cross_left(cross_extent, scale),
-                        left + extent,
-                        row.cross_left(cross_extent, scale) + cross_extent,
-                    ],
-                    along,
-                    cross,
-                )
+            let [_, near, _, far] = row.button_rect(index, scale);
+            opacity > 0.0 && motion::contains([left, near, left + row.button_step(index, scale), far], along, cross)
         })
     }
 
@@ -3587,11 +3857,64 @@ impl State {
                 }
                 return;
             }
+            logic::Part::Plugin(id, index) => {
+                if let Some(view) = self.plugins.view(id)
+                    && let Some(action) = view
+                        .body
+                        .buttons()
+                        .get(usize::from(index))
+                        .and_then(|button| button.action)
+                {
+                    self.activate_plugin(id, view.revision, action);
+                }
+                return;
+            }
             // The clock opens Notifications on every edge, just like the taskbar.
             logic::Part::Clock => "ms-actioncenter:",
         };
         if let Err(error) = crate::launch::open(target) {
             eprintln!("Dock status: {error}");
+        }
+    }
+
+    fn activate_plugin(
+        &self,
+        id: crate::plugins::Id,
+        revision: crate::plugins::Revision,
+        action: wisp_plugin_api::Action,
+    ) {
+        if self.plugins.activate(id, revision, action) {
+            unsafe {
+                let _ = PostMessageW(Some(self.owner), WM_SHOW_NOW, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+
+    fn sync_plugins(&mut self) {
+        let (changed, layout) = self.plugins.take_updates(self.hwnd);
+        if !changed {
+            return;
+        }
+        if layout {
+            self.finish_press(false);
+            self.hide_tip();
+            self.hide_windows();
+            self.hover = None;
+            self.hover_part = None;
+            self.animate_hover();
+            if self.visible && self.revealed && !self.locked {
+                self.place();
+            } else {
+                self.layout_stale = true;
+                self.sync_minimize_target();
+            }
+        } else if matches!(self.tip_target, Some(tray::Tip::Plugin(..)))
+            && unsafe { IsWindowVisible(self.tip) }.as_bool()
+        {
+            self.show_tip();
+        }
+        unsafe {
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
         }
     }
 
@@ -3729,19 +4052,28 @@ impl State {
             }
             return None;
         }
-        let item = app_slot(self.items.get(self.scroll..)?, index)?;
-        self.click_app(item, new_instance, false)
+        let button = self.button_at(index)?;
+        self.click_button(button, new_instance, false)
     }
 
     fn click_app(&self, item: &Item, new_instance: bool, cycle: bool) -> Option<Outside> {
-        if new_instance || item.windows.is_empty() {
+        self.click_button(presenter::ButtonView { item, window: None }, new_instance, cycle)
+    }
+
+    fn click_button(&self, button: presenter::ButtonView<'_>, new_instance: bool, cycle: bool) -> Option<Outside> {
+        let item = button.item;
+        let windows = button.windows();
+        let z_order = button
+            .window
+            .map_or(item.z_order.as_slice(), |window| std::slice::from_ref(&window.hwnd));
+        if new_instance || windows.is_empty() {
             return (!item.is_uac).then(|| Outside::Launch(self.launch(&item.app, false)));
         }
         let foreground = unsafe { GetForegroundWindow() }.0 as isize;
         let attention_target = (!self.attention.is_empty())
             .then(|| {
                 logic::first_attention_window(
-                    &item.z_order,
+                    z_order,
                     |hwnd| open_windows::is_attention_satisfied(foreground, hwnd),
                     |hwnd| self.attention.contains(hwnd),
                 )
@@ -3749,11 +4081,11 @@ impl State {
             .flatten();
         let target = if let Some(target) = attention_target {
             Some(target)
-        } else if let Some(focused) = item.windows.iter().find(|w| open_windows::is_foreground(w.hwnd)) {
+        } else if let Some(focused) = windows.iter().find(|w| open_windows::is_foreground(w.hwnd)) {
             // Use the least recently focused window so repeated shortcuts visit
             // every window even as Windows changes their z-order.
             let next = cycle
-                .then(|| logic::next_window(&item.z_order, focused.hwnd, window_focus_seq))
+                .then(|| logic::next_window(z_order, focused.hwnd, window_focus_seq))
                 .flatten();
             if next.is_none() {
                 record_window_focus(focused.hwnd);
@@ -3763,7 +4095,7 @@ impl State {
             }
             next
         } else {
-            logic::preferred_window(&item.z_order, window_focus_seq)
+            logic::preferred_window(z_order, window_focus_seq)
         };
         if let Some(target) = target {
             record_window_focus(target);
@@ -3786,7 +4118,7 @@ impl State {
 
     /// The app at a dock slot: its ID, its file and its windows.
     fn app_at(&self, index: usize) -> Option<(String, Option<String>, Vec<isize>)> {
-        let item = index.checked_sub(1).and_then(|i| self.items.get(i + self.scroll))?;
+        let item = self.item_at(index)?;
         let id = item.app.id.clone();
         // A pin made before the index knew the app may lack the file the index has.
         let path = item.app.path.clone().or_else(|| {
@@ -3832,7 +4164,7 @@ impl State {
         };
         self.press = Some(Press {
             target,
-            sections: self.order,
+            sections: self.order.clone(),
             x: self.along_coord(lp),
             dragging: false,
             order: self.items.iter().map(|item| item.key.clone()).collect(),
@@ -3898,7 +4230,24 @@ impl State {
             self.finish_press(false);
             return true;
         };
-        if let Some(target) = self.row_layout().drop_target(x, scale, self.scroll, self.pinned.len()) {
+        let row = self.row_layout();
+        let target = if self.presenter.is_some() {
+            self.buttons
+                .get(self.scroll..self.scroll + row.apps.count)
+                .and_then(|visible| {
+                    presenter::drop_target(
+                        row,
+                        x,
+                        scale,
+                        visible,
+                        self.pinned.len(),
+                        self.scroll == self.pinned_buttons(),
+                    )
+                })
+        } else {
+            row.drop_target(x, scale, self.scroll, self.pinned.len())
+        };
+        if let Some(target) = target {
             let old_pins = self.pinned.len();
             if target.index == from && target.pinned == (from < old_pins) {
                 return true;
@@ -3907,6 +4256,7 @@ impl State {
             if from < old_pins || pins != old_pins {
                 self.pinned = self.items[..pins].iter().map(|item| item.app.clone()).collect();
             }
+            self.project_buttons();
             if pins != old_pins {
                 self.place();
             } else {
@@ -4449,6 +4799,10 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
                     }
                     return LRESULT(0);
                 }
+                WM_PLUGINS_CHANGED => {
+                    s.sync_plugins();
+                    return LRESULT(0);
+                }
                 WM_TRAY_CHANGED => {
                     s.sync_tray();
                     return LRESULT(0);
@@ -4591,6 +4945,11 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
                             None
                         }
                         ContextHit::Part(logic::Part::Clock) => None,
+                        ContextHit::Part(logic::Part::Plugin(id, _)) => s
+                            .plugins
+                            .view(id)
+                            .filter(|view| !view.body.menu.is_empty())
+                            .map(|view| Outside::PluginMenu(id, view.revision, view.body.menu.to_vec())),
                     };
                     s.finish_attention_scroll();
                     let target = s.hwnd;
@@ -4623,7 +4982,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
                     if s.capacity == 0 {
                         return LRESULT(0);
                     }
-                    let max = s.items.len().saturating_sub(s.capacity);
+                    let max = s.button_count().saturating_sub(s.capacity);
                     let (scroll, rest) = logic::wheel_scroll(s.scroll, max, s.scroll_wheel + i32::from(delta));
                     s.scroll_wheel = rest;
                     if scroll == s.scroll {
@@ -4892,6 +5251,7 @@ unsafe fn popup_wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
                     dpi,
                     flyout_hover,
                     flyout_limit,
+                    flyout_labels,
                     flyout_renderer,
                     tip_renderer,
                     tip_text,
@@ -4920,6 +5280,7 @@ unsafe fn popup_wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
                             palette,
                             tray,
                             hidden: &hidden[..hidden.len().min(*flyout_limit)],
+                            labels: flyout_labels,
                             tray_motion,
                             tray_exits,
                             hover: *flyout_hover,
@@ -4971,21 +5332,23 @@ unsafe fn popup_wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
                 let _ = InvalidateRect(Some(hwnd), None, false);
                 return LRESULT(0);
             }
+            WM_MOUSEWHEEL if s.flyout_presenter == TrayFlyoutPresenter::List => {
+                s.scroll_flyout((wp.0 >> 16) as i16, lp);
+                return LRESULT(0);
+            }
+            WM_MBUTTONUP if s.flyout_presenter == TrayFlyoutPresenter::Grid => {}
             // A click uses an icon and closes the flyout, as on the taskbar's
             // overflow. A right-click keeps it open beside the icon's menu.
-            WM_LBUTTONUP | WM_RBUTTONUP => {
+            WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP => {
                 if let Some(position) = s.flyout_hit(lp)
                     && let Some(&index) = s.hidden.get(position)
+                    && let Some(rect) = s.cell_rect(&s.flyout_geometry(), s.flyout_window_rect(), position)
                 {
-                    let rect = s.cell_rect(position);
                     let center = POINT {
                         x: (rect.left + rect.right) / 2,
                         y: (rect.top + rect.bottom) / 2,
                     };
-                    if msg == WM_LBUTTONUP {
-                        s.close_flyout();
-                        s.click_tray(index, Action::Click, center);
-                    } else {
+                    if msg == WM_RBUTTONUP {
                         let pid = s.tray[index].icon.pid;
                         if !s.start_flyout_menu(pid) {
                             // Without knowing whose menu it is, the flyout
@@ -4993,6 +5356,14 @@ unsafe fn popup_wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
                             s.close_flyout();
                         }
                         s.click_tray(index, Action::Menu, center);
+                    } else {
+                        s.close_flyout();
+                        let action = if msg == WM_MBUTTONUP {
+                            Action::MiddleClick
+                        } else {
+                            Action::Click
+                        };
+                        s.click_tray(index, action, center);
                     }
                 }
                 return LRESULT(0);

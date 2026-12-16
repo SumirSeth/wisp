@@ -199,6 +199,8 @@ pub const WM_LBUTTONUP: u32 = 0x0202;
 pub const WM_LBUTTONDBLCLK: u32 = 0x0203;
 pub const WM_RBUTTONDOWN: u32 = 0x0204;
 pub const WM_RBUTTONUP: u32 = 0x0205;
+const WM_MBUTTONDOWN: u32 = 0x0207;
+const WM_MBUTTONUP: u32 = 0x0208;
 pub const NIN_SELECT: u32 = 0x0400;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -206,6 +208,7 @@ pub enum Action {
     Click,
     /// The second click of a double click; the first was sent as a click.
     DoubleClick,
+    MiddleClick,
     Menu,
 }
 
@@ -216,6 +219,7 @@ pub fn events(action: Action, version: u32) -> &'static [u32] {
         (Action::Click, false) => &[WM_MOUSEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP],
         (Action::Click, true) => &[WM_MOUSEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP, NIN_SELECT],
         (Action::DoubleClick, _) => &[WM_LBUTTONDBLCLK, WM_LBUTTONUP],
+        (Action::MiddleClick, _) => &[WM_MOUSEMOVE, WM_MBUTTONDOWN, WM_MBUTTONUP],
         (Action::Menu, false) => &[WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_RBUTTONUP],
         (Action::Menu, true) => &[WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_CONTEXTMENU],
     }

@@ -28,6 +28,7 @@ mod minimize;
 mod morph;
 mod native_settings;
 mod panic_log;
+mod plugins;
 mod render;
 mod screens;
 mod search;

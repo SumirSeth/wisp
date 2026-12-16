@@ -118,6 +118,8 @@ pub struct Config {
     pub dock_search_button: bool,
     pub dock_icon_size: usize,
     pub dock_order: Vec<String>,
+    #[serde(default)]
+    pub plugins: std::collections::BTreeMap<String, bool>,
     pub dock_status_group: Vec<String>,
     pub dock_status_icons: Vec<String>,
     /// `#RRGGBB` or `#RRGGBBAA`, or empty for the theme's colors.

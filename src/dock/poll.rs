@@ -46,7 +46,7 @@ impl State {
         } else {
             monitor.right - monitor.left
         };
-        let (_, _, along, _, _) = self.dimensions(available, dpi, self.scroll);
+        let (_, _, along, _, _, _) = self.dimensions(available, dpi, self.scroll);
         let start = if self.edge.vertical() {
             monitor.top + (available - along) / 2
         } else {

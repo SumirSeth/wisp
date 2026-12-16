@@ -1,0 +1,128 @@
+# Wisp plugins
+
+Wisp can load optional plugins from its data folder. A plugin describes what to show and Wisp draws it. Official plugins ship as separate packages:
+
+- `media@wisp` shows media controls as a dock section. It runs its own small process.
+- `tray-list@wisp` shows hidden tray icons as a labelled list instead of a grid.
+- `labelled-icons@wisp` shows one labelled dock button for each window instead of one for each app.
+
+The last two only change how Wisp draws parts it already has. They are a manifest with no executable.
+
+## Install and enable a plugin
+
+Build or obtain a package folder named for its ID. Copy it into the `plugins` folder under the Wisp data directory. This example installs a media package to the stable channel.
+
+```powershell
+.\scripts\install-plugin.ps1 -Package .\dist\media@wisp -DataDirectory "$env:APPDATA\wisp"
+```
+
+For Nightly, use the Nightly data directory (`wisp-nightly`). The script leaves an existing package in place. To replace a package, disable it, quit Wisp, remove or move its old folder, and install the new one.
+
+Add this table to `config.toml` in the same data directory. If the file already has a `[plugins]` table, add the entry there.
+
+```toml
+[plugins]
+"media@wisp" = true
+```
+
+Wisp applies changes on config reload. You can also restart Wisp. Set the value to `false` or remove the entry to disable the plugin. Start a fresh Wisp instance with `--no-plugins` to skip all plugins for that run. For isolated testing, use the `launcher_demo` example with a separate `APPDATA` and configure `wisp-demo` with `hide_taskbar = false` and `check_for_updates = false`.
+
+A dock section starts at the end of the order when its ID has no saved position. Drag it like a built-in section, or add its ID to `dock_order` at the root of the config. Wisp saves well-formed plugin IDs even if their package is absent or their view is hidden. A hidden section takes no space and adds no gap.
+
+## Package format
+
+A package contributes one extension. A dock section names its executable:
+
+```toml
+id = "media@wisp"
+api = "0.1"
+extension = "dock-section"
+executable = "wisp-media.exe"
+```
+
+A presenter names a presentation and has no executable:
+
+```toml
+id = "tray-list@wisp"
+api = "0.1"
+extension = "tray-flyout"
+presentation = "list"
+```
+
+```toml
+id = "labelled-icons@wisp"
+api = "0.1"
+extension = "dock-apps"
+presentation = "labelled"
+max-width = 160
+```
+
+The file is named `plugin.toml` and has a 4 KiB limit. The ID matches the folder name, is at most 48 ASCII bytes, and has the form `name@publisher`. Each half starts with a lowercase letter, ends with a letter or digit, and can contain lowercase letters, digits and hyphens. An executable is a single filename within the package folder. The name before `.exe` can use up to 64 ASCII letters, digits, hyphens and underscores. Windows device names and redirected package paths are rejected.
+
+API 0.x is experimental. Wisp requires an exact match between the manifest version, the version it requests, and the version the companion accepts. A package built for a different version stays hidden. The shared Rust types and frame helpers live in `crates/wisp-plugin-api`.
+
+## Lifecycle and limits
+
+Wisp looks for enabled packages by ID on a worker. With no plugins enabled, it does no plugin directory I/O and creates no plugin process, pipe, thread or timer. When the dock is disabled, its plugin host stops. Up to eight enabled packages run at once, selected in ID order.
+
+The host creates a byte-mode named pipe and starts the executable in its package folder with `--pipe <name>`. The pipe accepts a local connection from the current user and verifies the connected process ID. The child starts inside a job that permits one process, limits its committed memory to 128 MiB, and kills it when Wisp closes the job. A plugin runs with the user's privileges. Install packages from publishers you trust.
+
+Wisp allows five seconds for startup, handshake and the first view, and two seconds for each action response. A deadline, broken connection, or invalid message clears the view and ends the process. Wisp retries with a delay that doubles from one second up to one minute and resets after a session lasting one minute. A missing or invalid package can be retried on config reload or restart. An idle connection has no heartbeat or polling timer. If a companion hangs while idle, the next request exposes the hang and starts its deadline.
+
+Each contribution has a latest-value mailbox. Its first update posts a window message and further updates replace the pending value until the UI consumes it. The host permits a burst of 16 views and refills that allowance at 32 views per second. The pipe reader and the UI share 16 slots in the worker's input queue. A saturated pipe reader closes the connection. An action that arrives while a previous action is outstanding can be dropped. A stale menu or click request is discarded. Wisp does no plugin I/O on the UI thread or keyboard hook thread.
+
+## Wire format
+
+The pipe carries one frame at a time. A frame starts with a four-byte unsigned little-endian payload length. Valid payloads are 2 to 1,433 bytes. Receivers check the length before reading the body. The first payload byte is the wire version, which is `1` for API 0.1. The second byte is the route. All integer fields are unsigned little-endian. Fields occur in the listed order, with no padding. A receiver rejects unknown versions and tags, invalid lengths, missing fields and trailing bytes.
+
+| Route byte | Direction | Fields after the route byte |
+| --- | --- | --- |
+| 1, initialize | Wisp to companion | Request ID (u64, always 1), plugin ID (text, max 48 bytes) |
+| 2, initialized | Companion to Wisp | Request ID (u64) |
+| 3, dock view | Companion to Wisp | View revision (u64), presence (byte), optional view |
+| 4, activate | Wisp to companion | Request ID (u64), view revision (u64), action (u16) |
+| 5, activated | Companion to Wisp | Request ID (u64), accepted (byte) |
+
+A text field is a u16 byte length followed by UTF-8. Length zero and Unicode control characters are invalid. A boolean or presence byte must be 0 or 1. Request IDs and revisions are nonzero. A companion replies to `initialize` before publishing its first view, even if that view is empty. Revisions increase within a connection. Each reply echoes its request ID. If an action fails or is stale, the companion can reply with `accepted = 0`.
+
+The codec uses fixed-capacity values and caller-owned buffers. It has no runtime dependencies and is usable from a Rust `no_std` program. Decode accepts one representation of each message and rejects everything outside the schema. Lists have fixed maximum counts and nesting depth. There are no arbitrary objects, strings, recursion or encoded file paths.
+
+## Dock section
+
+A present view carries these fields in order.
+
+1. Tooltip text, up to 384 bytes.
+2. One-byte button count, either 1 or 2.
+3. The buttons, in dock order. Each has an icon followed by an action. Icon byte 0 is Music, 1 is Play, 2 is Pause, and 3 carries an additional app ID text field of up to 256 bytes. Wisp uses the app icon if it is already available, and uses Music as a fallback.
+4. One-byte menu item count, from 0 to 6.
+5. The menu items, in display order. Each has label text of up to 80 bytes followed by a nonempty action.
+
+An action byte of 0 means no action and is allowed only on buttons. Byte 1 opens Wisp's Now surface. Byte 2 carries a u16 command number to send back through the activate route. Wisp determines the placement, color, hit rectangles and tooltips for each button and draws the menu. On a side dock the buttons run down the dock. A view with presence 0 hides the section. When space is tight, Wisp gives room to its built-in controls and one app before placing optional sections.
+
+The media companion reads the current Windows media session. It listens for changes to the current session, media properties and playback state. When a session is playing or paused, it shows an app button and a play/pause button. The title and artist appear on hover. The app button opens Now. The right-click menu shows the available previous and next commands and Open Now.
+
+## State machines and checks
+
+Wisp starts each attempt with a fresh generation and a startup deadline. After the pipe connects, Wisp sends initialize and waits for initialized and the first view before accepting clicks. In the ready state it accepts newer views and at most one action request at a time. A matching response resolves the request once. Deadline expiry, disable and pipe failure close the attempt and resolve any pending request as timed out or canceled. A worker cancels pending pipe I/O, waits for Windows to release its I/O buffers, closes the job and joins the pipe reader before restarting. The dock discards stale generations and stops accepting updates when a worker is disabled.
+
+The companion waits for initialize, verifies the ID and version, and replies only after it can provide a view. It accepts increasing request IDs, checks every action against the revision and view it published, and gives each accepted request one reply or terminal outcome. It closes when the pipe disconnects or a deadline fails. Both endpoint state machines live in the shared crate. The Windows transport assigns generations and supplies monotonic times to the host state machine.
+
+Kani proves the critical parts for every input: all four-byte header values, text validation for all two-byte values, round trips of the fixed-size routes across all valid numeric fields, and the lifecycle rules for generations, revisions, request dispositions and the companion's duplicate and deadline checks. Each proof finishes in seconds. Frames that carry text, such as initialize and dock views, are checked by tests instead: proptest exercises all routes and bounded view sizes, including Unicode labels. The maximum-view test encodes the exact largest legal frame. The Linux workflow also runs a cargo-fuzz target that requires every accepted frame to encode to the original bytes. The allocation bound follows from the fixed buffer and inline types, with no allocator in the crate.
+
+Stateright explores two generations, one action per generation and two queued messages in each direction. It uses the production endpoint state machines with modeled OS resources. The model checks stale delivery, disable and teardown, response, timeout and cancel dispositions, and queue capacity. It also checks that a healthy boot reaches ready when protocol events run before the deadline, and that startup and action hangs reach cleanup when deadlines fire.
+
+Windows tests cover the actual pipe, job and cancellation behavior using an isolated fixture. The soak repeats 240 crash, restart and disable cycles and tests a companion that stays alive without answering. It counts child processes, threads, handles and private bytes after each batch. Transport-owned handles must reach zero. The total process handle count allows two handles of variation from the Windows runtime, and the private byte check allows up to 2 MiB of allocator retention. A separate media test checks play and pause with a muted fixture session.
+
+## Cost on the test machine
+
+A media view with two buttons, a title and three menu items takes 124 bytes including the length prefix. The same fields use 375 bytes in the compact JSON-RPC draft. Over 200,000 release-mode iterations, the binary view took about 117 ns to encode and 281 ns to decode, excluding I/O. The Wisp release executable went from 3,658,240 to 3,790,336 bytes with the host and dock integration.
+
+In a three-second idle sample of the isolated Windows test harness, the host with plugins off, the host with media enabled, and the media process each recorded zero CPU ticks. The media process used about 2 MiB of private memory. In the isolated soak, the host ended with zero children and zero transport-owned handles. Total handles were 187 before and 188 after, threads held at five, and private bytes went from 2,031,616 to 2,023,424.
+
+## Presenters
+
+Wisp reads presenter manifests when it loads its config, and never starts a process for them. A missing, malformed or incompatible manifest keeps the built-in layout.
+
+**Tray list.** The hidden-icon flyout becomes a list. Each row shows the icon and a label: the indexed app that owns the icon, then the icon's tooltip, then "Application". Known shared owners, such as Explorer, prefer the tooltip. Order, clicks and menus are the same as in the grid.
+
+**Labelled icons.** Each window gets its own dock button with the app icon and the window title, as on the Windows 11 taskbar. A blank title shows the app name. Windows of one app stay together in the order they opened. A pin with no windows shows only its icon. `max-width` sets the widest button in DIPs (default 160, from 50 to 176). The row shrinks buttons before it scrolls. Side docks use the full dock width. A click activates or minimizes that window. Menus, Jump Lists, pin drag and Win+number still work by app.

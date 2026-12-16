@@ -1,0 +1,66 @@
+//! Companion fixture for the isolated Windows plugin supervisor tests.
+
+#[path = "../src/plugins/framing.rs"]
+mod framing;
+
+use std::fs::OpenOptions;
+use std::io;
+use std::os::windows::fs::OpenOptionsExt;
+use wisp_plugin_api::{
+    Action, Button, Buttons, DockView, Menu, Text,
+    lifecycle::{Plugin, PluginEvent},
+};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut args = std::env::args_os().skip(1);
+    let (Some(flag), Some(name), None) = (args.next(), args.next(), args.next()) else {
+        return Err("test fixture expects --pipe".into());
+    };
+    if flag != "--pipe" || !name.to_string_lossy().starts_with(r"\\.\pipe\wisp-plugin-") {
+        return Err("test fixture expects a local Wisp pipe".into());
+    }
+    let mut pipe = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .security_qos_flags(0x0011_0000)
+        .open(name)?;
+    let mut protocol = Plugin::connected(100);
+    let command = framing::read_message(&mut pipe)?;
+    let PluginEvent::Initialize(id) = protocol.received(0, 100, "fixture@wisp", command)? else {
+        return Err("expected initialize".into());
+    };
+    framing::write_message(&protocol.reply(0, id, true)?, &mut pipe)?;
+    let mut buttons = Buttons::default();
+    buttons.push(Button {
+        action: Some(Action::Plugin(1)),
+        ..Button::default()
+    })?;
+    buttons.push(Button {
+        action: Some(Action::Plugin(2)),
+        ..Button::default()
+    })?;
+    let view = DockView::new(Text::new("Fixture playing")?, buttons, Menu::default())?;
+    framing::write_message(&protocol.view(Some(view))?, &mut pipe)?;
+    loop {
+        let command = match framing::read_message(&mut pipe) {
+            Ok(message) => message,
+            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => break,
+            Err(error) => return Err(error.into()),
+        };
+        let PluginEvent::Activate { id, action, current } = protocol.received(0, 100, "fixture@wisp", command)? else {
+            return Err("expected activate".into());
+        };
+        if current && action == 1 {
+            // Exit mid-request to test crash recovery.
+            std::process::exit(3);
+        }
+        if current && action == 2 {
+            // Stay alive and withhold a result to exercise the host deadline.
+            loop {
+                std::thread::park();
+            }
+        }
+        framing::write_message(&protocol.reply(0, id, current)?, &mut pipe)?;
+    }
+    Ok(())
+}

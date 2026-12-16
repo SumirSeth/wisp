@@ -1,0 +1,73 @@
+name: Plugin protocol
+
+on:
+  push:
+    branches: [main, feat/plugins]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  model-and-properties:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo +stable test -p wisp-plugin-api --locked
+
+  kani:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        proof:
+          - header_accepts_only_the_declared_range
+          - initialized_round_trip
+          - activate_round_trip
+          - activated_round_trip
+          - companion_rejects_duplicate_and_expired_requests
+          - checked_text_validates_every_two_byte_input
+          - lifecycle_generation_and_single_disposition
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.kani
+            ~/.cargo/bin/kani
+            ~/.cargo/bin/cargo-kani
+          key: kani-0.68.0-${{ runner.os }}
+      - run: command -v cargo-kani || cargo install --locked kani-verifier --version 0.68.0
+      - run: cargo kani setup
+      # A proof that runs out of memory or time fails here instead of stalling the runner.
+      - name: Prove
+        timeout-minutes: 8
+        run: |
+          ulimit -v 12000000
+          /usr/bin/time -v timeout 420 cargo kani -p wisp-plugin-api --output-format=terse --harness ${{ matrix.proof }}
+
+  fuzz:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install nightly --profile minimal
+      - run: cargo +stable install cargo-fuzz --locked
+      - run: cargo +nightly fuzz run decode -- -max_total_time=60 -max_len=2048
+        working-directory: crates/wisp-plugin-api
+
+  windows-supervisor:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --locked --example plugin_test_companion
+      - shell: pwsh
+        run: |
+          $env:APPDATA = Join-Path $env:RUNNER_TEMP 'wisp-plugin-test/appdata'
+          $env:LOCALAPPDATA = Join-Path $env:RUNNER_TEMP 'wisp-plugin-test/localappdata'
+          [IO.Directory]::CreateDirectory($env:APPDATA) | Out-Null
+          [IO.Directory]::CreateDirectory($env:LOCALAPPDATA) | Out-Null
+          $env:WISP_PLUGIN_TEST_FIXTURE = (Resolve-Path 'target/debug/examples/plugin_test_companion.exe').Path
+          cargo test --locked --bin wisp windows_plugin_soak -- --ignored --nocapture --test-threads=1

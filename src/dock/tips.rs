@@ -83,6 +83,12 @@ impl State {
             ),
             Some(tray::Tip::Chevron) => ("Show hidden icons".to_string(), self.part_rect(logic::Part::Chevron)),
             Some(tray::Tip::Clock) => return,
+            Some(tray::Tip::Plugin(id, index)) => (
+                self.plugins
+                    .view(id)
+                    .map_or_else(String::new, |view| view.body.tooltip.as_str().to_owned()),
+                self.part_rect(logic::Part::Plugin(id, index)),
+            ),
             Some(tray::Tip::Inline(i)) => (
                 self.inline
                     .get(i)
@@ -96,7 +102,7 @@ impl State {
                     .and_then(|&index| self.tray.get(index))
                     .map(|shown| shown.icon.tip.clone())
                     .unwrap_or_default(),
-                Some(self.cell_rect(i)),
+                self.cell_rect(&self.flyout_geometry(), self.flyout_window_rect(), i),
             ),
             None => return,
         };

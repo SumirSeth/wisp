@@ -11,7 +11,7 @@ keywords = ["dock", "launcher", "taskbar", "windows", "productivity"]
 categories = ["command-line-utilities"]
 
 [workspace]
-members = []
+members = ["crates/wisp-plugin-api"]
 
 [features]
 # Side-by-side build with its own data folder and window names.
@@ -20,6 +20,7 @@ nightly = []
 perf-trace = ["windows/Win32_System_Performance"]
 
 [dependencies]
+wisp-plugin-api = { path = "crates/wisp-plugin-api" }
 serde_json = "1"
 miniz_oxide = { version = "0.9", default-features = false, features = ["with-alloc"] }
 nucleo-matcher = "0.3"
@@ -74,11 +75,13 @@ features = [
     "Win32_System_DataExchange",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_IO",
+    "Win32_System_JobObjects",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
     "Win32_System_Ole",
     "Win32_System_Pipes",
     "Win32_System_Power",
+    "Win32_System_ProcessStatus",
     "Win32_System_Registry",
     "Win32_System_RemoteDesktop",
     "Win32_System_Search",
