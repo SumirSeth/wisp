@@ -14,6 +14,7 @@ User-facing changes in each release. Each release on GitHub lists these notes an
 - Number keys no longer open dock apps after you release Win. (#219, reported by @SorbetMango)
 - A change to `config.toml` is no longer skipped when another program is still saving the file.
 - The Settings footer shows "·" between the version and the update status, not "Â·".
+- The bottom of Search stays in place when results change while you type. (#225, by @lukas0711)
 
 ## 0.11.0 - 2026-12-14
 

@@ -302,7 +302,7 @@ pub fn run() -> Result<()> {
         TASKBAR_CREATED.store(RegisterWindowMessageW(w!("TaskbarCreated")), Ordering::Relaxed);
 
         let hwnd = CreateWindowExW(
-            WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+            WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED,
             CLASS_NAME,
             &HSTRING::from(crate::channel::NAME),
             WS_POPUP | WS_CAPTION,
@@ -1855,10 +1855,14 @@ impl Launcher {
         let moved = self.outline != Some(rect);
         if moved {
             self.outline = Some(rect);
-            self.place_bounds(rect, false);
+            if let Some(dock) = &mut self.dock {
+                dock.surface_rect(rect, false);
+            }
         }
         if moved || faded {
-            self.paint();
+            // Present the new bounds and pixels together. Moving the HWND first
+            // can expose the previous software frame at the new top edge.
+            self.paint_at(moved.then_some(rect));
             // The frame is drawn: a WM_PAINT for the resize would draw it again.
             unsafe {
                 let _ = ValidateRect(Some(self.hwnd), None);
@@ -3069,6 +3073,10 @@ impl Launcher {
     }
 
     fn paint(&mut self) {
+        self.paint_at(None);
+    }
+
+    fn paint_at(&mut self, bounds: Option<RECT>) {
         let _span = util::perf::Span::new("paint");
         let (dock_opacity, opacity) = crate::morph::fades(self.morph_opacity());
         let sections = self.visible_sections();
@@ -3151,7 +3159,7 @@ impl Launcher {
                 && self.selected_preview_path().is_some(),
         };
         // Only called while the dock still shows through.
-        if let Err(e) = self.renderer.draw(self.hwnd, &frame, |rt| {
+        if let Err(e) = self.renderer.draw(self.hwnd, &frame, bounds, |rt| {
             if let Some(dock) = &mut self.dock {
                 let size = unsafe { rt.GetSize() };
                 let rect = dock.resting_rect();
