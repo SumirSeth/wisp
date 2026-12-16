@@ -30,6 +30,28 @@ impl Tap {
         self.held[vk as usize / 64] & (1 << (vk % 64)) != 0
     }
 
+    fn either_held(&self, left: VIRTUAL_KEY, right: VIRTUAL_KEY) -> bool {
+        self.held(left.0.into()) || self.held(right.0.into())
+    }
+
+    fn clear_released_modifiers(&mut self, mut async_down: impl FnMut(u32) -> bool) {
+        for modifier in [
+            VK_LWIN,
+            VK_RWIN,
+            VK_LCONTROL,
+            VK_RCONTROL,
+            VK_LMENU,
+            VK_RMENU,
+            VK_LSHIFT,
+            VK_RSHIFT,
+        ] {
+            let vk = modifier.0.into();
+            if self.held(vk) && !async_down(vk) {
+                self.key(vk, false, false);
+            }
+        }
+    }
+
     fn key(&mut self, vk: u32, down: bool, injected: bool) -> bool {
         if injected || vk >= 256 {
             return false;
@@ -37,7 +59,7 @@ impl Tap {
         let slot = vk as usize / 64;
         let bit = 1 << (vk % 64);
         let was_down = self.held[slot] & bit != 0;
-        let win = vk == VK_LWIN.0 as u32 || vk == VK_RWIN.0 as u32;
+        let win = is_win(vk);
         if down {
             if !was_down {
                 self.candidate = if win && self.held == [0; 4] { Some(vk) } else { None };
@@ -76,10 +98,25 @@ struct Keys {
 }
 
 impl Keys {
-    fn key(&mut self, vk: u32, down: bool, injected: bool, slots: impl FnOnce() -> usize) -> KeyAction {
-        let digit = (self.use_numbers && !injected).then(|| digit_slot(vk)).flatten();
+    fn key(
+        &mut self,
+        vk: u32,
+        down: bool,
+        injected: bool,
+        slots: impl FnOnce() -> usize,
+        mut async_down: impl FnMut(u32) -> bool,
+    ) -> KeyAction {
+        if injected {
+            return KeyAction::Pass;
+        }
+        if self.use_tap && down && is_win(vk) {
+            // The hook runs before this Win-down updates async state. The
+            // previous state distinguishes a stale hold from an auto-repeat.
+            self.tap.clear_released_modifiers(&mut async_down);
+        }
+        let digit = self.use_numbers.then(|| digit_slot(vk)).flatten();
         let was_down = digit.is_some() && self.tap.held(vk);
-        let tap = self.tap.key(vk, down, injected);
+        let tap = self.tap.key(vk, down, false);
         if let Some(number) = digit {
             let bit = 1 << (number - 1);
             if self.swallowed & bit != 0 {
@@ -88,19 +125,20 @@ impl Keys {
                 }
                 return KeyAction::Swallow;
             }
-            let either =
-                |left: VIRTUAL_KEY, right: VIRTUAL_KEY| self.tap.held(left.0 as u32) || self.tap.held(right.0 as u32);
-            if down
-                && !was_down
-                && either(VK_LWIN, VK_RWIN)
-                && !either(VK_LCONTROL, VK_RCONTROL)
-                && !either(VK_LMENU, VK_RMENU)
-                && number <= slots()
+            if !down || was_down || !self.tap.either_held(VK_LWIN, VK_RWIN) || number > slots() {
+                return KeyAction::Pass;
+            }
+            // The pending event is a digit, so prior modifier events have
+            // already updated async state if Windows accepted them.
+            self.tap.clear_released_modifiers(async_down);
+            if self.tap.either_held(VK_LWIN, VK_RWIN)
+                && !self.tap.either_held(VK_LCONTROL, VK_RCONTROL)
+                && !self.tap.either_held(VK_LMENU, VK_RMENU)
             {
                 self.swallowed |= bit;
                 return KeyAction::Slot {
                     number,
-                    new_instance: either(VK_LSHIFT, VK_RSHIFT),
+                    new_instance: self.tap.either_held(VK_LSHIFT, VK_RSHIFT),
                 };
             }
         }
@@ -110,6 +148,10 @@ impl Keys {
             KeyAction::Pass
         }
     }
+}
+
+fn is_win(vk: u32) -> bool {
+    vk == VK_LWIN.0 as u32 || vk == VK_RWIN.0 as u32
 }
 
 fn digit_slot(vk: u32) -> Option<usize> {
@@ -240,6 +282,7 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
                     matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN),
                     event.flags.contains(LLKHF_INJECTED),
                     || DOCK_SLOTS.load(Ordering::Relaxed),
+                    |vk| unsafe { GetAsyncKeyState(vk as i32) < 0 },
                 );
                 state.set(keys);
                 action
@@ -327,7 +370,7 @@ mod tests {
     const E: u32 = b'E' as u32;
 
     fn chord(keys: &mut Keys, vk: u32, down: bool, slots: usize) -> KeyAction {
-        keys.key(vk, down, false, || slots)
+        keys.key(vk, down, false, || slots, |_| true)
     }
 
     fn number_keys() -> Keys {
@@ -352,6 +395,47 @@ mod tests {
             );
         }
         assert_eq!(digit_slot(VK_NUMPAD1.0.into()), None);
+    }
+
+    #[test]
+    fn injected_win_release_is_ignored_but_the_next_digit_clears_the_stale_hold() {
+        let mut keys = number_keys();
+        chord(&mut keys, L, true, 1);
+        assert_eq!(keys.key(L, false, true, || 1, |_| unreachable!()), KeyAction::Pass);
+        assert!(keys.tap.held(L));
+
+        assert_eq!(keys.key(0x31, true, false, || 1, |_| false), KeyAction::Pass);
+        assert!(!keys.tap.held(L));
+        assert_eq!(chord(&mut keys, 0x31, false, 1), KeyAction::Pass);
+        assert_eq!(chord(&mut keys, L, true, 1), KeyAction::Pass);
+        assert_eq!(chord(&mut keys, L, false, 1), KeyAction::Tap);
+    }
+
+    #[test]
+    fn a_fresh_win_down_can_start_a_tap_after_a_missed_modifier_release() {
+        for stale in [L, R, VK_LCONTROL.0.into()] {
+            let mut keys = number_keys();
+            chord(&mut keys, stale, true, 1);
+            assert_eq!(keys.key(L, true, false, || 1, |_| false), KeyAction::Pass);
+            assert_eq!(chord(&mut keys, L, false, 1), KeyAction::Tap);
+        }
+    }
+
+    #[test]
+    fn a_held_win_still_opens_a_slot_after_other_modifiers_are_released() {
+        let mut keys = number_keys();
+        for vk in [L, R, VK_LCONTROL.0.into(), VK_RMENU.0.into(), VK_LSHIFT.0.into()] {
+            chord(&mut keys, vk, true, 1);
+        }
+        assert_eq!(
+            keys.key(0x31, true, false, || 1, |vk| vk == R),
+            KeyAction::Slot {
+                number: 1,
+                new_instance: false,
+            }
+        );
+        assert!(!keys.tap.held(L));
+        assert!(keys.tap.held(R));
     }
 
     #[test]
@@ -385,7 +469,7 @@ mod tests {
         chord(&mut keys, L, true, 1);
         assert!(matches!(chord(&mut keys, 0x31, true, 1), KeyAction::Slot { .. }));
         assert_eq!(chord(&mut keys, 0x31, true, 1), KeyAction::Swallow);
-        assert_eq!(keys.key(0x31, false, true, || 1), KeyAction::Pass);
+        assert_eq!(keys.key(0x31, false, true, || 1, |_| unreachable!()), KeyAction::Pass);
         assert_eq!(chord(&mut keys, L, false, 1), KeyAction::Pass);
         assert_eq!(chord(&mut keys, 0x31, true, 0), KeyAction::Swallow);
         assert_eq!(chord(&mut keys, 0x31, false, 0), KeyAction::Swallow);
@@ -396,7 +480,7 @@ mod tests {
     fn passed_number_never_becomes_a_shortcut_on_repeat() {
         let mut keys = number_keys();
         chord(&mut keys, L, true, 0);
-        assert_eq!(keys.key(0x31, true, true, || 1), KeyAction::Pass);
+        assert_eq!(keys.key(0x31, true, true, || 1, |_| unreachable!()), KeyAction::Pass);
         assert_eq!(chord(&mut keys, 0x31, true, 0), KeyAction::Pass);
         assert_eq!(chord(&mut keys, 0x31, true, 1), KeyAction::Pass);
         assert_eq!(chord(&mut keys, 0x31, false, 1), KeyAction::Pass);
