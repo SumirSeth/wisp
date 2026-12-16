@@ -1,4 +1,5 @@
-use super::Id;
+use super::{Id, Status};
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -10,6 +11,8 @@ const MAX_MANIFEST: u64 = 4096;
 struct Manifest {
     id: String,
     api: String,
+    name: Option<String>,
+    description: Option<String>,
     extension: Extension,
     executable: Option<String>,
     presentation: Option<String>,
@@ -33,14 +36,50 @@ pub(crate) enum Contribution {
     LabelledIcons { max_width: Option<u16> },
 }
 
-fn parse(text: &str, expected: Id) -> Result<Contribution, String> {
-    let manifest: Manifest = toml::from_str(text).map_err(|error| error.message().to_owned())?;
+struct Package {
+    name: Option<String>,
+    description: Option<String>,
+    contribution: Result<Contribution, String>,
+    compatible: bool,
+}
+
+fn parse(text: &str, expected: Id) -> Result<Package, String> {
+    let mut manifest: Manifest = toml::from_str(text).map_err(|error| error.message().to_owned())?;
     if Id::parse(&manifest.id) != Some(expected) {
         return Err("plugin ID must match its folder".into());
     }
-    if manifest.api != wisp_plugin_api::API {
-        return Err("unsupported plugin API version".into());
+    for (field, value, max) in [
+        ("name", &manifest.name, 40),
+        ("description", &manifest.description, 120),
+    ] {
+        if value.as_ref().is_some_and(|value| {
+            value.len() > max
+                || value
+                    .chars()
+                    .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+        }) {
+            return Err(format!(
+                "plugin {field} must be single-line text of at most {max} bytes"
+            ));
+        }
     }
+    let name = manifest.name.take().filter(|name| !name.trim().is_empty());
+    let description = manifest.description.take();
+    let compatible = manifest.api == wisp_plugin_api::API;
+    let contribution = if compatible {
+        parse_contribution(manifest)
+    } else {
+        Err("unsupported plugin API version".into())
+    };
+    Ok(Package {
+        name,
+        description,
+        contribution,
+        compatible,
+    })
+}
+
+fn parse_contribution(manifest: Manifest) -> Result<Contribution, String> {
     let Manifest {
         extension,
         executable,
@@ -94,11 +133,20 @@ fn child(parent: &Path, name: &str, directory: bool) -> Result<PathBuf, String> 
     Ok(path)
 }
 
-fn read(data: &Path, id: Id) -> Result<(PathBuf, Contribution), String> {
+fn plugins_dir(data: &Path) -> Result<PathBuf, String> {
     let root = fs::canonicalize(data).map_err(|error| error.to_string())?;
-    let plugins = child(&root, "plugins", true)?;
+    child(&root, "plugins", true)
+}
+
+fn read(data: &Path, id: Id) -> Result<(PathBuf, Package), String> {
+    let plugins = plugins_dir(data)?;
     let folder = child(&plugins, id.as_str(), true)?;
     let path = child(&folder, "plugin.toml", false)?;
+    let package = read_manifest(&path, id)?;
+    Ok((folder, package))
+}
+
+fn read_manifest(path: &Path, id: Id) -> Result<Package, String> {
     let mut text = String::new();
     File::open(path)
         .and_then(|file| file.take(MAX_MANIFEST + 1).read_to_string(&mut text))
@@ -106,30 +154,150 @@ fn read(data: &Path, id: Id) -> Result<(PathBuf, Contribution), String> {
     if text.len() as u64 > MAX_MANIFEST {
         return Err("plugin manifest is too large".into());
     }
-    Ok((folder, parse(&text, id)?))
+    parse(&text, id)
 }
 
 pub(crate) fn contribution(data: &Path, id: Id) -> Result<Contribution, String> {
-    read(data, id).map(|(_, contribution)| contribution)
+    read(data, id)?.1.contribution
 }
 
 pub(super) fn executable(data: &Path, id: Id) -> Result<PathBuf, String> {
-    match read(data, id)? {
-        (folder, Contribution::DockSection { executable }) => child(&folder, &executable, false),
+    let (folder, package) = read(data, id)?;
+    match package.contribution? {
+        Contribution::DockSection { executable } => child(&folder, &executable, false),
         _ => Err("plugin has no executable".into()),
     }
+}
+
+pub(crate) fn create_plugins_dir(data: &Path) -> Result<PathBuf, String> {
+    fs::create_dir_all(data).map_err(|error| error.to_string())?;
+    match fs::create_dir(data.join("plugins")) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error.to_string()),
+    }
+    plugins_dir(data)?;
+    Ok(data.join("plugins"))
+}
+
+pub(crate) struct InstalledPackage {
+    pub name: String,
+    pub description: String,
+    pub status: Option<Status>,
+}
+
+pub(crate) fn installed(data: &Path) -> BTreeMap<String, InstalledPackage> {
+    let mut packages = BTreeMap::new();
+    let Ok(root) = plugins_dir(data) else {
+        return packages;
+    };
+    let Ok(entries) = fs::read_dir(&root) else {
+        return packages;
+    };
+    for entry in entries.flatten() {
+        // Check the folder before looking for any files inside it.
+        let Ok(id) = entry.file_name().into_string() else {
+            continue;
+        };
+        let Ok(folder) = child(&root, &id, true) else {
+            continue;
+        };
+        let manifest = folder.join("plugin.toml");
+        if fs::symlink_metadata(&manifest).is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound) {
+            continue;
+        }
+        let package = Id::parse(&id)
+            .ok_or_else(|| "invalid plugin ID".into())
+            .and_then(|id| read_manifest(&child(&folder, "plugin.toml", false)?, id));
+        let mut row = InstalledPackage {
+            name: id.clone(),
+            description: String::new(),
+            status: Some(Status::InvalidPackage),
+        };
+        if let Ok(package) = package {
+            row.name = package.name.unwrap_or_else(|| id.clone());
+            row.description = package.description.unwrap_or_default();
+            row.status = if !package.compatible {
+                Some(Status::Incompatible)
+            } else {
+                match package.contribution {
+                    Ok(Contribution::DockSection { executable }) if child(&folder, &executable, false).is_err() => {
+                        Some(Status::CouldNotStart)
+                    }
+                    Ok(_) => None,
+                    Err(_) => Some(Status::InvalidPackage),
+                }
+            };
+        }
+        packages.insert(id, row);
+    }
+    packages
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn contribution_from_text(text: &str, id: Id) -> Result<Contribution, String> {
+        parse(text, id)?.contribution
+    }
+
+    #[test]
+    fn display_text_is_optional_single_line_and_byte_limited() {
+        let id = Id::parse("tray-list@wisp").unwrap();
+        let base = "id = 'tray-list@wisp'\napi = '0.1'\nextension = 'tray-flyout'\npresentation = 'list'";
+        let package = parse(base, id).unwrap();
+        assert_eq!(package.name, None);
+        assert_eq!(package.description, None);
+        let name = "\u{e9}".repeat(20);
+        let description = "\u{e9}".repeat(60);
+        let package = parse(&format!("{base}\nname = '{name}'\ndescription = '{description}'"), id).unwrap();
+        assert_eq!(package.name.as_deref(), Some(name.as_str()));
+        assert_eq!(package.description.as_deref(), Some(description.as_str()));
+        for (field, value) in [
+            ("name", format!("{name}x")),
+            ("description", format!("{description}x")),
+            ("name", r"a\tb".into()),
+            ("description", r"a\nb".into()),
+            ("name", r"a\u0085b".into()),
+            ("description", r"a\u2028b".into()),
+        ] {
+            assert!(
+                parse(
+                    &format!(
+                        r#"{base}
+{field} = "{value}""#
+                    ),
+                    id
+                )
+                .is_err(),
+                "{field}: {value}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_manifests_larger_than_four_kibibytes() {
+        let data = tempfile::tempdir().unwrap();
+        let folder = data.path().join("plugins/tray@wisp");
+        fs::create_dir_all(&folder).unwrap();
+        let id = Id::parse("tray@wisp").unwrap();
+        let base = "id = 'tray@wisp'\napi = '0.1'\nextension = 'tray-flyout'\npresentation = 'list'\n#";
+        let mut manifest = format!("{base}{}", "x".repeat(MAX_MANIFEST as usize - base.len()));
+        let path = folder.join("plugin.toml");
+        fs::write(&path, &manifest).unwrap();
+        assert_eq!(contribution(data.path(), id), Ok(Contribution::TrayList));
+        manifest.push('x');
+        fs::write(&path, &manifest).unwrap();
+        assert!(contribution(data.path(), id).is_err());
+    }
+
     #[test]
     fn validates_package_identity_api_extension_and_entry_point() {
         let id = Id::parse("media@wisp").unwrap();
         let valid = "id = 'media@wisp'\napi = '0.1'\nextension = 'dock-section'\nexecutable = 'wisp-media.exe'";
         assert_eq!(
-            parse(valid, id),
+            contribution_from_text(valid, id),
             Ok(Contribution::DockSection {
                 executable: "wisp-media.exe".into()
             })
@@ -144,32 +312,32 @@ mod tests {
             ("wisp-media.exe", "../wisp-media.exe"),
             ("wisp-media.exe", "COM1.exe"),
         ] {
-            assert!(parse(&valid.replace(from, to), id).is_err(), "{to}");
+            assert!(contribution_from_text(&valid.replace(from, to), id).is_err(), "{to}");
         }
-        assert!(parse(&format!("{valid}\nextra = true"), id).is_err());
-        assert!(parse(&format!("{valid}\npresentation = 'list'"), id).is_err());
+        assert!(contribution_from_text(&format!("{valid}\nextra = true"), id).is_err());
+        assert!(contribution_from_text(&format!("{valid}\npresentation = 'list'"), id).is_err());
     }
 
     #[test]
     fn presenters_declare_a_presentation_and_no_process() {
         let tray = Id::parse("tray-list@wisp").unwrap();
         let list = "id = 'tray-list@wisp'\napi = '0.1'\nextension = 'tray-flyout'\npresentation = 'list'";
-        assert_eq!(parse(list, tray), Ok(Contribution::TrayList));
-        assert!(parse(&list.replace("'list'", "'grid'"), tray).is_err());
-        assert!(parse(&format!("{list}\nexecutable = 'x.exe'"), tray).is_err());
-        assert!(parse(&format!("{list}\nmax-width = 100"), tray).is_err());
+        assert_eq!(contribution_from_text(list, tray), Ok(Contribution::TrayList));
+        assert!(contribution_from_text(&list.replace("'list'", "'grid'"), tray).is_err());
+        assert!(contribution_from_text(&format!("{list}\nexecutable = 'x.exe'"), tray).is_err());
+        assert!(contribution_from_text(&format!("{list}\nmax-width = 100"), tray).is_err());
 
         let apps = Id::parse("labelled-icons@wisp").unwrap();
         let labelled = "id = 'labelled-icons@wisp'\napi = '0.1'\nextension = 'dock-apps'\npresentation = 'labelled'";
         assert_eq!(
-            parse(labelled, apps),
+            contribution_from_text(labelled, apps),
             Ok(Contribution::LabelledIcons { max_width: None })
         );
         assert_eq!(
-            parse(&format!("{labelled}\nmax-width = 140"), apps),
+            contribution_from_text(&format!("{labelled}\nmax-width = 140"), apps),
             Ok(Contribution::LabelledIcons { max_width: Some(140) })
         );
-        assert!(parse(&format!("{labelled}\nexecutable = 'x.exe'"), apps).is_err());
-        assert!(parse(&format!("{labelled}\nmax-width = -1"), apps).is_err());
+        assert!(contribution_from_text(&format!("{labelled}\nexecutable = 'x.exe'"), apps).is_err());
+        assert!(contribution_from_text(&format!("{labelled}\nmax-width = -1"), apps).is_err());
     }
 }

@@ -4,7 +4,8 @@ mod supervisor;
 mod transport;
 
 use framing::{read_message, write_message};
-use std::collections::BTreeMap;
+pub(crate) use manifest::{InstalledPackage, create_plugins_dir, installed};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use supervisor::Worker;
@@ -31,8 +32,83 @@ pub(crate) struct Presenters {
     pub labelled_icons: Option<Option<u16>>,
 }
 
-fn disabled() -> bool {
+pub(crate) fn disabled() -> bool {
     std::env::args_os().any(|arg| arg == "--no-plugins")
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Status {
+    MissingPackage,
+    InvalidPackage,
+    Incompatible,
+    CouldNotStart,
+    StoppedResponding,
+    Stopped,
+}
+
+impl Status {
+    pub(crate) fn message(self) -> &'static str {
+        match self {
+            Self::MissingPackage => "Not installed",
+            Self::InvalidPackage => "Invalid plugin package",
+            Self::Incompatible => "Needs a different Wisp version",
+            Self::CouldNotStart => "Couldn't start",
+            Self::StoppedResponding => "Stopped responding",
+            Self::Stopped => "Stopped",
+        }
+    }
+
+    fn worker_failure(ready: bool, kind: std::io::ErrorKind) -> Self {
+        match (ready, kind) {
+            (false, _) => Self::CouldNotStart,
+            (true, std::io::ErrorKind::TimedOut) => Self::StoppedResponding,
+            (true, _) => Self::Stopped,
+        }
+    }
+}
+
+pub(crate) struct ListingRow<'a> {
+    pub id: &'a str,
+    pub name: &'a str,
+    pub description: &'a str,
+    pub enabled: bool,
+    pub status: Option<Status>,
+}
+
+pub(crate) fn listing<'a>(
+    installed: &'a BTreeMap<String, InstalledPackage>,
+    config: &'a BTreeMap<String, bool>,
+    runtime: &BTreeMap<Id, Status>,
+) -> Vec<ListingRow<'a>> {
+    let mut rows: Vec<_> = installed
+        .iter()
+        .map(|(id, package)| {
+            let enabled = config.get(id).copied().unwrap_or(false);
+            let runtime_status = || {
+                Id::parse(id)
+                    .filter(|_| enabled)
+                    .and_then(|id| runtime.get(&id).copied())
+            };
+            ListingRow {
+                id,
+                name: &package.name,
+                description: &package.description,
+                enabled,
+                status: package.status.or_else(runtime_status),
+            }
+        })
+        .collect();
+    rows.extend(config.iter().filter_map(|(id, &enabled)| {
+        (enabled && !installed.contains_key(id)).then_some(ListingRow {
+            id,
+            name: id,
+            description: "",
+            enabled,
+            status: Some(Status::MissingPackage),
+        })
+    }));
+    rows.sort_by_cached_key(|row| (row.name.to_lowercase(), row.id));
+    rows
 }
 
 /// Reads the manifests of enabled plugins. Presenters are returned; the rest
@@ -78,6 +154,8 @@ struct Pending {
     closed: bool,
     finished: bool,
     abandoned: bool,
+    ready: bool,
+    failure: Option<Status>,
 }
 
 impl Mailbox {
@@ -119,6 +197,10 @@ impl Mailbox {
     fn update(&self, value: Update, notify: impl FnOnce() -> bool) {
         let mut state = self.state.lock().unwrap();
         if !state.closed {
+            if matches!(value, Update::View(..)) {
+                state.ready = true;
+                state.failure = None;
+            }
             state.update = Some(value);
             if !state.posted {
                 state.posted = notify();
@@ -130,6 +212,21 @@ impl Mailbox {
         let mut state = self.state.lock().unwrap();
         state.posted = false;
         state.update.take()
+    }
+
+    fn starting(&self) {
+        self.state.lock().unwrap().ready = false;
+    }
+
+    fn fail(&self, kind: std::io::ErrorKind) {
+        let mut state = self.state.lock().unwrap();
+        if !state.closed {
+            state.failure = Some(Status::worker_failure(state.ready, kind));
+        }
+    }
+
+    fn failure(&self) -> Option<Status> {
+        self.state.lock().unwrap().failure
     }
 
     fn close(&self) {
@@ -149,6 +246,7 @@ pub(crate) struct Host {
     sections: Vec<(Id, u8)>,
     /// A fixed view for screenshots, shown without a companion.
     still: Option<(Id, View)>,
+    failed_starts: BTreeSet<Id>,
 }
 
 impl Host {
@@ -174,6 +272,7 @@ impl Host {
         } else {
             ids.collect()
         };
+        self.failed_starts.clear();
         self.closing.retain(|_, worker| !worker.finished());
         self.waiting.retain(|id, _| wanted.contains(id));
         self.workers.retain(|_, worker| !worker.finished());
@@ -202,6 +301,8 @@ impl Host {
                 self.waiting.remove(&id);
                 if let Some(worker) = start(root, id) {
                     self.workers.insert(id, worker);
+                } else {
+                    self.failed_starts.insert(id);
                 }
             }
         }
@@ -216,6 +317,8 @@ impl Host {
             }
             if let Some(worker) = Worker::start(hwnd, root, *id) {
                 self.workers.insert(*id, worker);
+            } else {
+                self.failed_starts.insert(*id);
             }
             false
         });
@@ -248,6 +351,18 @@ impl Host {
             }
         }
         (changed, layout)
+    }
+
+    pub(crate) fn failures(&self) -> BTreeMap<Id, Status> {
+        self.failed_starts
+            .iter()
+            .map(|id| (*id, Status::CouldNotStart))
+            .chain(
+                self.workers
+                    .iter()
+                    .filter_map(|(id, worker)| worker.mailbox.failure().map(|failure| (*id, failure))),
+            )
+            .collect()
     }
 
     pub(crate) fn sections(&self) -> &[(Id, u8)] {
@@ -300,6 +415,69 @@ impl Host {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lists_installed_packages_and_only_enabled_missing_packages() {
+        let data = tempfile::tempdir().unwrap();
+        let write = |id: &str, manifest: &str| {
+            let folder = data.path().join("plugins").join(id);
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join("plugin.toml"), manifest).unwrap();
+        };
+        write(
+            "tray@wisp",
+            "id = 'tray@wisp'\napi = '0.1'\nextension = 'tray-flyout'\npresentation = 'list'\nname = 'Alpha'",
+        );
+        write(
+            "other@wisp",
+            "id = 'other@wisp'\napi = '0.2'\nextension = 'tray-flyout'\npresentation = 'list'\nname = 'Other'",
+        );
+        write("broken@wisp", "invalid");
+        write("invalid-folder", "invalid");
+        std::fs::create_dir_all(data.path().join("plugins/no-manifest@wisp")).unwrap();
+        let packages = installed(data.path());
+        let config = BTreeMap::from([
+            ("other@wisp".into(), true),
+            ("missing@wisp".into(), true),
+            ("disabled@wisp".into(), false),
+        ]);
+        let rows = listing(&packages, &config, &BTreeMap::new());
+        assert_eq!(
+            rows.iter()
+                .map(|row| (row.id, row.name, row.enabled, row.status))
+                .collect::<Vec<_>>(),
+            [
+                ("tray@wisp", "Alpha", false, None),
+                ("broken@wisp", "broken@wisp", false, Some(Status::InvalidPackage)),
+                ("invalid-folder", "invalid-folder", false, Some(Status::InvalidPackage)),
+                ("missing@wisp", "missing@wisp", true, Some(Status::MissingPackage)),
+                ("other@wisp", "Other", true, Some(Status::Incompatible)),
+            ],
+        );
+    }
+
+    #[test]
+    fn reports_worker_failures_until_the_next_view() {
+        use std::io::ErrorKind;
+        let mailbox = Mailbox {
+            hwnd: 0,
+            state: Mutex::default(),
+        };
+        mailbox.fail(ErrorKind::TimedOut);
+        assert_eq!(mailbox.failure().unwrap().message(), "Couldn't start");
+        mailbox.starting();
+        assert_eq!(mailbox.failure(), Some(Status::CouldNotStart));
+        let revision = Revision {
+            generation: 1,
+            number: wisp_plugin_api::Number::new(1).unwrap(),
+        };
+        mailbox.publish(Update::View(revision, None));
+        assert_eq!(mailbox.failure(), None);
+        mailbox.fail(ErrorKind::TimedOut);
+        assert_eq!(mailbox.failure().unwrap().message(), "Stopped responding");
+        mailbox.fail(ErrorKind::BrokenPipe);
+        assert_eq!(mailbox.failure().unwrap().message(), "Stopped");
+    }
 
     #[test]
     fn presenters_leave_the_host_and_sections_stay() {

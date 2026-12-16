@@ -62,7 +62,10 @@ impl Worker {
                 .spawn(move || {
                     match manifest::executable(&data, id) {
                         Ok(exe) => supervise(&exe, id, &mailbox, &stopping, &events, &receiver, retry),
-                        Err(error) => eprintln!("Plugin {}: {error}", id.as_str()),
+                        Err(error) => {
+                            mailbox.fail(io::ErrorKind::InvalidData);
+                            eprintln!("Plugin {}: {error}", id.as_str());
+                        }
                     }
                     mailbox.finish();
                 })
@@ -144,9 +147,11 @@ fn supervise(
             return;
         }
         let started = Instant::now();
+        mailbox.starting();
         if let Err(error) = run(exe, id, mailbox, stopping, events, input, epoch)
             && !stopping.is_set()
         {
+            mailbox.fail(error.kind());
             eprintln!("Plugin {}: {error}", id.as_str());
         }
         mailbox.publish(Update::Clear);
