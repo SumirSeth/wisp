@@ -1,5 +1,25 @@
 ﻿# Benchmark results
 
+## Wisp from main (whole-word queries, Wisp only)
+
+2026-12-16 · same machine as below · main at 2b556dc, release build with the C runtime linked in · 30 trials · queries: notepad, paint, terminal, settings, calculator.
+Wisp ran with its own settings folder and only `hotkey = "Ctrl+Alt+F9"` set. PowerToys Run was turned off, so it was not measured again; the README compares with its October numbers on the same version (0.94.1).
+Two runs gave the same medians except for typing → results settled (171 and 146 ms). The table shows the first run.
+
+| wisp | median / p90 |
+| --- | --- |
+| Shortcut → launcher drawn | 23 / 25 ms |
+| Shortcut → launcher settled | 23 / 25 ms |
+| Shortcut → keyboard focus | 12 / 24 ms |
+| Typing → first results | 13 / 20 ms |
+| Typing → results settled | 171 / 232 ms |
+| Private memory | 23.9 MB |
+| Working set | 74.6 MB |
+| Threads | 23 |
+| CPU time while idle (10 s) | 0 ms |
+
+Since 0.2.0 the launcher grows out of the dock. "Launcher drawn" is the first change in the measured area, which starts 70 px below the launcher's top edge, so it now includes part of that growth.
+
 ## Wisp 0.2.0 and PowerToys Run (whole-word queries)
 
 2026-10-28 · 12th Gen Intel(R) Core(TM) i5-12500H · 16 GB RAM · Microsoft Windows 11 Home Single Language (build 26300) · 144 Hz display
