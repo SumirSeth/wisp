@@ -207,14 +207,14 @@ To add your own panel, put a TOML file in `%APPDATA%\wisp\surfaces`. See [`src/s
 
 ## Speed
 
-Wisp 0.2.0 against PowerToys Run 0.94 on the same PC, median of 30 runs:
+Wisp from main (December 2026) against PowerToys Run 0.94 on the same PC, median of 30 runs. The PowerToys Run numbers are from October 2026, on the same version:
 
 | | Wisp | PowerToys Run |
 | --- | --- | --- |
-| Typing → first results | **24 ms** | 200 ms |
-| Shortcut → launcher drawn | **15 ms** | 30 ms |
-| Memory | **20 MB** | 302 MB |
-| Size on disk | **2.9 MB** (0.10.1) | 794 MB |
+| Typing → first results | **13 ms** | 200 ms |
+| Shortcut → launcher drawn | **23 ms** | 30 ms |
+| Memory | **24 MB** | 302 MB |
+| Size on disk | **3.5 MB** | 794 MB |
 
 The dock grows into the launcher in 155 ms. A hidden dock uses almost no CPU. [`bench/`](bench) has the method and full results.
 
