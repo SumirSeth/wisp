@@ -1,0 +1,12 @@
+[package]
+name = "wisp-plugin-api"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
+
+[dev-dependencies]
+proptest = "1"
+stateright = "0.31"
