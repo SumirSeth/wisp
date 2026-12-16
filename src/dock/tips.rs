@@ -96,7 +96,7 @@ impl State {
                     .and_then(|&index| self.tray.get(index))
                     .map(|shown| shown.icon.tip.clone())
                     .unwrap_or_default(),
-                Some(self.cell_rect(i)),
+                self.cell_rect(&self.flyout_geometry(), self.flyout_window_rect(), i),
             ),
             None => return,
         };

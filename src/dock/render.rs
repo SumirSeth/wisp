@@ -55,6 +55,7 @@ struct Formats {
     side_time: std::cell::OnceCell<IDWriteTextFormat>,
     /// Measures the status slots, so their widths stay as they were.
     small: IDWriteTextFormat,
+    tray_label: std::cell::OnceCell<IDWriteTextFormat>,
     /// The date and the status values: 11 px.
     value: IDWriteTextFormat,
     /// Segoe Fluent Icons, for the search button and the status glyphs.
@@ -202,13 +203,14 @@ pub struct Focus {
     pub done: bool,
 }
 
-/// The notification-area flyout's grid.
+/// The notification-area flyout.
 pub struct FlyoutFrame<'a> {
     pub dpi: u32,
     pub palette: &'a Palette,
     pub tray: &'a [Shown],
     /// Indices into `tray` of the icons missing from the dock row.
     pub hidden: &'a [usize],
+    pub(super) labels: &'a [(String, f32)],
     pub(super) tray_motion: &'a HashMap<Key, TrayMotion>,
     pub(super) tray_exits: &'a [TrayExit],
     pub hover: Option<usize>,
@@ -319,6 +321,7 @@ fn create_formats(dw: &IDWriteFactory, text: PCWSTR, display: PCWSTR, icons: PCW
             time: format(text, DWRITE_FONT_WEIGHT_SEMI_BOLD, 14.0)?,
             side_time: Default::default(),
             small: format(text, DWRITE_FONT_WEIGHT_NORMAL, 12.5)?,
+            tray_label: Default::default(),
             value: format(text, DWRITE_FONT_WEIGHT_NORMAL, 11.0)?,
             search: format(icons, DWRITE_FONT_WEIGHT_NORMAL, 21.0)?,
             chevron: format(icons, DWRITE_FONT_WEIGHT_NORMAL, 12.0)?,
@@ -453,7 +456,14 @@ impl Renderer {
     }
 
     pub fn draw_flyout(&mut self, hwnd: HWND, frame: &FlyoutFrame) -> Result<()> {
-        self.paint(hwnd, frame.dpi, frame.palette, |target, _| draw_flyout(target, frame))
+        let label = if frame.geometry.is_list() {
+            Some(self.tray_label_format()?.clone())
+        } else {
+            None
+        };
+        self.paint(hwnd, frame.dpi, frame.palette, |target, _| {
+            draw_flyout(target, frame, label.as_ref())
+        })
     }
 
     pub fn draw_tip(&mut self, hwnd: HWND, dpi: u32, palette: &Palette, tip: &str) -> Result<()> {
@@ -469,6 +479,40 @@ impl Renderer {
                 rect(TIP_PAD.0, TIP_PAD.1, size.width - TIP_PAD.0, size.height),
             );
             Ok(())
+        })
+    }
+
+    fn tray_label_format(&self) -> Result<&IDWriteTextFormat> {
+        if let Some(format) = self.formats.tray_label.get() {
+            return Ok(format);
+        }
+        unsafe {
+            let dw = &self.shared.dw;
+            let format = centered_format(dw, self.shared.text_font, DWRITE_FONT_WEIGHT_NORMAL, 13.0)?;
+            format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING)?;
+            format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+            let ellipsis = dw.CreateEllipsisTrimmingSign(&format)?;
+            format.SetTrimming(
+                &DWRITE_TRIMMING {
+                    granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                    ..Default::default()
+                },
+                &ellipsis,
+            )?;
+            Ok(self.formats.tray_label.get_or_init(|| format))
+        }
+    }
+
+    pub(super) fn measure_tray_label(&self, label: &str) -> Result<f32> {
+        let format = self.tray_label_format()?;
+        with_utf16(label, |wide| unsafe {
+            let layout = self
+                .shared
+                .dw
+                .CreateTextLayout(wide, format, 16_384.0, motion::LIST_ROW)?;
+            let mut metrics = DWRITE_TEXT_METRICS::default();
+            layout.GetMetrics(&mut metrics)?;
+            Ok(metrics.width.ceil())
         })
     }
 
@@ -1150,9 +1194,9 @@ fn draw_app_bitmap(
     Ok(())
 }
 
-fn draw_flyout(target: &mut Target, frame: &FlyoutFrame) -> Result<()> {
+fn draw_flyout(target: &mut Target, frame: &FlyoutFrame, label_format: Option<&IDWriteTextFormat>) -> Result<()> {
     background(target, frame.palette);
-    let shown = || frame.hidden.iter().filter_map(|&index| frame.tray.get(index));
+    let shown = || frame.hidden.iter().map(|&index| &frame.tray[index]);
     target.tray.retain(|key, _| {
         shown().any(|shown| shown.icon.key() == *key)
             || frame.tray_exits.iter().any(|exit| exit.shown.icon.key() == *key)
@@ -1161,10 +1205,13 @@ fn draw_flyout(target: &mut Target, frame: &FlyoutFrame) -> Result<()> {
     let snap = |dip: f32| (dip * scale).round() / scale;
     let zoom = frame.geometry.zoom;
     for (index, icon) in shown().enumerate() {
-        let ([hl, ht, hr, hb], opacity) =
-            frame
-                .geometry
-                .cell(index, frame.tray_motion.get(&icon.icon.key()), frame.now);
+        let cell = frame
+            .geometry
+            .cell(index, frame.tray_motion.get(&icon.icon.key()), frame.now);
+        if frame.geometry.published_icon(&cell).is_none() {
+            continue;
+        }
+        let [hl, ht, hr, hb] = cell.row;
         if frame.hover == Some(index) {
             unsafe {
                 target.brush.SetColor(&frame.palette.row_selected);
@@ -1177,21 +1224,55 @@ fn draw_flyout(target: &mut Target, frame: &FlyoutFrame) -> Result<()> {
                 );
             }
         }
-        tray_icon(target, frame.dpi, icon, (hl + hr) / 2.0, (ht + hb) / 2.0, opacity, zoom)?;
+        draw_flyout_icon(target, frame, icon, &cell)?;
+        if let (Some(format), Some([left, top, right, bottom]), Some((label, _))) =
+            (label_format, cell.label, frame.labels.get(frame.hidden[index]))
+        {
+            let mut base = Matrix3x2::identity();
+            unsafe {
+                target.rt.GetTransform(&mut base);
+                target.rt.SetTransform(&Matrix3x2 {
+                    M11: zoom,
+                    M22: zoom,
+                    M31: left,
+                    M32: top,
+                    ..Matrix3x2::identity()
+                });
+                target.brush.SetColor(&D2D1_COLOR_F {
+                    a: frame.palette.text.a * cell.opacity,
+                    ..frame.palette.text
+                });
+            }
+            text(
+                &target.rt,
+                &target.brush,
+                format,
+                label,
+                rect(0.0, 0.0, (right - left) / zoom, (bottom - top) / zoom),
+            );
+            unsafe { target.rt.SetTransform(&base) };
+        }
     }
     for exit in frame.tray_exits.iter().filter(|exit| exit.motion.cell.is_some()) {
-        let ([left, top, right, bottom], opacity) = frame.geometry.cell(0, Some(&exit.motion), frame.now);
-        tray_icon(
-            target,
-            frame.dpi,
-            &exit.shown,
-            (left + right) / 2.0,
-            (top + bottom) / 2.0,
-            opacity,
-            zoom,
-        )?;
+        let cell = frame.geometry.cell(0, Some(&exit.motion), frame.now);
+        if frame.geometry.published_icon(&cell).is_some() {
+            draw_flyout_icon(target, frame, &exit.shown, &cell)?;
+        }
     }
     Ok(())
+}
+
+fn draw_flyout_icon(target: &mut Target, frame: &FlyoutFrame, icon: &Shown, cell: &motion::FlyoutCell) -> Result<()> {
+    let [left, top, right, bottom] = cell.icon;
+    tray_icon(
+        target,
+        frame.dpi,
+        icon,
+        (left + right) / 2.0,
+        (top + bottom) / 2.0,
+        cell.opacity,
+        frame.geometry.zoom,
+    )
 }
 
 /// A one-pixel rule across the row at `x`, turning with the dock's edge.

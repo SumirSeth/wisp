@@ -15,6 +15,9 @@ mod desktops;
 mod flyout;
 #[path = "dock/flyout_menu.rs"]
 mod flyout_menu;
+#[path = "dock/flyout_presenter.rs"]
+mod flyout_presenter;
+pub(crate) use flyout_presenter::Presenter as TrayFlyoutPresenter;
 #[path = "dock/focus.rs"]
 mod focus;
 #[path = "dock/fullscreen.rs"]
@@ -485,14 +488,14 @@ fn tray_positions(
     shown: &[tray::Shown],
     inline: &[usize],
     hidden: &[usize],
-    columns: usize,
+    layout: motion::FlyoutLayout,
 ) -> HashMap<tray_host::Key, TrayPosition> {
     inline
         .iter()
         .enumerate()
         .map(|(rank, &index)| (shown[index].icon.key(), TrayPosition::Inline(rank as f32)))
         .chain(hidden.iter().enumerate().map(|(rank, &index)| {
-            let (x, y) = logic::flyout_cell_with_columns(rank, columns);
+            let (x, y) = layout.origin(rank);
             (shown[index].icon.key(), TrayPosition::Hidden(x, y))
         }))
         .collect()
@@ -652,6 +655,10 @@ struct State {
     flyout_hover: Option<usize>,
     flyout_columns: usize,
     flyout_limit: usize,
+    flyout_presenter: TrayFlyoutPresenter,
+    flyout_scroll: f32,
+    flyout_list_size: (f32, f32),
+    flyout_labels: Vec<(String, f32)>,
     /// The process whose menu was opened from the flyout. The flyout stays
     /// open beside it, and closes when the menu closes or on a click outside both.
     flyout_menu: Option<ProcessIdentity>,
@@ -1061,6 +1068,10 @@ impl Dock {
             flyout_hover: None,
             flyout_columns: logic::FLYOUT_COLUMNS,
             flyout_limit: usize::MAX,
+            flyout_presenter: TrayFlyoutPresenter::Grid,
+            flyout_scroll: 0.0,
+            flyout_list_size: (0.0, 0.0),
+            flyout_labels: Vec::new(),
             flyout_menu: None,
             flyout_kin: Vec::new(),
             flyout_menus: Vec::new(),
@@ -1242,6 +1253,7 @@ impl Dock {
             s.focus = FocusTimer::resume();
             s.arm_focus();
         }
+        dock.set_tray_flyout_presenter(flyout_presenter::load(&crate::util::data_path()));
         dock.apply_theme(true, Backdrop::Acrylic, None);
         dock.refresh();
         Ok(dock)
@@ -1557,14 +1569,14 @@ impl Dock {
             s.margin = margin;
             if s.edge != edge {
                 s.close_flyout();
-                let old = tray_positions(&s.tray, &s.inline, s.flyout_icons(), s.flyout_columns);
+                let old = tray_positions(&s.tray, &s.inline, s.flyout_icons(), s.flyout_layout());
                 s.flyout_columns = logic::FLYOUT_COLUMNS;
                 s.flyout_limit = usize::MAX;
                 if !edge.vertical() {
                     s.inline = tray::inline_indices(&s.tray).collect();
                     s.hidden = tray::hidden_indices(s.tray.len(), &s.inline);
                 }
-                let next = tray_positions(&s.tray, &s.inline, &s.hidden, s.flyout_columns);
+                let next = tray_positions(&s.tray, &s.inline, &s.hidden, s.flyout_layout());
                 s.update_tray_motion(&[], old, &next);
             }
             s.edge = edge;
@@ -1605,6 +1617,29 @@ impl Dock {
         self.update(Some("apply_theme"), move |s| {
             s.finish_press(false);
             s.apply_material(dark, backdrop, tint);
+        });
+    }
+
+    /// Applies the tray-flyout presenter chosen by the plugin host.
+    pub(crate) fn set_tray_flyout_presenter(&self, presenter: TrayFlyoutPresenter) {
+        self.update(Some("set_tray_flyout_presenter"), move |s| {
+            if s.flyout_presenter == presenter {
+                return;
+            }
+            let reopen = s.flyout_open;
+            s.close_flyout();
+            s.flyout_presenter = presenter;
+            s.flyout_columns = logic::FLYOUT_COLUMNS;
+            s.flyout_limit = usize::MAX;
+            for transition in s.tray_motion.values_mut() {
+                transition.cell = None;
+            }
+            for exit in &mut s.tray_exits {
+                exit.motion.cell = None;
+            }
+            if reopen {
+                s.open_flyout();
+            }
         });
     }
 
@@ -2493,6 +2528,7 @@ impl State {
             self.apps = apps.to_vec();
             self.app_matches.clear();
             self.migrate_pins();
+            self.refresh_flyout_labels();
         }
         for (id, pixels) in icons {
             if !self.icons.contains_key(id) {
@@ -2812,8 +2848,14 @@ impl State {
         let part_goal = if self.hover_part.is_some() { 1.0 } else { 0.0 };
         self.hover_part_level += (part_goal - self.hover_part_level).clamp(-step, step);
         moving |= self.hover_part_level != part_goal;
+        let publish_list = self.flyout_open
+            && self.flyout_presenter == TrayFlyoutPresenter::List
+            && (self.flyout_settle.is_some() || !self.tray_motion.is_empty());
         moving |= self.step_collection_motion();
         moving |= self.step_flyout_settle();
+        if publish_list {
+            self.publish_rects();
+        }
         unsafe {
             let _ = InvalidateRect(Some(self.hwnd), None, false);
             if self.flyout_open {
@@ -3121,10 +3163,10 @@ impl State {
             self.capacity = capacity;
             self.scroll = scroll;
             if self.edge.vertical() && inline != self.inline.len() {
-                let old = tray_positions(&self.tray, &self.inline, self.flyout_icons(), self.flyout_columns);
+                let old = tray_positions(&self.tray, &self.inline, self.flyout_icons(), self.flyout_layout());
                 self.inline = tray::inline_indices(&self.tray).take(inline).collect();
                 self.hidden = tray::hidden_indices(self.tray.len(), &self.inline);
-                let next = tray_positions(&self.tray, &self.inline, self.flyout_icons(), self.flyout_columns);
+                let next = tray_positions(&self.tray, &self.inline, self.flyout_icons(), self.flyout_layout());
                 self.update_tray_motion(&[], old, &next);
                 self.flyout_hover = None;
                 if matches!(self.hover_part, Some(logic::Part::Tray(_))) {
@@ -3282,10 +3324,12 @@ impl State {
             }
         }
         if self.flyout_open {
+            let geometry = self.flyout_geometry();
+            let window = self.flyout_window_rect();
             for (position, &index) in self.flyout_icons().iter().enumerate() {
-                rects
-                    .icons
-                    .insert(self.tray[index].icon.key(), self.cell_rect(position));
+                if let Some(rect) = self.cell_rect(&geometry, window, position) {
+                    rects.icons.insert(self.tray[index].icon.key(), rect);
+                }
             }
         }
         host.set_rects(rects);
@@ -3305,7 +3349,7 @@ impl State {
         };
         let size = tray::icon_size(self.dpi);
         let old_tray = std::mem::take(&mut self.tray);
-        let old_positions = tray_positions(&old_tray, &self.inline, self.flyout_icons(), self.flyout_columns);
+        let old_positions = tray_positions(&old_tray, &self.inline, self.flyout_icons(), self.flyout_layout());
         let (next_tray, mut next_inline, mut next_hidden) = tray::update(&old_tray, icons, size);
         if self.edge.vertical() && self.monitor_bounds != RECT::default() {
             let scale = self.layout_scale();
@@ -3321,11 +3365,12 @@ impl State {
             }
         }
         let shown = &next_hidden[..next_hidden.len().min(self.flyout_limit)];
-        let next_positions = tray_positions(&next_tray, &next_inline, shown, self.flyout_columns);
+        let next_positions = tray_positions(&next_tray, &next_inline, shown, self.flyout_layout());
         self.update_tray_motion(&old_tray, old_positions, &next_positions);
         self.tray = next_tray;
         self.inline = next_inline;
         self.hidden = next_hidden;
+        self.refresh_flyout_labels();
         if self.flyout_hover.is_some_and(|i| i >= self.hidden.len()) {
             self.flyout_hover = None;
         }
@@ -3341,7 +3386,11 @@ impl State {
         if stale {
             self.hide_tip();
         }
-        if self.tray_host.is_none() || self.flyout_size() == (0.0, 0.0) {
+        let flyout_empty = match self.flyout_presenter {
+            TrayFlyoutPresenter::Grid => self.flyout_size() == (0.0, 0.0),
+            TrayFlyoutPresenter::List => self.hidden.is_empty(),
+        };
+        if self.tray_host.is_none() || flyout_empty {
             self.close_flyout();
         }
         self.place();
@@ -4892,6 +4941,7 @@ unsafe fn popup_wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
                     dpi,
                     flyout_hover,
                     flyout_limit,
+                    flyout_labels,
                     flyout_renderer,
                     tip_renderer,
                     tip_text,
@@ -4920,6 +4970,7 @@ unsafe fn popup_wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
                             palette,
                             tray,
                             hidden: &hidden[..hidden.len().min(*flyout_limit)],
+                            labels: flyout_labels,
                             tray_motion,
                             tray_exits,
                             hover: *flyout_hover,
@@ -4971,21 +5022,23 @@ unsafe fn popup_wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
                 let _ = InvalidateRect(Some(hwnd), None, false);
                 return LRESULT(0);
             }
+            WM_MOUSEWHEEL if s.flyout_presenter == TrayFlyoutPresenter::List => {
+                s.scroll_flyout((wp.0 >> 16) as i16, lp);
+                return LRESULT(0);
+            }
+            WM_MBUTTONUP if s.flyout_presenter == TrayFlyoutPresenter::Grid => {}
             // A click uses an icon and closes the flyout, as on the taskbar's
             // overflow. A right-click keeps it open beside the icon's menu.
-            WM_LBUTTONUP | WM_RBUTTONUP => {
+            WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP => {
                 if let Some(position) = s.flyout_hit(lp)
                     && let Some(&index) = s.hidden.get(position)
+                    && let Some(rect) = s.cell_rect(&s.flyout_geometry(), s.flyout_window_rect(), position)
                 {
-                    let rect = s.cell_rect(position);
                     let center = POINT {
                         x: (rect.left + rect.right) / 2,
                         y: (rect.top + rect.bottom) / 2,
                     };
-                    if msg == WM_LBUTTONUP {
-                        s.close_flyout();
-                        s.click_tray(index, Action::Click, center);
-                    } else {
+                    if msg == WM_RBUTTONUP {
                         let pid = s.tray[index].icon.pid;
                         if !s.start_flyout_menu(pid) {
                             // Without knowing whose menu it is, the flyout
@@ -4993,6 +5046,14 @@ unsafe fn popup_wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
                             s.close_flyout();
                         }
                         s.click_tray(index, Action::Menu, center);
+                    } else {
+                        s.close_flyout();
+                        let action = if msg == WM_MBUTTONUP {
+                            Action::MiddleClick
+                        } else {
+                            Action::Click
+                        };
+                        s.click_tray(index, action, center);
                     }
                 }
                 return LRESULT(0);
