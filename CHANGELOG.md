@@ -4,6 +4,10 @@ User-facing changes in each release. Each release on GitHub lists these notes an
 
 ## Unreleased
 
+### Fixes
+
+- Search continues resizing from its current height when results change again, without extending the opening fade. (#218, by @lukas0711)
+
 ## 0.11.1 - 2026-12-18
 
 ### New
