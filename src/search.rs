@@ -319,32 +319,40 @@ impl NameMatcher {
         }
     }
 
-    /// Scores `text` against `pattern`. Returns `None` for no match or a
-    /// scattered match; otherwise the score and the UTF-16 highlight ranges.
-    pub fn score(&mut self, pattern: &Pattern, text: &str) -> Option<(u32, Vec<(u32, u32)>)> {
+    #[cfg(test)]
+    fn score(&mut self, pattern: &Pattern, text: &str) -> Option<(u32, Vec<(u32, u32)>)> {
         self.score_words(pattern, text, 1)
     }
 
-    /// Like [`NameMatcher::score`], but each of `words` query words may match
-    /// inside a word once, as file names often hide words mid-word
-    /// (`2024 report` in `Q32024_bugreporting.pdf`).
+    /// Returns the score and UTF-16 highlight ranges for a clean match.
+    /// Each of `words` query words may match inside a word once, as file
+    /// names often hide words mid-word (`2024 report` in `Q32024_bugreporting.pdf`).
     pub fn score_words(&mut self, pattern: &Pattern, text: &str, words: usize) -> Option<(u32, Vec<(u32, u32)>)> {
+        let score = self.score_indices(pattern, text, words)?;
+        Some((score, utf16_ranges(text, &self.indices)))
+    }
+
+    fn score_indices(&mut self, pattern: &Pattern, text: &str, words: usize) -> Option<u32> {
         self.indices.clear();
-        let score = pattern.indices(haystack(text, &mut self.buf), &mut self.matcher, &mut self.indices)?;
+        let text = haystack(text, &mut self.buf);
+        let score = pattern.indices(text, &mut self.matcher, &mut self.indices)?;
         self.indices.sort_unstable();
         self.indices.dedup();
-        is_clean_match(text, &self.indices, words.max(1)).then(|| (score, utf16_ranges(text, &self.indices)))
+        is_clean_match(text, &self.indices, words.max(1)).then_some(score)
     }
 }
 
 pub struct Searcher {
     names: NameMatcher,
+    /// App name indices share one allocation until the top results are known.
+    app_indices: Vec<u32>,
 }
 
 impl Searcher {
     pub fn new() -> Self {
         Self {
             names: NameMatcher::new(),
+            app_indices: Vec::new(),
         }
     }
 
@@ -449,41 +457,48 @@ impl Searcher {
 
         let pattern = Pattern::parse(query, CaseMatching::Ignore, Normalization::Smart);
         let lower = query.to_lowercase();
+        self.app_indices.clear();
         let mut scored: Vec<_> = apps
             .iter()
-            .filter_map(|app| {
-                let mut best = self.names.score(&pattern, &app.name).map(|(score, highlights)| {
-                    // Lowercased only for names that match: most apps don't.
-                    let name = app.name.to_lowercase();
-                    (
-                        name == lower,
-                        score + if name.starts_with(&lower) { 40 } else { 0 },
-                        highlights,
-                    )
+            .enumerate()
+            .filter_map(|(order, app)| {
+                let start = self.app_indices.len();
+                let mut best = self.names.score_indices(&pattern, &app.name, 1).map(|score| {
+                    self.app_indices.extend_from_slice(&self.names.indices);
+                    let (exact, prefix) = name_rank(&app.name, &lower);
+                    (exact, score + 40 * u32::from(prefix))
                 });
                 // Aliases are literal prefixes only: no fuzzy path/extension matches.
                 for alias in &app.aliases {
                     if !alias.starts_with(&lower) {
                         continue;
                     }
-                    if let Some((score, _)) = self.names.score(&pattern, alias) {
-                        let candidate = (alias == &lower, score + 40, Vec::new());
-                        if best.as_ref().is_none_or(|b| (candidate.0, candidate.1) > (b.0, b.1)) {
+                    if let Some(score) = self.names.score_indices(&pattern, alias, 1) {
+                        let candidate = (alias == &lower, score + 40);
+                        if best.is_none_or(|rank| candidate > rank) {
                             best = Some(candidate);
+                            self.app_indices.truncate(start);
                         }
                     }
                 }
-                let (exact, score, highlights) = best?;
-                Some((exact, score + history.boost(&app.id, now), app, highlights))
+                let (exact, score) = best?;
+                let rank = (
+                    !exact,
+                    std::cmp::Reverse(score + history.boost(&app.id, now)),
+                    app.name.len(),
+                    order,
+                );
+                Some((rank, app, start..self.app_indices.len()))
             })
             .collect();
-        scored.sort_by(|a, b| {
-            b.0.cmp(&a.0)
-                .then(b.1.cmp(&a.1))
-                .then(a.2.name.len().cmp(&b.2.name.len()))
-        });
-        for (_, _, app, highlights) in scored.into_iter().take(MAX_APP_RESULTS) {
-            results.push(app_result(app, highlights));
+        // The input position breaks ties, including at the top-40 boundary.
+        if scored.len() > MAX_APP_RESULTS {
+            scored.select_nth_unstable_by_key(MAX_APP_RESULTS, |(rank, _, _)| *rank);
+            scored.truncate(MAX_APP_RESULTS);
+        }
+        scored.sort_unstable_by_key(|(rank, _, _)| *rank);
+        for (_, app, indices) in scored {
+            results.push(app_result(app, utf16_ranges(&app.name, &self.app_indices[indices])));
         }
 
         results.extend(suggested);
@@ -495,6 +510,23 @@ impl Searcher {
         ));
         results
     }
+}
+
+/// The query is already lowercased. Unicode names need full case conversion,
+/// which can change the length of the name.
+fn name_rank(name: &str, lower: &str) -> (bool, bool) {
+    let (prefix, len) = if name.is_ascii() {
+        (
+            name.as_bytes()
+                .get(..lower.len())
+                .is_some_and(|start| start.eq_ignore_ascii_case(lower.as_bytes())),
+            name.len(),
+        )
+    } else {
+        let name = name.to_lowercase();
+        (name.starts_with(lower), name.len())
+    };
+    (prefix && len == lower.len(), prefix)
 }
 
 /// Searches `bang`'s site for `query`, or opens the site without one.
@@ -594,41 +626,56 @@ fn haystack<'a>(text: &'a str, buf: &'a mut Vec<char>) -> Utf32Str<'a> {
 /// Allows at most `allowed` groups of consecutive matched characters to start
 /// within a word. With one, accepts `vsc` for Visual Studio Code and rejects
 /// `code` for Recorder. `char_indices` must be sorted and distinct.
-fn is_clean_match(text: &str, char_indices: &[u32], allowed: usize) -> bool {
-    let mut wanted = char_indices.iter().peekable();
-    let mut previous: Option<char> = None;
-    let mut previous_matched = false;
-    let mut mid_word_runs = 0;
-    for (i, c) in text.chars().enumerate() {
-        if wanted.peek().is_none() {
-            break;
+fn is_clean_match(text: Utf32Str<'_>, char_indices: &[u32], mut allowed: usize) -> bool {
+    let mid_word = |i: usize| match text {
+        Utf32Str::Ascii(text) => {
+            let previous = text[i - 1];
+            previous.is_ascii_alphanumeric() && !(previous.is_ascii_lowercase() && text[i].is_ascii_uppercase())
         }
-        let matched = wanted.next_if(|&&w| w as usize == i).is_some();
+        Utf32Str::Unicode(text) => {
+            let previous = text[i - 1];
+            previous.is_alphanumeric() && !(previous.is_lowercase() && text[i].is_uppercase())
+        }
+    };
+    let mut next = 0;
+    for &index in char_indices {
+        let index = index as usize;
         // A run starts at a matched character that follows an unmatched one.
-        if matched && !previous_matched {
-            let word_start = previous.is_none_or(|p| !p.is_alphanumeric() || (p.is_lowercase() && c.is_uppercase()));
-            mid_word_runs += usize::from(!word_start);
+        if index != next && mid_word(index) {
+            if allowed == 0 {
+                return false;
+            }
+            allowed -= 1;
         }
-        previous = Some(c);
-        previous_matched = matched;
+        next = index + 1;
     }
-    mid_word_runs <= allowed
+    true
 }
 
 /// DirectWrite needs UTF-16 ranges rather than the matcher's `char` indices.
 fn utf16_ranges(text: &str, char_indices: &[u32]) -> Vec<(u32, u32)> {
     let mut ranges: Vec<(u32, u32)> = Vec::new();
-    let mut wanted = char_indices.iter().peekable();
-    let mut offset = 0u32;
-    for (i, c) in text.chars().enumerate() {
-        let len = c.len_utf16() as u32;
-        if wanted.next_if(|&&w| w as usize == i).is_some() {
-            match ranges.last_mut() {
-                Some((start, l)) if *start + *l == offset => *l += len,
-                _ => ranges.push((offset, len)),
-            }
+    let mut add = |offset, len| match ranges.last_mut() {
+        Some((start, length)) if *start + *length == offset => *length += len,
+        _ => ranges.push((offset, len)),
+    };
+    if text.is_ascii() {
+        for &index in char_indices {
+            add(index, 1);
         }
-        offset += len;
+    } else {
+        let mut wanted = char_indices.iter().peekable();
+        let mut offset = 0;
+        for (i, c) in text.chars().enumerate() {
+            if wanted.peek().is_none() {
+                break;
+            }
+            let len = c.len_utf16() as u32;
+            if wanted.next_if(|&&w| w as usize == i).is_some() {
+                add(offset, len);
+            }
+            offset += len;
+        }
     }
     ranges
 }
@@ -1012,6 +1059,8 @@ mod tests {
 
     #[test]
     fn counts_runs_that_start_inside_a_word() {
+        let is_clean_match =
+            |text: &str, indices: &[u32], allowed| is_clean_match(haystack(text, &mut Vec::new()), indices, allowed);
         // Word starts: the first character, after a non-alphanumeric one, and a camelCase hump.
         assert!(is_clean_match("Visual Studio Code", &[0, 7, 14], 0));
         assert!(is_clean_match("OneNote", &[3, 4, 5, 6], 0));
