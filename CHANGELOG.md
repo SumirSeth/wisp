@@ -8,6 +8,12 @@ User-facing changes in each release. Each release on GitHub lists these notes an
 
 - Set a **Dock lock shortcut** under **Settings → Dock** to keep the dock hidden, even at the screen edge. Press it again to bring the dock back. It is off until you set one. (#207, by @dogancemd)
 
+### Changes
+
+- Launcher search is faster and steadier. Each keystroke builds its results in about half the time, file results stay in place until new ones arrive, and a click opens only the result you pressed. (#229)
+- Whole-word and initial-letter matches rank first, so `vsc` finds Visual Studio Code first. Matches with letters scattered across a name are dropped, and text such as `notes.txt` is no longer opened as a website. (#229)
+- At high **Transparency**, the dark dock lets more of the wallpaper's brightness through, and the light dock stays light with readable dates and icons. (#PR)
+
 ### Fixes
 
 - Wisp no longer needs the Visual C++ runtime, so it starts on a fresh Windows install. The program is 0.14 MB larger.
