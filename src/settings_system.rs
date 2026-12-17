@@ -30,9 +30,19 @@ pub fn set_autostart(enabled: bool) -> Result<(), String> {
 }
 
 pub fn notify_launcher() {
+    post_reload(0);
+}
+
+pub(crate) const PLUGIN_PACKAGES_CHANGED: usize = 1;
+
+pub fn notify_plugin_packages_changed() {
+    post_reload(PLUGIN_PACKAGES_CHANGED);
+}
+
+fn post_reload(reason: usize) {
     unsafe {
         if let Ok(hwnd) = FindWindowW(crate::channel::LAUNCHER_CLASS, None) {
-            let _ = PostMessageW(Some(hwnd), crate::messages::WM_APP_RELOAD, WPARAM(0), LPARAM(0));
+            let _ = PostMessageW(Some(hwnd), crate::messages::WM_APP_RELOAD, WPARAM(reason), LPARAM(0));
         }
     }
 }

@@ -163,20 +163,24 @@ impl Worker {
             thread::Builder::new()
                 .name(format!("plugin {}", id.as_str()))
                 .spawn(move || {
-                    let run = || {
+                    let mut registration = None;
+                    let mut run = || {
                         let root = manifest::plugins_dir(&data)?;
-                        let Some(_registration) = Registration::new(root.join(id.as_str()), &control) else {
-                            return Ok::<(), String>(());
-                        };
-                        let (exe, settings) = manifest::executable(&root, id)?;
-                        supervise(&exe, id, &mailbox, &control, &receiver, &settings, retry);
-                        Ok(())
+                        registration = Registration::new(root.join(id.as_str()), &control);
+                        if registration.is_some() {
+                            let (exe, settings) = manifest::executable(&root, id)?;
+                            supervise(&exe, id, &mailbox, &control, &receiver, &settings, retry);
+                        }
+                        Ok::<(), String>(())
                     };
                     if let Err(error) = run() {
                         mailbox.fail(io::ErrorKind::InvalidData);
                         eprintln!("Plugin {}: {error}", id.as_str());
                     }
+                    // A package edit can request a restart as soon as the
+                    // registration drops. Publish completion before waking it.
                     mailbox.finish();
+                    drop(registration);
                 })
                 .ok()?
         };

@@ -1,4 +1,4 @@
-param([Parameter(Mandatory=$true)][string]$Exe,[Parameter(Mandatory=$true)][string]$Name,[switch]$Native,[int]$Wheel=0,[ValidateSet("general","dock","launcher","appearance","search","plugins","about")][string]$Page="general",[switch]$Welcome,[switch]$Advanced,[switch]$Picker,[ValidateSet("none","latest","available","error")][string]$UpdateState="none",[int]$Tab=0,[ValidateSet(0,96,144)][int]$Dpi=0,[ValidateSet("none","browse","search","store-search","store-empty","official-tooltip","remove-tooltip","remove-confirm","unofficial-confirm","installing","load-failure","hover-open-plugins","hover-install","hover-website","hover-remove")][string]$PluginStoreState="none",[ValidateSet("none","gear","expanded","changed")][string]$PluginSettingsState="none")
+param([Parameter(Mandatory=$true)][string]$Exe,[Parameter(Mandatory=$true)][string]$Name,[switch]$Native,[int]$Wheel=0,[ValidateSet("general","dock","launcher","appearance","search","plugins","about")][string]$Page="general",[switch]$Welcome,[switch]$Advanced,[switch]$Picker,[ValidateSet("none","latest","available","error")][string]$UpdateState="none",[int]$Tab=0,[ValidateSet(0,96,144)][int]$Dpi=0,[ValidateSet("none","browse","search","store-search","store-empty","official-tooltip","remove-tooltip","remove-confirm","unofficial-confirm","installing","load-failure","hover-open-plugins","hover-install","hover-website","hover-remove","updates","updating")][string]$PluginStoreState="none",[ValidateSet("none","gear","expanded","changed")][string]$PluginSettingsState="none")
 $ErrorActionPreference='Stop'
 if($PluginStoreState -ne 'none' -and (!$Native -or $Page -ne 'plugins' -or $Welcome)) {
  throw 'Plugin store captures require -Native -Page plugins.'
@@ -44,7 +44,8 @@ foreach($theme in 'dark','light') {
  $start.EnvironmentVariables['APPDATA']=$root
  if($PluginStoreState -ne 'none') {
   $start.EnvironmentVariables['LOCALAPPDATA']=$root
-  $start.EnvironmentVariables['WISP_PLUGIN_STORE_FIXTURE']=if($PluginStoreState -eq 'load-failure') {'failed'} else {'ready'}
+  $showUpdates=$PluginStoreState -in 'updates','updating'
+  $start.EnvironmentVariables['WISP_PLUGIN_STORE_FIXTURE']=if($showUpdates) {'updates'} elseif($PluginStoreState -eq 'load-failure') {'failed'} else {'ready'}
   $package=Join-Path $data 'plugins/media@wisp'
   New-Item -ItemType Directory -Force $package | Out-Null
   [IO.File]::WriteAllText((Join-Path $package 'plugin.toml'), @'
@@ -55,6 +56,12 @@ description = 'What is playing in the dock.'
 extension = 'tray-flyout'
 presentation = 'list'
 '@)
+  if($showUpdates) {
+   $settingsFixture=Get-Content -LiteralPath (Join-Path $PSScriptRoot '../tests/fixtures/plugins/tray-list@wisp/plugin.toml') -Raw
+   $setting=$settingsFixture.Substring($settingsFixture.IndexOf('[[setting]]'))
+   [IO.File]::AppendAllText((Join-Path $package 'plugin.toml'),"`n`n$setting")
+   [IO.File]::WriteAllText((Join-Path $package 'old.dat'),'Original package asset')
+  }
  }
  if($PluginSettingsState -ne 'none') {
   $start.EnvironmentVariables['LOCALAPPDATA']=$root
@@ -97,7 +104,8 @@ presentation = 'list'
    $bounds=New-Object SettingsWindowCapture+Rect
    [void][SettingsWindowCapture]::GetWindowRect($script:settingsCaptureHandle,[ref]$bounds)
    $scale=if($Dpi){$Dpi/96.0}else{[SettingsWindowCapture]::GetDpiForWindow($script:settingsCaptureHandle)/96.0}
-   [void][SettingsWindowCapture]::SetWindowPos($script:settingsCaptureHandle,[IntPtr]::Zero,0,0,($bounds.Right-$bounds.Left),[int](740 * $scale),0x16)
+   $height=if($showUpdates){800}else{740}
+   [void][SettingsWindowCapture]::SetWindowPos($script:settingsCaptureHandle,[IntPtr]::Zero,0,0,($bounds.Right-$bounds.Left),[int]($height * $scale),0x16)
    $steps=switch($PluginStoreState) {
     'search' {1}
     'store-search' {11}
@@ -106,6 +114,7 @@ presentation = 'list'
     'remove-tooltip' {9}
     'remove-confirm' {9}
     'installing' {15}
+    'updating' {8}
     'unofficial-confirm' {18}
     default {0}
    }

@@ -2,7 +2,7 @@
 use super::*;
 use crate::plugins::store::{self, Channel, Listing};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, VecDeque},
     path::Path,
     result::Result,
     sync::{Mutex, mpsc},
@@ -14,11 +14,13 @@ pub(super) const CONFIRM_TIMER: usize = 44;
 const CONFIRM_FOR: Duration = Duration::from_secs(10);
 static PACKAGE_EDIT: Mutex<()> = Mutex::new(());
 
+#[derive(Clone, Copy)]
 pub(super) struct Offer<'a> {
     pub id: PluginId,
     pub name: &'a str,
     pub description: &'a str,
     pub author: &'a str,
+    pub version: &'a str,
     pub channel: Channel,
     pub compatible: bool,
     pub homepage: Option<&'a str>,
@@ -31,6 +33,7 @@ impl<'a> From<&'a Listing> for Offer<'a> {
             name: &listing.name,
             description: &listing.description,
             author: &listing.author,
+            version: &listing.version,
             channel: listing.channel,
             compatible: listing.compatible(),
             homepage: listing.homepage.as_deref(),
@@ -40,6 +43,7 @@ impl<'a> From<&'a Listing> for Offer<'a> {
 
 // Listings keep their download metadata private. Preview and test fixtures
 // supply the same display fields without constructing download metadata.
+#[derive(Clone)]
 pub(super) enum Index {
     Live(Vec<Listing>),
     #[cfg(any(debug_assertions, test))]
@@ -60,7 +64,7 @@ impl Index {
                             .iter()
                             .any(|value| value.to_lowercase().contains(&query))
                     })
-                    .map(|row| Offer { ..*row })
+                    .copied()
                     .collect()
             }
         }
@@ -75,11 +79,13 @@ impl Index {
     }
 }
 
-type Install = fn(PluginId, Option<Listing>, &Path) -> Result<(), String>;
+type EditPackage = fn(PluginId, Option<Listing>, &Path) -> Result<(), String>;
 
 pub(super) struct Backend {
     pub fetch: fn() -> Result<Index, String>,
-    pub install: Install,
+    pub install: EditPackage,
+    pub update: EditPackage,
+    pub outdated: fn(PluginId, Option<&Listing>, &Path) -> Result<bool, String>,
     pub uninstall: fn(PluginId, &Path) -> Result<(), String>,
 }
 
@@ -88,6 +94,8 @@ impl Default for Backend {
         Self {
             fetch: || store::fetch().map(Index::Live),
             install: |_, listing, data| store::install(&listing.ok_or("Plugin listing unavailable.")?, data),
+            update: |_, listing, data| store::update(&listing.ok_or("Plugin listing unavailable.")?, data),
+            outdated: |_, listing, data| listing.map_or(Ok(false), |listing| store::outdated(listing, data)),
             uninstall: store::uninstall,
         }
     }
@@ -103,6 +111,7 @@ pub(super) enum Browse {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Action {
     Install,
+    Update,
     Remove,
 }
 
@@ -111,11 +120,13 @@ pub(super) struct Confirmation {
     pub id: PluginId,
     pub action: Action,
     pub deadline: Instant,
+    pub in_browse: bool,
 }
 
 enum Event {
     Fetched(u64, Result<Index, String>),
     Scanned(BTreeMap<String, InstalledPackage>),
+    UpdatesChecked(u64, BTreeMap<PluginId, String>),
     Edited {
         id: PluginId,
         action: Action,
@@ -132,6 +143,11 @@ pub(super) struct PluginStore {
     pub confirmation: Option<Confirmation>,
     pub editing: Option<(PluginId, Action)>,
     pub errors: BTreeMap<PluginId, String>,
+    pub updates: BTreeMap<PluginId, String>,
+    pub checking_updates: bool,
+    update_generation: u64,
+    update_queue: VecDeque<PluginId>,
+    approved_updates: BTreeSet<PluginId>,
     cleanup_pending: BTreeSet<PluginId>,
     fetch_generation: u64,
     scanning: bool,
@@ -148,6 +164,11 @@ impl PluginStore {
             confirmation: None,
             editing: None,
             errors: BTreeMap::new(),
+            updates: BTreeMap::new(),
+            checking_updates: false,
+            update_generation: 0,
+            update_queue: VecDeque::new(),
+            approved_updates: BTreeSet::new(),
             cleanup_pending: BTreeSet::new(),
             fetch_generation: 0,
             scanning: false,
@@ -199,6 +220,8 @@ impl Settings {
     }
 
     pub(super) fn enter_plugins(&mut self) {
+        self.plugin_store.approved_updates.clear();
+        self.plugin_store.update_queue.clear();
         if self.plugin_store.editing.is_none() && self.plugin_store.cleanup_pending.is_empty() {
             self.installed_plugins = None;
         }
@@ -211,9 +234,43 @@ impl Settings {
         let generation = state.fetch_generation;
         let fetch = state.backend.fetch;
         state.browse = Browse::Loading;
+        state.updates.clear();
+        state.update_generation += 1;
+        state.checking_updates = false;
         state.work(self.hwnd, move || {
             let result = std::panic::catch_unwind(fetch).unwrap_or_else(|_| Err("Couldn't load plugins.".into()));
             Event::Fetched(generation, result)
+        });
+    }
+
+    fn check_plugin_updates(&mut self) {
+        let data = self.plugins_data().to_owned();
+        let state = &mut self.plugin_store;
+        let (Some(index), Some(packages)) = (state.ready().cloned(), &self.installed_plugins) else {
+            return;
+        };
+        let ids: BTreeSet<_> = packages.keys().filter_map(|id| PluginId::parse(id)).collect();
+        state.update_generation += 1;
+        let generation = state.update_generation;
+        let outdated = state.backend.outdated;
+        state.checking_updates = true;
+        state.work(self.hwnd, move || {
+            let _guard = PACKAGE_EDIT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut updates = BTreeMap::new();
+            for row in index.search("") {
+                if !row.compatible || !ids.contains(&row.id) {
+                    continue;
+                }
+                let listing = index.package(row.id);
+                match outdated(row.id, listing.as_ref(), &data) {
+                    Ok(true) => {
+                        updates.insert(row.id, row.version.to_owned());
+                    }
+                    Ok(false) => {}
+                    Err(error) => eprintln!("Could not check {} for updates: {error}", row.id.as_str()),
+                }
+            }
+            Event::UpdatesChecked(generation, updates)
         });
     }
 
@@ -229,10 +286,20 @@ impl Settings {
                         Ok(index) => Browse::Ready(index),
                         Err(_) => Browse::Failed,
                     };
+                    self.check_plugin_updates();
                 }
                 Event::Scanned(packages) => {
                     self.plugin_store.scanning = false;
                     self.installed_plugins = Some(packages);
+                    self.check_plugin_updates();
+                }
+                Event::UpdatesChecked(generation, updates) => {
+                    if self.plugin_store.update_generation != generation {
+                        continue;
+                    }
+                    self.plugin_store.checking_updates = false;
+                    self.plugin_store.updates = updates;
+                    self.next_plugin_update();
                 }
                 Event::Edited {
                     id,
@@ -248,21 +315,25 @@ impl Settings {
                     } else {
                         self.plugin_store.cleanup_pending.remove(&id);
                     }
-                    let install_ok = result.is_ok();
+                    let edit_ok = result.is_ok();
                     if config_changed {
                         match action {
                             Action::Install => {
-                                self.config.plugins.insert(id.as_str().into(), install_ok);
+                                self.config.plugins.insert(id.as_str().into(), edit_ok);
                             }
                             Action::Remove => {
                                 self.config.plugins.remove(id.as_str());
                             }
+                            Action::Update => {}
                         }
                     }
                     if let Some(package) = package {
                         self.installed_plugins
                             .get_or_insert_default()
                             .insert(id.as_str().into(), package);
+                    }
+                    if edit_ok && matches!(action, Action::Remove | Action::Update) {
+                        self.plugin_store.updates.remove(&id);
                     }
                     match result {
                         Ok(()) if action == Action::Remove => {
@@ -273,6 +344,7 @@ impl Settings {
                         }
                         Ok(()) => {}
                     }
+                    self.check_plugin_updates();
                 }
             }
             changed = true;
@@ -291,27 +363,39 @@ impl Settings {
             self.rebuild();
             return true;
         }
+        if control == "store-update-all" {
+            if self.plugin_store.editing.is_none() && self.plugin_store.confirmation.is_none() {
+                self.plugin_store.update_queue = self.plugin_store.updates.keys().copied().collect();
+                self.next_plugin_update();
+            }
+            return true;
+        }
         let Some((action, id)) = control.split_once(':') else {
             return false;
         };
         let Some(id) = PluginId::parse(id) else { return false };
         match action {
-            "store-remove" => self.ask_plugin(id, Action::Remove),
+            "store-remove" => self.ask_plugin(id, Action::Remove, false),
             "store-install" => {
                 if let Some(row) = self.plugin_offer(id).filter(|row| row.compatible) {
                     if row.channel == Channel::Unofficial {
-                        self.ask_plugin(id, Action::Install);
+                        self.ask_plugin(id, Action::Install, true);
                     } else {
                         self.edit_plugin(id, Action::Install);
                     }
                 }
             }
+            "store-update" | "browse-update" => self.request_plugin_update(id, action == "browse-update"),
             "store-confirm" => {
                 if let Some(prompt) = self.plugin_store.confirmation.filter(|prompt| prompt.id == id) {
                     self.cancel_plugin_prompt(false);
                     if prompt.deadline > Instant::now() {
+                        if prompt.action == Action::Update {
+                            self.plugin_store.approved_updates.insert(id);
+                        }
                         self.edit_plugin(id, prompt.action);
                     } else {
+                        self.next_plugin_update();
                         self.rebuild();
                     }
                 }
@@ -330,7 +414,34 @@ impl Settings {
         true
     }
 
-    fn plugin_offer(&self, id: PluginId) -> Option<Offer<'_>> {
+    fn next_plugin_update(&mut self) {
+        if self.plugin_store.editing.is_some() || self.plugin_store.confirmation.is_some() {
+            return;
+        }
+        while let Some(id) = self.plugin_store.update_queue.pop_front() {
+            if self.plugin_store.updates.contains_key(&id) {
+                self.request_plugin_update(id, false);
+                break;
+            }
+        }
+    }
+
+    fn request_plugin_update(&mut self, id: PluginId, in_browse: bool) {
+        if !self.plugin_store.updates.contains_key(&id) {
+            return;
+        }
+        if self
+            .plugin_offer(id)
+            .is_some_and(|row| row.channel == Channel::Unofficial)
+            && !self.plugin_store.approved_updates.contains(&id)
+        {
+            self.ask_plugin(id, Action::Update, in_browse);
+        } else {
+            self.edit_plugin(id, Action::Update);
+        }
+    }
+
+    pub(super) fn plugin_offer(&self, id: PluginId) -> Option<Offer<'_>> {
         self.plugin_store
             .ready()?
             .search(id.as_str())
@@ -338,7 +449,7 @@ impl Settings {
             .find(|row| row.id == id)
     }
 
-    fn ask_plugin(&mut self, id: PluginId, action: Action) {
+    fn ask_plugin(&mut self, id: PluginId, action: Action, in_browse: bool) {
         if self.plugin_store.editing.is_some() {
             return;
         }
@@ -346,6 +457,7 @@ impl Settings {
             id,
             action,
             deadline: Instant::now() + CONFIRM_FOR,
+            in_browse,
         });
         if !self.hwnd.is_invalid() {
             unsafe {
@@ -388,9 +500,12 @@ impl Settings {
                 let action = match prompt.action {
                     Action::Install => "store-install",
                     Action::Remove => "store-remove",
+                    Action::Update if prompt.in_browse => "browse-update",
+                    Action::Update => "store-update",
                 };
                 self.focus_plugin_action(action, prompt.id);
             }
+            self.next_plugin_update();
         }
     }
 
@@ -411,7 +526,10 @@ impl Settings {
         self.cancel_plugin_prompt(false);
         let state = &mut self.plugin_store;
         let retry_cleanup = state.cleanup_pending.contains(&id);
-        let install = state.backend.install;
+        let edit = match action {
+            Action::Install | Action::Remove => state.backend.install,
+            Action::Update => state.backend.update,
+        };
         let uninstall = state.backend.uninstall;
         let listing = state.ready().and_then(|index| index.package(id));
         let config = Store::new(self.store.path.clone());
@@ -429,10 +547,14 @@ impl Settings {
                     Action::Install => {
                         // A missing package may still have an enabled key from an older install.
                         config_changed = config.disable_plugin_if_enabled(id.as_str())?;
-                        install(id, listing, &data)?;
+                        edit(id, listing, &data)?;
                         package = plugins::installed(&data).remove(id.as_str());
                         config.set_plugin(id.as_str(), true)?;
                         config_changed = true;
+                    }
+                    Action::Update => {
+                        edit(id, listing, &data)?;
+                        package = plugins::installed(&data).remove(id.as_str());
                     }
                     Action::Remove => {
                         if !retry_cleanup {
@@ -447,8 +569,12 @@ impl Settings {
                 Ok(())
             }))
             .unwrap_or_else(|_| Err("Plugin store unavailable.".into()));
-            if config_changed && !preview {
-                system::notify_launcher();
+            if !preview {
+                if action == Action::Update {
+                    system::notify_plugin_packages_changed();
+                } else if config_changed {
+                    system::notify_launcher();
+                }
             }
             Event::Edited {
                 id,
@@ -468,6 +594,17 @@ impl Settings {
 fn preview_backend() -> Backend {
     #[cfg(debug_assertions)]
     match std::env::var("WISP_PLUGIN_STORE_FIXTURE").as_deref() {
+        Ok("updates") => {
+            return Backend {
+                fetch: fixture_index,
+                outdated: |id, _, data| Ok(data.join("plugins").join(id.as_str()).join("old.dat").is_file()),
+                update: |_, _, _| {
+                    std::thread::sleep(Duration::from_secs(12));
+                    Err("Capture finished.".into())
+                },
+                ..Default::default()
+            };
+        }
         Ok("ready") => {
             return Backend {
                 fetch: fixture_index,
@@ -476,6 +613,7 @@ fn preview_backend() -> Backend {
                     Err("Capture finished.".into())
                 },
                 uninstall: |_, _| Err("Capture fixture.".into()),
+                ..Default::default()
             };
         }
         Ok("failed") => {
@@ -496,6 +634,7 @@ pub(super) fn fixture_index() -> Result<Index, String> {
         name,
         description,
         author,
+        version: "0.1.1",
         channel,
         compatible,
         homepage,

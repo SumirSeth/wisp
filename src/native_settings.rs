@@ -2022,6 +2022,7 @@ mod tests {
             s.plugin_store_done();
             if !matches!(s.plugin_store.browse, plugin_store::Browse::Loading)
                 && s.plugin_store.editing.is_none()
+                && !s.plugin_store.checking_updates
                 && s.installed_plugins.is_some()
             {
                 break;
@@ -2057,6 +2058,7 @@ mod tests {
                 std::fs::remove_file(data.join("plugins").join(id.as_str()).join("plugin.toml"))
                     .map_err(|error| error.to_string())
             },
+            ..Default::default()
         };
         s
     }
@@ -2134,6 +2136,7 @@ mod tests {
             name,
             description: "Description",
             author: "Example",
+            version: "0.1.1",
             channel,
             compatible: true,
             homepage: None,
@@ -2356,6 +2359,106 @@ show = true
         assert!(matches!(&plugin_control(&s, "store-listing:weather@northwind").kind,
             Kind::PluginListing { status, .. } if status == "Download failed."));
         assert!(plugin_control(&s, "store-install:weather@northwind").focusable());
+    }
+
+    fn update_fixture(data: &std::path::Path, outdated: &[&str], current: &[&str]) -> Settings {
+        for id in outdated.iter().chain(current) {
+            let plugin = PluginId::parse(id).unwrap();
+            test_package(data, plugin, id, "Description").unwrap();
+            if outdated.contains(id) {
+                std::fs::write(data.join("plugins").join(id).join("old.dat"), b"old").unwrap();
+            }
+        }
+        let mut s = plugin_fixture(data.join("config.toml"));
+        s.plugin_store.backend.outdated =
+            |id, _, data| Ok(data.join("plugins").join(id.as_str()).join("old.dat").is_file());
+        s.plugin_store.backend.update = |id, _, data| {
+            if id.as_str() == "weather@northwind" {
+                return Err("Update download failed.".into());
+            }
+            let file = data.join("update-order.txt");
+            let mut order = std::fs::read_to_string(&file).unwrap_or_default();
+            order.push_str(id.as_str());
+            order.push('\n');
+            std::fs::write(file, order).map_err(|error| error.to_string())?;
+            std::fs::remove_file(data.join("plugins").join(id.as_str()).join("old.dat"))
+                .map_err(|error| error.to_string())
+        };
+        s.show_page(PLUGINS);
+        wait_for_plugins(&mut s);
+        s
+    }
+
+    #[test]
+    fn update_buttons_only_appear_for_outdated_compatible_packages() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = update_fixture(dir.path(), &["media@wisp", "workspace@wisp"], &["focus@wisp"]);
+        assert!(plugin_control(&s, "store-update:media@wisp").focusable());
+        assert!(plugin_control(&s, "browse-update:media@wisp").focusable());
+        for id in ["focus@wisp", "workspace@wisp", "weather@northwind"] {
+            assert!(
+                !s.controls
+                    .iter()
+                    .any(|c| c.id == format!("store-update:{id}") || c.id == format!("browse-update:{id}"))
+            );
+        }
+        assert_eq!(plugin_control(&s, "plugin:media@wisp").hint, "Version 0.1.1 available");
+        assert_eq!(
+            plugin_control(&s, "store-listing:media@wisp").hint,
+            "Version 0.1.1 available"
+        );
+        activate(&mut s, "browse-update:media@wisp", 1);
+        assert_eq!(plugin_control(&s, "plugin:media@wisp").hint, "Updating…");
+        assert!(matches!(&plugin_control(&s, "store-listing:media@wisp").kind,
+            Kind::PluginListing { badge, .. } if *badge == "Updating…"));
+        wait_for_plugins(&mut s);
+        assert!(
+            !s.controls
+                .iter()
+                .any(|c| c.id == "store-update-all" || c.id == "browse-update:media@wisp")
+        );
+        assert!(matches!(&plugin_control(&s, "store-listing:media@wisp").kind,
+            Kind::PluginListing { badge, .. } if *badge == "Installed"));
+    }
+
+    #[test]
+    fn update_all_runs_in_order_and_pauses_for_an_unofficial_update() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = update_fixture(dir.path(), &["media@wisp", "focus@wisp", "weather@northwind"], &[]);
+        activate(&mut s, "store-update-all", 1);
+        assert_eq!(plugin_control(&s, "plugin:focus@wisp").hint, "Updating…");
+        assert!(!plugin_control(&s, "store-update:media@wisp").focusable());
+        wait_for_plugins(&mut s);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("update-order.txt")).unwrap(),
+            "focus@wisp\nmedia@wisp\n"
+        );
+        assert_eq!(
+            plugin_control(&s, "store-prompt:weather@northwind").label,
+            "Made by Northwind, not checked by Wisp. Update?"
+        );
+        s.key(VK_ESCAPE.0);
+        assert!(s.plugin_store.editing.is_none());
+        activate(&mut s, "browse-update:weather@northwind", 1);
+        assert!(plugin_control(&s, "plugin:weather@northwind").focusable());
+        s.key(VK_RETURN.0);
+        wait_for_plugins(&mut s);
+        assert!(
+            plugin_control(&s, "plugin:weather@northwind")
+                .hint
+                .contains("Update download failed.")
+        );
+        assert!(matches!(&plugin_control(&s, "store-listing:weather@northwind").kind,
+            Kind::PluginListing { status, .. } if status == "Update download failed."));
+        activate(&mut s, "store-update:weather@northwind", 1);
+        assert!(s.plugin_store.confirmation.is_none());
+        assert_eq!(plugin_control(&s, "plugin:weather@northwind").hint, "Updating…");
+        wait_for_plugins(&mut s);
+        s.show_page(GENERAL);
+        s.show_page(PLUGINS);
+        wait_for_plugins(&mut s);
+        activate(&mut s, "store-update:weather@northwind", 1);
+        assert!(s.plugin_store.confirmation.is_some());
     }
 
     #[test]

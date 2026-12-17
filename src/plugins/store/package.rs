@@ -1,6 +1,6 @@
 use std::{
     fs::{self, OpenOptions},
-    io::{self, Write},
+    io::{self, Read, Write},
     os::windows::{
         fs::{MetadataExt, OpenOptionsExt},
         io::AsRawHandle,
@@ -17,20 +17,76 @@ use windows::{
             DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_FLAG_DELETE,
             FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
             FILE_DISPOSITION_INFO_EX, FILE_DISPOSITION_INFO_EX_FLAGS, FILE_FLAG_BACKUP_SEMANTICS,
-            FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE,
-            FileDispositionInfoEx, MOVE_FILE_FLAGS, MoveFileExW, SetFileInformationByHandle,
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ, FILE_SHARE_WRITE, FileDispositionInfoEx, MOVE_FILE_FLAGS, MoveFileExW,
+            SetFileInformationByHandle,
         },
     },
     core::HSTRING,
 };
 
-use super::{Id, Listing, MAX_FILE_BYTES, download, manifest};
+use super::{Id, Listing, MAX_FILE_BYTES, download, manifest, same_file_name};
 use crate::plugins::supervisor;
+
+pub(super) fn outdated(listing: &Listing, data: &Path) -> io::Result<bool> {
+    if !listing.compatible() {
+        return Ok(false);
+    }
+    let Some(data) = existing(fs::canonicalize(data))? else {
+        return Ok(false);
+    };
+    let root = data.join("plugins");
+    let Some(_root_guard) = existing(open_plugins_root(&root, FILE_SHARE_READ.0))? else {
+        return Ok(false);
+    };
+    let package = root.join(listing.id.as_str());
+    let Some(_package_guard) = existing(open_plugins_root(&package, FILE_SHARE_READ.0))? else {
+        return Ok(false);
+    };
+
+    let mut matched = 0u32;
+    for entry in fs::read_dir(&package)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(i) = name
+            .to_str()
+            .and_then(|name| listing.files.iter().position(|file| same_file_name(&file.name, name)))
+        else {
+            return Ok(true);
+        };
+        let bit = 1 << i;
+        if matched & bit != 0 {
+            return Ok(true);
+        }
+        let file = open_without_following(&entry.path(), FILE_GENERIC_READ.0, FILE_SHARE_READ.0)?;
+        let metadata = file.metadata()?;
+        if metadata.file_attributes() & (FILE_ATTRIBUTE_DIRECTORY.0 | FILE_ATTRIBUTE_REPARSE_POINT.0) != 0
+            || metadata.len() > MAX_FILE_BYTES as u64
+        {
+            return Ok(true);
+        }
+        let mut bytes = Vec::new();
+        file.take(MAX_FILE_BYTES as u64).read_to_end(&mut bytes)?;
+        if download::sha256(&bytes) != listing.files[i].sha256 {
+            return Ok(true);
+        }
+        matched |= bit;
+    }
+    Ok(matched.count_ones() as usize != listing.files.len())
+}
+
+fn existing<T>(result: io::Result<T>) -> io::Result<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
 
 pub(super) fn install_with(
     listing: &Listing,
     data: &Path,
-    mut fetch_bytes: impl FnMut(&str, usize) -> Result<Vec<u8>, String>,
+    fetch_bytes: impl FnMut(&str, usize) -> Result<Vec<u8>, String>,
 ) -> Result<(), String> {
     if !listing.compatible() {
         return Err("This plugin needs a different Wisp version.".into());
@@ -45,9 +101,21 @@ pub(super) fn install_with(
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.to_string()),
     }
+    let stage = stage_package(listing, &root, fetch_bytes)?;
+    // Without MOVEFILE_REPLACE_EXISTING, another install can safely win this race.
+    move_package(stage.path(), &destination).map_err(|error| error.to_string())?;
+    let _ = stage.keep();
+    Ok(())
+}
+
+fn stage_package(
+    listing: &Listing,
+    root: &Path,
+    mut fetch_bytes: impl FnMut(&str, usize) -> Result<Vec<u8>, String>,
+) -> Result<tempfile::TempDir, String> {
     let stage = tempfile::Builder::new()
         .prefix(".install-")
-        .tempdir_in(&root)
+        .tempdir_in(root)
         .map_err(|error| error.to_string())?;
     for file in &listing.files {
         let bytes = fetch_bytes(&file.url, MAX_FILE_BYTES)
@@ -67,31 +135,105 @@ pub(super) fn install_with(
     }
     manifest::validate_for_install(&stage.path().join("plugin.toml"), listing.id)?;
 
-    // Without MOVEFILE_REPLACE_EXISTING, another install can safely win this race.
-    let source = HSTRING::from(stage.path().as_os_str());
-    let destination = HSTRING::from(destination.as_os_str());
-    unsafe { MoveFileExW(&source, &destination, MOVE_FILE_FLAGS(0)) }.map_err(|error| error.to_string())?;
-    let _ = stage.keep();
+    Ok(stage)
+}
+
+pub(super) fn update_with(
+    listing: &Listing,
+    data: &Path,
+    fetch_bytes: impl FnMut(&str, usize) -> Result<Vec<u8>, String>,
+) -> Result<(), String> {
+    if !listing.compatible() {
+        return Err("This plugin needs a different Wisp version.".into());
+    }
+    let root = manifest::plugins_dir(data)?;
+    let _root_guard =
+        open_plugins_root(&root, FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0).map_err(|error| error.to_string())?;
+    let destination = root.join(listing.id.as_str());
+    let stage = stage_package(listing, &root, fetch_bytes)?;
+    supervisor::remove_with_worker_stopped(&destination, || {
+        // Keep the recovery copy under a unique sibling so neither the host
+        // nor a concurrent install can mistake it for an installed package.
+        let backup = tempfile::Builder::new()
+            .prefix(".update-")
+            .tempdir_in(&root)
+            .map_err(|error| error.to_string())?;
+        let previous = backup.path().to_owned();
+        backup.close().map_err(|error| error.to_string())?;
+        move_previous(&root, listing.id, &destination, &previous).map_err(|error| error.to_string())?;
+        promote_package(stage.path(), &destination, &previous)?;
+        let _ = stage.keep();
+        Ok(())
+    })
+}
+
+fn move_previous(root: &Path, id: Id, destination: &Path, previous: &Path) -> io::Result<()> {
+    retry_sharing(|| {
+        let guard = open_plugins_root(destination, FILE_SHARE_READ.0)?;
+        check_package_name(root, id)?;
+        drop(guard);
+        move_package(destination, previous)
+    })
+}
+
+fn promote_package(stage: &Path, destination: &Path, previous: &Path) -> Result<(), String> {
+    // Open the old tree for deletion before committing to the swap. A locked
+    // entry leaves the recovery copy intact, so we can restore it.
+    let promote = || {
+        let entries = retry_sharing(|| {
+            let mut entries = Vec::new();
+            entries_for_removal(previous, &mut entries)?;
+            Ok(entries)
+        })?;
+        move_package(stage, destination)?;
+        // The new package is in place. Disposing of the old files is irreversible.
+        for entry in entries {
+            if let Err(error) = retry_sharing(|| delete_entry(&entry)) {
+                eprintln!("Could not clean up plugin backup {}: {error}", previous.display());
+            }
+        }
+        Ok::<(), io::Error>(())
+    };
+    if let Err(error) = promote() {
+        retry_sharing(|| move_package(previous, destination)).map_err(|restore| {
+            format!(
+                "Could not update plugin: {error}. Could not restore {}: {restore}",
+                previous.display()
+            )
+        })?;
+        return Err(format!("Could not update plugin: {error}"));
+    }
     Ok(())
+}
+
+fn move_package(source: &Path, destination: &Path) -> io::Result<()> {
+    let source = HSTRING::from(source.as_os_str());
+    let destination = HSTRING::from(destination.as_os_str());
+    unsafe { MoveFileExW(&source, &destination, MOVE_FILE_FLAGS(0)) }.map_err(io::Error::from)
 }
 
 pub(super) fn uninstall(id: Id, data: &Path) -> Result<(), String> {
     let root = manifest::plugins_dir(data)?;
     let package = root.join(id.as_str());
     supervisor::remove_with_worker_stopped(&package, || {
-        let deadline = Instant::now() + Duration::from_secs(1);
-        loop {
-            let result =
-                open_plugins_root(&root, FILE_SHARE_READ.0).and_then(|_root_guard| remove_package(&root, id, &package));
-            match result {
-                Ok(()) => return Ok(()),
-                Err(error) if sharing_violation(&error) && Instant::now() < deadline => {
-                    thread::sleep(Duration::from_millis(50));
-                }
-                Err(error) => return Err(format!("Could not remove {}: {error}", id.as_str())),
-            }
-        }
+        retry_sharing(|| {
+            let _root_guard = open_plugins_root(&root, FILE_SHARE_READ.0)?;
+            remove_package(&root, id, &package)
+        })
+        .map_err(|error| format!("Could not remove {}: {error}", id.as_str()))
     })
+}
+
+fn retry_sharing<T>(mut action: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    let deadline = Instant::now() + Duration::from_secs(1);
+    loop {
+        match action() {
+            Err(error) if sharing_violation(&error) && Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(50));
+            }
+            result => return result,
+        }
+    }
 }
 
 fn sharing_violation(error: &io::Error) -> bool {
@@ -131,22 +273,46 @@ fn remove_package(root: &Path, id: Id, path: &Path) -> io::Result<()> {
     if package.metadata()?.file_attributes() & FILE_ATTRIBUTE_DIRECTORY.0 == 0 {
         return Err(io::Error::other("The plugin path must be a directory."));
     }
+    check_package_name(root, id)?;
+    remove_entry(path, package)
+}
+
+fn check_package_name(root: &Path, id: Id) -> io::Result<()> {
     for entry in fs::read_dir(root)? {
         if entry?.file_name() == id.as_str() {
-            return remove_entry(path, package);
+            return Ok(());
         }
     }
     Err(io::Error::other("The plugin folder must exactly match its ID."))
 }
 
-fn remove_entry(path: &Path, entry: fs::File) -> io::Result<()> {
+fn entries_for_removal(path: &Path, entries: &mut Vec<fs::File>) -> io::Result<()> {
+    let entry = open_for_removal(path)?;
+    if can_traverse(&entry)? {
+        for child in fs::read_dir(path)? {
+            entries_for_removal(&child?.path(), entries)?;
+        }
+    }
+    entries.push(entry);
+    Ok(())
+}
+
+fn can_traverse(entry: &fs::File) -> io::Result<bool> {
     let attributes = entry.metadata()?.file_attributes();
-    if attributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0 && attributes & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0 {
+    Ok(attributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0 && attributes & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0)
+}
+
+fn remove_entry(path: &Path, entry: fs::File) -> io::Result<()> {
+    if can_traverse(&entry)? {
         for child in fs::read_dir(path)? {
             let path = child?.path();
             remove_entry(&path, open_for_removal(&path)?)?;
         }
     }
+    delete_entry(&entry)
+}
+
+fn delete_entry(entry: &fs::File) -> io::Result<()> {
     // Delete by handle, including reparse points and read-only files. No
     // attributes are changed on a file that might also have other hard links.
     let disposition = FILE_DISPOSITION_INFO_EX {
@@ -170,6 +336,46 @@ fn remove_entry(path: &Path, entry: fs::File) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn update_restores_the_original_if_promotion_fails() {
+        let data = tempfile::tempdir().unwrap();
+        let root = manifest::create_plugins_dir(data.path()).unwrap();
+        let old_manifest = b"id = 'media@wisp'\napi = '0.1'\nextension = 'tray-flyout'\npresentation = 'list'\n";
+        let listing = super::super::tests::install_listing(old_manifest);
+        let installed = root.join(listing.id.as_str());
+        fs::create_dir(&installed).unwrap();
+        fs::write(installed.join("plugin.toml"), old_manifest).unwrap();
+        fs::write(installed.join("original.dat"), b"old data").unwrap();
+
+        let mut stage_guard = None;
+        let error = update_with(&listing, data.path(), |url, _| {
+            if url.ends_with("plugin.toml") {
+                let stage = fs::read_dir(&root)
+                    .unwrap()
+                    .map(|entry| entry.unwrap())
+                    .find(|entry| entry.file_name().to_string_lossy().starts_with(".install-"))
+                    .unwrap();
+                stage_guard = Some(open_plugins_root(&stage.path(), FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0).unwrap());
+                Ok(old_manifest.to_vec())
+            } else {
+                Ok(b"package data".to_vec())
+            }
+        })
+        .unwrap_err();
+        drop(stage_guard);
+        assert!(error.starts_with("Could not update plugin:"), "{error}");
+        assert_eq!(fs::read(installed.join("plugin.toml")).unwrap(), old_manifest);
+        assert_eq!(fs::read(installed.join("original.dat")).unwrap(), b"old data");
+        assert!(!installed.join("asset.dat").exists());
+        assert!(
+            !fs::read_dir(root).unwrap().any(|entry| entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".update-"))
+        );
+    }
 
     #[test]
     fn the_plugins_root_cannot_be_renamed_during_traversal() {

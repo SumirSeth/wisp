@@ -1,5 +1,9 @@
 use super::*;
-use std::{fs, path::Path, process::Command};
+use std::{
+    fs::{self, OpenOptions},
+    path::Path,
+    process::Command,
+};
 
 const HASH: &str = "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF";
 const SOURCE: &str = "https://example.invalid/releases";
@@ -250,7 +254,7 @@ fn search_ranks_fields_and_requires_each_word() {
     );
 }
 
-fn install_listing(manifest: &[u8]) -> Listing {
+pub(super) fn install_listing(manifest: &[u8]) -> Listing {
     let mut listing = parse(&format!(
         "{}{}",
         entry(ID),
@@ -321,6 +325,91 @@ fn unsuccessful_install_cleans_the_staging_directory() {
         .is_err()
     );
     assert_eq!(fs::read_dir(root).unwrap().count(), 0);
+}
+
+#[test]
+fn outdated_compares_the_file_set_and_hashes_case_insensitively() {
+    let data = tempfile::tempdir().unwrap();
+    let mut listing = install_listing(MANIFEST);
+    assert!(!outdated(&listing, data.path()).unwrap());
+    install_fake(&listing, data.path(), MANIFEST, ASSET).unwrap();
+    let installed = data.path().join("plugins").join(ID);
+    listing.files[1].name = "ASSET.DAT".into();
+    assert!(!outdated(&listing, data.path()).unwrap());
+
+    let asset = installed.join("asset.dat");
+    fs::write(&asset, b"changed").unwrap();
+    assert!(outdated(&listing, data.path()).unwrap());
+    fs::remove_file(&asset).unwrap();
+    assert!(outdated(&listing, data.path()).unwrap());
+
+    fs::write(&asset, ASSET).unwrap();
+    OpenOptions::new()
+        .write(true)
+        .open(&asset)
+        .unwrap()
+        .set_len(MAX_FILE_BYTES as u64 + 1)
+        .unwrap();
+    assert!(outdated(&listing, data.path()).unwrap());
+    fs::write(&asset, ASSET).unwrap();
+    fs::write(installed.join("extra.dat"), b"extra").unwrap();
+    assert!(outdated(&listing, data.path()).unwrap());
+
+    listing.api = "incompatible".into();
+    assert!(!outdated(&listing, data.path()).unwrap());
+}
+
+#[test]
+fn update_keeps_config_and_replaces_the_complete_package_after_verification() {
+    let data = tempfile::tempdir().unwrap();
+    let root = data.path().join("plugins");
+    let installed = root.join(ID);
+    fs::create_dir_all(&installed).unwrap();
+    fs::write(installed.join("plugin.toml"), MANIFEST).unwrap();
+    fs::write(installed.join("old.dat"), b"old package").unwrap();
+    let config = b"[plugins]\n'media@wisp' = false\n[plugin-settings.'media@wisp']\nshow = true\n";
+    fs::write(data.path().join("config.toml"), config).unwrap();
+    let listing = install_listing(MANIFEST);
+
+    let error = package::update_with(&listing, data.path(), |url, _| {
+        if url.ends_with("plugin.toml") {
+            Ok(MANIFEST.to_vec())
+        } else {
+            Err("Offline.".into())
+        }
+    })
+    .unwrap_err();
+    assert!(error.contains("Offline."));
+    assert_eq!(fs::read(installed.join("old.dat")).unwrap(), b"old package");
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+
+    package::update_with(&listing, data.path(), |url, _| {
+        assert_eq!(fs::read(installed.join("old.dat")).unwrap(), b"old package");
+        Ok(if url.ends_with("plugin.toml") { MANIFEST } else { ASSET }.to_vec())
+    })
+    .unwrap();
+    assert!(!outdated(&listing, data.path()).unwrap());
+    assert_eq!(fs::read(installed.join("asset.dat")).unwrap(), ASSET);
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+    assert_eq!(fs::read(data.path().join("config.toml")).unwrap(), config);
+}
+
+pub(in crate::plugins) fn update_running_fixture(
+    id: Id,
+    data: &Path,
+    during_download: impl FnOnce(),
+) -> Result<(), String> {
+    let manifest = format!(
+        "id = '{}'\napi = '0.1'\nextension = 'tray-flyout'\npresentation = 'list'\n",
+        id.as_str()
+    );
+    let mut listing = parse(&entry(id.as_str())).remove(0);
+    listing.files[0].sha256 = download::sha256(manifest.as_bytes());
+    let mut during_download = Some(during_download);
+    package::update_with(&listing, data, |_, _| {
+        during_download.take().unwrap()();
+        Ok(manifest.as_bytes().to_vec())
+    })
 }
 
 #[test]

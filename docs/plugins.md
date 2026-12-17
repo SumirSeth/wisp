@@ -166,6 +166,11 @@ Settings › Plugins lists the plugins in the public index at
 `https://raw.githubusercontent.com/SumirSeth/wisp-plugins/main/index.toml`
 and installs them without a sign-in.
 
+When Browse loads, Wisp compares each installed package with its compatible
+listing. A missing or extra file, or a SHA-256 hash that differs from the
+index, makes an update available. Use **Update** for one plugin or **Update all**
+to update them in order. Updates keep each plugin's enabled state and settings.
+
 The index:
 
 ```toml

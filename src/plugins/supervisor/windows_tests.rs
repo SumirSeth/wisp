@@ -192,6 +192,32 @@ fn windows_uninstall_stops_only_the_target_worker() {
 
 #[test]
 #[ignore = "requires an isolated APPDATA and the built plugin_test_companion example"]
+fn windows_update_stops_the_worker_before_replacing_its_package() {
+    let (root, id) = package("fixture@wisp", "WISP_PLUGIN_TEST_FIXTURE");
+    let baseline = children();
+    let worker = start(root.path(), id);
+    let _ = view(&worker, 0);
+    let running = children();
+    assert_eq!(running.len(), baseline.len() + 1);
+    crate::plugins::store::update_running_fixture(id, root.path(), || {
+        assert_eq!(children(), running);
+        assert!(!worker.finished());
+    })
+    .unwrap();
+    assert_eq!(children(), baseline);
+    assert!(worker.finished());
+    let installed = root.path().join("plugins").join(id.as_str());
+    assert!(!installed.join("companion.exe").exists());
+    assert!(
+        std::fs::read_to_string(installed.join("plugin.toml"))
+            .unwrap()
+            .contains("tray-flyout")
+    );
+    stop(worker);
+}
+
+#[test]
+#[ignore = "requires an isolated APPDATA and the built plugin_test_companion example"]
 fn windows_plugin_soak() {
     let (root, id) = package("fixture@wisp", "WISP_PLUGIN_TEST_FIXTURE");
     let cycle = |crash| {

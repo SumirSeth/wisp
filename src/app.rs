@@ -4188,6 +4188,9 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                 l.reload_config_if_changed();
                 l.read_update_notice();
                 if let Some(dock) = &mut l.dock {
+                    if wparam.0 == crate::settings_system::PLUGIN_PACKAGES_CHANGED {
+                        dock.configure(&dock::DockConfig::from(&l.config));
+                    }
                     dock.reload_pins();
                 }
             });

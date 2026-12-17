@@ -697,6 +697,16 @@ impl Settings {
                 true,
             ));
         }
+        let busy = self.plugin_store.editing.is_some();
+        if on_page && query.is_empty() && !self.plugin_store.updates.is_empty() {
+            rows.push(Control::new(
+                "store-update-all",
+                "",
+                "",
+                Kind::Button("Update all".into()),
+                !busy && !self.plugin_store.checking_updates && self.plugin_store.confirmation.is_none(),
+            ));
+        }
         if let Some(installed) = &self.installed_plugins {
             let listing = plugins::listing(installed, &self.config.plugins, &self.plugin_failures);
             if listing.is_empty() && query.is_empty() {
@@ -732,38 +742,68 @@ impl Settings {
                     rows.push(toggle);
                     continue;
                 };
-                if self.plugin_store.editing == Some((id, Action::Remove)) {
+                if let Some((_, action)) = self.plugin_store.editing.filter(|(active, _)| *active == id) {
+                    let progress = match action {
+                        Action::Update => "Updating…",
+                        Action::Remove => "Removing…",
+                        Action::Install => "Installing…",
+                    };
                     rows.push(
-                        Control::new(&toggle_id, row.name, "Removing…", Kind::Heading, true)
+                        Control::new(&toggle_id, row.name, progress, Kind::Heading, true)
                             .with_official(row.id.ends_with("@wisp")),
                     );
                     continue;
                 }
-                if self
+                if let Some(prompt) = self
                     .plugin_store
                     .confirmation
-                    .is_some_and(|prompt| prompt.id == id && prompt.action == Action::Remove)
+                    .filter(|prompt| prompt.id == id && !prompt.in_browse)
                 {
-                    plugin_prompt(rows, id, &format!("Remove {}?", row.name), "Remove", true);
-                    continue;
+                    match prompt.action {
+                        Action::Remove => {
+                            plugin_prompt(rows, id, &format!("Remove {}?", row.name), "Remove", true);
+                            continue;
+                        }
+                        Action::Update if let Some(offer) = self.plugin_offer(id) => {
+                            plugin_prompt(
+                                rows,
+                                id,
+                                &format!("Made by {}, not checked by Wisp. Update?", offer.author),
+                                "Update",
+                                false,
+                            );
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
+                let update = self.plugin_store.updates.get(&id);
+                if let Some(version) = update {
+                    hint = format!("Version {version} available");
+                    if let Some(status) = row.status {
+                        append_notice(&mut hint, status.message());
+                    }
                 }
                 if let Some(error) = self.plugin_store.errors.get(&id) {
                     append_notice(&mut hint, error);
                 }
-                let busy = self.plugin_store.editing.is_some();
                 let gear = !settings.is_empty() && !setting_matches;
                 let expanded = self.expanded_plugin_settings.contains(&id);
                 rows.push(
-                    Control::new(
-                        &toggle_id,
-                        row.name,
-                        &hint,
-                        Kind::Toggle(row.enabled),
-                        !self.plugin_store.editing.is_some_and(|(active, _)| active == id),
-                    )
-                    .reserve_trailing(if gear { 128. } else { 92. })
-                    .with_official(row.id.ends_with("@wisp")),
+                    Control::new(&toggle_id, row.name, &hint, Kind::Toggle(row.enabled), true)
+                        .reserve_trailing((if gear { 128. } else { 92. }) + if update.is_some() { 72. } else { 0. })
+                        .with_official(row.id.ends_with("@wisp")),
                 );
+                if update.is_some() {
+                    rows.push(plugin_button(
+                        "store-update",
+                        id,
+                        "Update",
+                        64.,
+                        if gear { 118. } else { 82. },
+                        !busy,
+                    ));
+                }
                 rows.push(
                     Control::new(
                         &format!("store-remove:{}", id.as_str()),
@@ -856,16 +896,21 @@ impl Settings {
             Browse::Ready(index) => {
                 for row in index.search(browse_query) {
                     let id = row.id;
-                    if self
+                    if let Some(prompt) = self
                         .plugin_store
                         .confirmation
-                        .is_some_and(|prompt| prompt.id == id && prompt.action == Action::Install)
+                        .filter(|prompt| prompt.id == id && prompt.in_browse)
                     {
+                        let label = if prompt.action == Action::Update {
+                            "Update"
+                        } else {
+                            "Install"
+                        };
                         plugin_prompt(
                             rows,
                             id,
-                            &format!("Made by {}, not checked by Wisp. Install?", row.author),
-                            "Install",
+                            &format!("Made by {}, not checked by Wisp. {label}?", row.author),
+                            label,
                             false,
                         );
                         continue;
@@ -878,9 +923,11 @@ impl Settings {
                     let badge = match editing {
                         Some((_, Action::Install)) => "Installing…",
                         Some((_, Action::Remove)) => "Removing…",
-                        None if installed => "Installed",
+                        Some((_, Action::Update)) => "Updating…",
+                        None if installed && !self.plugin_store.updates.contains_key(&id) => "Installed",
                         None => "",
                     };
+                    let version = self.plugin_store.updates.get(&id);
                     let mut status = if !installed && !row.compatible {
                         "Needs a different Wisp version".to_owned()
                     } else {
@@ -890,16 +937,18 @@ impl Settings {
                         append_notice(&mut status, error);
                     }
                     let can_install = !installed && row.compatible && self.installed_plugins.is_some();
-                    let busy = self.plugin_store.editing.is_some();
+                    let can_update = installed && version.is_some();
                     let website = row.homepage.is_some();
-                    let install_button = can_install && editing.is_none();
-                    let buttons = if install_button { 72. } else { 0. } + if website { 82. } else { 0. };
+                    let edit_button = (can_install || can_update) && editing.is_none();
+                    let buttons = if edit_button { 72. } else { 0. } + if website { 82. } else { 0. };
                     let badge_width = if badge.is_empty() { 0. } else { 110. };
+                    let available = version.map(|version| format!("Version {version} available"));
+                    let description = available.as_deref().unwrap_or(row.description);
                     rows.push(
                         Control::new(
                             &format!("store-listing:{}", id.as_str()),
                             row.name,
-                            row.description,
+                            description,
                             Kind::PluginListing {
                                 author: row.author.into(),
                                 unofficial: row.channel == crate::plugins::store::Channel::Unofficial,
@@ -918,12 +967,17 @@ impl Settings {
                             id,
                             "Website",
                             74.,
-                            if install_button { 72. } else { 0. },
+                            if edit_button { 72. } else { 0. },
                             true,
                         ));
                     }
-                    if install_button {
-                        rows.push(plugin_button("store-install", id, "Install", 64., 0., !busy));
+                    if edit_button {
+                        let (action, label) = if can_update {
+                            ("browse-update", "Update")
+                        } else {
+                            ("store-install", "Install")
+                        };
+                        rows.push(plugin_button(action, id, label, 64., 0., !busy));
                     }
                 }
             }

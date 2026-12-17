@@ -1,5 +1,5 @@
 //! The plugin store: the public index in SumirSeth/wisp-plugins, and
-//! installing and removing packages from it.
+//! installing, updating, and removing packages from it.
 //!
 //! Every function that touches the network or disk blocks, so callers run it
 //! on a worker thread.
@@ -255,6 +255,17 @@ pub(crate) fn install(listing: &Listing, data: &Path) -> Result<(), String> {
     package::install_with(listing, data, download::get)
 }
 
+/// Checks the installed file names and hashes against a compatible listing.
+pub(crate) fn outdated(listing: &Listing, data: &Path) -> Result<bool, String> {
+    package::outdated(listing, data).map_err(|error| error.to_string())
+}
+
+/// Stages a verified replacement, stops the worker, and swaps packages.
+/// The caller can then refresh the running host. Config is untouched.
+pub(crate) fn update(listing: &Listing, data: &Path) -> Result<(), String> {
+    package::update_with(listing, data, download::get)
+}
+
 /// Stops the plugin if it is running, waits for its process to exit, and
 /// removes `<data>/plugins/<id>`, retrying briefly while its files are still
 /// in use. The caller then drops the plugin's enable flag and settings from the config.
@@ -264,3 +275,5 @@ pub(crate) fn uninstall(id: Id, data: &Path) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(super) use tests::update_running_fixture;
