@@ -2482,6 +2482,13 @@ impl Launcher {
                     }
                     changed |= !icons.is_empty() || self.command_state != *state;
                     let saver_changed = self.command_state.power_saver != state.power_saver;
+                    let art = |state: &commands::State| state.media.as_ref().and_then(|m| m.as_ref()?.art.clone());
+                    if let Some(old) = art(&self.command_state)
+                        && art(&state).as_ref() != Some(&old)
+                    {
+                        self.icons.remove(&old);
+                        self.renderer.forget_icon(&old);
+                    }
                     self.command_state = *state;
                     if saver_changed {
                         self.apply_theme();
@@ -3392,7 +3399,11 @@ impl Launcher {
         {
             open.widgets.push(surface::back_widget());
         }
+        // Without art, the app's icon. A logo in place of art is often the
+        // browser's, not the site's, so neither shows and the note does.
         if let Some(Some(media)) = &self.command_state.media
+            && media.art.is_none()
+            && !media.logo
             && let Some(app) = self.apps.iter().find(|app| app.name.eq_ignore_ascii_case(&media.app))
             && let Some(widget) = open
                 .widgets

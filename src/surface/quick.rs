@@ -321,6 +321,8 @@ mod tests {
             artist: "Artist".into(),
             app: "Player".into(),
             playing: true,
+            art: None,
+            logo: false,
         }));
         let playing = super::widgets(&state);
         assert_eq!(layout(&playing, width)[index(&playing, Slot::Media)], media_rect);
@@ -474,6 +476,8 @@ mod tests {
             artist: String::new(),
             app: String::new(),
             playing: true,
+            art: None,
+            logo: false,
         }));
         let widgets = widgets(&state);
         for (slot, action) in [
