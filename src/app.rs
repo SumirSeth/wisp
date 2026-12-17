@@ -2036,12 +2036,14 @@ impl Launcher {
                 let id = self
                     .file_search
                     .search(query, limit, exclude, self.config.file_search_everything);
+                // Keep the previous file rows until the new ones arrive, so the
+                // rows below the apps don't flicker and the launcher keeps its
+                // height on each keystroke. The id drops replies to older queries.
                 self.file_query = Some(FileQuery {
                     id,
                     text: query.into(),
                     limit,
                 });
-                self.file_results.clear();
             }
             Some(_) => {}
         }
