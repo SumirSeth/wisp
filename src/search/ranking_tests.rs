@@ -1038,50 +1038,65 @@ fn typing_and_backspacing_match_fresh_prefixes() {
 }
 
 #[test]
-#[ignore = "ranking: bare domain github.com is not recognised as a link"]
 fn bare_domain_is_a_url() {
-    let results = query_titles("github.com");
-    assert_eq!(results[0], "https://github.com", "titles: {results:?}");
     let apps = fake_apps();
     let state = ready_state();
     let config = Config::default();
     let history = History::default();
     let mut searcher = Searcher::new();
-    let items = launcher_results(&mut searcher, "github.com", &apps, &state, &config, &history);
-    assert_eq!(items[0].kind, Kind::Url);
-    assert_eq!(items[0].action, Action::Open("https://github.com".into()));
+    for query in ["github.com", "docs.example-site.org/path/to/file.pdf"] {
+        let items = launcher_results(&mut searcher, query, &apps, &state, &config, &history);
+        let url = format!("https://{query}");
+        assert_eq!(items[0].kind, Kind::Url, "{query}");
+        assert_eq!(items[0].title, url);
+        assert_eq!(items[0].action, Action::Open(url));
+        assert!(items.iter().any(|item| item.kind == Kind::Web));
+    }
+    for query in [
+        "sqrt(2)*10",
+        "3.14",
+        "notes.txt",
+        "report.PDF",
+        "git hub.com",
+        "a..com",
+        "bad-.com",
+        "lib.rs",
+        "main.go",
+        "setup.sh",
+    ] {
+        let items = launcher_results(&mut searcher, query, &apps, &state, &config, &history);
+        assert!(items.iter().all(|item| item.kind != Kind::Url), "{query}");
+        assert!(items.iter().any(|item| item.kind == Kind::Web));
+    }
 }
 
 #[test]
-#[ignore = "ranking: obs ranks Obsidian above OBS Studio on a shorter-name tie-break"]
 fn obs_acronym_prefers_obs_studio() {
     let results = query_titles("obs");
     assert_eq!(results[0], "OBS Studio", "titles: {results:?}");
 }
 
 #[test]
-#[ignore = "ranking: README's term$ example finds no app because Windows Terminal ends in 'terminal'"]
-fn readme_term_suffix_example_finds_windows_terminal() {
-    let results = query_titles("term$");
+fn terminal_suffix_finds_windows_terminal() {
+    let results = query_titles("terminal$");
     assert_eq!(results[0], "Windows Terminal", "titles: {results:?}");
+    let results = query_titles("pad$");
+    assert_eq!(results[0], "Notepad", "titles: {results:?}");
 }
 
 #[test]
-#[ignore = "ranking: transposed-letter typo discrod returns only a web search, not Discord"]
 fn transposed_typo_finds_discord() {
     let results = query_titles("discrod");
     assert_eq!(results[0], "Discord", "titles: {results:?}");
 }
 
 #[test]
-#[ignore = "ranking: transposed-letter typo notepda returns only a web search, not Notepad"]
 fn transposed_typo_finds_notepad() {
     let results = query_titles("notepda");
     assert_eq!(results[0], "Notepad", "titles: {results:?}");
 }
 
 #[test]
-#[ignore = "ranking: term fuzzy-matches Character Map across words"]
 fn term_does_not_match_character_map() {
     let results = query_titles("term");
     assert_eq!(
@@ -1096,7 +1111,6 @@ fn term_does_not_match_character_map() {
 }
 
 #[test]
-#[ignore = "ranking: steam fuzzy-matches Microsoft Teams across words"]
 fn steam_does_not_match_microsoft_teams() {
     let results = query_titles("steam");
     assert_eq!(
@@ -1111,7 +1125,6 @@ fn steam_does_not_match_microsoft_teams() {
 }
 
 #[test]
-#[ignore = "ranking: vlc fuzzy-matches Visual Studio Code, which is not related to VLC"]
 fn vlc_does_not_match_visual_studio_code() {
     let results = query_titles("vlc");
     assert_eq!(
