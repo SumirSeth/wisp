@@ -1,5 +1,4 @@
 use super::*;
-use windows::Win32::UI::Shell::*;
 const PRESETS: [&str; 9] = [
     "#000000FF",
     "#0F172ABF",
@@ -11,6 +10,51 @@ const PRESETS: [&str; 9] = [
     "#B45309BF",
     "#475569BF",
 ];
+fn append_notice(text: &mut String, notice: &str) {
+    if !text.is_empty() {
+        text.push('\n');
+    }
+    text.push_str(notice);
+}
+
+fn plugin_button(action: &str, id: PluginId, label: &'static str, width: f32, offset: f32, enabled: bool) -> Control {
+    Control::new(
+        &format!("{action}:{}", id.as_str()),
+        "",
+        "",
+        Kind::PluginButton {
+            label,
+            width,
+            offset,
+            destructive: false,
+        },
+        enabled,
+    )
+}
+
+fn plugin_prompt(rows: &mut Vec<Control>, id: PluginId, text: &str, confirm: &'static str, destructive: bool) {
+    rows.push(Control::new(
+        &format!("store-prompt:{}", id.as_str()),
+        text,
+        "",
+        Kind::PluginPrompt,
+        true,
+    ));
+    rows.push(Control::new(
+        &format!("store-confirm:{}", id.as_str()),
+        "",
+        "",
+        Kind::PluginButton {
+            label: confirm,
+            width: 72.,
+            offset: 0.,
+            destructive,
+        },
+        true,
+    ));
+    rows.push(plugin_button("store-cancel", id, "Cancel", 68., 80., true));
+}
+
 impl Settings {
     pub(super) fn page_rows(&self, page: usize, rows: &mut Vec<Control>) {
         if let Some(step) = self.welcome {
@@ -22,7 +66,6 @@ impl Settings {
             DOCK => self.dock_rows(rows),
             LAUNCHER => self.launcher_rows(rows),
             APPEARANCE => self.appearance_rows(rows),
-            PLUGINS => self.plugin_rows(rows),
             ABOUT => self.about_rows(rows),
             _ => {}
         }
@@ -558,8 +601,14 @@ impl Settings {
         }
     }
 
-    fn plugin_rows(&self, rows: &mut Vec<Control>) {
-        if plugins::disabled() {
+    pub(super) fn plugin_rows(&self, rows: &mut Vec<Control>, query: &str) {
+        use plugin_store::{Action, Browse};
+
+        let installed_start = rows.len();
+        let on_page = self.page == PLUGINS;
+        let heading = if on_page { "Installed" } else { "Installed plugins" };
+        rows.push(Control::new("group:installed", heading, "", Kind::Heading, true));
+        if plugins::disabled() && query.is_empty() {
             rows.push(Control::new(
                 "plugins-off",
                 "Plugins are off for this run.",
@@ -570,7 +619,7 @@ impl Settings {
         }
         if let Some(installed) = &self.installed_plugins {
             let listing = plugins::listing(installed, &self.config.plugins, &self.plugin_failures);
-            if listing.is_empty() {
+            if listing.is_empty() && query.is_empty() {
                 rows.push(Control::new(
                     "plugins-empty",
                     "No plugins installed.",
@@ -579,30 +628,166 @@ impl Settings {
                     true,
                 ));
             }
-            for plugin in listing {
-                let mut hint = plugin.description.to_owned();
-                if let Some(status) = plugin.status {
-                    if !hint.is_empty() {
-                        hint.push('\n');
-                    }
-                    hint.push_str(status.message());
+            for row in listing {
+                let mut hint = row.description.to_owned();
+                if let Some(status) = row.status {
+                    append_notice(&mut hint, status.message());
                 }
+                let id = PluginId::parse(row.id);
+                // Match against the regular row even while its actions and text change.
+                let toggle_id = format!("plugin:{}", row.id);
+                let toggle = Control::new(&toggle_id, row.name, &hint, Kind::Toggle(row.enabled), true);
+                if !query.is_empty() && !toggle.matches(query) {
+                    continue;
+                }
+                let Some(id) = id else {
+                    rows.push(toggle);
+                    continue;
+                };
+                if self.plugin_store.editing == Some((id, Action::Remove)) {
+                    rows.push(Control::new(&toggle_id, row.name, "Removing…", Kind::Heading, true));
+                    continue;
+                }
+                if self
+                    .plugin_store
+                    .confirmation
+                    .is_some_and(|prompt| prompt.id == id && prompt.action == Action::Remove)
+                {
+                    plugin_prompt(rows, id, &format!("Remove {}?", row.name), "Remove", true);
+                    continue;
+                }
+                if let Some(error) = self.plugin_store.errors.get(&id) {
+                    append_notice(&mut hint, error);
+                }
+                let busy = self.plugin_store.editing.is_some();
+                rows.push(
+                    Control::new(
+                        &toggle_id,
+                        row.name,
+                        &hint,
+                        Kind::Toggle(row.enabled),
+                        !self.plugin_store.editing.is_some_and(|(active, _)| active == id),
+                    )
+                    .reserve_trailing(136.),
+                );
+                rows.push(plugin_button("store-remove", id, "Uninstall", 78., 46., !busy));
+            }
+        } else if query.is_empty() {
+            rows.push(Control::new(
+                "plugins-scanning",
+                "Looking for installed plugins…",
+                "",
+                Kind::Heading,
+                true,
+            ));
+        }
+        let folder = Control::new("open-plugins", "", "", Kind::Button("Open plugins folder".into()), true);
+        if query.is_empty() || folder.matches(query) {
+            rows.push(folder);
+        }
+        if rows.len() == installed_start + 1 {
+            rows.pop();
+        }
+
+        let browse_start = rows.len();
+        let heading = if on_page { "Browse" } else { "Browse plugins" };
+        rows.push(Control::new("group:browse", heading, "", Kind::Heading, true));
+        match &self.plugin_store.browse {
+            Browse::Idle | Browse::Loading if query.is_empty() => rows.push(Control::new(
+                "store-loading",
+                "Loading plugins…",
+                "",
+                Kind::Heading,
+                true,
+            )),
+            Browse::Failed if query.is_empty() || self.page == PLUGINS => rows.push(Control::new(
+                "store-retry",
+                "Couldn't load plugins.",
+                "",
+                Kind::Button("Try again".into()),
+                true,
+            )),
+            Browse::Ready(index) => {
+                for row in index.search(query) {
+                    let id = row.id;
+                    if self
+                        .plugin_store
+                        .confirmation
+                        .is_some_and(|prompt| prompt.id == id && prompt.action == Action::Install)
+                    {
+                        plugin_prompt(
+                            rows,
+                            id,
+                            &format!("Made by {}, not checked by Wisp. Install?", row.author),
+                            "Install",
+                            false,
+                        );
+                        continue;
+                    }
+                    let installed = self
+                        .installed_plugins
+                        .as_ref()
+                        .is_some_and(|packages| packages.contains_key(id.as_str()));
+                    let editing = self.plugin_store.editing.filter(|(active, _)| *active == id);
+                    let status = match editing {
+                        Some((_, Action::Install)) => "Installing…",
+                        Some((_, Action::Remove)) => "Removing…",
+                        None if installed => "Installed",
+                        None if !row.compatible => "Needs a different Wisp version",
+                        None => "",
+                    };
+                    let mut status = status.to_owned();
+                    if let Some(error) = self.plugin_store.errors.get(&id) {
+                        append_notice(&mut status, error);
+                    }
+                    let can_install = !installed && row.compatible && self.installed_plugins.is_some();
+                    let busy = self.plugin_store.editing.is_some();
+                    let website = row.homepage.is_some();
+                    let buttons = if can_install { 72. } else { 0. } + if website { 82. } else { 0. };
+                    rows.push(
+                        Control::new(
+                            &format!("store-listing:{}", id.as_str()),
+                            row.name,
+                            row.description,
+                            Kind::PluginListing {
+                                author: row.author.into(),
+                                unofficial: row.channel == crate::plugins::store::Channel::Unofficial,
+                                status,
+                            },
+                            true,
+                        )
+                        .reserve_trailing(buttons),
+                    );
+                    if website {
+                        rows.push(plugin_button(
+                            "store-homepage",
+                            id,
+                            "Website",
+                            74.,
+                            if can_install { 72. } else { 0. },
+                            true,
+                        ));
+                    }
+                    if can_install && editing.is_none() {
+                        rows.push(plugin_button("store-install", id, "Install", 64., 0., !busy));
+                    }
+                }
+            }
+            _ => {}
+        }
+        if rows.len() == browse_start + 1 {
+            if query.is_empty() {
                 rows.push(Control::new(
-                    &format!("plugin:{}", plugin.id),
-                    plugin.name,
-                    &hint,
-                    Kind::Toggle(plugin.enabled),
+                    "store-empty",
+                    "No plugins to browse.",
+                    "",
+                    Kind::Heading,
                     true,
                 ));
+            } else {
+                rows.pop();
             }
         }
-        rows.push(Control::new(
-            "open-plugins",
-            "",
-            "",
-            Kind::Button("Open plugins folder".into()),
-            true,
-        ));
     }
 
     fn about_rows(&self, rows: &mut Vec<Control>) {
@@ -814,20 +999,14 @@ impl Settings {
                 }
             }
             "source" | "release-notes" => {
-                let url = windows::core::HSTRING::from(if c.id == "source" {
+                let url = if c.id == "source" {
                     "https://github.com/SumirSeth/wisp"
                 } else {
                     "https://github.com/SumirSeth/wisp/releases/latest"
-                });
-                unsafe {
-                    ShellExecuteW(
-                        Some(self.hwnd),
-                        windows::core::w!("open"),
-                        PCWSTR(url.as_ptr()),
-                        None,
-                        None,
-                        SW_SHOWNORMAL,
-                    );
+                };
+                if let Err(error) = system::open_link(self.hwnd, url) {
+                    self.error = Some(error);
+                    self.rebuild();
                 }
             }
             "back" | "next" => {

@@ -18,6 +18,18 @@ pub enum Kind {
     Button(String),
     Link(String),
     Heading,
+    PluginListing {
+        author: String,
+        unofficial: bool,
+        status: String,
+    },
+    PluginPrompt,
+    PluginButton {
+        label: &'static str,
+        width: f32,
+        offset: f32,
+        destructive: bool,
+    },
 }
 #[derive(Clone)]
 pub struct Control {
@@ -31,6 +43,7 @@ pub struct ControlData {
     pub label: String,
     pub hint: String,
     pub kind: Kind,
+    pub trailing: f32,
 }
 impl Deref for Control {
     type Target = ControlData;
@@ -47,6 +60,7 @@ impl Control {
                 label: label.into(),
                 hint: hint.into(),
                 kind,
+                trailing: 0.,
             }),
             enabled,
             rect: D2D_RECT_F::default(),
@@ -65,6 +79,11 @@ impl Control {
                 .is_some_and(|id| matched(id, query).is_some())
     }
 
+    pub fn reserve_trailing(mut self, width: f32) -> Self {
+        Rc::make_mut(&mut self.data).trailing = width;
+        self
+    }
+
     pub fn set_slider_value(&mut self, value: i64) {
         if let Kind::Slider { value: shown, .. } = &mut Rc::make_mut(&mut self.data).kind {
             *shown = value;
@@ -72,7 +91,11 @@ impl Control {
     }
 
     pub fn focusable(&self) -> bool {
-        self.enabled && !matches!(self.kind, Kind::Heading)
+        self.enabled
+            && !matches!(
+                self.kind,
+                Kind::Heading | Kind::PluginListing { .. } | Kind::PluginPrompt
+            )
     }
 }
 pub const SIDEBAR: f32 = 184.;
@@ -108,6 +131,11 @@ pub fn layout(controls: &mut [Control], width: f32, welcome: bool) -> f32 {
             c.rect = rect(main, y + 4., left - 8., y + 34.);
             continue;
         }
+        if let Kind::PluginButton { width, offset, .. } = c.kind {
+            let right = previous.right - offset;
+            c.rect = right_field(&rect(previous.left, previous.top, right, previous.bottom), width, 28.);
+            continue;
+        }
         if inline(&c.id) {
             c.rect = if matches!(c.id.as_str(), "record" | "record_dock") {
                 right_field(&previous, 120., 28.)
@@ -133,7 +161,12 @@ pub fn layout(controls: &mut [Control], width: f32, welcome: bool) -> f32 {
             continue;
         }
         channel = 0;
-        let height = match c.kind {
+        let height = match &c.kind {
+            Kind::PluginListing { status, .. } if status.contains('\n') || status.chars().count() > 65 => 130.,
+            Kind::PluginListing { status, .. } if !status.is_empty() => 98.,
+            Kind::PluginListing { .. } => 76.,
+            Kind::PluginPrompt if c.label.chars().count() > 64 || right - left < 360. => 84.,
+            Kind::PluginPrompt => 62.,
             Kind::Heading if c.label.len() > 100 => 74.,
             Kind::Text(_) if matches!(c.id.as_str(), "search_url" | "folder") => 84.,
             _ if c.hint.contains('\n') => 90.,

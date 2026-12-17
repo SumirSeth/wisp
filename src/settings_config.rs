@@ -1,6 +1,8 @@
 //! Read the latest config before each edit, then replace it atomically.
 
-use std::path::PathBuf;
+use std::{path::PathBuf, sync::Mutex};
+
+static EDIT: Mutex<()> = Mutex::new(());
 
 use toml_edit::{DocumentMut, Item, Table, Value};
 
@@ -75,6 +77,7 @@ impl Store {
 
     pub fn set(&self, key: &str, value: Value) -> Result<Config, String> {
         validate_edit(key, &value)?;
+        let _edit = EDIT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let text = self.text()?;
         // Refuse to replace a config the launcher cannot read.
         let current = parse(&text)?;
@@ -113,8 +116,25 @@ impl Store {
     }
 
     pub fn set_plugin(&self, id: &str, enabled: bool) -> Result<Config, String> {
+        self.edit_plugin(id, Some(enabled), false).map(|(config, _)| config)
+    }
+
+    pub fn disable_plugin_if_enabled(&self, id: &str) -> Result<bool, String> {
+        self.edit_plugin(id, Some(false), true).map(|(_, changed)| changed)
+    }
+
+    pub fn remove_plugin(&self, id: &str) -> Result<(), String> {
+        self.edit_plugin(id, None, false).map(|_| ())
+    }
+
+    fn edit_plugin(&self, id: &str, value: Option<bool>, only_enabled: bool) -> Result<(Config, bool), String> {
+        let _edit = EDIT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let text = self.text()?;
-        parse(&text)?;
+        let config = parse(&text)?;
+        let current = config.plugins.get(id).copied();
+        if current == value || (only_enabled && current != Some(true)) {
+            return Ok((config, false));
+        }
         let mut doc: DocumentMut = text
             .parse()
             .map_err(|error| format!("Cannot parse config.toml: {error}"))?;
@@ -122,8 +142,12 @@ impl Store {
         let table = plugins
             .as_table_like_mut()
             .ok_or("The plugins setting must be a table.")?;
-        write::replace(table, id, enabled.into());
-        self.save_document(&doc)
+        if let Some(enabled) = value {
+            write::replace(table, id, enabled.into());
+        } else {
+            table.remove(id);
+        }
+        self.save_document(&doc).map(|config| (config, true))
     }
 
     fn save_document(&self, doc: &DocumentMut) -> Result<Config, String> {

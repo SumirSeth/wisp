@@ -45,6 +45,7 @@ struct Formats {
     body: IDWriteTextFormat,
     small: IDWriteTextFormat,
     hint: IDWriteTextFormat,
+    prompt: IDWriteTextFormat,
     center: IDWriteTextFormat,
     number: IDWriteTextFormat,
     title: IDWriteTextFormat,
@@ -61,6 +62,8 @@ impl Formats {
             let hint = text(12.5, DWRITE_FONT_WEIGHT_NORMAL)?;
             hint.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP)?;
             hint.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR)?;
+            let prompt = text(14.5, DWRITE_FONT_WEIGHT_MEDIUM)?;
+            prompt.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP)?;
             let center = text(12.5, DWRITE_FONT_WEIGHT_MEDIUM)?;
             center.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
             let number = text(12.5, DWRITE_FONT_WEIGHT_NORMAL)?;
@@ -70,6 +73,7 @@ impl Formats {
                 body,
                 small,
                 hint,
+                prompt,
                 center,
                 number,
                 title: display(58.)?,
@@ -478,7 +482,7 @@ impl Canvas<'_> {
                 previous = false;
                 continue;
             }
-            let inline = controls::inline(&c.id);
+            let inline = controls::inline(&c.id) || matches!(c.kind, Kind::PluginButton { .. });
             let channel = controls::is_channel(&c.id);
             if r.bottom >= HEADER && r.top < scene.size.1 {
                 if previous && !inline && (!channel || !in_channel_row) {
@@ -507,10 +511,64 @@ impl Canvas<'_> {
         let p = &self.palette;
         let fg = if c.enabled { &p.text } else { &p.placeholder };
         let mid = (r.top + r.bottom) / 2.;
-        let mut content_left = r.right + 12.;
+        let mut content_left = r.right + 12. - c.trailing;
         let mut label_top = mid - if c.hint.is_empty() { 10. } else { 22. };
 
         match &c.kind {
+            Kind::PluginListing {
+                author,
+                unofficial,
+                status,
+            } => {
+                let label_right = r.right - c.trailing;
+                self.row_text(
+                    &c.label,
+                    rect(r.left, r.top + 7., label_right, r.top + 29.),
+                    &self.fm.body,
+                    fg,
+                );
+                let mut author_left = r.left;
+                if *unofficial {
+                    let tag = rect(r.left, r.top + 31., r.left + 64., r.top + 50.);
+                    self.fill(tag, 5., &p.divider);
+                    self.text("Unofficial", tag, &self.fm.center, &p.subtext);
+                    author_left = tag.right + 8.;
+                }
+                self.row_text(
+                    author,
+                    rect(author_left, r.top + 30., label_right, r.top + 51.),
+                    &self.fm.small,
+                    &p.subtext,
+                );
+                self.row_text(
+                    &c.hint,
+                    rect(r.left, r.top + 52., r.right, r.top + 71.),
+                    &self.fm.small,
+                    &p.subtext,
+                );
+                self.row_text(
+                    status,
+                    rect(r.left, r.top + 73., r.right, r.bottom - 4.),
+                    &self.fm.hint,
+                    &p.subtext,
+                );
+                return Ok(());
+            }
+            Kind::PluginPrompt => {
+                self.row_text(
+                    &c.label,
+                    rect(r.left, r.top + 6., r.right - 164., r.bottom - 6.),
+                    &self.fm.prompt,
+                    fg,
+                );
+                return Ok(());
+            }
+            Kind::PluginButton { label, destructive, .. } => {
+                self.chip(r, 7.);
+                let red = color(if self.dark { 0xF4A4A2 } else { 0x9E2A2A }, 1.);
+                self.text(label, r, &self.fm.center, if *destructive { &red } else { fg });
+                return Ok(());
+            }
             Kind::Heading if c.hint.is_empty() => {
                 self.row_text(
                     &c.label,
@@ -551,7 +609,7 @@ impl Canvas<'_> {
             }
             Kind::Toggle(on) => {
                 let track = controls::right_field(&r, 34., 20.);
-                content_left = track.left;
+                content_left = content_left.min(track.left);
                 let accent = if c.enabled { &p.accent } else { fg };
                 let fill = if *on { accent } else { &p.divider };
                 self.fill(track, 10., fill);

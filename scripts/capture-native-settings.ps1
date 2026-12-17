@@ -1,5 +1,8 @@
-param([Parameter(Mandatory=$true)][string]$Exe,[Parameter(Mandatory=$true)][string]$Name,[switch]$Native,[int]$Wheel=0,[ValidateSet("general","dock","launcher","appearance","search","plugins","about")][string]$Page="general",[switch]$Welcome,[switch]$Advanced,[switch]$Picker,[ValidateSet("none","latest","available","error")][string]$UpdateState="none",[int]$Tab=0,[ValidateSet(0,96,144)][int]$Dpi=0)
+param([Parameter(Mandatory=$true)][string]$Exe,[Parameter(Mandatory=$true)][string]$Name,[switch]$Native,[int]$Wheel=0,[ValidateSet("general","dock","launcher","appearance","search","plugins","about")][string]$Page="general",[switch]$Welcome,[switch]$Advanced,[switch]$Picker,[ValidateSet("none","latest","available","error")][string]$UpdateState="none",[int]$Tab=0,[ValidateSet(0,96,144)][int]$Dpi=0,[ValidateSet("none","browse","search","remove-confirm","unofficial-confirm","installing","load-failure")][string]$PluginStoreState="none")
 $ErrorActionPreference='Stop'
+if($PluginStoreState -ne 'none' -and (!$Native -or $Page -ne 'plugins' -or $Welcome)) {
+ throw 'Plugin store captures require -Native -Page plugins.'
+}
 Add-Type -AssemblyName System.Drawing
 if (-not ('SettingsWindowCapture' -as [type])) {
 Add-Type @'
@@ -15,14 +18,15 @@ public static class SettingsWindowCapture {
  [DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr hwnd,uint message,IntPtr wparam,IntPtr lparam);
  [DllImport("user32.dll")] public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
  [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr hwnd);
+ [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr hwnd,IntPtr after,int x,int y,int width,int height,uint flags);
  [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr hwnd,IntPtr dc,uint flags);
 }
 '@
 }
-$shots=Join-Path $PSScriptRoot '../target/native-settings-shots'
+$shots=Join-Path $PSScriptRoot $(if($PluginStoreState -eq 'none') {'../target/native-settings-shots'} else {'../target/plugin-store-shots'})
 New-Item -ItemType Directory -Force $shots | Out-Null
 foreach($theme in 'dark','light') {
- $root=Join-Path $shots "$Name-$theme-data"
+ $root=[IO.Path]::GetFullPath((Join-Path $shots "$Name-$theme-data"))
  $data=Join-Path $root 'wisp';New-Item -ItemType Directory -Force $data | Out-Null
  $config=Join-Path $data 'config.toml'
  $text=Get-Content (Join-Path $PSScriptRoot '../src/default-config.toml') -Raw
@@ -35,8 +39,22 @@ foreach($theme in 'dark','light') {
  $start.UseShellExecute=$false
  $start.RedirectStandardError=$true
  $start.EnvironmentVariables['APPDATA']=$root
+ if($PluginStoreState -ne 'none') {
+  $start.EnvironmentVariables['LOCALAPPDATA']=$root
+  $start.EnvironmentVariables['WISP_PLUGIN_STORE_FIXTURE']=if($PluginStoreState -eq 'load-failure') {'failed'} else {'ready'}
+  $package=Join-Path $data 'plugins/media@wisp'
+  New-Item -ItemType Directory -Force $package | Out-Null
+  [IO.File]::WriteAllText((Join-Path $package 'plugin.toml'), @'
+id = 'media@wisp'
+api = '0.1'
+name = 'Media'
+description = 'What is playing in the dock.'
+extension = 'tray-flyout'
+presentation = 'list'
+'@)
+ }
  $start.EnvironmentVariables['WISP_RELEASE_URL']='file:///nonexistent-native-settings-fixture.json'
- $start.Arguments=if($Native) {"--settings --config `"$config`" --page $Page"} else {"--page $Page"}
+ $start.Arguments=if($Native) {"--settings-native-preview --config `"$config`" --page $Page"} else {"--page $Page"}
  if($Native -and $Dpi) {$start.Arguments += " --dpi $Dpi"}
  if($Welcome) {$start.Arguments += " --welcome"}
  if($UpdateState -ne 'none') {
@@ -51,11 +69,38 @@ foreach($theme in 'dark','light') {
  $process=[Diagnostics.Process]::Start($start)
  $previousDpiContext=[SettingsWindowCapture]::SetThreadDpiAwarenessContext([IntPtr](-4))
  try {
-  Start-Sleep -Seconds $(if($Native) {1} else {12})
+  if(!$Native) {Start-Sleep -Seconds 12}
   $script:settingsCaptureHandle=[IntPtr]::Zero
   $ownedProcess=$process.Id
-  [SettingsWindowCapture]::EnumWindows({param($h,$p) [uint32]$windowProcess=0;[void][SettingsWindowCapture]::GetWindowThreadProcessId($h,[ref]$windowProcess);if($windowProcess -eq $ownedProcess -and [SettingsWindowCapture]::IsWindowVisible($h)) {$script:settingsCaptureHandle=$h;return $false};return $true},[IntPtr]::Zero) | Out-Null
-  if($script:settingsCaptureHandle -eq [IntPtr]::Zero) {if(!$process.HasExited) {$process.Kill();$process.WaitForExit()};throw "No Settings window for process $ownedProcess (exited=$($process.HasExited)). $($process.StandardError.ReadToEnd())"}
+  $deadline=[DateTime]::UtcNow.AddSeconds(8)
+  do {
+   [SettingsWindowCapture]::EnumWindows({param($h,$p) [uint32]$windowProcess=0;[void][SettingsWindowCapture]::GetWindowThreadProcessId($h,[ref]$windowProcess);if($windowProcess -eq $ownedProcess -and [SettingsWindowCapture]::IsWindowVisible($h)) {$script:settingsCaptureHandle=$h;return $false};return $true},[IntPtr]::Zero) | Out-Null
+   if($script:settingsCaptureHandle -ne [IntPtr]::Zero -or $process.HasExited) {break}
+   Start-Sleep -Milliseconds 150
+  } while([DateTime]::UtcNow -lt $deadline)
+  if($script:settingsCaptureHandle -eq [IntPtr]::Zero) {if(!$process.HasExited) {$process.Kill();$process.WaitForExit()};throw "No Settings window for process $ownedProcess (exit code $($process.ExitCode)). $($process.StandardError.ReadToEnd())"}
+  if($Native) {Start-Sleep -Milliseconds 400}
+  if($PluginStoreState -ne 'none') {
+   # Resize and send input only to the window owned by the capture process.
+   $bounds=New-Object SettingsWindowCapture+Rect
+   [void][SettingsWindowCapture]::GetWindowRect($script:settingsCaptureHandle,[ref]$bounds)
+   $scale=[SettingsWindowCapture]::GetDpiForWindow($script:settingsCaptureHandle)/96.0
+   [void][SettingsWindowCapture]::SetWindowPos($script:settingsCaptureHandle,[IntPtr]::Zero,0,0,($bounds.Right-$bounds.Left),[int](740 * $scale),0x16)
+   $steps=switch($PluginStoreState) {
+    'search' {1}
+    'remove-confirm' {9}
+    'installing' {12}
+    'unofficial-confirm' {14}
+    default {0}
+   }
+   for($k=0;$k -lt $steps;$k++) {[void][SettingsWindowCapture]::PostMessageW($script:settingsCaptureHandle,0x0100,[IntPtr]9,[IntPtr]::Zero)}
+   if($PluginStoreState -eq 'search') {
+    foreach($letter in 'Media'.ToCharArray()) {[void][SettingsWindowCapture]::PostMessageW($script:settingsCaptureHandle,0x0102,[IntPtr][int]$letter,[IntPtr]::Zero)}
+   } elseif($steps) {
+    [void][SettingsWindowCapture]::PostMessageW($script:settingsCaptureHandle,0x0100,[IntPtr]13,[IntPtr]::Zero)
+   }
+   Start-Sleep -Milliseconds 250
+  }
   if($Advanced -and !$Native -and $Page -eq 'appearance') {
    # Messages go only to the window owned by the child process above.
    $x=400;$y=if($Native){290}else{250}

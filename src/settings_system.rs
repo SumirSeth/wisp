@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use windows::{
     Win32::{
-        Foundation::{LPARAM, WPARAM},
+        Foundation::{HWND, LPARAM, WPARAM},
         System::Diagnostics::ToolHelp::*,
         UI::{Shell::ShellExecuteW, WindowsAndMessaging::*},
     },
@@ -106,6 +106,18 @@ pub fn open_plugins_folder(data: &Path) -> Result<(), String> {
     };
     if result.0 as isize <= 32 {
         return Err("Cannot open the plugins folder.".into());
+    }
+    Ok(())
+}
+
+pub fn open_link(hwnd: HWND, url: &str) -> Result<(), String> {
+    if !(url.starts_with("https://") || url.starts_with("http://")) || url.contains(char::is_control) {
+        return Err("Invalid homepage address.".into());
+    }
+    let url = windows::core::HSTRING::from(url);
+    let result = unsafe { ShellExecuteW(Some(hwnd), w!("open"), PCWSTR(url.as_ptr()), None, None, SW_SHOWNORMAL) };
+    if result.0 as isize <= 32 {
+        return Err("Couldn't open the link.".into());
     }
     Ok(())
 }
