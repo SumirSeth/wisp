@@ -1,0 +1,135 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>changelog. wisp</title>
+<meta name="description" content="What changed in each Wisp release.">
+<meta name="theme-color" content="#efeeea">
+<link rel="icon" href="icon.svg">
+<link rel="preconnect" href="https://api.fontshare.com">
+<link href="https://api.fontshare.com/v2/css?f[]=satoshi@400,500,700,900&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="wrap">
+  <nav>
+    <a class="mark" href="./"><img src="icon.svg" alt="">wisp.</a>
+    <ul>
+      <li><a href="plugins.html">plugins</a></li>
+      <li><a href="changelog.html" aria-current="page">changelog</a></li>
+      <li><a href="https://github.com/SumirSeth/wisp">github</a></li>
+      <li><a href="https://github.com/SumirSeth/wisp/releases/latest" data-download>download</a></li>
+    </ul>
+  </nav>
+
+  <header class="hero">
+    <h1 class="word small" aria-label="changelog."><span style="--i:0">c</span><span style="--i:1">h</span><span style="--i:2">a</span><span style="--i:3">n</span><span style="--i:4">g</span><span style="--i:5">e</span><span style="--i:6">l</span><span style="--i:7">o</span><span style="--i:8">g</span><span style="--i:9">.</span></h1>
+  </header>
+
+  <main id="log" class="log" aria-live="polite"></main>
+
+  <footer class="site">
+    <span class="made">made with <i aria-label="love">♥</i> by <a href="https://sumirseth.com">sumir seth</a></span>
+    <nav>
+      <a href="./">Wisp</a>
+      <a href="plugins.html">Plugins</a>
+      <a href="https://github.com/SumirSeth/wisp">GitHub</a>
+      <a href="https://github.com/SumirSeth/wisp/blob/main/LICENSE">MIT</a>
+    </nav>
+  </footer>
+</div>
+
+<script src="site.js" defer></script>
+<script>
+// CHANGELOG.md from the repository, read live and drawn here.
+const SOURCE = 'https://raw.githubusercontent.com/SumirSeth/wisp/main/CHANGELOG.md'
+const REPO = 'https://github.com/SumirSeth/wisp'
+const log = document.getElementById('log')
+
+const esc = s => s.replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c])
+
+// The changelog uses a small part of Markdown: **bold**, `code`, [links](https://…),
+// issue numbers and @names.
+function inline(text) {
+  const code = []
+  let html = esc(text).replace(/`([^`]+)`/g, (_, c) => `\u0000${code.push(c) - 1}\u0000`)
+  html = html
+    .replace(/\[([^\]]+)\]\((https:\/\/[^)\s]+)\)/g, '<a href="$2">$1</a>')
+    .replace(/\*\*([^*]+)\*\*/g, '<b>$1</b>')
+    .replace(/(^|[\s(,])#(\d+)\b/g, `$1<a href="${REPO}/issues/$2">#$2</a>`)
+    .replace(/(^|[\s(])@([A-Za-z0-9-]+)/g, '$1<a href="https://github.com/$2">@$2</a>')
+  return html.replace(/\u0000(\d+)\u0000/g, (_, i) => `<code>${code[i]}</code>`)
+}
+
+// Pictures are HTML <img> tags. Keep only GitHub-hosted ones, with their alt text.
+function picture(tag) {
+  const attr = name => (tag.match(new RegExp(`${name}="([^"]*)"`)) || [])[1]
+  const src = attr('src')
+  if (!src || !src.startsWith(`${REPO}/raw/`)) return ''
+  const width = Math.min(+attr('width') || 600, 720)
+  return `<img src="${esc(src)}" alt="${esc(attr('alt') || '')}" width="${width}" loading="lazy">`
+}
+
+function render(markdown) {
+  const releases = []
+  let release, section, item
+  for (const line of markdown.replace(/\r/g, '').split('\n')) {
+    let m
+    if ((m = line.match(/^## (.+?)(?: - (\d{4}-\d{2}-\d{2}))?\s*$/))) {
+      releases.push(release = { name: m[1], date: m[2], sections: [] })
+      section = item = null
+    } else if (!release) {
+      continue
+    } else if ((m = line.match(/^### (.+)/))) {
+      release.sections.push(section = { title: m[1], items: [], text: [] })
+      item = null
+    } else if ((m = line.match(/^- (.+)/))) {
+      if (!section) release.sections.push(section = { title: '', items: [], text: [] })
+      section.items.push(item = { html: inline(m[1]), extra: [] })
+    } else if ((m = line.match(/^\s*(<img [^>]+>)/))) {
+      const img = picture(m[1])
+      if (img && item) item.extra.push(img)
+      else if (img && section) section.text.push(img)
+    } else if (line.trim() && item) {
+      item.extra.push(`<p>${inline(line.trim())}</p>`)
+    } else if (line.trim()) {
+      if (!section) release.sections.push(section = { title: '', items: [], text: [] })
+      section.text.push(`<p>${inline(line.trim())}</p>`)
+    }
+  }
+
+  const date = d => d && new Date(d + 'T00:00').toLocaleDateString('en-GB', { day: 'numeric', month: 'long', year: 'numeric' })
+  log.innerHTML = releases.filter(r => r.sections.length).map((r, i) => {
+    const version = r.name.match(/^\d+\.\d+\.\d+/)
+    const id = version ? 'v' + version[0] : r.name.toLowerCase().replace(/\W+/g, '-')
+    return `<article class="release" id="${esc(id)}" style="--i:${Math.min(i, 6)}">
+      <header>
+        <h2><a href="#${esc(id)}">${esc(r.name)}</a></h2>
+        ${r.date ? `<time datetime="${r.date}">${date(r.date)}</time>` : ''}
+        ${version ? `<a class="tag-link" href="${REPO}/releases/tag/v${version[0]}">Release</a>` : ''}
+      </header>
+      <div>${r.sections.map(s => `
+        ${s.title ? `<h3>${esc(s.title)}</h3>` : ''}
+        ${s.text.join('')}
+        ${s.items.length ? `<ul>${s.items.map(it => `<li>${it.html}${it.extra.join('')}</li>`).join('')}</ul>` : ''}
+      `).join('')}</div>
+    </article>`
+  }).join('')
+  if (location.hash) document.getElementById(location.hash.slice(1))?.scrollIntoView()
+}
+
+function load() {
+  log.innerHTML = ''
+  fetch(SOURCE, { cache: 'no-cache' })
+    .then(r => r.ok ? r.text() : Promise.reject())
+    .then(render)
+    .catch(() => {
+      log.innerHTML = `<p class="empty">Couldn’t load the changelog.<button type="button">Try again</button> Or read it on <a href="${REPO}/blob/main/CHANGELOG.md">GitHub</a>.</p>`
+      log.querySelector('button').onclick = load
+    })
+}
+load()
+</script>
+</body>
+</html>
