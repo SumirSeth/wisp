@@ -19,6 +19,7 @@
     <a class="mark" href="./"><img src="icon.svg" alt="">wisp.</a>
     <ul>
       <li><a href="plugins.html">plugins</a></li>
+      <li><a href="changelog.html">changelog</a></li>
       <li><a href="https://github.com/SumirSeth/wisp">github</a></li>
       <li><a href="https://github.com/SumirSeth/wisp/releases/latest" data-download>download</a></li>
     </ul>
@@ -30,11 +31,11 @@
     <div class="actions rise" style="--d:480ms">
       <a class="button solid" href="https://github.com/SumirSeth/wisp/releases/latest" data-download>
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v11m-5-5 5 5 5-5M5 20h14"/></svg>
-        Download
+        Download <span data-version></span>
       </a>
       <a class="button" href="https://github.com/SumirSeth/wisp">Source code</a>
     </div>
-    <p class="fine rise" style="--d:540ms" id="release">Windows 11 · free and open source</p>
+    <p class="fine rise" style="--d:540ms"><span data-version>Latest</span> · Windows 11 · <span data-size>3.5 MB</span> · free and open source</p>
   </header>
 
   <div class="stage rise" style="--d:620ms">
@@ -89,29 +90,17 @@
   </section>
 
   <footer class="site">
-    <span>MIT © Sumir Seth</span>
+    <span class="made">made with <i aria-label="love">♥</i> by <a href="https://sumirseth.com">sumir seth</a></span>
     <nav>
       <a href="plugins.html">Plugins</a>
-      <a href="https://github.com/SumirSeth/wisp/blob/main/CHANGELOG.md">Changelog</a>
+      <a href="changelog.html">Changelog</a>
       <a href="https://github.com/SumirSeth/wisp/issues">Issues</a>
       <a href="https://github.com/SumirSeth/wisp">GitHub</a>
+      <a href="https://github.com/SumirSeth/wisp/blob/main/LICENSE">MIT</a>
     </nav>
   </footer>
 </div>
 
-<script>
-// Link Download straight to the newest exe.
-fetch('https://api.github.com/repos/SumirSeth/wisp/releases/latest')
-  .then(r => r.ok ? r.json() : Promise.reject())
-  .then(release => {
-    const exe = release.assets.find(a => a.name.endsWith('.exe'))
-    if (!exe) return
-    document.querySelectorAll('[data-download]').forEach(a => a.href = exe.browser_download_url)
-    const mb = (exe.size / 1e6).toFixed(1)
-    document.getElementById('release').textContent =
-      `${release.tag_name.replace(/^v/, '')} · Windows 11 · ${mb} MB · free and open source`
-  })
-  .catch(() => {})
-</script>
+<script src="site.js" defer></script>
 </body>
 </html>
