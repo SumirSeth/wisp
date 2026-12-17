@@ -79,9 +79,9 @@ pub(crate) fn install(listing: &Listing, data: &Path) -> Result<(), String> {
     todo!()
 }
 
-/// Removes `<data>/plugins/<id>`. The caller first turns the plugin off and
-/// lets Wisp stop its process; this retries briefly while its files are
-/// still in use.
+/// Stops the plugin if it is running, waits for its process to exit, and
+/// removes `<data>/plugins/<id>`, retrying briefly while its files are still
+/// in use. The caller then drops the plugin's entry from the config.
 pub(crate) fn uninstall(id: Id, data: &Path) -> Result<(), String> {
     todo!()
 }
