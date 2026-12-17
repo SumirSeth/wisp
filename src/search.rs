@@ -707,6 +707,174 @@ mod tests {
     }
 
     #[test]
+    fn keeps_input_order_for_ties_at_the_app_limit() {
+        let apps: Vec<_> = (0..60)
+            .map(|i| AppEntry {
+                id: format!("notebook-{i}"),
+                ..app("Notebook")
+            })
+            .collect();
+        let actual = Searcher::new().search("note", &apps, &History::default(), &Config::default());
+        assert_eq!(actual.len(), MAX_APP_RESULTS + 1);
+        for (result, app) in actual.iter().zip(&apps[..MAX_APP_RESULTS]) {
+            assert_eq!(result.icon.as_deref(), Some(app.id.as_str()));
+            assert_eq!(result.highlights, [(0, 4)]);
+        }
+        assert_eq!(actual.last().unwrap().kind, Kind::Web);
+    }
+
+    #[test]
+    #[ignore = "release search microbenchmark"]
+    fn typing_microbenchmark() {
+        use std::hint::black_box;
+        use std::time::{Duration, Instant};
+
+        let products = [
+            "Adobe Acrobat",
+            "Autodesk Fusion",
+            "Bitwarden",
+            "Blender",
+            "DaVinci Resolve",
+            "Docker Desktop",
+            "Epic Games",
+            "Firefox",
+            "GitHub Desktop",
+            "Google Chrome",
+            "JetBrains Rider",
+            "LibreOffice",
+            "Microsoft Office",
+            "Mozilla Thunderbird",
+            "NVIDIA",
+            "Notion",
+            "OBS Studio",
+            "OneNote",
+            "PowerShell",
+            "Python",
+            "Razer Synapse",
+            "Samsung Magician",
+            "Visual Studio",
+            "VMware Workstation",
+            "Windows",
+            "Zoom",
+        ];
+        let tools = [
+            "Assistant",
+            "Configuration",
+            "Console",
+            "Diagnostics",
+            "Editor",
+            "Installer",
+            "Network Utility",
+            "Notes",
+            "Recovery",
+            "Settings",
+            "Tools",
+            "Update Manager",
+        ];
+        let mut apps: Vec<_> = products
+            .iter()
+            .flat_map(|product| tools.iter().map(move |tool| app(&format!("{product} {tool}"))))
+            .collect();
+        for name in [
+            "Notepad",
+            "Notepad++",
+            "Sticky Notes",
+            "Visual Studio Code",
+            "Windows Terminal",
+            "Café Tools",
+            "日本語 Editor",
+            "WiFi Analyzer",
+        ] {
+            apps.push(app(name));
+        }
+        apps.push(AppEntry {
+            aliases: vec!["cmd".into()],
+            ..app("Command Prompt")
+        });
+        for app in &mut apps {
+            let path = format!(r"C:\Program Files\{}\launcher.exe", app.name);
+            app.path = Some(path);
+        }
+
+        let state = crate::commands::State {
+            windows: vec![crate::commands::open_windows::Window {
+                hwnd: 1,
+                title: "Wisp – Visual Studio Code".into(),
+                exe: r"C:\Program Files\Microsoft VS Code\Code.exe".into(),
+            }],
+            ..Default::default()
+        };
+        let history = History::default();
+        let config = Config::default();
+        let mut matcher = NameMatcher::new();
+        let mut searcher = Searcher::new();
+        let mut queries = Vec::new();
+        for word in [
+            "note",
+            "vsc",
+            "cmd",
+            "wifi off",
+            "sqrt(2)*10",
+            "!yt cats",
+            "?invoice",
+            "w code",
+        ] {
+            for end in word.char_indices().skip(1).map(|(i, _)| i).chain([word.len()]) {
+                let query = &word[..end];
+                if !queries.contains(&query) {
+                    queries.push(query);
+                }
+            }
+        }
+
+        let mut samples = vec![Vec::new(); queries.len()];
+        println!(
+            "{} apps, 7 batches of 100 typing sequences, median us per keystroke",
+            apps.len()
+        );
+        println!("query                     matcher       result build");
+        for batch in 0..8 {
+            let mut times = vec![(Duration::ZERO, Duration::ZERO); queries.len()];
+            for _ in 0..100 {
+                for (query, (matching, building)) in queries.iter().zip(&mut times) {
+                    let query = black_box(*query);
+                    let start = Instant::now();
+                    let pattern = Pattern::parse(query, CaseMatching::Ignore, Normalization::Smart);
+                    for app in &apps {
+                        black_box(matcher.score(&pattern, &app.name));
+                    }
+                    *matching += start.elapsed();
+
+                    let start = Instant::now();
+                    let mut results = crate::commands::search(query, &state);
+                    if !crate::commands::is_window_query(query) {
+                        results.extend(searcher.search(query, &apps, &history, &config));
+                    }
+                    black_box(FileScope::of(query, &results, &config.bangs));
+                    black_box(results);
+                    *building += start.elapsed();
+                }
+            }
+            if batch > 0 {
+                for (sample, time) in samples.iter_mut().zip(times) {
+                    sample.push(time);
+                }
+            }
+        }
+        for (query, sample) in queries.iter().zip(&mut samples) {
+            sample.sort_unstable_by_key(|&(matching, _)| matching);
+            let matching = sample[3].0;
+            sample.sort_unstable_by_key(|&(_, building)| building);
+            let building = sample[3].1;
+            println!(
+                "{query:<23?} {:9.2} {:18.2}",
+                matching.as_secs_f64() * 1e4,
+                building.as_secs_f64() * 1e4
+            );
+        }
+    }
+
+    #[test]
     fn ranks_literal_aliases_without_path_or_extension_noise() {
         let mut cmd = app("Ukazni Poziv");
         cmd.aliases = vec!["cmd".into()];

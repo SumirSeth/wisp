@@ -1933,6 +1933,7 @@ impl Launcher {
         self.base_results = if bang_wins {
             Vec::new()
         } else {
+            let _span = util::perf::Span::new("command_results");
             commands::search(self.editor.text(), &self.command_state)
         };
         self.base_results.extend(commands::open_windows::target_items(
@@ -1948,6 +1949,7 @@ impl Launcher {
                 text
             };
             self.base_results.extend(self.surfaces.search(query));
+            let _span = util::perf::Span::new("search_results");
             self.base_results
                 .extend(self.searcher.search(query, &self.apps, &self.history, &self.config));
         }
@@ -2035,6 +2037,7 @@ impl Launcher {
 
     /// Rebuilds `results` from `base_results` and `file_results`.
     fn merge_results(&mut self) {
+        let _span = util::perf::Span::new("merge_results");
         let base = &self.base_results;
         let web = base.iter().position(|r| r.kind == Kind::Web).unwrap_or(base.len());
         let (before, after) = base.split_at(web);
