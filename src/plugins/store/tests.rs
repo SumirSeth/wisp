@@ -395,3 +395,39 @@ fn uninstall_requires_the_exact_id_and_a_directory() {
     assert_eq!(fs::read_to_string(file).unwrap(), "keep");
     assert!(Id::parse("../outside@wisp").is_none());
 }
+
+#[test]
+fn a_later_listing_cannot_replace_an_id() {
+    let later = entry(ID).replace("name = 'Media'", "name = 'Impostor'");
+    let entries = parse(&format!("{}{later}", entry(ID)));
+    assert_eq!(ids(&entries), [ID]);
+    assert_eq!(entries[0].name, "Media");
+}
+
+/// Reads the real index, then installs and removes a manifest-only package
+/// from a pinned commit of the public plugins repo. Run with
+/// `cargo test live_store -- --ignored`.
+#[test]
+#[ignore = "uses the network"]
+fn live_store_reads_the_index_and_installs_a_real_package() {
+    fetch().expect("the public index should load");
+    let url = "https://raw.githubusercontent.com/SumirSeth/wisp-plugins/69f03f5/plugins/tray-list/plugin.toml";
+    let index = format!(
+        "schema = 1\n[[plugin]]\nid = 'tray-list@wisp'\nname = 'Tray List'\ndescription = 'List'\n\
+         author = 'Wisp'\nversion = '0.1.0'\napi = '{}'\n[[plugin.file]]\nname = 'plugin.toml'\n\
+         url = '{url}'\nsha256 = '4611b276f1a650ecd10a7e4be65f78251452279c783ac39a2b5f17be995a9030'\n",
+        wisp_plugin_api::API
+    );
+    let listing = parse_index(index.as_bytes()).unwrap().remove(0);
+    assert_eq!(listing.channel, Channel::Unofficial);
+    let data = tempfile::tempdir().unwrap();
+    install(&listing, data.path()).unwrap();
+    let package = data.path().join("plugins/tray-list@wisp");
+    assert!(package.join("plugin.toml").is_file());
+    assert!(
+        install(&listing, data.path()).is_err(),
+        "a second install must not replace the first"
+    );
+    uninstall(listing.id, data.path()).unwrap();
+    assert!(!package.exists());
+}

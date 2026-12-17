@@ -68,7 +68,6 @@ struct File {
 
 /// Reads the index. Listings that fail validation are left out rather than
 /// failing the whole index.
-#[allow(dead_code)] // Called by the Settings store page.
 pub(crate) fn fetch() -> Result<Vec<Listing>, String> {
     parse_index(&download::get(INDEX_URL, MAX_INDEX_BYTES)?)
 }
@@ -111,10 +110,13 @@ fn parse_index(bytes: &[u8]) -> Result<Vec<Listing>, String> {
     if index.plugin.len() > MAX_LISTINGS {
         return Err("The plugin index has too many listings.".into());
     }
+    // The first listing for an ID wins, so a later entry can't take its place.
+    let mut seen = std::collections::HashSet::new();
     Ok(index
         .plugin
         .into_iter()
         .filter_map(|entry| entry.try_into::<IndexListing>().ok()?.validate())
+        .filter(|listing| seen.insert(listing.id))
         .collect())
 }
 
@@ -205,7 +207,6 @@ fn same_file_name(left: &str, right: &str) -> bool {
 /// Listings matching `query` in name, ID, description or author, best first.
 /// An empty query returns every listing: official before unofficial, then
 /// by name.
-#[allow(dead_code)] // Called by the Settings store page.
 pub(crate) fn search<'a>(listings: &'a [Listing], query: &str) -> Vec<&'a Listing> {
     let query = query.to_lowercase();
     let words: Vec<_> = query.split_whitespace().collect();
@@ -250,7 +251,6 @@ fn rank(word: &str, name: &str, id: &str, description: &str, author: &str) -> Op
 /// Downloads every file, checks each against its SHA-256, and moves the
 /// package into `<data>/plugins/<id>` in one step. Fails without leaving a
 /// partial folder. Does not enable the plugin.
-#[allow(dead_code)] // Called by the Settings store page.
 pub(crate) fn install(listing: &Listing, data: &Path) -> Result<(), String> {
     package::install_with(listing, data, download::get)
 }
@@ -258,7 +258,6 @@ pub(crate) fn install(listing: &Listing, data: &Path) -> Result<(), String> {
 /// Stops the plugin if it is running, waits for its process to exit, and
 /// removes `<data>/plugins/<id>`, retrying briefly while its files are still
 /// in use. The caller then drops the plugin's entry from the config.
-#[allow(dead_code)] // Called by the Settings store page.
 pub(crate) fn uninstall(id: Id, data: &Path) -> Result<(), String> {
     package::uninstall(id, data)
 }
