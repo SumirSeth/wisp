@@ -13,7 +13,7 @@ mod everything;
 use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel};
 use std::time::{Duration, Instant};
 
@@ -48,6 +48,7 @@ const USER_FOLDERS: &[&str] = &["desktop", "documents", "downloads", "pictures",
 /// File types whose icon differs per file, so the icon is cached per path.
 const PER_FILE_ICONS: &[&str] = &["exe", "lnk", "ico", "url", "appref-ms"];
 
+#[derive(Clone)]
 pub struct FileHit {
     pub name: String,
     pub path: String,
@@ -61,14 +62,15 @@ pub struct FileHit {
 /// had to load. Icon loading takes longer than the query. An index query can
 /// send its results twice: the hits of its first pass, then all hits.
 pub struct FileResults {
-    pub query: String,
+    pub id: u64,
     /// `None` in the message that carries only icons.
     pub hits: Option<Vec<FileHit>>,
     /// Icons the UI has not received before, by icon key.
     pub icons: Vec<(String, Arc<IconPixels>)>,
 }
 
-struct Request {
+struct Query {
+    id: u64,
     query: String,
     limit: usize,
     exclude: Arc<[String]>,
@@ -76,9 +78,14 @@ struct Request {
     everything: bool,
 }
 
-/// What the worker waits for: the next query, or Everything's reply.
+enum Request {
+    Search(Query),
+    Cancel,
+}
+
+/// What the worker waits for: the next request, or Everything's reply.
 enum Message {
-    Search(Request),
+    Request(Request),
     Everything(u32, Vec<u8>),
     Stop,
 }
@@ -89,6 +96,7 @@ struct Stop;
 pub struct FileSearch {
     messages: Sender<Message>,
     forget: Arc<AtomicBool>,
+    generation: Arc<AtomicU64>,
 }
 
 /// Icons cached for one file (programs, shortcuts), not for a whole file type.
@@ -103,22 +111,34 @@ impl FileSearch {
         let (messages, rx) = channel();
         let replies = messages.clone();
         let forget = Arc::new(AtomicBool::new(false));
-        let worker_forget = forget.clone();
+        let generation = Arc::new(AtomicU64::new(0));
         let wake = Wake::new(hwnd, notify_msg);
+        let (icons, jobs) = channel();
+        let icon_results = results.clone();
+        let icon_forget = forget.clone();
+        let icon_generation = generation.clone();
+        let icon_wake = wake;
+        let _ = std::thread::Builder::new().name("file icons".into()).spawn(move || {
+            load_icons(jobs, icon_results, icon_size, &icon_forget, &icon_generation, || {
+                icon_wake.post()
+            });
+        });
         std::thread::Builder::new()
             .name("file search".into())
             .spawn(move || {
                 let output = Output {
                     results,
                     notify: move || wake.post(),
-                    icon_size,
-                    icons_sent: HashSet::new(),
-                    forget: worker_forget,
+                    icons,
                 };
                 worker(rx, replies, output)
             })
             .expect("could not start file search thread");
-        FileSearch { messages, forget }
+        FileSearch {
+            messages,
+            forget,
+            generation,
+        }
     }
 
     /// The UI dropped its per-file icons: send them again when they're needed.
@@ -128,25 +148,34 @@ impl FileSearch {
 
     /// Searches file names for `query`. `exclude` lists folder names to skip.
     /// With `everything`, asks Everything if it runs, and the index otherwise.
-    pub fn search(&self, query: &str, limit: usize, exclude: Arc<[String]>, everything: bool) {
-        let _ = self.messages.send(Message::Search(Request {
+    pub fn search(&self, query: &str, limit: usize, exclude: Arc<[String]>, everything: bool) -> u64 {
+        let id = self.generation.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+        let _ = self.messages.send(Message::Request(Request::Search(Query {
+            id,
             query: query.to_string(),
             limit,
             exclude,
             everything,
-        }));
+        })));
+        id
+    }
+
+    pub fn cancel(&self) {
+        self.generation.fetch_add(1, Ordering::Relaxed);
+        let _ = self.messages.send(Message::Request(Request::Cancel));
     }
 }
 
 impl Drop for FileSearch {
     fn drop(&mut self) {
+        self.generation.fetch_add(1, Ordering::Relaxed);
         // The worker holds a sender for Everything's replies, so the channel
         // alone would never tell it to end.
         let _ = self.messages.send(Message::Stop);
     }
 }
 
-fn worker(messages: Receiver<Message>, replies: Sender<Message>, mut output: Output<impl Fn()>) {
+fn worker(messages: Receiver<Message>, replies: Sender<Message>, output: Output<impl Fn()>) {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
     }
@@ -161,10 +190,13 @@ fn worker(messages: Receiver<Message>, replies: Sender<Message>, mut output: Out
     while let Some(request) = next.take() {
         // Only the latest query matters.
         let Ok(newest) = newer(&messages) else { return };
-        let request = newest.unwrap_or(request);
+        let Request::Search(request) = newest.unwrap_or(request) else {
+            next = next_request(&messages);
+            continue;
+        };
         let words = words(&request.query);
         if words.is_empty() {
-            if !output.send(&request.query, Vec::new()) {
+            if !output.send(request.id, Vec::new()) {
                 return;
             }
             next = next_request(&messages);
@@ -180,7 +212,7 @@ fn worker(messages: Receiver<Message>, replies: Sender<Message>, mut output: Out
                 &request,
                 &words,
             ) {
-                // No rows can mean Everything doesn't cover the drive; the index may.
+                // Everything can cover different drives and return rows filtered out by Wisp.
                 Waited::Rows(rows) if !rows.is_empty() => {
                     let hits = rank(&[rows], &request, &profile, &mut matcher);
                     match newer(&messages) {
@@ -191,11 +223,13 @@ fn worker(messages: Receiver<Message>, replies: Sender<Message>, mut output: Out
                         }
                         Err(Stop) => return,
                     }
-                    if !output.send(&request.query, hits) {
-                        return;
+                    if !hits.is_empty() {
+                        if !output.send(request.id, hits) {
+                            return;
+                        }
+                        next = next_request(&messages);
+                        continue;
                     }
-                    next = next_request(&messages);
-                    continue;
                 }
                 Waited::Newer(newest) => {
                     next = Some(newest);
@@ -216,13 +250,11 @@ fn worker(messages: Receiver<Message>, replies: Sender<Message>, mut output: Out
             }
         }
 
-        // Shows each pass's hits as soon as it's done, together with the
-        // earlier passes'. The later pass is the slow one.
-        let mut passes = Vec::new();
-        let mut shown: Option<Vec<String>> = None;
-        for sql in sql(&words) {
-            if let Some(shown) = &shown {
-                if shown.len() >= request.limit {
+        // Publish prefix hits first, then fill spare rows with the slower substring pass.
+        let mut shown = Vec::new();
+        for (pass, sql) in sql(&words).into_iter().enumerate() {
+            if pass > 0 {
+                if index.is_none() || shown.len() >= request.limit {
                     break;
                 }
                 // The slow pass can't be interrupted, so it waits until typing pauses.
@@ -236,16 +268,13 @@ fn worker(messages: Receiver<Message>, replies: Sender<Message>, mut output: Out
                 }
             }
             let rows = fetch(&mut index, &sql);
-            if shown.is_some() && rows.is_empty() {
-                break;
-            }
-            passes.push(rows);
-            let hits = rank(&passes, &request, &profile, &mut matcher);
-            let paths: Vec<String> = hits.iter().map(|hit| hit.path.clone()).collect();
-            if shown.as_ref() == Some(&paths) {
+            let hits = rank(&[rows], &request, &profile, &mut matcher);
+            let previous_len = shown.len();
+            append_hits(&mut shown, hits, request.limit);
+            if pass > 0 && shown.len() == previous_len {
                 continue;
             }
-            // Skip icon loading and sending if a newer query is already waiting.
+            // Skip sending if a newer query is already waiting.
             match newer(&messages) {
                 Ok(None) => {}
                 Ok(newest) => {
@@ -254,10 +283,9 @@ fn worker(messages: Receiver<Message>, replies: Sender<Message>, mut output: Out
                 }
                 Err(Stop) => return,
             }
-            if !output.send(&request.query, hits) {
+            if !output.send(request.id, shown.clone()) {
                 return;
             }
-            shown = Some(paths);
         }
         if next.is_none() {
             next = next_request(&messages);
@@ -269,7 +297,7 @@ fn worker(messages: Receiver<Message>, replies: Sender<Message>, mut output: Out
 fn next_request(messages: &Receiver<Message>) -> Option<Request> {
     loop {
         match messages.recv() {
-            Ok(Message::Search(request)) => return Some(request),
+            Ok(Message::Request(request)) => return Some(request),
             // A reply that came after the worker stopped waiting for it.
             Ok(Message::Everything(..)) => {}
             Ok(Message::Stop) | Err(_) => return None,
@@ -282,7 +310,7 @@ fn newer_within(messages: &Receiver<Message>, wait: Duration) -> std::result::Re
     let deadline = Instant::now() + wait;
     loop {
         match messages.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-            Ok(Message::Search(request)) => return newer(messages).map(|newest| Some(newest.unwrap_or(request))),
+            Ok(Message::Request(request)) => return newer(messages).map(|newest| Some(newest.unwrap_or(request))),
             Ok(Message::Everything(..)) => {}
             Ok(Message::Stop) | Err(RecvTimeoutError::Disconnected) => return Err(Stop),
             Err(RecvTimeoutError::Timeout) => return Ok(None),
@@ -295,7 +323,7 @@ fn newer(messages: &Receiver<Message>) -> std::result::Result<Option<Request>, S
     let mut newest = None;
     loop {
         match messages.try_recv() {
-            Ok(Message::Search(request)) => newest = Some(request),
+            Ok(Message::Request(request)) => newest = Some(request),
             Ok(Message::Everything(..)) => {}
             Ok(Message::Stop) | Err(TryRecvError::Disconnected) => return Err(Stop),
             Err(TryRecvError::Empty) => return Ok(newest),
@@ -317,7 +345,7 @@ fn ask_everything(
     spawn_failed_at: &mut Option<Instant>,
     replies: &Sender<Message>,
     messages: &Receiver<Message>,
-    request: &Request,
+    request: &Query,
     words: &[String],
 ) -> Waited {
     if everything.is_none() && spawn_failed_at.is_none_or(|t| t.elapsed() > REOPEN_AFTER) {
@@ -339,7 +367,7 @@ fn ask_everything(
                 return everything.answer(&bytes).map_or(Waited::Nothing, Waited::Rows);
             }
             Ok(Message::Everything(..)) => {}
-            Ok(Message::Search(newest)) => {
+            Ok(Message::Request(newest)) => {
                 everything.cancel();
                 return Waited::Newer(newest);
             }
@@ -356,56 +384,75 @@ fn ask_everything(
 struct Output<F: Fn()> {
     results: Sender<FileResults>,
     notify: F,
-    icon_size: i32,
-    icons_sent: HashSet<String>,
-    forget: Arc<AtomicBool>,
+    icons: Sender<IconJob>,
 }
 
+type IconJob = (u64, Vec<(String, String)>);
+
 impl<F: Fn()> Output<F> {
-    /// Sends `hits`, then the icons the UI doesn't have yet. False once the UI
-    /// is gone.
-    fn send(&mut self, query: &str, hits: Vec<FileHit>) -> bool {
-        if self.forget.swap(false, Ordering::AcqRel) {
-            self.icons_sent.retain(|key| !is_per_file_icon(key));
-        }
-        let missing: Vec<(String, String)> = hits
+    /// Publishes hits before handing icon extraction to its own worker.
+    fn send(&self, id: u64, hits: Vec<FileHit>) -> bool {
+        let paths: Vec<_> = hits
             .iter()
-            .filter(|hit| is_per_file_icon(&hit.icon_key) && !self.icons_sent.contains(&hit.icon_key))
+            .filter(|hit| is_per_file_icon(&hit.icon_key))
             .map(|hit| (hit.icon_key.clone(), hit.path.clone()))
             .collect();
-        let sent = self.results.send(FileResults {
-            query: query.to_string(),
-            hits: Some(hits),
-            icons: Vec::new(),
-        });
-        if sent.is_err() {
+        if self
+            .results
+            .send(FileResults {
+                id,
+                hits: Some(hits),
+                icons: Vec::new(),
+            })
+            .is_err()
+        {
             return false;
         }
         (self.notify)();
+        if !paths.is_empty() {
+            let _ = self.icons.send((id, paths));
+        }
+        true
+    }
+}
 
+fn load_icons(
+    jobs: Receiver<IconJob>,
+    results: Sender<FileResults>,
+    size: i32,
+    forget: &AtomicBool,
+    generation: &AtomicU64,
+    notify: impl Fn(),
+) {
+    if unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_err() {
+        return;
+    }
+    let mut sent = HashSet::new();
+    while let Ok(job) = jobs.recv() {
+        let (id, paths) = jobs.try_iter().last().unwrap_or(job);
+        if forget.swap(false, Ordering::AcqRel) {
+            sent.clear();
+        }
         let mut icons = Vec::new();
-        for (key, path) in missing {
-            if self.icons_sent.contains(&key) {
-                continue;
+        for (key, path) in paths {
+            if id != generation.load(Ordering::Relaxed) {
+                break;
             }
-            if let Some(pixels) = unsafe { load_icon(&path, self.icon_size) } {
-                self.icons_sent.insert(key.clone());
+            if !sent.contains(&key)
+                && let Some(pixels) = unsafe { load_icon(&path, size) }
+            {
+                sent.insert(key.clone());
                 icons.push((key, Arc::new(pixels)));
             }
         }
         if !icons.is_empty() {
-            let sent = self.results.send(FileResults {
-                query: query.to_string(),
-                hits: None,
-                icons,
-            });
-            if sent.is_err() {
-                return false;
+            if results.send(FileResults { id, hits: None, icons }).is_err() {
+                break;
             }
-            (self.notify)();
+            notify();
         }
-        true
     }
+    unsafe { CoUninitialize() };
 }
 
 struct Row {
@@ -430,7 +477,7 @@ fn fetch(index: &mut Option<Index>, sql: &str) -> Vec<Row> {
 
 /// Drops noise, then orders by name match, user folders, path depth and recency.
 /// `passes` holds the rows of each query, each newest first.
-fn rank(passes: &[Vec<Row>], request: &Request, profile: &str, matcher: &mut NameMatcher) -> Vec<FileHit> {
+fn rank(passes: &[Vec<Row>], request: &Query, profile: &str, matcher: &mut NameMatcher) -> Vec<FileHit> {
     let pattern = Pattern::parse(&request.query, CaseMatching::Ignore, Normalization::Smart);
     let word_count = request.query.split_whitespace().count();
     let mut scored: Vec<_> = passes
@@ -453,8 +500,10 @@ fn rank(passes: &[Vec<Row>], request: &Request, profile: &str, matcher: &mut Nam
         .collect();
     scored.sort_by_key(|&(score, ..)| std::cmp::Reverse(score));
     // Only the rows that are shown get a hit of their own.
+    let mut seen = HashSet::new();
     scored
         .into_iter()
+        .filter(|(_, row, _)| seen.insert(row.path.to_lowercase()))
         .take(request.limit)
         .map(|(_, row, highlights)| FileHit {
             name: row.name.clone(),
@@ -464,6 +513,17 @@ fn rank(passes: &[Vec<Row>], request: &Request, profile: &str, matcher: &mut Nam
             icon_key: icon_key(row),
         })
         .collect()
+}
+
+/// Keep the published rows in place and fill the remaining slots with new paths.
+fn append_hits(shown: &mut Vec<FileHit>, more: Vec<FileHit>, limit: usize) {
+    let mut seen: HashSet<_> = shown.iter().map(|hit| hit.path.to_lowercase()).collect();
+    let spare = limit.saturating_sub(shown.len());
+    shown.extend(
+        more.into_iter()
+            .filter(|hit| seen.insert(hit.path.to_lowercase()))
+            .take(spare),
+    );
 }
 
 /// True if the file or any folder in `path` starts with a dot, or if any
@@ -872,14 +932,15 @@ mod tests {
         let exclude: Arc<[String]> = Arc::from(crate::config::Config::default().file_search_exclude);
         for query in ["readme", "setup", "read me", "zzqx-no-such-file-qxzz"] {
             let started = Instant::now();
-            search.search(query, 5, exclude.clone(), false);
-            // Skip icon-only messages left over from the previous query.
-            let (results, hits) = loop {
+            let id = search.search(query, 5, exclude.clone(), false);
+            let hits = loop {
                 let mut results = rx
                     .recv_timeout(Duration::from_secs(10))
                     .expect("no results from the worker");
-                if let Some(hits) = results.hits.take() {
-                    break (results, hits);
+                if results.id == id
+                    && let Some(hits) = results.hits.take()
+                {
+                    break hits;
                 }
             };
             println!("{query}: {} hits in {:?}", hits.len(), started.elapsed());
@@ -891,7 +952,6 @@ mod tests {
                     hit.path
                 );
             }
-            assert_eq!(results.query, query);
         }
     }
 
@@ -914,7 +974,8 @@ mod tests {
             "everything.rs",
             "zzqx-no-such-file-qxzz",
         ] {
-            let request = Request {
+            let request = Query {
+                id: 0,
                 query: query.into(),
                 limit: 5,
                 exclude: exclude.clone(),
@@ -943,13 +1004,16 @@ mod tests {
         }
 
         // A newer query stops the wait, and the late reply is dropped.
-        let request = |query: &str| Request {
+        let request = |query: &str| Query {
+            id: 0,
             query: query.into(),
             limit: 5,
             exclude: exclude.clone(),
             everything: true,
         };
-        replies.send(Message::Search(request("newer"))).unwrap();
+        replies
+            .send(Message::Request(Request::Search(request("newer"))))
+            .unwrap();
         let waited = ask_everything(
             &mut everything,
             &mut None,
@@ -958,7 +1022,7 @@ mod tests {
             &request("setup"),
             &words("setup"),
         );
-        assert!(matches!(waited, Waited::Newer(newer) if newer.query == "newer"));
+        assert!(matches!(waited, Waited::Newer(Request::Search(newer)) if newer.query == "newer"));
         std::thread::sleep(Duration::from_millis(300));
         assert!(messages.try_recv().is_err(), "a late reply got through");
         let Waited::Rows(rows) = ask_everything(
@@ -996,7 +1060,8 @@ mod tests {
             path: format!(r"C:\Users\me\Downloads\{name}"),
             is_folder: false,
         };
-        let request = Request {
+        let request = Query {
+            id: 0,
             query: "setup".into(),
             limit: 5,
             exclude: Arc::from(Vec::new()),
@@ -1011,11 +1076,57 @@ mod tests {
 
         // The limit keeps the best hits, and equal scores stay newest first.
         let passes = vec![vec![row("rsetup.exe"), row("setup.exe"), row("setup.msi")]];
-        let request = Request { limit: 2, ..request };
+        let request = Query { limit: 2, ..request };
         let hits = rank(&passes, &request, r"c:\users\me", &mut NameMatcher::new());
         let names: Vec<&str> = hits.iter().map(|hit| hit.name.as_str()).collect();
         assert_eq!(names, ["setup.exe", "setup.msi"]);
         assert_eq!(hits[0].icon_key, r"file:c:\users\me\downloads\setup.exe");
+    }
+
+    #[test]
+    fn late_hits_fill_spare_slots_without_moving_visible_rows() {
+        let hit = |path: &str| FileHit {
+            name: path.into(),
+            path: path.into(),
+            is_folder: false,
+            highlights: Vec::new(),
+            icon_key: String::new(),
+        };
+        let mut shown = vec![hit(r"C:\Report.docx"), hit(r"C:\Report.pdf")];
+        append_hits(
+            &mut shown,
+            vec![
+                hit(r"c:\report.docx"),
+                hit(r"C:\AnnualReport.docx"),
+                hit(r"C:\OldReport.pdf"),
+            ],
+            3,
+        );
+        let paths: Vec<_> = shown.iter().map(|hit| hit.path.as_str()).collect();
+        assert_eq!(paths, [r"C:\Report.docx", r"C:\Report.pdf", r"C:\AnnualReport.docx"]);
+    }
+
+    #[test]
+    fn a_cancel_supersedes_any_queued_file_query() {
+        let (send, messages) = channel();
+        let query = |id| {
+            Request::Search(Query {
+                id,
+                query: "report".into(),
+                limit: 5,
+                exclude: Arc::from([]),
+                everything: false,
+            })
+        };
+        send.send(Message::Request(query(1))).unwrap();
+        send.send(Message::Request(Request::Cancel)).unwrap();
+        assert!(matches!(newer(&messages), Ok(Some(Request::Cancel))));
+        send.send(Message::Request(Request::Cancel)).unwrap();
+        send.send(Message::Request(query(3))).unwrap();
+        assert!(matches!(
+            newer(&messages),
+            Ok(Some(Request::Search(Query { id: 3, .. })))
+        ));
     }
 
     #[test]
@@ -1050,7 +1161,8 @@ mod tests {
                 is_folder: false,
             },
         ];
-        let request = Request {
+        let request = Query {
+            id: 0,
             query: "resume".into(),
             limit: 5,
             exclude: Arc::from(Vec::new()),

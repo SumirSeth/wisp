@@ -372,6 +372,7 @@ pub fn run() -> Result<()> {
             base_results: Vec::new(),
             file_results: Vec::new(),
             file_query: None,
+            selection_moved: false,
             selected: 0,
             preview: None,
             preview_host: None,
@@ -380,7 +381,7 @@ pub fn run() -> Result<()> {
             scroll: 0,
             caret_visible: true,
             last_mouse: None,
-            drag_press: None,
+            result_press: None,
             drag_consumed: false,
             slider_drag: None,
             wheel: Wheel::default(),
@@ -536,8 +537,9 @@ struct Launcher {
     /// File search results, which arrive later from the file search worker.
     file_results: Vec<ResultItem>,
     /// The file query sent to the worker, if the current query searches files.
-    file_query: Option<String>,
+    file_query: Option<FileQuery>,
     selected: usize,
+    selection_moved: bool,
     preview: Option<PreviewSession>,
     /// qlite's side of a preview shown in Wisp's frame, made at the first preview.
     preview_host: Option<preview::host::Host>,
@@ -549,7 +551,7 @@ struct Launcher {
     caret_visible: bool,
     /// Last cursor position in screen pixels, independent of the launcher layout.
     last_mouse: Option<(i32, i32)>,
-    drag_press: Option<((i32, i32), Payload)>,
+    result_press: Option<ResultPress>,
     drag_consumed: bool,
     /// The id of the surface slider held under the mouse button, and the
     /// value last sent for it.
@@ -739,8 +741,30 @@ fn outside_updates(ran: u64, sent: u64, dragging: bool) -> bool {
     ran >= sent && !dragging
 }
 
-/// A list that Tab opens on a result: its actions, or a command's items such
-/// as Wi-Fi networks. The query filters the list.
+/// The parameters and generation of the active file search.
+struct FileQuery {
+    id: u64,
+    text: String,
+    limit: usize,
+}
+
+impl FileQuery {
+    fn matches(&self, text: &str, limit: usize) -> bool {
+        self.text == text && self.limit == limit
+    }
+
+    fn accepts(&self, id: u64) -> bool {
+        self.id == id
+    }
+}
+
+struct ResultPress {
+    point: (i32, i32),
+    item: ResultItem,
+    drag: Option<Payload>,
+}
+
+/// A list that Tab opens on a result, filtered by the query.
 struct Scope {
     /// Shown before the query.
     title: String,
@@ -998,7 +1022,7 @@ impl Launcher {
         self.register_hotkey(true);
         // Search files again with the new settings.
         if file_search_changed {
-            self.file_query = None;
+            self.clear_file_query();
             if self.visible {
                 self.update_results();
             }
@@ -1437,7 +1461,7 @@ impl Launcher {
 
     fn hide_with_reason(&mut self, reason: HideReason) {
         // Hiding mid-press: the button-up may never come, so give the mouse back.
-        if self.drag_press.take().is_some() | self.slider_drag.take().is_some() {
+        if self.result_press.take().is_some() | self.slider_drag.take().is_some() {
             unsafe {
                 let _ = ReleaseCapture();
             }
@@ -1888,17 +1912,23 @@ impl Launcher {
     fn read_update_notice(&mut self) {
         self.updates.notify(self.hwnd);
         if self.visible {
-            self.update_results();
+            self.refresh_results();
         }
     }
 
     fn update_results(&mut self) {
-        self.update_results_at(0);
+        let height_before = self.window_h();
+        self.selection_moved = false;
+        self.scroll = 0;
+        self.rebuild_results(height_before);
     }
 
-    fn update_results_at(&mut self, selected: usize) {
+    fn refresh_results(&mut self) {
+        self.rebuild_results(self.window_h());
+    }
+
+    fn rebuild_results(&mut self, height_before: f32) {
         let _span = util::perf::Span::new("search");
-        let height_before = self.window_h();
         if self.surface.is_some() {
             self.update_surface();
             if self.window_h() != height_before {
@@ -1906,6 +1936,7 @@ impl Launcher {
             }
             return;
         }
+        let anchor = self.selection_anchor();
         if let Some(scope) = &self.scope {
             let loading;
             let items = match (scope.drill, &self.list) {
@@ -1922,10 +1953,8 @@ impl Launcher {
                 .filter(|item| filter.is_empty() || item.title.to_lowercase().contains(&filter))
                 .cloned()
                 .collect();
-            self.file_query = None;
-            self.file_results.clear();
-            self.merge_results();
-            self.finish_results_update(selected, height_before);
+            self.clear_file_query();
+            self.finish_results_update(anchor.as_ref(), height_before);
             return;
         }
         let windows = commands::is_window_query(self.editor.text());
@@ -1993,7 +2022,7 @@ impl Launcher {
             }
         }
 
-        let scope = if self.config.file_search {
+        let scope = if self.config.file_search && !windows {
             FileScope::of(self.editor.text(), &self.base_results, &self.config.bangs)
         } else {
             FileScope::None
@@ -2004,33 +2033,52 @@ impl Launcher {
             FileScope::Only(query) => (Some(query), ONLY_FILE_RESULTS),
         };
         match file_query {
-            None => {
-                self.file_query = None;
-                self.file_results.clear();
-            }
-            // Keep the previous file results until the new ones arrive, so the
-            // results below the apps don't flicker on each keystroke.
-            Some(query) if self.file_query.as_deref() != Some(query) => {
+            None => self.clear_file_query(),
+            Some(query)
+                if !self
+                    .file_query
+                    .as_ref()
+                    .is_some_and(|active| active.matches(query, limit)) =>
+            {
                 let exclude = Arc::from(self.config.file_search_exclude.as_slice());
-                self.file_search
+                let id = self
+                    .file_search
                     .search(query, limit, exclude, self.config.file_search_everything);
-                self.file_query = Some(query.to_string());
+                self.file_query = Some(FileQuery {
+                    id,
+                    text: query.into(),
+                    limit,
+                });
+                self.file_results.clear();
             }
             Some(_) => {}
         }
 
-        self.merge_results();
-        self.finish_results_update(selected, height_before);
+        self.finish_results_update(anchor.as_ref(), height_before);
     }
 
-    fn finish_results_update(&mut self, selected: usize, height_before: f32) {
-        self.set_selection(selected.min(self.results.len().saturating_sub(1)));
-        self.scroll = 0;
+    fn clear_file_query(&mut self) {
+        if self.file_query.take().is_some() {
+            self.file_search.cancel();
+        }
+        self.file_results.clear();
+    }
+
+    fn selection_anchor(&self) -> Option<ResultItem> {
+        if self.selection_moved {
+            self.results.get(self.selected).cloned()
+        } else {
+            None
+        }
+    }
+
+    fn finish_results_update(&mut self, anchor: Option<&ResultItem>, height_before: f32) {
+        self.merge_results();
+        let selected = result_selection(&self.results, anchor, self.selected);
+        self.set_selection(selected);
+        self.fit_selection();
         if self.window_h() != height_before {
             self.apply_size();
-        }
-        if self.selected > 0 {
-            self.move_selection(0, false);
         }
         self.invalidate();
     }
@@ -2042,8 +2090,10 @@ impl Launcher {
         let web = base.iter().position(|r| r.kind == Kind::Web).unwrap_or(base.len());
         let (before, after) = base.split_at(web);
         self.results.clear();
-        self.results
-            .extend(before.iter().chain(&self.file_results).chain(after).cloned());
+        let files = self.file_results.iter().filter(|file| !duplicates_app(file, base));
+        self.results.extend(before.iter().cloned());
+        self.results.extend(files.cloned());
+        self.results.extend(after.iter().cloned());
         if self.scope.is_none() {
             group_by_section(&mut self.results);
         }
@@ -2062,7 +2112,7 @@ impl Launcher {
         self.renderer.clear_icons();
         self.file_search.forget_file_icons();
         // Search again on the next open, so the shown files get their icons back.
-        self.file_query = None;
+        self.clear_file_query();
     }
 
     fn drain_file_results(&mut self) {
@@ -2072,13 +2122,12 @@ impl Launcher {
             new_icons |= !results.icons.is_empty();
             self.icons.extend(results.icons);
             if let Some(hits) = results.hits
-                && self.file_query.as_deref() == Some(results.query.as_str())
+                && self.file_query.as_ref().is_some_and(|query| query.accepts(results.id))
             {
                 latest = Some(hits);
             }
         }
-        let Some(hits) = latest else {
-            // Results for a query typed over since change nothing on screen.
+        let Some(hits) = latest.filter(|hits| !hits.is_empty() || !self.file_results.is_empty()) else {
             if new_icons {
                 self.invalidate();
             }
@@ -2086,21 +2135,9 @@ impl Launcher {
         };
 
         let height_before = self.window_h();
-        // Keep the web search result selected only if the user selected it.
-        // When it is the first result, the top result stays selected instead.
-        let web_selected = self.selected > 0 && self.results.get(self.selected).is_some_and(|r| r.kind == Kind::Web);
+        let anchor = self.selection_anchor();
         self.file_results = hits.into_iter().map(search::file_result).collect();
-        self.merge_results();
-        let selected = if web_selected {
-            self.results.iter().position(|r| r.kind == Kind::Web).unwrap_or(0)
-        } else {
-            self.selected
-        };
-        self.move_selection(selected as isize - self.selected as isize, false);
-        if self.window_h() != height_before {
-            self.apply_size();
-        }
-        self.invalidate();
+        self.finish_results_update(anchor.as_ref(), height_before);
     }
 
     fn move_selection(&mut self, delta: isize, wrap: bool) {
@@ -2117,20 +2154,23 @@ impl Launcher {
         } else {
             target.clamp(0, len - 1)
         } as usize;
+        self.selection_moved = true;
         self.set_selection(selected);
-        if self.selected < self.scroll {
-            self.scroll = self.selected;
-        }
-        // Headers take room too, so how many rows fit depends on the scroll.
-        while self.scroll < self.selected && self.selected >= self.scroll + self.visible_rows() {
-            self.scroll += 1;
-        }
+        self.fit_selection();
         if self.scroll != old.1 && self.window_h() != old_height {
             self.apply_size();
         }
         // At either end of the list the wheel has nothing left to move.
         if (self.selected, self.scroll) != old {
             self.invalidate();
+        }
+    }
+
+    fn fit_selection(&mut self) {
+        self.scroll = self.scroll.min(self.selected);
+        // Headers take room too, so how many rows fit depends on the scroll.
+        while self.scroll < self.selected && self.selected >= self.scroll + self.visible_rows() {
+            self.scroll += 1;
         }
     }
 
@@ -2245,6 +2285,7 @@ impl Launcher {
             return;
         }
         self.editor.clear();
+        self.clear_file_query();
         if let Some(scope) = &mut self.scope {
             scope.query.clear();
         }
@@ -2280,7 +2321,7 @@ impl Launcher {
             && self.armed.as_ref() != Some(&command)
         {
             self.armed = Some(command);
-            self.update_results_at(self.selected);
+            self.refresh_results();
             return;
         }
         self.armed = None;
@@ -2375,7 +2416,7 @@ impl Launcher {
             self.list = None;
             self.commands.list(drill);
         }
-        self.update_results_at(self.selected);
+        self.refresh_results();
     }
 
     /// Opens the selected result's list: a command's items or the result's actions.
@@ -2508,7 +2549,7 @@ impl Launcher {
             }
         }
         if changed && self.visible {
-            self.update_results_at(self.selected);
+            self.refresh_results();
         }
     }
 
@@ -2872,7 +2913,7 @@ impl Launcher {
             self.update_dock_apps();
         }
         if apps_changed && self.visible {
-            self.update_results_at(self.selected);
+            self.refresh_results();
         } else if icons_changed {
             self.invalidate();
         }
@@ -3049,15 +3090,16 @@ impl Launcher {
             }
             return;
         }
-        if let Some(row) = self.row_at(y)
-            && row != self.selected
-        {
-            self.set_selection(row);
-            self.invalidate();
+        if let Some(row) = self.row_at(y) {
+            self.selection_moved = true;
+            if row != self.selected {
+                self.set_selection(row);
+                self.invalidate();
+            }
         }
     }
 
-    fn on_click(&mut self, x: i32, y: i32) {
+    fn on_click(&mut self, x: i32, y: i32, pressed: Option<&ResultItem>) {
         // The second click of a double-click lands on a launcher that the
         // first one closed, while it still shrinks back into the dock.
         if !self.visible {
@@ -3067,7 +3109,11 @@ impl Launcher {
             self.on_surface_click(x, y);
             return;
         }
-        if let Some(row) = self.row_at(y) {
+        if let Some(row) = self.row_at(y)
+            && let (Some(item), Some(pressed)) = (self.results.get(row), pressed)
+            && same_result(item, pressed)
+        {
+            self.selection_moved = true;
             self.set_selection(row);
             self.activate(false);
         }
@@ -4325,22 +4371,28 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                 if l.visible && l.surface.is_some() && l.morph.is_none() {
                     let (x, y) = l.content_point(point.0, point.1);
                     if l.press_slider(x, y) {
-                        l.drag_press = None;
+                        l.result_press = None;
                         unsafe {
                             SetCapture(hwnd);
                         }
                         return;
                     }
                 }
-                l.drag_press = if l.visible && l.surface.is_none() && l.morph.is_none() {
-                    l.row_at(point.1)
-                        .and_then(|row| l.results.get(row))
-                        .and_then(Payload::from_result)
-                        .map(|payload| (point, payload))
+                l.result_press = if l.visible && l.surface.is_none() {
+                    let (_, y) = l.content_point(point.0, point.1);
+                    l.row_at(y).and_then(|row| l.results.get(row)).map(|item| ResultPress {
+                        point,
+                        item: item.clone(),
+                        drag: if l.morph.is_none() {
+                            Payload::from_result(item)
+                        } else {
+                            None
+                        },
+                    })
                 } else {
                     None
                 };
-                if l.drag_press.is_some() {
+                if l.result_press.is_some() {
                     unsafe {
                         SetCapture(hwnd);
                     }
@@ -4349,7 +4401,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
         }
         WM_CAPTURECHANGED => {
             with_launcher(|l| {
-                l.drag_press = None;
+                l.result_press = None;
                 l.slider_drag = None;
             });
         }
@@ -4370,17 +4422,21 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                     }
                 }
                 if wparam.0 & 1 == 0 {
-                    l.drag_press = None;
-                } else if let Some((start, _)) = l.drag_press.as_ref() {
+                    if l.result_press.take().is_some() {
+                        unsafe {
+                            let _ = ReleaseCapture();
+                        }
+                    }
+                } else if let Some(press) = l.result_press.as_mut().filter(|press| press.drag.is_some()) {
                     let size = unsafe {
                         (
                             GetSystemMetricsForDpi(SM_CXDRAG, l.dpi),
                             GetSystemMetricsForDpi(SM_CYDRAG, l.dpi),
                         )
                     };
-                    if drag::crossed_threshold(*start, (x, y), size) {
+                    if drag::crossed_threshold(press.point, (x, y), size) {
                         l.drag_consumed = true;
-                        return l.drag_press.take().map(|(_, payload)| payload);
+                        return press.drag.take();
                     }
                 }
                 let (x, y) = l.content_point(x, y);
@@ -4406,7 +4462,8 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                     return;
                 }
                 let consumed = std::mem::take(&mut l.drag_consumed);
-                let captured = l.drag_press.take().is_some();
+                let pressed = l.result_press.take();
+                let captured = pressed.is_some();
                 if captured {
                     unsafe {
                         let _ = ReleaseCapture();
@@ -4417,7 +4474,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                     || unsafe { GetClientRect(hwnd, &mut rect).is_ok() && PtInRect(&rect, POINT { x, y }).as_bool() };
                 if !consumed && inside {
                     let (x, y) = l.content_point(x, y);
-                    l.on_click(x, y);
+                    l.on_click(x, y, pressed.as_ref().map(|press| &press.item));
                 }
             });
         }
@@ -4572,6 +4629,30 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
+fn duplicates_app(file: &ResultItem, base: &[ResultItem]) -> bool {
+    file.path().is_some_and(|path| {
+        base.iter().any(|app| {
+            app.kind == Kind::App
+                && app
+                    .path()
+                    .is_some_and(|other| other == path || other.to_lowercase() == path.to_lowercase())
+        })
+    })
+}
+
+fn same_result(left: &ResultItem, right: &ResultItem) -> bool {
+    left.kind == right.kind && left.action == right.action && (left.action != Action::None || left.title == right.title)
+}
+
+fn result_selection(results: &[ResultItem], anchor: Option<&ResultItem>, old: usize) -> usize {
+    let Some(anchor) = anchor else { return 0 };
+    results
+        .iter()
+        .position(|item| same_result(item, anchor) && item.title == anchor.title)
+        .or_else(|| results.iter().position(|item| same_result(item, anchor)))
+        .unwrap_or_else(|| old.min(results.len().saturating_sub(1)))
+}
+
 /// Groups results by section, keeping their order within each section. The
 /// sections follow their best matches, so the best result stays first.
 fn group_by_section(results: &mut [ResultItem]) {
@@ -4586,8 +4667,8 @@ fn group_by_section(results: &mut [ResultItem]) {
 #[cfg(test)]
 mod tests {
     use super::{
-        Instant, SLIDE_TIME, Slide, Wheel, bang_beats_window_prefix, fit_rows, group_by_section, mouse_moved,
-        outside_updates, side_launcher_rect,
+        FileQuery, Instant, SLIDE_TIME, Slide, Wheel, bang_beats_window_prefix, duplicates_app, fit_rows,
+        group_by_section, mouse_moved, outside_updates, result_selection, same_result, side_launcher_rect,
     };
     use crate::dock::logic::Edge;
     use crate::render::layout;
@@ -4603,6 +4684,62 @@ mod tests {
         assert!(!bang_beats_window_prefix("w code", &[]));
         assert!(!bang_beats_window_prefix("w !nosuchbang", &[]));
         assert!(!bang_beats_window_prefix("!yt w", &[]));
+    }
+
+    #[test]
+    fn a_file_search_distinguishes_a_retyped_query_and_a_changed_limit() {
+        let old = FileQuery {
+            id: 1,
+            text: "readme".into(),
+            limit: 5,
+        };
+        let current = FileQuery {
+            id: 3,
+            text: old.text.clone(),
+            limit: 5,
+        };
+        assert!(old.matches("readme", 5));
+        assert!(current.matches("readme", 5));
+        assert!(!current.matches("readme", 30));
+        assert!(!current.accepts(old.id));
+        assert!(current.accepts(3));
+    }
+
+    #[test]
+    fn late_results_keep_an_explicit_selection_even_when_it_was_first() {
+        let web = ResultItem::new(Kind::Web, "Search web", "", Action::Open("https://example.test".into()));
+        let file = ResultItem::new(Kind::File, "Report", "", Action::Open(r"C:\report.txt".into()));
+        let results = [file, web.clone()];
+        assert_eq!(result_selection(&results, None, 0), 0);
+        assert_eq!(result_selection(&results, Some(&web), 0), 1);
+        assert_eq!(result_selection(&[], Some(&web), 1), 0);
+    }
+
+    #[test]
+    fn a_mouse_release_cannot_activate_a_replacement_row() {
+        let file = |path: &str| ResultItem::new(Kind::File, "Report", "", Action::Open(path.into()));
+        let pressed = file(r"C:\projects\report.txt");
+        assert!(!same_result(&file(r"C:\downloads\report.txt"), &pressed));
+        assert!(same_result(&file(r"C:\projects\report.txt"), &pressed));
+    }
+
+    #[test]
+    fn mixed_results_hide_only_files_already_shown_as_apps() {
+        let app = ResultItem::new(
+            Kind::App,
+            "Editor",
+            "",
+            Action::Launch {
+                id: "editor".into(),
+                path: Some(r"C:\Tools\Editor.exe".into()),
+                admin: false,
+            },
+        );
+        let file = |path: &str| ResultItem::new(Kind::File, "Editor", "", Action::Open(path.into()));
+        let editor = file(r"c:\tools\editor.exe");
+        assert!(!duplicates_app(&editor, &[]));
+        assert!(duplicates_app(&editor, std::slice::from_ref(&app)));
+        assert!(!duplicates_app(&file(r"C:\Downloads\Editor.exe"), &[app]));
     }
 
     #[test]
