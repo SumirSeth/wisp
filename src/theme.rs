@@ -161,20 +161,14 @@ fn usual_fill(dark: bool, mica: bool) -> f32 {
     }
 }
 
-/// The dark fill over the blur. Up to the usual transparency it only darkens.
-/// Past it, the dark layer thins faster and a faint white layer takes over,
-/// so the surface reads as lit glass rather than smoked glass.
+/// The dark fill over the blur. Past the usual transparency it thins faster
+/// than the light theme's, so the blur keeps the wallpaper's brightness.
 fn dark_glass(usual: f32, percent: u32) -> D2D1_COLOR_F {
-    let smoke = rgba(0x1C1B21, fill_alpha(usual, percent.min(USUAL_TRANSPARENCY)));
     if percent <= USUAL_TRANSPARENCY {
-        return smoke;
+        return rgba(0x1C1B21, fill_alpha(usual, percent));
     }
     let past = (percent.min(100) - USUAL_TRANSPARENCY) as f32 / (100 - USUAL_TRANSPARENCY) as f32;
-    let smoke = D2D1_COLOR_F {
-        a: usual * (1.0 - past).powi(2),
-        ..smoke
-    };
-    over(smoke, 0xFFFFFF, 0.12 * past)
+    rgba(0x1C1B21, usual * (1.0 - past).powi(2))
 }
 
 /// `rgb` at opacity `alpha` laid over `below`, as one color.
@@ -718,17 +712,13 @@ mod tests {
     }
 
     #[test]
-    fn dark_glass_lightens_past_the_usual_transparency() {
-        // The surface's brightness over a mid-dark backdrop.
-        let light = |c: D2D1_COLOR_F| c.r * c.a + 0.3 * (1.0 - c.a);
-        // Up to the usual transparency, only the dark fill thins.
+    fn dark_glass_thins_faster_past_the_usual_transparency() {
         assert_eq!(dark_glass(0.75, 60).a, 0.75);
-        // Past it, the dark layer thins and a white layer grows.
-        let steps: Vec<_> = (60..=100).step_by(10).map(|t| dark_glass(0.75, t)).collect();
-        assert!(steps.windows(2).all(|w| light(w[1]) > light(w[0])), "{steps:?}");
-        let clear = dark_glass(0.75, 100);
-        assert_eq!((clear.r, clear.g, clear.b), (1.0, 1.0, 1.0));
-        assert!((clear.a - 0.12).abs() < 1e-6);
+        let steps: Vec<_> = (60..=100).step_by(10).map(|t| dark_glass(0.75, t).a).collect();
+        assert!(steps.windows(2).all(|w| w[1] < w[0]), "{steps:?}");
+        // Thinner than the light theme's straight-line fade at the same setting.
+        assert!(dark_glass(0.75, 80).a < fill_alpha(0.75, 80));
+        assert_eq!(dark_glass(0.75, 100).a, 0.0);
     }
 
     #[test]
