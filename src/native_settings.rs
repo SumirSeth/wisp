@@ -1480,14 +1480,19 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             WM_MOUSEMOVE => {
                 let hover = s.hit(lp);
                 let tooltip_changed = s.hover_tooltip(lp, std::time::Instant::now());
-                unsafe {
-                    let mut track = TRACKMOUSEEVENT {
-                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-                        dwFlags: TME_LEAVE,
-                        hwndTrack: hwnd,
-                        ..Default::default()
-                    };
-                    let _ = TrackMouseEvent(&mut track);
+                // Ignore synthetic moves from a pointer that is not over this window.
+                let mut cursor = POINT::default();
+                let over = unsafe { GetCursorPos(&mut cursor).is_ok() && WindowFromPoint(cursor) == hwnd };
+                if over {
+                    unsafe {
+                        let mut track = TRACKMOUSEEVENT {
+                            cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                            dwFlags: TME_LEAVE,
+                            hwndTrack: hwnd,
+                            ..Default::default()
+                        };
+                        let _ = TrackMouseEvent(&mut track);
+                    }
                 }
                 // Only a move onto another row changes what is drawn.
                 if std::mem::replace(&mut s.hover, hover) == hover && !tooltip_changed {
@@ -2205,7 +2210,7 @@ mod tests {
     }
 
     #[test]
-    fn plugin_store_searches_both_sections_and_installs_disabled_packages() {
+    fn plugin_store_searches_both_sections_and_installs_enabled_packages() {
         let dir = tempfile::tempdir().unwrap();
         let id = PluginId::parse("media@wisp").unwrap();
         test_package(dir.path(), id, "Media", "With controls in the dock.").unwrap();
@@ -2249,10 +2254,10 @@ mod tests {
         assert!(matches!(&plugin_control(&s, "store-listing:focus@wisp").kind,
             Kind::PluginListing { badge, .. } if *badge == "Installing…"));
         wait_for_plugins(&mut s);
-        assert!(!s.store.load().unwrap().plugins["focus@wisp"]);
+        assert!(s.store.load().unwrap().plugins["focus@wisp"]);
         assert!(matches!(
             plugin_control(&s, "plugin:focus@wisp").kind,
-            Kind::Toggle(false)
+            Kind::Toggle(true)
         ));
         assert!(matches!(&plugin_control(&s, "store-listing:focus@wisp").kind,
             Kind::PluginListing { badge, .. } if *badge == "Installed"));
@@ -2264,6 +2269,23 @@ mod tests {
                 .hint
                 .contains("Package is in use.")
         );
+    }
+
+    #[test]
+    fn installing_a_package_without_a_config_key_enables_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = plugin_fixture(dir.path().join("config.toml"));
+        s.show_page(PLUGINS);
+        wait_for_plugins(&mut s);
+        assert!(!s.store.load().unwrap().plugins.contains_key("focus@wisp"));
+
+        activate(&mut s, "store-install:focus@wisp", 1);
+        wait_for_plugins(&mut s);
+        assert!(s.store.load().unwrap().plugins["focus@wisp"]);
+        assert!(matches!(
+            plugin_control(&s, "plugin:focus@wisp").kind,
+            Kind::Toggle(true)
+        ));
     }
 
     #[test]

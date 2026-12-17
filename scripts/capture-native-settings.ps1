@@ -1,4 +1,4 @@
-param([Parameter(Mandatory=$true)][string]$Exe,[Parameter(Mandatory=$true)][string]$Name,[switch]$Native,[int]$Wheel=0,[ValidateSet("general","dock","launcher","appearance","search","plugins","about")][string]$Page="general",[switch]$Welcome,[switch]$Advanced,[switch]$Picker,[ValidateSet("none","latest","available","error")][string]$UpdateState="none",[int]$Tab=0,[ValidateSet(0,96,144)][int]$Dpi=0,[ValidateSet("none","browse","search","store-search","store-empty","official-tooltip","remove-tooltip","remove-confirm","unofficial-confirm","installing","load-failure")][string]$PluginStoreState="none",[ValidateSet("none","gear","expanded","changed")][string]$PluginSettingsState="none")
+param([Parameter(Mandatory=$true)][string]$Exe,[Parameter(Mandatory=$true)][string]$Name,[switch]$Native,[int]$Wheel=0,[ValidateSet("general","dock","launcher","appearance","search","plugins","about")][string]$Page="general",[switch]$Welcome,[switch]$Advanced,[switch]$Picker,[ValidateSet("none","latest","available","error")][string]$UpdateState="none",[int]$Tab=0,[ValidateSet(0,96,144)][int]$Dpi=0,[ValidateSet("none","browse","search","store-search","store-empty","official-tooltip","remove-tooltip","remove-confirm","unofficial-confirm","installing","load-failure","hover-open-plugins","hover-install","hover-website","hover-remove")][string]$PluginStoreState="none",[ValidateSet("none","gear","expanded","changed")][string]$PluginSettingsState="none")
 $ErrorActionPreference='Stop'
 if($PluginStoreState -ne 'none' -and (!$Native -or $Page -ne 'plugins' -or $Welcome)) {
  throw 'Plugin store captures require -Native -Page plugins.'
@@ -121,6 +121,19 @@ presentation = 'list'
     [void][SettingsWindowCapture]::PostMessageW($script:settingsCaptureHandle,0x0100,[IntPtr]13,[IntPtr]::Zero)
    }
    Start-Sleep -Milliseconds 250
+   $hover=switch($PluginStoreState) {
+    # Positions follow controls::layout for the 900 DIP wide Plugins page.
+    'hover-open-plugins' {@(774,235)}
+    'hover-install' {@(820,446)}
+    'hover-website' {@(815,374)}
+    'hover-remove' {@(792,172)}
+   }
+   if($hover) {
+    $hx=[int]($hover[0] * $scale);$hy=[int]($hover[1] * $scale)
+    $point=[IntPtr](($hy * 65536) + $hx)
+    [void][SettingsWindowCapture]::PostMessageW($script:settingsCaptureHandle,0x0200,[IntPtr]::Zero,$point)
+    Start-Sleep -Milliseconds 200
+   }
   }
   if($PluginSettingsState -ne 'none') {
    $bounds=New-Object SettingsWindowCapture+Rect

@@ -17,13 +17,10 @@ pub(crate) use wisp_plugin_api::PluginId as Id;
 pub(crate) use wisp_plugin_api::lifecycle::Revision;
 use wisp_plugin_api::{Action, DockView};
 
-const MAX_ENABLED: usize = 8;
-
 pub(crate) fn enabled_ids(config: &BTreeMap<String, bool>) -> impl Iterator<Item = Id> {
     config
         .iter()
         .filter_map(|(name, enabled)| enabled.then(|| Id::parse(name)).flatten())
-        .take(MAX_ENABLED)
 }
 
 /// Plugins that change how Wisp draws parts it already has. They run no process.
@@ -464,6 +461,12 @@ impl Host {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lists_every_enabled_package() {
+        let config = BTreeMap::from_iter((0..12).map(|i| (format!("plugin{i}@wisp"), true)));
+        assert_eq!(enabled_ids(&config).count(), 12);
+    }
 
     #[test]
     fn lists_installed_packages_and_only_enabled_missing_packages() {

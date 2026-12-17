@@ -248,10 +248,11 @@ impl Settings {
                     } else {
                         self.plugin_store.cleanup_pending.remove(&id);
                     }
+                    let install_ok = result.is_ok();
                     if config_changed {
                         match action {
                             Action::Install => {
-                                self.config.plugins.insert(id.as_str().into(), false);
+                                self.config.plugins.insert(id.as_str().into(), install_ok);
                             }
                             Action::Remove => {
                                 self.config.plugins.remove(id.as_str());
@@ -430,6 +431,8 @@ impl Settings {
                         config_changed = config.disable_plugin_if_enabled(id.as_str())?;
                         install(id, listing, &data)?;
                         package = plugins::installed(&data).remove(id.as_str());
+                        config.set_plugin(id.as_str(), true)?;
+                        config_changed = true;
                     }
                     Action::Remove => {
                         if !retry_cleanup {

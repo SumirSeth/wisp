@@ -291,6 +291,10 @@ impl Canvas<'_> {
     }
 
     fn chip(&self, r: D2D_RECT_F, radius: f32) {
+        self.chip_state(r, radius, false);
+    }
+
+    fn chip_state(&self, r: D2D_RECT_F, radius: f32, active: bool) {
         let shadow = if self.dark { 0x000000 } else { 0x31291E };
         self.fill(
             rect(r.left + 1., r.top + 2., r.right - 1., r.bottom + 2.5),
@@ -303,6 +307,9 @@ impl Canvas<'_> {
             &color(shadow, 0.15),
         );
         self.fill(r, radius, &self.palette.tile);
+        if active {
+            self.fill(r, radius, &self.palette.divider);
+        }
         self.outline(r, radius, 1., &self.palette.divider);
     }
 
@@ -559,12 +566,14 @@ impl Canvas<'_> {
                 }
                 let surface = if let Some(badge) = badge.filter(|_| matches!(c.kind, Kind::PluginListing { .. })) {
                     rect(badge.left - 3., badge.top - 3., badge.right + 3., badge.bottom + 3.)
-                } else if matches!(c.kind, Kind::PluginButton { icon: Some(_), .. }) {
-                    rect(r.left - 2., r.top - 2., r.right + 2., r.bottom + 2.)
+                } else if matches!(c.kind, Kind::PluginButton { .. }) {
+                    r
                 } else {
                     rect(r.left - 5., r.top + 3., r.right + 3., r.bottom - 3.)
                 };
-                if c.focusable() && !is_text && (scene.hover == Some(i) || scene.pressed == Some(i)) {
+                let active = c.focusable() && (scene.hover == Some(i) || scene.pressed == Some(i));
+                let plugin_button = matches!(c.kind, Kind::PluginButton { .. });
+                if active && !is_text && !plugin_button {
                     self.fill(surface, 6., &p.divider);
                 }
                 let editor = if c.id == controls::STORE_SEARCH {
@@ -572,12 +581,12 @@ impl Canvas<'_> {
                 } else {
                     scene.editor
                 };
-                self.row(c, r, badge, focus.then_some(editor))?;
+                self.row(c, r, badge, focus.then_some(editor), active)?;
                 if let Some(badge) = badge {
                     self.official_badge(badge);
                 }
                 if focus && scene.focus_visible && !is_text {
-                    self.outline(surface, 6., 1.5, &p.accent);
+                    self.outline(surface, if plugin_button { 7. } else { 6. }, 1.5, &p.accent);
                 }
             }
             if !inline {
@@ -610,7 +619,14 @@ impl Canvas<'_> {
         self.line(point(x - 0.7, y + 1.8), point(x + 2.6, y - 1.8), 1.15, &white);
     }
 
-    fn row(&self, c: &Control, r: D2D_RECT_F, official: Option<D2D_RECT_F>, editor: Option<&Editor>) -> Result<()> {
+    fn row(
+        &self,
+        c: &Control,
+        r: D2D_RECT_F,
+        official: Option<D2D_RECT_F>,
+        editor: Option<&Editor>,
+        active: bool,
+    ) -> Result<()> {
         let p = &self.palette;
         let fg = if c.enabled { &p.text } else { &p.placeholder };
         let mid = (r.top + r.bottom) / 2.;
@@ -689,7 +705,7 @@ impl Canvas<'_> {
                 destructive,
                 ..
             } => {
-                self.chip(r, 7.);
+                self.chip_state(r, 7., active);
                 let red = color(if self.dark { 0xF4A4A2 } else { 0x9E2A2A }, 1.);
                 if let Some(icon) = icon {
                     self.text(
