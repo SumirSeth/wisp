@@ -12,7 +12,7 @@ User-facing changes in each release. Each release on GitHub lists these notes an
 
 - Launcher search is faster and steadier. Each keystroke builds its results in about half the time, file results stay in place until new ones arrive, and a click opens only the result you pressed. (#229)
 - Whole-word and initial-letter matches rank first, so `vsc` finds Visual Studio Code first. Matches with letters scattered across a name are dropped, and text such as `notes.txt` is no longer opened as a website. (#229)
-- At high **Transparency**, the dark dock lets more of the wallpaper's brightness through, and the light dock stays light with readable dates and icons. (#PR)
+- At high **Transparency**, the dark dock lets more of the wallpaper's brightness through, and the light dock stays light with readable dates and icons. (#230)
 
 ### Fixes
 
