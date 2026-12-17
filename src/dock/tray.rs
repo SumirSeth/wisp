@@ -22,6 +22,7 @@ pub struct Shown {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tip {
     Status(super::logic::Part),
+    Plugin(crate::plugins::Id, u8),
     Chevron,
     /// An icon in the dock, by its inline position.
     Inline(usize),

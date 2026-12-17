@@ -96,3 +96,38 @@ pub fn tray() -> Vec<Icon> {
         })
         .collect()
 }
+
+/// A playing track in the media plugin's section, as `media@wisp` draws it.
+pub fn media() -> Option<(crate::plugins::Id, wisp_plugin_api::DockView)> {
+    use wisp_plugin_api::{Action, Art, Button, Buttons, Card, DockView, Icon, Menu, MenuItem, Text};
+    let mut buttons = Buttons::default();
+    for (icon, action) in [(Icon::Previous, 3), (Icon::Pause, 2), (Icon::Next, 4)] {
+        buttons
+            .push(Button {
+                icon,
+                action: Some(Action::Plugin(action)),
+            })
+            .ok()?;
+    }
+    let mut menu = Menu::default();
+    menu.push(MenuItem::default()).ok()?;
+    let mut view = DockView::new(Text::new("Midnight City \u{2014} M83").ok()?, buttons, menu).ok()?;
+    // A dusk gradient stands in for album art.
+    const SIDE: usize = 48;
+    let rgb: Vec<u8> = (0..SIDE * SIDE)
+        .flat_map(|i| {
+            let (x, y) = ((i % SIDE) as f32 / SIDE as f32, (i / SIDE) as f32 / SIDE as f32);
+            let t = (x + y) / 2.0;
+            let mix = |a: f32, b: f32| (a + (b - a) * t) as u8;
+            [mix(255.0, 70.0), mix(94.0, 40.0), mix(120.0, 160.0)]
+        })
+        .collect();
+    view.card = Some(Card {
+        title: Text::new("Midnight City").ok()?,
+        subtitle: Some(Text::new("M83").ok()?),
+        app: Some(Text::new(PINNED[1].0).ok()?),
+        art: Some(Art::new(SIDE, &rgb).ok()?),
+        action: Some(Action::OpenNow),
+    });
+    Some((crate::plugins::Id::parse("media@wisp")?, view))
+}

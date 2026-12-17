@@ -3,16 +3,22 @@
 mod controls;
 #[path = "native_settings/pages.rs"]
 mod pages;
+#[path = "native_settings/plugin_store.rs"]
+mod plugin_store;
+#[path = "native_settings/tooltip.rs"]
+mod tooltip;
 #[path = "native_settings/visuals.rs"]
 mod visuals;
 use crate::{
     config::{Backdrop, Config, Position, Theme},
     editor::Editor,
+    plugins::{self, Id as PluginId, InstalledPackage, Status as PluginStatus, settings as plugin_settings},
     settings_config::Store,
     settings_system as system,
 };
 use controls::{Control, Kind};
 use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use windows::Win32::{
     Foundation::*,
@@ -69,11 +75,13 @@ const LAUNCHER: usize = 2;
 const ABOUT: usize = 3;
 const WELCOME: usize = 4;
 const DOCK: usize = 5;
-const PAGES: [(usize, &str); 5] = [
+const PLUGINS: usize = 6;
+const PAGES: [(usize, &str); 6] = [
     (GENERAL, "general"),
     (DOCK, "dock"),
     (LAUNCHER, "launcher"),
     (APPEARANCE, "appearance"),
+    (PLUGINS, "plugins"),
     (ABOUT, "about"),
 ];
 const SIDEBAR_COUNT: usize = PAGES.len() + 1;
@@ -111,11 +119,16 @@ struct Settings {
     renderer: crate::render::Renderer,
     store: Store,
     config: Config,
+    plugin_store: plugin_store::PluginStore,
+    installed_plugins: Option<BTreeMap<String, InstalledPackage>>,
+    plugin_failures: BTreeMap<PluginId, PluginStatus>,
+    expanded_plugin_settings: std::collections::BTreeSet<PluginId>,
     controls: Vec<Control>,
     catalog: [Vec<Control>; PAGES.len()],
     sidebar: Vec<Control>,
     messages: Vec<Control>,
     filter: Editor,
+    store_query: Editor,
     focus: Option<usize>,
     scroll: f32,
     extent: f32,
@@ -138,6 +151,7 @@ struct Settings {
     pending_slider: Option<(String, i64)>,
     welcome: Option<usize>,
     hover: Option<usize>,
+    tooltip: tooltip::Tooltip,
     /// The focus ring shows only after Tab, never after a click.
     focus_visible: bool,
     pressed: Option<usize>,
@@ -184,12 +198,9 @@ fn open_path(page: usize, path: PathBuf, preview_dpi: Option<u32>, preview: bool
             if let Ok(mut w) = w.try_borrow_mut()
                 && let Some(s) = w.as_mut()
             {
-                s.filter.clear();
-                s.page = settings_page(page);
-                s.welcome = (page == WELCOME).then_some(0);
-                s.scroll = 0.;
+                PENDING_PAGE.with(Cell::take);
+                s.show_page(page);
                 s.load_available_release();
-                s.rebuild();
             }
         });
         unsafe {
@@ -253,11 +264,16 @@ fn open_path(page: usize, path: PathBuf, preview_dpi: Option<u32>, preview: bool
             renderer,
             store,
             config,
+            plugin_store: plugin_store::PluginStore::new(preview),
+            installed_plugins: None,
+            plugin_failures: BTreeMap::new(),
+            expanded_plugin_settings: Default::default(),
             controls: Vec::new(),
             catalog: Default::default(),
             sidebar: Vec::new(),
             messages: Vec::new(),
             filter: Editor::default(),
+            store_query: Editor::default(),
             focus: None,
             scroll: 0.,
             extent: 0.,
@@ -266,7 +282,7 @@ fn open_path(page: usize, path: PathBuf, preview_dpi: Option<u32>, preview: bool
             recording: None,
             dragging: None,
             error,
-            autostart: system::autostart_enabled(),
+            autostart: !preview && system::autostart_enabled(),
             conflict: system::powertoys_run_enabled().unwrap_or(false),
             preview,
             preview_dpi,
@@ -279,6 +295,7 @@ fn open_path(page: usize, path: PathBuf, preview_dpi: Option<u32>, preview: bool
             pending_slider: None,
             welcome: (page == WELCOME).then_some(0),
             hover: None,
+            tooltip: tooltip::Tooltip::default(),
             focus_visible: false,
             pressed: None,
             updates: Updates::Idle,
@@ -460,7 +477,28 @@ impl Settings {
             self.check_updates();
         }
     }
+    fn show_page(&mut self, page: usize) {
+        let previous = self.page;
+        self.cancel_plugin_prompt(false);
+        self.page = settings_page(page);
+        self.welcome = (page == WELCOME).then_some(0);
+        self.filter.clear();
+        self.scroll = 0.;
+        if self.page == PLUGINS && previous != PLUGINS {
+            self.enter_plugins();
+        }
+        self.rebuild();
+    }
+
+    fn plugins_data(&self) -> &std::path::Path {
+        self.store.path.parent().unwrap_or_else(|| std::path::Path::new("."))
+    }
+
     fn rebuild(&mut self) {
+        self.ensure_plugin_store();
+        if self.page == PLUGINS || !self.filter.text().trim().is_empty() {
+            self.plugin_failures = crate::app::plugin_failures();
+        }
         let mut sidebar = Vec::with_capacity(SIDEBAR_COUNT);
         sidebar.push(Control::new("find", "", "", Kind::Text(String::new()), true));
         for (id, name) in PAGES {
@@ -510,22 +548,36 @@ impl Settings {
 
     /// Reuses the cached controls and their text while the query changes.
     fn layout_rows(&mut self) {
+        self.dismiss_tooltip();
+        self.hover = None;
         let focused = self.focus.and_then(|i| self.controls.get(i)).cloned();
+        let query = self.filter.text().trim();
+        let mut plugin_rows = Vec::new();
+        if self.welcome.is_none() && (self.page == PLUGINS || !query.is_empty()) {
+            self.plugin_rows(&mut plugin_rows, query);
+        }
         let rows = &mut self.controls;
         rows.clear();
         rows.extend(self.sidebar.iter().cloned());
         rows.extend(self.messages.iter().cloned());
-        let query = self.filter.text().trim();
         if self.welcome.is_some() {
             rows.extend(self.catalog[0].iter().skip(1).cloned());
+        } else if query.is_empty() && self.page == PLUGINS {
+            rows.extend(plugin_rows);
         } else if query.is_empty() {
             let index = PAGES.iter().position(|&(id, _)| id == self.page).unwrap_or(0);
             rows.extend(self.catalog[index].iter().skip(1).cloned());
         } else {
-            for catalog in &self.catalog {
+            for ((page, _), catalog) in PAGES.into_iter().zip(&self.catalog) {
                 let Some((header, items)) = catalog.split_first() else {
                     continue;
                 };
+                if page == PLUGINS {
+                    if !plugin_rows.is_empty() {
+                        rows.append(&mut plugin_rows);
+                    }
+                    continue;
+                }
                 let mut group_matches = false;
                 let mut parent_matches = false;
                 let mut found = false;
@@ -556,6 +608,9 @@ impl Settings {
             }
         }
         self.extent = controls::layout(&mut rows[SIDEBAR_COUNT..], self.width, self.welcome.is_some());
+        let _ = self
+            .visuals
+            .layout_official_badges(self.renderer.text_factory(), &mut rows[SIDEBAR_COUNT..]);
         if self.welcome.is_some() {
             for c in &mut rows[..SIDEBAR_COUNT] {
                 c.enabled = false;
@@ -582,14 +637,21 @@ impl Settings {
         self.scroll = 0.;
         self.hover = None;
         self.pressed = None;
+        self.ensure_plugin_store();
         self.layout_rows();
     }
 
+    fn scroll_wheel(&mut self, delta: i16) {
+        self.dismiss_tooltip();
+        self.hover = None;
+        self.scroll = (self.scroll - f32::from(delta) / 120. * 48.).clamp(0., (self.extent - self.height).max(0.));
+    }
+
     fn active_editor(&mut self) -> &mut Editor {
-        if self.focus == Some(0) {
-            &mut self.filter
-        } else {
-            &mut self.editor
+        match self.focus.and_then(|i| self.controls.get(i)).map(|c| c.id.as_str()) {
+            Some("find") => &mut self.filter,
+            Some(controls::STORE_SEARCH) => &mut self.store_query,
+            _ => &mut self.editor,
         }
     }
 
@@ -598,7 +660,7 @@ impl Settings {
     /// launcher reload it, so a drag saves when it pauses or ends, not on
     /// every step.
     fn queue_slider(&mut self, id: &str, value: i64) {
-        if !show_slider(&mut self.config, id, value) {
+        if self.plugin_setting(id).is_none() && !show_slider(&mut self.config, id, value) {
             return;
         }
         self.pending_slider = Some((id.to_owned(), value));
@@ -614,6 +676,32 @@ impl Settings {
             }
         }
     }
+    fn step_plugin_number(&mut self, index: usize, direction: i64) -> bool {
+        let id = self.controls[index].id.clone();
+        let Some((plugin, setting)) = self.plugin_setting(&id) else {
+            return false;
+        };
+        let plugin_settings::Kind::Number { min, max, step, .. } = setting.kind else {
+            return false;
+        };
+        let plugin_settings::Value::Number(current) = setting.value(self.config.plugin_settings.get(plugin.as_str()))
+        else {
+            return false;
+        };
+        let current = self.editor.text().trim().parse::<i64>().unwrap_or(*current);
+        let next = current.saturating_add(direction * step).clamp(min, max);
+        self.editor.set_text(&next.to_string());
+        self.save(&id, next.into());
+        true
+    }
+
+    fn slider_step(&self, id: &str) -> i64 {
+        match self.plugin_setting(id).map(|(_, setting)| &setting.kind) {
+            Some(plugin_settings::Kind::Number { step, .. }) => *step,
+            _ => 1,
+        }
+    }
+
     fn cancel_slider(&mut self) {
         self.pending_slider = None;
         if !self.hwnd.is_invalid() {
@@ -627,6 +715,15 @@ impl Settings {
             self.save(&id, value.into());
         }
     }
+    fn plugin_setting(&self, control_id: &str) -> Option<(PluginId, &plugin_settings::Setting)> {
+        let (id, key) = control_id.strip_prefix("plugin-setting:")?.split_once(':')?;
+        let package = self.installed_plugins.as_ref()?.get(id)?;
+        Some((
+            PluginId::parse(id)?,
+            package.settings.iter().find(|setting| setting.key == key)?,
+        ))
+    }
+
     fn save(&mut self, key: &str, value: toml_edit::Value) {
         // The saved config replaces the shown one, so a slider still waiting
         // is saved first. A new value for the same slider takes its place.
@@ -634,7 +731,27 @@ impl Settings {
             self.flush_slider();
         }
         self.cancel_slider();
-        match self.store.set(key, value) {
+        let saved = if let Some((id, setting)) = self.plugin_setting(key) {
+            let number = match &setting.kind {
+                plugin_settings::Kind::Number { .. } => {
+                    value.as_integer().or_else(|| value.as_str()?.trim().parse().ok())
+                }
+                _ => None,
+            };
+            plugin_settings::Value::read(value.as_bool(), number, value.as_str())
+                .ok_or_else(|| format!("Enter a valid value for {}.", setting.label))
+                .and_then(|value| self.store.set_plugin_setting(id, setting, value))
+        } else if let Some(id) = key.strip_prefix("plugin:") {
+            self.store
+                .set_plugin(id, value.as_bool().expect("plugin switch uses a boolean"))
+        } else {
+            self.store.set(key, value)
+        };
+        self.finish_save(saved);
+    }
+
+    fn finish_save(&mut self, saved: std::result::Result<Config, String>) {
+        match saved {
             Ok(c) => {
                 self.config = c;
                 self.error = None;
@@ -648,10 +765,14 @@ impl Settings {
         self.rebuild();
     }
     fn commit_text(&mut self) {
-        let Some(id) = self.focus.and_then(|i| self.controls.get(i)).map(|c| c.id.clone()) else {
+        let Some(control) = self.focus.and_then(|i| self.controls.get(i)) else {
             return;
         };
-        if id == "find" {
+        let Kind::Text(shown) = &control.kind else {
+            return;
+        };
+        let id = control.id.clone();
+        if matches!(id.as_str(), "find" | controls::STORE_SEARCH) {
             return;
         }
         let text = self.editor.text().to_owned();
@@ -662,6 +783,11 @@ impl Settings {
             "dock_hotkey" if text == self.config.dock_hotkey && self.error.is_none() => {}
             "search_url" if text == self.config.search_url && self.error.is_none() => {}
             "hotkey" | "dock_hotkey" | "search_url" => self.save(&id, text.into()),
+            _ if id.starts_with("plugin-setting:") => {
+                if *shown != text || self.error.is_some() {
+                    self.save(&id, text.into());
+                }
+            }
             "folder" => {
                 self.folder = text;
                 self.rebuild();
@@ -687,15 +813,31 @@ impl Settings {
             return;
         };
         if let Some(p) = c.id.strip_prefix("nav:").and_then(|s| s.parse::<usize>().ok()) {
-            self.autostart = system::autostart_enabled();
-            self.page = p;
-            self.filter.clear();
-            self.scroll = 0.;
+            self.autostart = !self.preview && system::autostart_enabled();
             self.recording = None;
-            self.rebuild();
+            self.show_page(p);
             return;
         }
-        if self.page_action(&c, delta, popup, choice) {
+        if let Some(id) = c.id.strip_prefix("plugin-expand:").and_then(PluginId::parse) {
+            if !self.expanded_plugin_settings.remove(&id) {
+                self.expanded_plugin_settings.insert(id);
+            }
+            self.layout_rows();
+            return;
+        }
+        if let Some(id) = c.id.strip_prefix("plugin-reset:").and_then(PluginId::parse) {
+            self.flush_slider();
+            if let Some(package) = self
+                .installed_plugins
+                .as_ref()
+                .and_then(|packages| packages.get(id.as_str()))
+            {
+                let saved = self.store.reset_plugin_settings(id, &package.settings);
+                self.finish_save(saved);
+            }
+            return;
+        }
+        if self.plugin_store_action(&c.id) || self.page_action(&c, delta, popup, choice) {
             return;
         }
         match c.id.as_str() {
@@ -729,6 +871,14 @@ impl Settings {
                 self.style();
                 self.rebuild();
             }
+            "open-plugins" => match system::open_plugins_folder(self.plugins_data()) {
+                Ok(()) if self.plugin_store.editing.is_none() => self.installed_plugins = None,
+                Ok(()) => {}
+                Err(error) => {
+                    self.error = Some(error);
+                    self.rebuild();
+                }
+            },
             "open-config" => {
                 if let Err(e) = system::open_config(&self.store.path) {
                     self.error = Some(e);
@@ -776,7 +926,13 @@ impl Settings {
                         (if c.id == "dock_autohide" { *v } else { !*v }).into()
                     },
                 ),
-                Kind::Slider { value, min, max } => self.queue_slider(&c.id, (value + delta).clamp(*min, *max)),
+                Kind::Slider { value, min, max } => {
+                    let step = self.slider_step(&c.id);
+                    self.queue_slider(
+                        &c.id,
+                        value.saturating_add(delta.saturating_mul(step)).clamp(*min, *max),
+                    );
+                }
                 Kind::Select { choices, selected } => {
                     let next = self.choose(&c.rect, choices, *selected, delta, popup, choice);
                     if let Some(next) = next
@@ -893,23 +1049,29 @@ impl Settings {
         self.recording = None;
         self.focus = next;
         if let Some(c) = next.and_then(|i| self.controls.get(i)) {
-            if c.id != "find"
+            if !matches!(c.id.as_str(), "find" | controls::STORE_SEARCH)
                 && let Kind::Text(text) = &c.kind
             {
                 self.editor = Editor::default();
                 self.editor.insert(text);
             }
             if next.is_some_and(|i| i >= SIDEBAR_COUNT) {
-                if c.rect.top < self.scroll + controls::HEADER {
-                    self.scroll = (c.rect.top - controls::HEADER).max(0.);
+                let bounds = if matches!(c.kind, Kind::PluginListing { .. }) {
+                    c.badge_rect.unwrap_or(c.rect)
+                } else {
+                    c.rect
+                };
+                if bounds.top < self.scroll + controls::HEADER {
+                    self.scroll = (bounds.top - controls::HEADER).max(0.);
                 }
-                if c.rect.bottom > self.scroll + self.height {
-                    self.scroll = c.rect.bottom - self.height;
+                if bounds.bottom > self.scroll + self.height {
+                    self.scroll = bounds.bottom - self.height;
                 }
             }
         }
     }
     fn key(&mut self, vk: u16) {
+        self.dismiss_tooltip();
         let pressed = |key: VIRTUAL_KEY| unsafe { GetKeyState(key.0 as i32) < 0 };
         let shift = pressed(VK_SHIFT);
         let ctrl = pressed(VK_CONTROL);
@@ -967,10 +1129,19 @@ impl Settings {
             self.save(target, parts.join("+").into());
             return;
         }
+        if vk == VK_ESCAPE.0 && self.plugin_store.confirmation.is_some() {
+            self.cancel_plugin_prompt(true);
+            return;
+        }
         if vk == VK_ESCAPE.0 && !self.filter.text().is_empty() {
             self.focus_to(Some(0));
             self.filter.clear();
             self.filter_changed();
+            return;
+        }
+        if vk == VK_ESCAPE.0 && self.page == PLUGINS && !self.store_query.text().is_empty() {
+            self.store_query.clear();
+            self.layout_rows();
             return;
         }
         if vk == VK_ESCAPE.0 && self.picker {
@@ -982,6 +1153,7 @@ impl Settings {
             self.focus_visible = true;
             let next = controls::next_focus(&self.controls, self.focus, shift);
             self.focus_to(next);
+            self.focus_tooltip();
             return;
         }
         if vk == VK_PRIOR.0 {
@@ -1008,6 +1180,7 @@ impl Settings {
                 0x2e => {
                     self.active_editor().delete(ctrl);
                 }
+                0x26 | 0x28 if self.step_plugin_number(i, if vk == 0x26 { 1 } else { -1 }) => {}
                 0x25 => self.active_editor().left(ctrl, shift),
                 0x27 => self.active_editor().right(ctrl, shift),
                 0x24 => self.active_editor().home(shift),
@@ -1063,11 +1236,7 @@ impl Settings {
     }
     fn paint(&mut self) -> Result<()> {
         if let Some(page) = PENDING_PAGE.with(Cell::take) {
-            self.filter.clear();
-            self.page = settings_page(page);
-            self.welcome = (page == WELCOME).then_some(0);
-            self.scroll = 0.;
-            self.rebuild();
+            self.show_page(page);
         }
         let mut rect = RECT::default();
         unsafe {
@@ -1112,10 +1281,12 @@ impl Settings {
             extent: self.extent,
             editor: &self.editor,
             filter: &self.filter,
+            store_query: &self.store_query,
             focus: self.focus,
             focus_visible: self.focus_visible,
             hover: self.hover.filter(|_| self.dragging.is_none()),
             pressed: self.pressed,
+            tooltip: self.visible_tooltip(),
         };
         let result = self
             .renderer
@@ -1141,10 +1312,14 @@ fn show_slider(config: &mut Config, id: &str, value: i64) -> bool {
     }
     true
 }
-fn slider_value(row: &D2D_RECT_F, min: i64, max: i64, x: f32) -> i64 {
+fn slider_value(row: &D2D_RECT_F, min: i64, max: i64, step: i64, x: f32) -> i64 {
     let track = controls::slider_track(row);
-    let along = (x - track.left) / (track.right - track.left);
-    ((min as f32 + along * (max - min) as f32).round() as i64).clamp(min, max)
+    let along = ((x - track.left) / (track.right - track.left)).clamp(0., 1.);
+    if along == 1. {
+        return max;
+    }
+    let offset = (along * (max - min) as f32 / step as f32).round() as i64;
+    min.saturating_add(offset.saturating_mul(step)).min(max)
 }
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if msg == WM_NCDESTROY {
@@ -1215,13 +1390,28 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 s.rebuild();
             }
             UPDATE_DONE => s.update_done(),
+            plugin_store::STORE_DONE if s.plugin_store_done() => {}
+            plugin_store::STORE_DONE => return true,
             WM_SETTINGCHANGE | WM_THEMECHANGED => s.style(),
             WM_ACTIVATE if wp.0 & 0xffff != WA_INACTIVE as usize => {
                 s.rebuild();
             }
-            WM_SYSKEYDOWN if s.recording.is_none() => return false,
+            WM_SYSKEYDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN | WM_NCLBUTTONDOWN | WM_NCRBUTTONDOWN
+            | WM_NCMBUTTONDOWN | WM_NCXBUTTONDOWN
+                if msg != WM_SYSKEYDOWN || s.recording.is_none() =>
+            {
+                if s.dismiss_tooltip() {
+                    unsafe {
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    }
+                }
+                return false;
+            }
             WM_KEYDOWN | WM_SYSKEYDOWN => s.key(wp.0 as u16),
             WM_CHAR => {
+                if wp.0 >= 32 {
+                    s.dismiss_tooltip();
+                }
                 if s.focus
                     .and_then(|i| s.controls.get(i))
                     .is_some_and(|c| matches!(c.id.as_str(), "red" | "green" | "blue" | "alpha"))
@@ -1242,11 +1432,21 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     }
                 }
             }
+            WM_TIMER if wp.0 == plugin_store::CONFIRM_TIMER => {
+                if !s.expire_plugin_prompt(std::time::Instant::now()) {
+                    return true;
+                }
+            }
             WM_TIMER if wp.0 == COLOR_TIMER => {
                 s.flush_color();
             }
             WM_TIMER if wp.0 == SLIDER_TIMER => {
                 s.flush_slider();
+            }
+            WM_TIMER if wp.0 == tooltip::TIMER => {
+                if !s.show_hover_tooltip(std::time::Instant::now()) {
+                    return true;
+                }
             }
             WM_CLOSE => {
                 s.flush_color();
@@ -1271,7 +1471,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 {
                     let scale = s.dpi() as f32 / 96.;
                     let x = (lp.0 as u16 as i16) as f32 / scale;
-                    let next = slider_value(&c.rect, *min, *max, x);
+                    let next = slider_value(&c.rect, *min, *max, s.slider_step(&c.id), x);
                     if next != *value {
                         s.queue_slider(&id, next);
                     }
@@ -1279,34 +1479,42 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             WM_MOUSEMOVE => {
                 let hover = s.hit(lp);
-                unsafe {
-                    let mut track = TRACKMOUSEEVENT {
-                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-                        dwFlags: TME_LEAVE,
-                        hwndTrack: hwnd,
-                        ..Default::default()
-                    };
-                    let _ = TrackMouseEvent(&mut track);
+                let tooltip_changed = s.hover_tooltip(lp, std::time::Instant::now());
+                // Ignore synthetic moves from a pointer that is not over this window.
+                let mut cursor = POINT::default();
+                let over = unsafe { GetCursorPos(&mut cursor).is_ok() && WindowFromPoint(cursor) == hwnd };
+                if over {
+                    unsafe {
+                        let mut track = TRACKMOUSEEVENT {
+                            cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                            dwFlags: TME_LEAVE,
+                            hwndTrack: hwnd,
+                            ..Default::default()
+                        };
+                        let _ = TrackMouseEvent(&mut track);
+                    }
                 }
                 // Only a move onto another row changes what is drawn.
-                if std::mem::replace(&mut s.hover, hover) == hover {
+                if std::mem::replace(&mut s.hover, hover) == hover && !tooltip_changed {
                     return true;
                 }
             }
             windows::Win32::UI::Controls::WM_MOUSELEAVE => {
+                s.dismiss_tooltip();
                 s.hover = None;
                 s.pressed = None;
             }
             WM_MOUSEWHEEL => {
-                s.scroll = (s.scroll - ((wp.0 >> 16) as u16 as i16) as f32 / 120. * 48.)
-                    .clamp(0., (s.extent - s.height).max(0.));
+                s.scroll_wheel((wp.0 >> 16) as u16 as i16);
             }
             WM_KILLFOCUS => {
+                s.dismiss_tooltip();
                 s.recording = None;
                 s.flush_slider();
                 s.commit_text();
             }
             WM_LBUTTONDOWN => {
+                s.dismiss_tooltip();
                 let scale = s.dpi() as f32 / 96.;
                 let x = (lp.0 as u16 as i16) as f32 / scale;
                 let hit = s.hit(lp);
@@ -1319,7 +1527,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     if let Some(c) = s.controls.get(i)
                         && let Kind::Slider { min, max, .. } = &c.kind
                     {
-                        let value = slider_value(&c.rect, *min, *max, x);
+                        let value = slider_value(&c.rect, *min, *max, s.slider_step(&c.id), x);
                         s.dragging = Some(c.id.clone());
                         unsafe {
                             SetCapture(hwnd);
@@ -1349,6 +1557,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 mod tests {
     use super::*;
     use crate::config::WindowListMode;
+    use std::result::Result;
     fn fixture(path: PathBuf) -> Settings {
         let store = Store::new(path);
         store.ensure_exists().unwrap();
@@ -1358,11 +1567,16 @@ mod tests {
             renderer: crate::render::Renderer::new().unwrap(),
             store,
             config,
+            plugin_store: plugin_store::PluginStore::new(false),
+            installed_plugins: None,
+            plugin_failures: BTreeMap::new(),
+            expanded_plugin_settings: Default::default(),
             controls: Vec::new(),
             catalog: Default::default(),
             sidebar: Vec::new(),
             messages: Vec::new(),
             filter: Editor::default(),
+            store_query: Editor::default(),
             focus: None,
             scroll: 0.,
             extent: 0.,
@@ -1384,6 +1598,7 @@ mod tests {
             pending_slider: None,
             welcome: None,
             hover: None,
+            tooltip: tooltip::Tooltip::default(),
             focus_visible: false,
             pressed: None,
             updates: Updates::Idle,
@@ -1391,6 +1606,7 @@ mod tests {
             update_rx: None,
             visuals: visuals::Resources::default(),
         };
+        s.plugin_store.backend.fetch = plugin_store::fixture_index;
         s.rebuild();
         s
     }
@@ -1499,6 +1715,7 @@ mod tests {
                 "nav:5",
                 "nav:2",
                 "nav:1",
+                "nav:6",
                 "nav:3",
                 "theme",
                 "backdrop",
@@ -1799,6 +2016,551 @@ mod tests {
         assert_eq!(page_arg(&["--page".into(), "unknown".into()]), 0);
         assert_eq!(page_arg(&["--page".into()]), 0);
     }
+    fn wait_for_plugins(s: &mut Settings) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            s.plugin_store_done();
+            if !matches!(s.plugin_store.browse, plugin_store::Browse::Loading)
+                && s.plugin_store.editing.is_none()
+                && !s.plugin_store.checking_updates
+                && s.installed_plugins.is_some()
+            {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "plugin worker did not finish");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    fn test_package(data: &std::path::Path, id: PluginId, name: &str, description: &str) -> Result<(), String> {
+        let folder = data.join("plugins").join(id.as_str());
+        std::fs::create_dir_all(&folder).map_err(|error| error.to_string())?;
+        std::fs::write(folder.join("plugin.toml"), format!(
+            "id = '{}'\napi = '{}'\nname = '{name}'\ndescription = '{description}'\nextension = 'tray-flyout'\npresentation = 'list'",
+            id.as_str(), wisp_plugin_api::API,
+        )).map_err(|error| error.to_string())
+    }
+
+    fn plugin_fixture(path: PathBuf) -> Settings {
+        let mut s = fixture(path);
+        s.plugin_store.backend = plugin_store::Backend {
+            fetch: plugin_store::fixture_index,
+            install: |id, _, data| {
+                if id.as_str() == "weather@northwind" {
+                    return Err("Download failed.".into());
+                }
+                test_package(data, id, "Focus timer", "Start a focus session from the dock.")
+            },
+            uninstall: |id, data| {
+                if id.as_str() == "focus@wisp" {
+                    return Err("Package is in use.".into());
+                }
+                std::fs::remove_file(data.join("plugins").join(id.as_str()).join("plugin.toml"))
+                    .map_err(|error| error.to_string())
+            },
+            ..Default::default()
+        };
+        s
+    }
+
+    fn plugin_control<'a>(s: &'a Settings, id: &str) -> &'a Control {
+        s.controls
+            .iter()
+            .find(|c| c.id == id)
+            .unwrap_or_else(|| panic!("Missing {id}"))
+    }
+
+    #[test]
+    fn store_search_leaves_installed_plugins_and_sidebar_search_independent() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = PluginId::parse("media@wisp").unwrap();
+        test_package(dir.path(), id, "Media", "Play media from the dock.").unwrap();
+        let mut s = plugin_fixture(dir.path().join("config.toml"));
+        s.show_page(PLUGINS);
+        wait_for_plugins(&mut s);
+        s.focus_to(s.controls.iter().position(|c| c.id == controls::STORE_SEARCH));
+        for (query, listing) in [
+            ("Focus timer", "focus@wisp"),
+            ("focus@wisp", "focus@wisp"),
+            ("active desktop", "workspace@wisp"),
+            ("Northwind", "weather@northwind"),
+        ] {
+            s.active_editor().set_text(query);
+            s.text_changed();
+            assert_eq!(s.page, PLUGINS);
+            assert!(s.filter.text().is_empty());
+            assert!(plugin_control(&s, "plugin:media@wisp").focusable());
+            assert_eq!(
+                s.controls
+                    .iter()
+                    .filter_map(|c| c.id.strip_prefix("store-listing:"))
+                    .collect::<Vec<_>>(),
+                [listing],
+            );
+        }
+        s.active_editor().set_text("no matching package");
+        s.text_changed();
+        assert_eq!(plugin_control(&s, "store-empty").label, "No plugins match.");
+        s.key(VK_ESCAPE.0);
+        assert!(s.store_query.text().is_empty());
+        assert!(plugin_control(&s, "store-listing:focus@wisp").official);
+
+        s.active_editor().set_text("Focus timer");
+        s.text_changed();
+        s.focus_to(Some(0));
+        s.active_editor().set_text("Media");
+        s.text_changed();
+        assert!(s.controls.iter().all(|c| c.id != controls::STORE_SEARCH));
+        assert!(plugin_control(&s, "plugin:media@wisp").focusable());
+        assert!(plugin_control(&s, "store-listing:media@wisp").official);
+        s.key(VK_ESCAPE.0);
+        assert_eq!(s.store_query.text(), "Focus timer");
+        assert!(s.controls.iter().all(|c| c.id != "store-listing:media@wisp"));
+    }
+
+    #[test]
+    fn official_badges_use_the_listing_channel_and_installed_id() {
+        use crate::plugins::store::Channel;
+        use plugin_store::{Browse, Index, Offer};
+
+        let dir = tempfile::tempdir().unwrap();
+        let official = PluginId::parse("media@wisp").unwrap();
+        let unofficial = PluginId::parse("weather@northwind").unwrap();
+        test_package(dir.path(), official, "Media", "").unwrap();
+        test_package(dir.path(), unofficial, "Weather", "").unwrap();
+        let mut s = plugin_fixture(dir.path().join("config.toml"));
+        s.show_page(PLUGINS);
+        wait_for_plugins(&mut s);
+        let offer = |id, name, channel| Offer {
+            id,
+            name,
+            description: "Description",
+            author: "Example",
+            version: "0.1.1",
+            channel,
+            compatible: true,
+            homepage: None,
+        };
+        // Cross the channels and ID suffixes so each source is tested independently.
+        s.plugin_store.browse = Browse::Ready(Index::Fixture(vec![
+            offer(official, "Media", Channel::Unofficial),
+            offer(unofficial, "Weather", Channel::Official),
+        ]));
+        s.layout_rows();
+        assert!(plugin_control(&s, "plugin:media@wisp").badge_rect.is_some());
+        assert!(plugin_control(&s, "plugin:weather@northwind").badge_rect.is_none());
+        let media = plugin_control(&s, "store-listing:media@wisp");
+        assert!(media.badge_rect.is_none());
+        assert!(matches!(&media.kind, Kind::PluginListing { unofficial: true, author, .. } if author == "Example"));
+        let weather = plugin_control(&s, "store-listing:weather@northwind");
+        let badge = weather.badge_rect.unwrap();
+        assert!(badge.left > weather.rect.left && badge.right < weather.rect.right);
+        assert_eq!(weather.tooltip().unwrap().0, "Official plugin");
+    }
+
+    #[test]
+    fn tooltips_wait_for_the_pointer_and_dismiss_on_move_scroll_or_key() {
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir().unwrap();
+        let id = PluginId::parse("media@wisp").unwrap();
+        test_package(dir.path(), id, "Media", "Media controls.").unwrap();
+        let mut s = plugin_fixture(dir.path().join("config.toml"));
+        s.show_page(PLUGINS);
+        wait_for_plugins(&mut s);
+        let point = |x: f32, y: f32| LPARAM(((y as isize) << 16) | (x as isize));
+        let remove = plugin_control(&s, "store-remove:media@wisp").rect;
+        let on_remove = point(remove.left + 5., remove.top + 5.);
+        assert_eq!(s.controls[s.hit(on_remove).unwrap()].id, "store-remove:media@wisp");
+        let next_point = point(remove.left + 6., remove.top + 5.);
+        let off = point(1., 1.);
+        let now = Instant::now();
+        let dwell = Duration::from_millis(500);
+        let motion = Duration::from_millis(200);
+        assert!(!s.hover_tooltip(on_remove, now));
+        assert!(matches!(s.tooltip, tooltip::Tooltip::Waiting { .. }));
+        s.hover_tooltip(next_point, now + motion);
+        assert!(!s.show_hover_tooltip(now + dwell));
+        assert!(s.show_hover_tooltip(now + motion + dwell));
+        assert_eq!(s.visible_tooltip().unwrap().0, "Remove");
+        assert!(s.hover_tooltip(off, now + motion + dwell));
+        assert!(s.visible_tooltip().is_none());
+
+        let badge = plugin_control(&s, "plugin:media@wisp").badge_rect.unwrap();
+        let on_badge = point(badge.left + 5., badge.top + 5.);
+        assert!(s.hit(on_badge).is_none());
+        s.hover_tooltip(on_badge, now);
+        assert!(s.show_hover_tooltip(now + dwell));
+        assert_eq!(s.visible_tooltip().unwrap().0, "Official plugin");
+        s.scroll_wheel(-120);
+        assert!(s.visible_tooltip().is_none());
+        s.scroll_wheel(120);
+
+        s.focus_to(s.controls.iter().position(|c| c.id == "plugin:media@wisp"));
+        s.key(VK_TAB.0);
+        assert_eq!(s.visible_tooltip().unwrap().0, "Remove");
+        s.key(VK_RETURN.0);
+        assert!(s.visible_tooltip().is_none());
+        assert_eq!(plugin_control(&s, "store-prompt:media@wisp").label, "Remove Media?");
+        assert!(matches!(
+            plugin_control(&s, "store-confirm:media@wisp").kind,
+            Kind::PluginButton {
+                label: "Remove",
+                icon: None,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn plugin_store_searches_both_sections_and_installs_enabled_packages() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = PluginId::parse("media@wisp").unwrap();
+        test_package(dir.path(), id, "Media", "With controls in the dock.").unwrap();
+        let mut s = plugin_fixture(dir.path().join("config.toml"));
+        s.config = s.store.set_plugin("focus@wisp", true).unwrap();
+        s.show_page(PLUGINS);
+        assert!(matches!(s.plugin_store.browse, plugin_store::Browse::Loading));
+        wait_for_plugins(&mut s);
+
+        assert!(matches!(
+            plugin_control(&s, "plugin:media@wisp").kind,
+            Kind::Toggle(false)
+        ));
+        assert!(matches!(&plugin_control(&s, "store-listing:media@wisp").kind,
+            Kind::PluginListing { badge, .. } if *badge == "Installed"));
+        assert!(matches!(&plugin_control(&s, "store-listing:workspace@wisp").kind,
+            Kind::PluginListing { status, .. } if status == "Needs a different Wisp version"));
+        assert!(!s.controls.iter().any(|c| c.id == "store-install:workspace@wisp"));
+        assert!(plugin_control(&s, "store-homepage:media@wisp").focusable());
+
+        s.filter.set_text("Media");
+        s.filter_changed();
+        assert!(s.controls.iter().any(|c| c.id == "plugin:media@wisp"));
+        assert!(s.controls.iter().any(|c| c.id == "store-listing:media@wisp"));
+        assert!(
+            !s.controls
+                .iter()
+                .any(|c| c.id == "store-listing:workspace@wisp" || c.id == "plugin:focus@wisp")
+        );
+        s.show_page(GENERAL);
+        s.filter.set_text("Weather");
+        s.filter_changed();
+        assert!(matches!(
+            plugin_control(&s, "store-listing:weather@northwind").kind,
+            Kind::PluginListing { unofficial: true, .. }
+        ));
+
+        s.show_page(PLUGINS);
+        wait_for_plugins(&mut s);
+        activate(&mut s, "store-install:focus@wisp", 1);
+        assert!(matches!(&plugin_control(&s, "store-listing:focus@wisp").kind,
+            Kind::PluginListing { badge, .. } if *badge == "Installing…"));
+        wait_for_plugins(&mut s);
+        assert!(s.store.load().unwrap().plugins["focus@wisp"]);
+        assert!(matches!(
+            plugin_control(&s, "plugin:focus@wisp").kind,
+            Kind::Toggle(true)
+        ));
+        assert!(matches!(&plugin_control(&s, "store-listing:focus@wisp").kind,
+            Kind::PluginListing { badge, .. } if *badge == "Installed"));
+        activate(&mut s, "store-remove:focus@wisp", 1);
+        s.key(VK_RETURN.0);
+        wait_for_plugins(&mut s);
+        assert!(
+            plugin_control(&s, "plugin:focus@wisp")
+                .hint
+                .contains("Package is in use.")
+        );
+    }
+
+    #[test]
+    fn installing_a_package_without_a_config_key_enables_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = plugin_fixture(dir.path().join("config.toml"));
+        s.show_page(PLUGINS);
+        wait_for_plugins(&mut s);
+        assert!(!s.store.load().unwrap().plugins.contains_key("focus@wisp"));
+
+        activate(&mut s, "store-install:focus@wisp", 1);
+        wait_for_plugins(&mut s);
+        assert!(s.store.load().unwrap().plugins["focus@wisp"]);
+        assert!(matches!(
+            plugin_control(&s, "plugin:focus@wisp").kind,
+            Kind::Toggle(true)
+        ));
+    }
+
+    #[test]
+    fn removing_prompts_and_deletes_only_the_selected_plugin_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = PluginId::parse("media@wisp").unwrap();
+        test_package(dir.path(), id, "Media", "").unwrap();
+        let mut s = plugin_fixture(dir.path().join("config.toml"));
+        std::fs::write(
+            &s.store.path,
+            r#"
+[plugin-settings."media@wisp"]
+show = false
+[plugin-settings."other@wisp"]
+show = true
+"#,
+        )
+        .unwrap();
+        s.store.set_plugin("other@wisp", false).unwrap();
+        s.config = s.store.set_plugin(id.as_str(), true).unwrap();
+        s.show_page(PLUGINS);
+        wait_for_plugins(&mut s);
+
+        activate(&mut s, "store-remove:media@wisp", 1);
+        assert_eq!(s.controls[s.focus.unwrap()].id, "store-confirm:media@wisp");
+        s.key(VK_ESCAPE.0);
+        assert_eq!(s.controls[s.focus.unwrap()].id, "store-remove:media@wisp");
+        activate(&mut s, "store-remove:media@wisp", 1);
+        activate(&mut s, "store-cancel:media@wisp", 1);
+        assert!(s.plugin_store.confirmation.is_none());
+
+        activate(&mut s, "store-remove:media@wisp", 1);
+        let deadline = s.plugin_store.confirmation.unwrap().deadline;
+        assert!(!s.expire_plugin_prompt(deadline - std::time::Duration::from_millis(1)));
+        assert!(s.expire_plugin_prompt(deadline));
+        assert!(s.store.load().unwrap().plugins[id.as_str()]);
+
+        activate(&mut s, "store-remove:media@wisp", 1);
+        s.key(VK_RETURN.0);
+        assert_eq!(plugin_control(&s, "plugin:media@wisp").hint, "Removing…");
+        wait_for_plugins(&mut s);
+        assert!(!s.controls.iter().any(|c| c.id == "plugin:media@wisp"));
+        assert!(plugin_control(&s, "store-install:media@wisp").focusable());
+        let config = s.store.load().unwrap();
+        assert!(!config.plugins.contains_key(id.as_str()));
+        assert!(!config.plugins["other@wisp"]);
+        assert!(!config.plugin_settings.contains_key(id.as_str()));
+        assert!(config.plugin_settings.contains_key("other@wisp"));
+    }
+
+    #[test]
+    fn unofficial_install_prompts_and_surfaces_download_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = plugin_fixture(dir.path().join("config.toml"));
+        s.show_page(PLUGINS);
+        wait_for_plugins(&mut s);
+        activate(&mut s, "store-install:weather@northwind", 1);
+        assert_eq!(
+            plugin_control(&s, "store-prompt:weather@northwind").label,
+            "Made by Northwind, not checked by Wisp. Install?"
+        );
+        s.key(VK_ESCAPE.0);
+        assert!(s.plugin_store.editing.is_none());
+        activate(&mut s, "store-install:weather@northwind", 1);
+        s.key(VK_RETURN.0);
+        assert!(s.plugin_store.confirmation.is_none());
+        wait_for_plugins(&mut s);
+        assert!(matches!(&plugin_control(&s, "store-listing:weather@northwind").kind,
+            Kind::PluginListing { status, .. } if status == "Download failed."));
+        assert!(plugin_control(&s, "store-install:weather@northwind").focusable());
+    }
+
+    fn update_fixture(data: &std::path::Path, outdated: &[&str], current: &[&str]) -> Settings {
+        for id in outdated.iter().chain(current) {
+            let plugin = PluginId::parse(id).unwrap();
+            test_package(data, plugin, id, "Description").unwrap();
+            if outdated.contains(id) {
+                std::fs::write(data.join("plugins").join(id).join("old.dat"), b"old").unwrap();
+            }
+        }
+        let mut s = plugin_fixture(data.join("config.toml"));
+        s.plugin_store.backend.outdated =
+            |id, _, data| Ok(data.join("plugins").join(id.as_str()).join("old.dat").is_file());
+        s.plugin_store.backend.update = |id, _, data| {
+            if id.as_str() == "weather@northwind" {
+                return Err("Update download failed.".into());
+            }
+            let file = data.join("update-order.txt");
+            let mut order = std::fs::read_to_string(&file).unwrap_or_default();
+            order.push_str(id.as_str());
+            order.push('\n');
+            std::fs::write(file, order).map_err(|error| error.to_string())?;
+            std::fs::remove_file(data.join("plugins").join(id.as_str()).join("old.dat"))
+                .map_err(|error| error.to_string())
+        };
+        s.show_page(PLUGINS);
+        wait_for_plugins(&mut s);
+        s
+    }
+
+    #[test]
+    fn update_buttons_only_appear_for_outdated_compatible_packages() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = update_fixture(dir.path(), &["media@wisp", "workspace@wisp"], &["focus@wisp"]);
+        assert!(plugin_control(&s, "store-update:media@wisp").focusable());
+        assert!(plugin_control(&s, "browse-update:media@wisp").focusable());
+        for id in ["focus@wisp", "workspace@wisp", "weather@northwind"] {
+            assert!(
+                !s.controls
+                    .iter()
+                    .any(|c| c.id == format!("store-update:{id}") || c.id == format!("browse-update:{id}"))
+            );
+        }
+        assert_eq!(plugin_control(&s, "plugin:media@wisp").hint, "Version 0.1.1 available");
+        assert_eq!(
+            plugin_control(&s, "store-listing:media@wisp").hint,
+            "Version 0.1.1 available"
+        );
+        activate(&mut s, "browse-update:media@wisp", 1);
+        assert_eq!(plugin_control(&s, "plugin:media@wisp").hint, "Updating…");
+        assert!(matches!(&plugin_control(&s, "store-listing:media@wisp").kind,
+            Kind::PluginListing { badge, .. } if *badge == "Updating…"));
+        wait_for_plugins(&mut s);
+        assert!(
+            !s.controls
+                .iter()
+                .any(|c| c.id == "store-update-all" || c.id == "browse-update:media@wisp")
+        );
+        assert!(matches!(&plugin_control(&s, "store-listing:media@wisp").kind,
+            Kind::PluginListing { badge, .. } if *badge == "Installed"));
+    }
+
+    #[test]
+    fn update_all_runs_in_order_and_pauses_for_an_unofficial_update() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = update_fixture(dir.path(), &["media@wisp", "focus@wisp", "weather@northwind"], &[]);
+        activate(&mut s, "store-update-all", 1);
+        assert_eq!(plugin_control(&s, "plugin:focus@wisp").hint, "Updating…");
+        assert!(!plugin_control(&s, "store-update:media@wisp").focusable());
+        wait_for_plugins(&mut s);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("update-order.txt")).unwrap(),
+            "focus@wisp\nmedia@wisp\n"
+        );
+        assert_eq!(
+            plugin_control(&s, "store-prompt:weather@northwind").label,
+            "Made by Northwind, not checked by Wisp. Update?"
+        );
+        s.key(VK_ESCAPE.0);
+        assert!(s.plugin_store.editing.is_none());
+        activate(&mut s, "browse-update:weather@northwind", 1);
+        assert!(plugin_control(&s, "plugin:weather@northwind").focusable());
+        s.key(VK_RETURN.0);
+        wait_for_plugins(&mut s);
+        assert!(
+            plugin_control(&s, "plugin:weather@northwind")
+                .hint
+                .contains("Update download failed.")
+        );
+        assert!(matches!(&plugin_control(&s, "store-listing:weather@northwind").kind,
+            Kind::PluginListing { status, .. } if status == "Update download failed."));
+        activate(&mut s, "store-update:weather@northwind", 1);
+        assert!(s.plugin_store.confirmation.is_none());
+        assert_eq!(plugin_control(&s, "plugin:weather@northwind").hint, "Updating…");
+        wait_for_plugins(&mut s);
+        s.show_page(GENERAL);
+        s.show_page(PLUGINS);
+        wait_for_plugins(&mut s);
+        activate(&mut s, "store-update:weather@northwind", 1);
+        assert!(s.plugin_store.confirmation.is_some());
+    }
+
+    #[test]
+    fn failed_browse_load_retries_and_fetches_again_on_the_next_visit() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = plugin_fixture(dir.path().join("config.toml"));
+        s.plugin_store.backend.fetch = || Err("Offline".into());
+        s.show_page(PLUGINS);
+        wait_for_plugins(&mut s);
+        assert!(plugin_control(&s, "store-retry").focusable());
+        s.plugin_store.backend.fetch = plugin_store::fixture_index;
+        s.rebuild();
+        assert!(matches!(s.plugin_store.browse, plugin_store::Browse::Failed));
+        activate(&mut s, "store-retry", 1);
+        wait_for_plugins(&mut s);
+        assert!(plugin_control(&s, "store-install:focus@wisp").focusable());
+        s.show_page(GENERAL);
+        s.show_page(PLUGINS);
+        assert!(matches!(s.plugin_store.browse, plugin_store::Browse::Loading));
+        wait_for_plugins(&mut s);
+    }
+
+    #[test]
+    fn plugin_settings_expand_save_reset_and_appear_in_sidebar_search() {
+        let dir = tempfile::tempdir().unwrap();
+        let package = dir.path().join("plugins/labelled-icons@wisp");
+        std::fs::create_dir_all(&package).unwrap();
+        std::fs::write(
+            package.join("plugin.toml"),
+            include_str!("../tests/fixtures/plugins/labelled-icons@wisp/plugin.toml"),
+        )
+        .unwrap();
+        let mut s = plugin_fixture(dir.path().join("config.toml"));
+        s.show_page(PLUGINS);
+        wait_for_plugins(&mut s);
+        let gear = "plugin-expand:labelled-icons@wisp";
+        let setting = "plugin-setting:labelled-icons@wisp:max-width";
+        let reset = "plugin-reset:labelled-icons@wisp";
+        assert_eq!(plugin_control(&s, gear).tooltip().unwrap().0, "Settings");
+        assert!(matches!(
+            plugin_control(&s, "plugin:labelled-icons@wisp").kind,
+            Kind::Toggle(false)
+        ));
+        assert!(!s.controls.iter().any(|c| c.id == setting));
+        activate(&mut s, gear, 1);
+        assert!(plugin_control(&s, setting).rect.left > plugin_control(&s, "plugin:labelled-icons@wisp").rect.left);
+        assert!(matches!(
+            plugin_control(&s, setting).kind,
+            Kind::Slider { value: 160, .. }
+        ));
+        let slider = s.controls.iter().position(|c| c.id == setting).unwrap();
+        s.focus_to(Some(slider));
+        activate(&mut s, setting, 1);
+        s.flush_slider();
+        s.focus_to(s.controls.iter().position(|c| c.id == gear));
+        assert!(s.error.is_none());
+        assert!(plugin_control(&s, reset).focusable());
+        assert_eq!(
+            s.store.load().unwrap().plugin_settings["labelled-icons@wisp"]["max-width"],
+            plugin_settings::Value::Number(162),
+        );
+        activate(&mut s, reset, 1);
+        assert!(!s.controls.iter().any(|c| c.id == reset));
+        assert!(matches!(
+            plugin_control(&s, setting).kind,
+            Kind::Slider { value: 160, .. }
+        ));
+        activate(&mut s, gear, 1);
+        s.show_page(GENERAL);
+        s.filter.set_text("widest button");
+        s.filter_changed();
+        assert!(plugin_control(&s, setting).focusable());
+    }
+
+    #[test]
+    fn plugin_search_loads_packages_and_switches_save_to_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let package = dir.path().join("plugins/tray@wisp");
+        std::fs::create_dir_all(&package).unwrap();
+        std::fs::write(
+            package.join("plugin.toml"),
+            "id = 'tray@wisp'\napi = '0.1'\nextension = 'tray-flyout'\npresentation = 'list'\nname = 'Tray List'\ndescription = 'Label hidden tray icons'",
+        )
+        .unwrap();
+        let mut s = fixture(dir.path().join("config.toml"));
+        assert!(s.installed_plugins.is_none());
+        s.filter.insert("hidden tray");
+        s.filter_changed();
+        wait_for_plugins(&mut s);
+        let plugin = s.controls.iter().find(|c| c.id == "plugin:tray@wisp").unwrap();
+        assert!(matches!(plugin.kind, Kind::Toggle(false)));
+        activate(&mut s, "plugin:tray@wisp", 1);
+        assert!(s.store.load().unwrap().plugins["tray@wisp"]);
+        s.show_page(PLUGINS);
+        wait_for_plugins(&mut s);
+        let plugin = s.controls.iter().find(|c| c.id == "plugin:tray@wisp").unwrap();
+        assert!(matches!(plugin.kind, Kind::Toggle(true)));
+        s.filter.insert("open plugins folder");
+        s.filter_changed();
+        assert!(s.controls.iter().any(|c| c.id == "open-plugins" && c.focusable()));
+    }
+
     #[test]
     fn filtering_finds_labels_hints_and_groups_and_keeps_results_editable() {
         let dir = tempfile::tempdir().unwrap();

@@ -1,5 +1,11 @@
-param([Parameter(Mandatory=$true)][string]$Exe,[Parameter(Mandatory=$true)][string]$Name,[switch]$Native,[int]$Wheel=0,[ValidateSet("general","dock","launcher","appearance","search","about")][string]$Page="general",[switch]$Welcome,[switch]$Advanced,[switch]$Picker,[ValidateSet("none","latest","available","error")][string]$UpdateState="none",[int]$Tab=0,[ValidateSet(0,96,144)][int]$Dpi=0)
+param([Parameter(Mandatory=$true)][string]$Exe,[Parameter(Mandatory=$true)][string]$Name,[switch]$Native,[int]$Wheel=0,[ValidateSet("general","dock","launcher","appearance","search","plugins","about")][string]$Page="general",[switch]$Welcome,[switch]$Advanced,[switch]$Picker,[ValidateSet("none","latest","available","error")][string]$UpdateState="none",[int]$Tab=0,[ValidateSet(0,96,144)][int]$Dpi=0,[ValidateSet("none","browse","search","store-search","store-empty","official-tooltip","remove-tooltip","remove-confirm","unofficial-confirm","installing","load-failure","hover-open-plugins","hover-install","hover-website","hover-remove","updates","updating")][string]$PluginStoreState="none",[ValidateSet("none","gear","expanded","changed")][string]$PluginSettingsState="none")
 $ErrorActionPreference='Stop'
+if($PluginStoreState -ne 'none' -and (!$Native -or $Page -ne 'plugins' -or $Welcome)) {
+ throw 'Plugin store captures require -Native -Page plugins.'
+}
+if($PluginSettingsState -ne 'none' -and (!$Native -or $Page -ne 'plugins' -or $Welcome -or $PluginStoreState -ne 'none')) {
+ throw 'Plugin settings captures require -Native -Page plugins and no plugin store state.'
+}
 Add-Type -AssemblyName System.Drawing
 if (-not ('SettingsWindowCapture' -as [type])) {
 Add-Type @'
@@ -15,14 +21,15 @@ public static class SettingsWindowCapture {
  [DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr hwnd,uint message,IntPtr wparam,IntPtr lparam);
  [DllImport("user32.dll")] public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
  [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr hwnd);
+ [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr hwnd,IntPtr after,int x,int y,int width,int height,uint flags);
  [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr hwnd,IntPtr dc,uint flags);
 }
 '@
 }
-$shots=Join-Path $PSScriptRoot '../target/native-settings-shots'
+$shots=Join-Path $PSScriptRoot $(if($PluginSettingsState -ne 'none') {'../target/plugin-settings-shots'} elseif($PluginStoreState -eq 'none') {'../target/native-settings-shots'} else {'../target/plugin-store-shots'})
 New-Item -ItemType Directory -Force $shots | Out-Null
 foreach($theme in 'dark','light') {
- $root=Join-Path $shots "$Name-$theme-data"
+ $root=[IO.Path]::GetFullPath((Join-Path $shots "$Name-$theme-data"))
  $data=Join-Path $root 'wisp';New-Item -ItemType Directory -Force $data | Out-Null
  $config=Join-Path $data 'config.toml'
  $text=Get-Content (Join-Path $PSScriptRoot '../src/default-config.toml') -Raw
@@ -35,8 +42,38 @@ foreach($theme in 'dark','light') {
  $start.UseShellExecute=$false
  $start.RedirectStandardError=$true
  $start.EnvironmentVariables['APPDATA']=$root
+ if($PluginStoreState -ne 'none') {
+  $start.EnvironmentVariables['LOCALAPPDATA']=$root
+  $showUpdates=$PluginStoreState -in 'updates','updating'
+  $start.EnvironmentVariables['WISP_PLUGIN_STORE_FIXTURE']=if($showUpdates) {'updates'} elseif($PluginStoreState -eq 'load-failure') {'failed'} else {'ready'}
+  $package=Join-Path $data 'plugins/media@wisp'
+  New-Item -ItemType Directory -Force $package | Out-Null
+  [IO.File]::WriteAllText((Join-Path $package 'plugin.toml'), @'
+id = 'media@wisp'
+api = '0.1'
+name = 'Media'
+description = 'What is playing in the dock.'
+extension = 'tray-flyout'
+presentation = 'list'
+'@)
+  if($showUpdates) {
+   $settingsFixture=Get-Content -LiteralPath (Join-Path $PSScriptRoot '../tests/fixtures/plugins/tray-list@wisp/plugin.toml') -Raw
+   $setting=$settingsFixture.Substring($settingsFixture.IndexOf('[[setting]]'))
+   [IO.File]::AppendAllText((Join-Path $package 'plugin.toml'),"`n`n$setting")
+   [IO.File]::WriteAllText((Join-Path $package 'old.dat'),'Original package asset')
+  }
+ }
+ if($PluginSettingsState -ne 'none') {
+  $start.EnvironmentVariables['LOCALAPPDATA']=$root
+  $start.EnvironmentVariables['WISP_PLUGIN_STORE_FIXTURE']='ready'
+  foreach($id in 'labelled-icons@wisp','tray-list@wisp') {
+   $package=Join-Path $data "plugins/$id"
+   New-Item -ItemType Directory -Force $package | Out-Null
+   Copy-Item -LiteralPath (Join-Path $PSScriptRoot "../tests/fixtures/plugins/$id/plugin.toml") -Destination $package
+  }
+ }
  $start.EnvironmentVariables['WISP_RELEASE_URL']='file:///nonexistent-native-settings-fixture.json'
- $start.Arguments=if($Native) {"--settings --config `"$config`" --page $Page"} else {"--page $Page"}
+ $start.Arguments=if($Native) {"--settings-native-preview --config `"$config`" --page $Page"} else {"--page $Page"}
  if($Native -and $Dpi) {$start.Arguments += " --dpi $Dpi"}
  if($Welcome) {$start.Arguments += " --welcome"}
  if($UpdateState -ne 'none') {
@@ -51,11 +88,88 @@ foreach($theme in 'dark','light') {
  $process=[Diagnostics.Process]::Start($start)
  $previousDpiContext=[SettingsWindowCapture]::SetThreadDpiAwarenessContext([IntPtr](-4))
  try {
-  Start-Sleep -Seconds $(if($Native) {1} else {12})
+  if(!$Native) {Start-Sleep -Seconds 12}
   $script:settingsCaptureHandle=[IntPtr]::Zero
   $ownedProcess=$process.Id
-  [SettingsWindowCapture]::EnumWindows({param($h,$p) [uint32]$windowProcess=0;[void][SettingsWindowCapture]::GetWindowThreadProcessId($h,[ref]$windowProcess);if($windowProcess -eq $ownedProcess -and [SettingsWindowCapture]::IsWindowVisible($h)) {$script:settingsCaptureHandle=$h;return $false};return $true},[IntPtr]::Zero) | Out-Null
-  if($script:settingsCaptureHandle -eq [IntPtr]::Zero) {if(!$process.HasExited) {$process.Kill();$process.WaitForExit()};throw "No Settings window for process $ownedProcess (exited=$($process.HasExited)). $($process.StandardError.ReadToEnd())"}
+  $deadline=[DateTime]::UtcNow.AddSeconds(8)
+  do {
+   [SettingsWindowCapture]::EnumWindows({param($h,$p) [uint32]$windowProcess=0;[void][SettingsWindowCapture]::GetWindowThreadProcessId($h,[ref]$windowProcess);if($windowProcess -eq $ownedProcess -and [SettingsWindowCapture]::IsWindowVisible($h)) {$script:settingsCaptureHandle=$h;return $false};return $true},[IntPtr]::Zero) | Out-Null
+   if($script:settingsCaptureHandle -ne [IntPtr]::Zero -or $process.HasExited) {break}
+   Start-Sleep -Milliseconds 150
+  } while([DateTime]::UtcNow -lt $deadline)
+  if($script:settingsCaptureHandle -eq [IntPtr]::Zero) {if(!$process.HasExited) {$process.Kill();$process.WaitForExit()};throw "No Settings window for process $ownedProcess (exit code $($process.ExitCode)). $($process.StandardError.ReadToEnd())"}
+  if($Native) {Start-Sleep -Milliseconds 400}
+  if($PluginStoreState -ne 'none') {
+   # Resize and send input only to the window owned by the capture process.
+   $bounds=New-Object SettingsWindowCapture+Rect
+   [void][SettingsWindowCapture]::GetWindowRect($script:settingsCaptureHandle,[ref]$bounds)
+   $scale=if($Dpi){$Dpi/96.0}else{[SettingsWindowCapture]::GetDpiForWindow($script:settingsCaptureHandle)/96.0}
+   $height=if($showUpdates){800}else{740}
+   [void][SettingsWindowCapture]::SetWindowPos($script:settingsCaptureHandle,[IntPtr]::Zero,0,0,($bounds.Right-$bounds.Left),[int]($height * $scale),0x16)
+   $steps=switch($PluginStoreState) {
+    'search' {1}
+    'store-search' {11}
+    'store-empty' {11}
+    'official-tooltip' {8}
+    'remove-tooltip' {9}
+    'remove-confirm' {9}
+    'installing' {15}
+    'updating' {8}
+    'unofficial-confirm' {18}
+    default {0}
+   }
+   for($k=0;$k -lt $steps;$k++) {[void][SettingsWindowCapture]::PostMessageW($script:settingsCaptureHandle,0x0100,[IntPtr]9,[IntPtr]::Zero)}
+   $query=switch($PluginStoreState) {
+    'search' {'Media'}
+    'store-search' {'focus'}
+    'store-empty' {'calendar'}
+   }
+   if($query) {
+    foreach($letter in $query.ToCharArray()) {[void][SettingsWindowCapture]::PostMessageW($script:settingsCaptureHandle,0x0102,[IntPtr][int]$letter,[IntPtr]::Zero)}
+   } elseif($steps -and $PluginStoreState -notin 'official-tooltip','remove-tooltip') {
+    [void][SettingsWindowCapture]::PostMessageW($script:settingsCaptureHandle,0x0100,[IntPtr]13,[IntPtr]::Zero)
+   }
+   Start-Sleep -Milliseconds 250
+   $hover=switch($PluginStoreState) {
+    # Positions follow controls::layout for the 900 DIP wide Plugins page.
+    'hover-open-plugins' {@(774,235)}
+    'hover-install' {@(820,446)}
+    'hover-website' {@(815,374)}
+    'hover-remove' {@(792,172)}
+   }
+   if($hover) {
+    $hx=[int]($hover[0] * $scale);$hy=[int]($hover[1] * $scale)
+    $point=[IntPtr](($hy * 65536) + $hx)
+    [void][SettingsWindowCapture]::PostMessageW($script:settingsCaptureHandle,0x0200,[IntPtr]::Zero,$point)
+    Start-Sleep -Milliseconds 200
+   }
+  }
+  if($PluginSettingsState -ne 'none') {
+   $bounds=New-Object SettingsWindowCapture+Rect
+   [void][SettingsWindowCapture]::GetWindowRect($script:settingsCaptureHandle,[ref]$bounds)
+   $scale=if($Dpi){$Dpi/96.0}else{[SettingsWindowCapture]::GetDpiForWindow($script:settingsCaptureHandle)/96.0}
+   [void][SettingsWindowCapture]::SetWindowPos($script:settingsCaptureHandle,[IntPtr]::Zero,0,0,($bounds.Right-$bounds.Left),[int](740 * $scale),0x16)
+   Start-Sleep -Milliseconds 300
+   if($PluginSettingsState -ne 'gear') {
+    # Search, navigation, then the first package's switch, Remove and Settings.
+    for($k=0;$k -lt 10;$k++) {[void][SettingsWindowCapture]::PostMessageW($script:settingsCaptureHandle,0x0100,[IntPtr]9,[IntPtr]::Zero)}
+    [void][SettingsWindowCapture]::PostMessageW($script:settingsCaptureHandle,0x0100,[IntPtr]13,[IntPtr]::Zero)
+    if($PluginSettingsState -eq 'changed') {
+     [void][SettingsWindowCapture]::PostMessageW($script:settingsCaptureHandle,0x0100,[IntPtr]9,[IntPtr]::Zero)
+     [void][SettingsWindowCapture]::PostMessageW($script:settingsCaptureHandle,0x0100,[IntPtr]39,[IntPtr]::Zero)
+     $saveDeadline=[DateTime]::UtcNow.AddSeconds(5)
+     do {
+      $saved=(Get-Content -LiteralPath $config -Raw) -match '(?m)^max-width = 162\r?$'
+      if(!$saved) {Start-Sleep -Milliseconds 100}
+     } until($saved -or [DateTime]::UtcNow -ge $saveDeadline)
+     if(!$saved) {throw 'The capture slider did not save the changed value.'}
+    }
+    # First package setting or Reset, then the second package's switch, Remove and Settings.
+    for($k=0;$k -lt 4;$k++) {[void][SettingsWindowCapture]::PostMessageW($script:settingsCaptureHandle,0x0100,[IntPtr]9,[IntPtr]::Zero)}
+    [void][SettingsWindowCapture]::PostMessageW($script:settingsCaptureHandle,0x0100,[IntPtr]13,[IntPtr]::Zero)
+    Start-Sleep -Milliseconds 500
+   }
+  }
   if($Advanced -and !$Native -and $Page -eq 'appearance') {
    # Messages go only to the window owned by the child process above.
    $x=400;$y=if($Native){290}else{250}

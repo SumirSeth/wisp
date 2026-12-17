@@ -1,10 +1,10 @@
 //! Comment-preserving edits and atomic config replacement, shared with Settings.
 
 use std::{io::Write, path::Path};
-use toml_edit::{DocumentMut, Item, Value};
+use toml_edit::{DocumentMut, Item, TableLike, Value};
 
-pub fn replace(doc: &mut DocumentMut, key: &str, mut value: Value) {
-    if let Some(old) = doc.get(key).and_then(Item::as_value) {
+pub fn replace(table: &mut dyn TableLike, key: &str, mut value: Value) {
+    if let Some(old) = table.get_mut(key).and_then(Item::as_value_mut) {
         if let (Some(previous), Some(next)) = (old.as_array(), value.as_array_mut()) {
             for entry in next.iter_mut() {
                 if let Some(existing) = previous.iter().find(|existing| existing.as_str() == entry.as_str()) {
@@ -15,8 +15,10 @@ pub fn replace(doc: &mut DocumentMut, key: &str, mut value: Value) {
             next.set_trailing_comma(previous.trailing_comma());
         }
         *value.decor_mut() = old.decor().clone();
+        *old = value;
+    } else {
+        table.insert(key, Item::Value(value));
     }
-    doc[key] = Item::Value(value);
 }
 
 pub fn save(path: &Path, doc: &DocumentMut) -> Result<(), String> {

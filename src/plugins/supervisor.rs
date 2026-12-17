@@ -1,0 +1,573 @@
+use super::{
+    Id, Mailbox, Revision, Update, View, manifest,
+    settings::{self, Setting, Values},
+    transport::{Process, Stop},
+};
+use std::collections::{BTreeMap, BTreeSet};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::{
+    Arc, Condvar, Mutex,
+    atomic::{AtomicBool, AtomicU64, Ordering},
+    mpsc::{self, Receiver, SyncSender},
+};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+use windows::Win32::Foundation::HWND;
+use wisp_plugin_api::lifecycle::{Host, HostEvent};
+use wisp_plugin_api::{self as api, Message};
+
+const STARTUP: Duration = Duration::from_secs(5);
+const REQUEST: Duration = Duration::from_secs(2);
+const STABLE: Duration = Duration::from_secs(60);
+const QUEUE: usize = 16;
+static GENERATION: AtomicU64 = AtomicU64::new(1);
+
+#[cfg(test)]
+mod windows_tests;
+
+#[allow(clippy::large_enum_variant)] // There are only QUEUE preallocated message slots.
+enum Event {
+    Stop,
+    SettingsChanged,
+    Activate(Revision, u16),
+    Received(u64, Message),
+    Disconnected(u64),
+}
+
+pub(super) struct Worker {
+    pub mailbox: Arc<Mailbox>,
+    pub view: Option<View>,
+    control: Arc<Control>,
+    thread: Option<JoinHandle<()>>,
+}
+
+struct Control {
+    events: SyncSender<Event>,
+    stopping: Stop,
+    settings: Mutex<Option<Values>>,
+}
+
+impl Control {
+    fn stop(&self) {
+        self.stopping.set();
+        let _ = self.events.try_send(Event::Stop);
+    }
+}
+
+#[derive(Default)]
+struct Workers {
+    active: BTreeMap<PathBuf, Vec<Arc<Control>>>,
+    removing: BTreeSet<PathBuf>,
+}
+
+static WORKERS: Mutex<Workers> = Mutex::new(Workers {
+    active: BTreeMap::new(),
+    removing: BTreeSet::new(),
+});
+static WORKER_EXIT: Condvar = Condvar::new();
+
+/// Lives on the supervisor thread until its process and pipe have closed.
+struct Registration<'a> {
+    package: PathBuf,
+    control: &'a Arc<Control>,
+}
+
+impl<'a> Registration<'a> {
+    fn new(package: PathBuf, control: &'a Arc<Control>) -> Option<Self> {
+        let mut workers = WORKERS.lock().unwrap();
+        if workers.removing.contains(&package) {
+            return None;
+        }
+        workers.active.entry(package.clone()).or_default().push(control.clone());
+        Some(Self { package, control })
+    }
+}
+
+impl Drop for Registration<'_> {
+    fn drop(&mut self) {
+        let mut workers = WORKERS.lock().unwrap();
+        if let std::collections::btree_map::Entry::Occupied(mut entry) = workers.active.entry(self.package.clone()) {
+            let active = entry.get_mut();
+            active.retain(|control| !Arc::ptr_eq(control, self.control));
+            if active.is_empty() {
+                entry.remove();
+            }
+        }
+        WORKER_EXIT.notify_all();
+    }
+}
+
+struct Removal<'a>(&'a Path);
+
+impl Drop for Removal<'_> {
+    fn drop(&mut self) {
+        WORKERS.lock().unwrap().removing.remove(self.0);
+    }
+}
+
+/// Reserves the package against new supervisors for the duration of deletion.
+/// The caller only waits for workers that belong to this on-disk package.
+pub(super) fn remove_with_worker_stopped(
+    package: &Path,
+    remove: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    let removal = {
+        let mut workers = WORKERS.lock().unwrap();
+        if !workers.removing.insert(package.to_owned()) {
+            return Err("This plugin is already being removed.".into());
+        }
+        for control in workers.active.get(package).into_iter().flatten() {
+            control.stop();
+        }
+        Removal(package)
+    };
+    let workers = WORKERS.lock().unwrap();
+    let (workers, _) = WORKER_EXIT
+        .wait_timeout_while(workers, Duration::from_secs(4), |workers| {
+            workers.active.contains_key(package)
+        })
+        .unwrap();
+    let stopped = !workers.active.contains_key(package);
+    drop(workers);
+    let result = if stopped {
+        remove()
+    } else {
+        Err("The plugin process did not stop in time.".into())
+    };
+    drop(removal);
+    result
+}
+
+impl Worker {
+    pub fn start(hwnd: HWND, data: &Path, id: Id, settings: Option<Values>) -> Option<Self> {
+        Self::start_with(hwnd, data, id, settings, Duration::from_secs(1))
+    }
+
+    fn start_with(hwnd: HWND, data: &Path, id: Id, settings: Option<Values>, retry: Duration) -> Option<Self> {
+        let mailbox = Arc::new(Mailbox {
+            hwnd: hwnd.0 as isize,
+            state: Mutex::default(),
+        });
+        let stopping = Stop::new().ok()?;
+        let (events, receiver) = mpsc::sync_channel(QUEUE);
+        let control = Arc::new(Control {
+            events,
+            stopping,
+            settings: Mutex::new(settings),
+        });
+        let thread = {
+            let mailbox = mailbox.clone();
+            let control = control.clone();
+            let data = data.to_owned();
+            thread::Builder::new()
+                .name(format!("plugin {}", id.as_str()))
+                .spawn(move || {
+                    let mut registration = None;
+                    let mut run = || {
+                        let root = manifest::plugins_dir(&data)?;
+                        registration = Registration::new(root.join(id.as_str()), &control);
+                        if registration.is_some() {
+                            let (exe, settings) = manifest::executable(&root, id)?;
+                            supervise(&exe, id, &mailbox, &control, &receiver, &settings, retry);
+                        }
+                        Ok::<(), String>(())
+                    };
+                    if let Err(error) = run() {
+                        mailbox.fail(io::ErrorKind::InvalidData);
+                        eprintln!("Plugin {}: {error}", id.as_str());
+                    }
+                    // A package edit can request a restart as soon as the
+                    // registration drops. Publish completion before waking it.
+                    mailbox.finish();
+                    drop(registration);
+                })
+                .ok()?
+        };
+        Some(Self {
+            mailbox,
+            view: None,
+            control,
+            thread: Some(thread),
+        })
+    }
+
+    pub fn update_settings(&self, settings: Option<&Values>) {
+        let mut current = self.control.settings.lock().unwrap();
+        if current.as_ref() != settings {
+            *current = settings.cloned();
+            // An already queued event also wakes the connection when the queue is full.
+            let _ = self.control.events.try_send(Event::SettingsChanged);
+        }
+    }
+
+    pub fn activate(&self, revision: Revision, action: u16) {
+        let _ = self.control.events.try_send(Event::Activate(revision, action));
+    }
+
+    pub fn finished(&self) -> bool {
+        self.mailbox.finished() || self.thread.as_ref().is_none_or(JoinHandle::is_finished)
+    }
+
+    pub(super) fn stop(&self) {
+        self.mailbox.close();
+        self.control.stop();
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.mailbox.abandon();
+        self.stop();
+    }
+}
+
+fn receive(input: &Receiver<Event>, stopping: impl Fn() -> bool, deadline: Option<Instant>) -> io::Result<Event> {
+    let closed = || io::Error::from(io::ErrorKind::Interrupted);
+    if stopping() {
+        return Err(closed());
+    }
+    let event = match deadline {
+        Some(deadline) => {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            input.recv_timeout(remaining).map_err(|error| match error {
+                mpsc::RecvTimeoutError::Timeout => io::ErrorKind::TimedOut.into(),
+                mpsc::RecvTimeoutError::Disconnected => closed(),
+            })
+        }
+        None => input.recv().map_err(|_| closed()),
+    }?;
+    if matches!(event, Event::Stop) || stopping() {
+        return Err(closed());
+    }
+    if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+        return Err(io::ErrorKind::TimedOut.into());
+    }
+    Ok(event)
+}
+
+fn supervise(
+    exe: &Path,
+    id: Id,
+    mailbox: &Mailbox,
+    control: &Control,
+    input: &Receiver<Event>,
+    settings: &[Setting],
+    retry: Duration,
+) {
+    let mut delay = retry;
+    loop {
+        let Ok(epoch) = GENERATION.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1)) else {
+            return;
+        };
+        if control.stopping.is_set() {
+            return;
+        }
+        let started = Instant::now();
+        mailbox.starting();
+        if let Err(error) = run(exe, id, mailbox, control, input, settings, epoch)
+            && !control.stopping.is_set()
+        {
+            mailbox.fail(error.kind());
+            eprintln!("Plugin {}: {error}", id.as_str());
+        }
+        mailbox.publish(Update::Clear);
+        if started.elapsed() >= STABLE {
+            delay = retry;
+        }
+        let until = Instant::now() + delay;
+        loop {
+            match receive(input, || control.stopping.is_set(), Some(until)) {
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::TimedOut => break,
+                Err(_) => return,
+            }
+        }
+        delay = (delay * 2).min(Duration::from_secs(60));
+    }
+}
+
+fn run(
+    exe: &Path,
+    id: Id,
+    mailbox: &Mailbox,
+    control: &Control,
+    input: &Receiver<Event>,
+    settings: &[Setting],
+    epoch: u64,
+) -> io::Result<()> {
+    let started = Instant::now();
+    let (process, pipe) = Process::start(exe, STARTUP, &control.stopping)?;
+    if control.stopping.is_set() {
+        return Err(io::ErrorKind::Interrupted.into());
+    }
+    let connected = Arc::new(AtomicBool::new(true));
+    let reader = {
+        let mut pipe = pipe.clone();
+        let events = control.events.clone();
+        let connected = connected.clone();
+        thread::Builder::new()
+            .name("plugin pipe reader".into())
+            .spawn(move || {
+                while let Ok(message) = super::read_message(&mut pipe) {
+                    if events.try_send(Event::Received(epoch, message)).is_err() {
+                        break;
+                    }
+                }
+                connected.store(false, Ordering::Release);
+                let _ = events.try_send(Event::Disconnected(epoch));
+            })?
+    };
+    let connection = Connection {
+        mailbox,
+        input,
+        control,
+        settings,
+        connected: &connected,
+        epoch,
+    };
+    let result = connection.exchange(id, started, STARTUP, pipe.clone());
+    pipe.stop();
+    drop(process);
+    let _ = reader.join();
+    result
+}
+
+struct Connection<'a> {
+    mailbox: &'a Mailbox,
+    input: &'a Receiver<Event>,
+    control: &'a Control,
+    settings: &'a [Setting],
+    connected: &'a AtomicBool,
+    epoch: u64,
+}
+
+impl Connection<'_> {
+    fn exchange(&self, id: Id, started: Instant, startup: Duration, mut output: impl io::Write) -> io::Result<()> {
+        let tick = || started.elapsed().as_millis().try_into().unwrap_or(u64::MAX);
+        let mut host = Host::starting(self.epoch, startup.as_millis() as u64);
+        let result = (|| {
+            let init = host.connected(tick(), id).map_err(io::Error::other)?;
+            super::write_message(&init, &mut output)?;
+            let mut latest = None;
+            let mut initialized = false;
+            let mut checked = None;
+            let mut sent = None;
+            // Allow bursts of 16 views and refill at 32 per second.
+            let mut budget = 16.0_f32;
+            let mut last_view = Instant::now();
+            loop {
+                if !self.connected.load(Ordering::Acquire) {
+                    return Err(io::ErrorKind::BrokenPipe.into());
+                }
+                if initialized && !self.settings.is_empty() {
+                    let saved = self.control.settings.lock().unwrap();
+                    if checked.as_ref() != Some(&*saved) {
+                        let message = settings::snapshot(self.settings, saved.as_ref())
+                            .map(|snapshot| Message::V01(api::Route::Settings(snapshot)));
+                        checked = Some(saved.clone());
+                        drop(saved);
+                        if message != sent
+                            && let Some(message) = &message
+                        {
+                            super::write_message(message, &mut output)?;
+                        }
+                        sent = message;
+                    }
+                }
+                let deadline = host.deadline().map(|until| started + Duration::from_millis(until));
+                match receive(self.input, || self.control.stopping.is_set(), deadline)? {
+                    Event::Disconnected(epoch) if epoch == self.epoch => return Err(io::ErrorKind::BrokenPipe.into()),
+                    Event::Received(epoch, message) if epoch == self.epoch => {
+                        match host.received(epoch, tick(), message).map_err(io::Error::other)? {
+                            HostEvent::View(revision, view) => {
+                                let now = Instant::now();
+                                budget = (budget + now.duration_since(last_view).as_secs_f32() * 32.0).min(16.0) - 1.0;
+                                last_view = now;
+                                if budget < 0.0 {
+                                    return Err(io::Error::new(io::ErrorKind::InvalidData, "too many plugin views"));
+                                }
+                                latest.clone_from(&view);
+                                self.mailbox.publish(Update::View(revision, view));
+                            }
+                            HostEvent::Initialized => initialized = true,
+                            HostEvent::Replied(_) => {}
+                        }
+                    }
+                    Event::Activate(revision, action)
+                        if latest
+                            .as_ref()
+                            .is_some_and(|view| view.has_action(api::Action::Plugin(action))) =>
+                    {
+                        let now = tick();
+                        let until = now.saturating_add(REQUEST.as_millis() as u64);
+                        if let Some(message) = host.activate(revision, action, now, until).map_err(io::Error::other)? {
+                            super::write_message(&message, &mut output)?;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        })();
+        host.close(tick());
+        result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn connection_sends_settings_after_handshake_and_only_when_effective_values_change() {
+        let data = tempfile::tempdir().unwrap();
+        let id = Id::parse("test@wisp").unwrap();
+        let folder = data.path().join("plugins").join(id.as_str());
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(
+            folder.join("plugin.toml"),
+            r#"
+id = "test@wisp"
+api = "0.1"
+extension = "dock-section"
+executable = "test.exe"
+[[setting]]
+key = "show"
+label = "Show"
+type = "toggle"
+default = true
+"#,
+        )
+        .unwrap();
+        let package = manifest::package(data.path(), id).unwrap();
+        let ready = Message::V01(api::Route::Initialized { id: api::Number::MIN });
+        for declared in [&package.settings[..], &[][..]] {
+            let (events, input) = mpsc::sync_channel(QUEUE);
+            let control = Control {
+                events,
+                stopping: Stop::new().unwrap(),
+                settings: Mutex::new(Some(Values::from([("show".into(), settings::Value::Number(1))]))),
+            };
+            let connected = AtomicBool::new(true);
+            let mailbox = Mailbox {
+                hwnd: 0,
+                state: Mutex::default(),
+            };
+            let connection = Connection {
+                mailbox: &mailbox,
+                input: &input,
+                control: &control,
+                settings: declared,
+                connected: &connected,
+                epoch: 1,
+            };
+            for event in [
+                Event::Received(1, ready.clone()),
+                Event::SettingsChanged,
+                Event::SettingsChanged,
+                Event::Disconnected(1),
+            ] {
+                control.events.send(event).unwrap();
+            }
+            struct Output<'a> {
+                control: &'a Control,
+                sent: Vec<Message>,
+            }
+            impl io::Write for Output<'_> {
+                fn write(&mut self, frame: &[u8]) -> io::Result<usize> {
+                    let message = api::decode(frame).unwrap();
+                    if let Message::V01(api::Route::Settings(values)) = &message {
+                        let (_, value) = values.iter().next().unwrap();
+                        *self.control.settings.lock().unwrap() = Some(Values::from([
+                            ("show".into(), settings::Value::Toggle(false)),
+                            (
+                                "unknown".into(),
+                                settings::Value::Toggle(*value == api::SettingValue::Toggle(true)),
+                            ),
+                        ]));
+                    }
+                    self.sent.push(message);
+                    Ok(frame.len())
+                }
+                fn flush(&mut self) -> io::Result<()> {
+                    Ok(())
+                }
+            }
+            let mut output = Output {
+                control: &control,
+                sent: Vec::new(),
+            };
+            let error = connection
+                .exchange(id, Instant::now(), STARTUP, &mut output)
+                .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+            assert!(matches!(output.sent[0], Message::V01(api::Route::Initialize { .. })));
+            let sent: Vec<_> = output.sent[1..]
+                .iter()
+                .map(|message| {
+                    let Message::V01(api::Route::Settings(values)) = message else {
+                        panic!("expected settings")
+                    };
+                    values.iter().next().unwrap()
+                })
+                .collect();
+            let expected: &[_] = if declared.is_empty() {
+                &[]
+            } else {
+                &[
+                    ("show", &api::SettingValue::Toggle(true)),
+                    ("show", &api::SettingValue::Toggle(false)),
+                ]
+            };
+            assert_eq!(sent, expected);
+        }
+    }
+
+    #[test]
+    fn startup_deadline_expires_without_a_response() {
+        let (events, input) = mpsc::sync_channel(1);
+        let control = Control {
+            events,
+            stopping: Stop::new().unwrap(),
+            settings: Mutex::default(),
+        };
+        let connected = AtomicBool::new(true);
+        let mailbox = Mailbox {
+            hwnd: 0,
+            state: Mutex::default(),
+        };
+        let connection = Connection {
+            mailbox: &mailbox,
+            input: &input,
+            control: &control,
+            settings: &[],
+            connected: &connected,
+            epoch: 1,
+        };
+        assert_eq!(
+            connection
+                .exchange(
+                    Id::parse("test@wisp").unwrap(),
+                    Instant::now(),
+                    Duration::from_millis(50),
+                    io::sink()
+                )
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::TimedOut,
+        );
+    }
+
+    #[test]
+    fn expired_deadline_wins_even_when_events_are_queued() {
+        let (send, input) = mpsc::sync_channel(1);
+        send.send(Event::Disconnected(99)).unwrap();
+        assert_eq!(
+            receive(&input, || false, Some(Instant::now())).err().unwrap().kind(),
+            io::ErrorKind::TimedOut
+        );
+    }
+}

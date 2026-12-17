@@ -261,12 +261,24 @@ pub(super) unsafe fn draw(
                 // The art, title and artist sit where the Wi-Fi tile beside it has
                 // its icon, title and network, so the two rows read as one.
                 let art = rect(l + 10.0, top + 10.0, l + 46.0, top + 46.0);
-                if let Some(icon) = widget
+                let art_brush = widget
                     .icon
                     .as_ref()
                     .and_then(|key| f.icons.get(key).and_then(|px| bitmap(bitmaps, rt, key, px)))
-                {
-                    rt.DrawBitmap(&icon, Some(&art), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
+                    .and_then(|icon| {
+                        let size = icon.GetPixelSize();
+                        let brush = rt.CreateBitmapBrush(&icon, None, None).ok()?;
+                        brush.SetInterpolationMode(D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+                        brush.SetTransform(
+                            &(Matrix3x2::scale(
+                                (art.right - art.left) / size.width.max(1) as f32,
+                                (art.bottom - art.top) / size.height.max(1) as f32,
+                            ) * Matrix3x2::translation(art.left, art.top)),
+                        );
+                        Some(brush)
+                    });
+                if let Some(art_brush) = art_brush {
+                    rt.FillRoundedRectangle(&rounded(art, 8.0), &art_brush);
                 } else {
                     brush.SetColor(&p.scrollbar);
                     rt.FillRoundedRectangle(&rounded(art, 8.0), brush);

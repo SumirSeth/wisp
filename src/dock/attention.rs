@@ -111,7 +111,7 @@ impl State {
         if !known {
             self.refresh();
         } else if self.attention_scroll_ready() {
-            if self.items.len() > self.capacity {
+            if self.button_count() > self.capacity {
                 self.place();
             } else {
                 self.scroll_to_attention = false;

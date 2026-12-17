@@ -24,6 +24,8 @@ mod status_options;
 mod deferred;
 #[path = "../src/dock.rs"]
 mod dock;
+#[path = "../src/download.rs"]
+mod download;
 #[path = "../src/drag.rs"]
 mod drag;
 #[path = "../src/ease.rs"]
@@ -50,6 +52,8 @@ mod migration;
 mod minimize;
 #[path = "../src/morph.rs"]
 mod morph;
+#[path = "../src/plugins/mod.rs"]
+mod plugins;
 #[path = "../src/render.rs"]
 mod render;
 #[path = "../src/screens.rs"]

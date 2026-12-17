@@ -1,0 +1,504 @@
+use super::{
+    Id, Status,
+    settings::{self, Declaration, Setting},
+};
+use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
+const MAX_MANIFEST: u64 = 32 * 1024;
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+struct Manifest {
+    id: String,
+    api: String,
+    name: Option<String>,
+    description: Option<String>,
+    extension: Extension,
+    executable: Option<String>,
+    presentation: Option<String>,
+    max_width: Option<u16>,
+    #[serde(default, rename = "setting")]
+    settings: Vec<Declaration>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum Extension {
+    DockSection,
+    TrayFlyout,
+    DockApps,
+}
+
+/// What an enabled package adds. Only a dock section runs a process; the
+/// others choose how Wisp draws parts it already has.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Contribution {
+    DockSection { executable: String },
+    TrayList,
+    LabelledIcons { max_width: Option<u16> },
+}
+
+pub(super) struct Package {
+    pub(super) settings: Vec<Setting>,
+    name: Option<String>,
+    description: Option<String>,
+    pub(super) contribution: Result<Contribution, String>,
+    compatible: bool,
+}
+
+fn parse(text: &str, expected: Id) -> Result<Package, String> {
+    let mut manifest: Manifest = toml::from_str(text).map_err(|error| error.message().to_owned())?;
+    if Id::parse(&manifest.id) != Some(expected) {
+        return Err("plugin ID must match its folder".into());
+    }
+    for (field, value, max) in [
+        ("name", &manifest.name, 40),
+        ("description", &manifest.description, 120),
+    ] {
+        if value.as_ref().is_some_and(|value| !valid_display_text(value, max)) {
+            return Err(format!(
+                "plugin {field} must be single-line text of at most {max} bytes"
+            ));
+        }
+    }
+    let name = manifest.name.take().filter(|name| !name.trim().is_empty());
+    let description = manifest.description.take();
+    let settings = settings::validate(std::mem::take(&mut manifest.settings))?;
+    let compatible = manifest.api == wisp_plugin_api::API;
+    let contribution = if compatible {
+        parse_contribution(manifest)
+    } else {
+        Err("unsupported plugin API version".into())
+    };
+    Ok(Package {
+        settings,
+        name,
+        description,
+        contribution,
+        compatible,
+    })
+}
+
+pub(super) fn valid_display_text(value: &str, max: usize) -> bool {
+    value.len() <= max
+        && !value
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+}
+
+fn parse_contribution(manifest: Manifest) -> Result<Contribution, String> {
+    let Manifest {
+        extension,
+        executable,
+        presentation,
+        max_width,
+        ..
+    } = manifest;
+    match (extension, executable, presentation.as_deref(), max_width) {
+        (Extension::DockSection, Some(executable), None, None) => {
+            check_executable(&executable)?;
+            Ok(Contribution::DockSection { executable })
+        }
+        (Extension::TrayFlyout, None, Some("list"), None) => Ok(Contribution::TrayList),
+        (Extension::DockApps, None, Some("labelled"), max_width) => Ok(Contribution::LabelledIcons { max_width }),
+        (Extension::DockSection, ..) => Err("a dock section needs only an executable".into()),
+        (Extension::TrayFlyout, ..) => Err("a tray flyout needs only presentation = \"list\"".into()),
+        (Extension::DockApps, ..) => Err("dock apps need presentation = \"labelled\" and an optional max-width".into()),
+    }
+}
+
+fn check_executable(executable: &str) -> Result<(), String> {
+    let stem = executable.strip_suffix(".exe").unwrap_or_default();
+    let reserved = ["con", "prn", "aux", "nul", "com", "lpt"];
+    if stem.is_empty()
+        || stem.len() > 64
+        || !stem
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+        || reserved[..4].iter().any(|name| stem.eq_ignore_ascii_case(name))
+        || (stem.len() == 4
+            && reserved[4..].iter().any(|name| stem[..3].eq_ignore_ascii_case(name))
+            && stem.as_bytes()[3].is_ascii_digit())
+    {
+        return Err("executable must be a regular .exe filename in the plugin folder".into());
+    }
+    Ok(())
+}
+
+// Reject redirected package directories and files. The data directory itself
+// may live behind a junction, so resolve its path before checking descendants.
+fn child(parent: &Path, name: &str, directory: bool) -> Result<PathBuf, String> {
+    let path = parent.join(name);
+    let attrs = fs::symlink_metadata(&path).map_err(|error| error.to_string())?;
+    use std::os::windows::fs::MetadataExt;
+    use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+    if attrs.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
+        || if directory { !attrs.is_dir() } else { !attrs.is_file() }
+    {
+        return Err(format!("invalid plugin path: {}", path.display()));
+    }
+    Ok(path)
+}
+
+pub(super) fn plugins_dir(data: &Path) -> Result<PathBuf, String> {
+    let root = fs::canonicalize(data).map_err(|error| error.to_string())?;
+    child(&root, "plugins", true)
+}
+
+fn read(data: &Path, id: Id) -> Result<(PathBuf, Package), String> {
+    read_from_plugins_dir(&plugins_dir(data)?, id)
+}
+
+fn read_from_plugins_dir(plugins: &Path, id: Id) -> Result<(PathBuf, Package), String> {
+    let folder = child(plugins, id.as_str(), true)?;
+    let path = child(&folder, "plugin.toml", false)?;
+    let package = read_manifest(&path, id)?;
+    Ok((folder, package))
+}
+
+fn read_manifest(path: &Path, id: Id) -> Result<Package, String> {
+    let mut text = String::new();
+    File::open(path)
+        .and_then(|file| file.take(MAX_MANIFEST + 1).read_to_string(&mut text))
+        .map_err(|error| error.to_string())?;
+    if text.len() as u64 > MAX_MANIFEST {
+        return Err("plugin manifest is too large".into());
+    }
+    parse(&text, id)
+}
+
+pub(super) fn validate_for_install(path: &Path, id: Id) -> Result<(), String> {
+    read_manifest(path, id)?.contribution.map(|_| ())
+}
+
+pub(super) fn package(data: &Path, id: Id) -> Result<Package, String> {
+    read(data, id).map(|(_, package)| package)
+}
+
+pub(super) fn executable(plugins: &Path, id: Id) -> Result<(PathBuf, Vec<Setting>), String> {
+    let (folder, package) = read_from_plugins_dir(plugins, id)?;
+    match package.contribution? {
+        Contribution::DockSection { executable } => Ok((child(&folder, &executable, false)?, package.settings)),
+        _ => Err("plugin has no executable".into()),
+    }
+}
+
+pub(crate) fn create_plugins_dir(data: &Path) -> Result<PathBuf, String> {
+    fs::create_dir_all(data).map_err(|error| error.to_string())?;
+    match fs::create_dir(data.join("plugins")) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error.to_string()),
+    }
+    plugins_dir(data)
+}
+
+pub(crate) struct InstalledPackage {
+    pub settings: Vec<Setting>,
+    pub name: String,
+    pub description: String,
+    pub status: Option<Status>,
+}
+
+pub(crate) fn installed(data: &Path) -> BTreeMap<String, InstalledPackage> {
+    let mut packages = BTreeMap::new();
+    let Ok(root) = plugins_dir(data) else {
+        return packages;
+    };
+    let Ok(entries) = fs::read_dir(&root) else {
+        return packages;
+    };
+    for entry in entries.flatten() {
+        // Check the folder before looking for any files inside it.
+        let Ok(id) = entry.file_name().into_string() else {
+            continue;
+        };
+        let Ok(folder) = child(&root, &id, true) else {
+            continue;
+        };
+        let manifest = folder.join("plugin.toml");
+        if fs::symlink_metadata(&manifest).is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound) {
+            continue;
+        }
+        let package = Id::parse(&id)
+            .ok_or_else(|| "invalid plugin ID".into())
+            .and_then(|id| read_manifest(&child(&folder, "plugin.toml", false)?, id));
+        let mut row = InstalledPackage {
+            settings: Vec::new(),
+            name: id.clone(),
+            description: String::new(),
+            status: Some(Status::InvalidPackage),
+        };
+        if let Ok(package) = package {
+            row.name = package.name.unwrap_or_else(|| id.clone());
+            row.description = package.description.unwrap_or_default();
+            if package.contribution.is_ok() {
+                row.settings = package.settings;
+            }
+            row.status = if !package.compatible {
+                Some(Status::Incompatible)
+            } else {
+                match package.contribution {
+                    Ok(Contribution::DockSection { executable }) if child(&folder, &executable, false).is_err() => {
+                        Some(Status::CouldNotStart)
+                    }
+                    Ok(_) => None,
+                    Err(_) => Some(Status::InvalidPackage),
+                }
+            };
+        }
+        packages.insert(id, row);
+    }
+    packages
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn contribution_from_text(text: &str, id: Id) -> Result<Contribution, String> {
+        parse(text, id)?.contribution
+    }
+
+    const SETTINGS: &str = r#"
+[[setting]]
+key = "show-title"
+label = "Show title"
+type = "toggle"
+default = true
+
+[[setting]]
+key = "width"
+label = "Width"
+type = "number"
+default = 200
+min = 100
+max = 300
+step = 10
+unit = "px"
+
+[[setting]]
+key = "size"
+label = "Size"
+type = "choice"
+default = "small"
+choices = [{ value = "small", label = "Small" }, { value = "large", label = "Large" }]
+
+[[setting]]
+key = "caption"
+label = "Caption"
+type = "text"
+default = ""
+max-length = 32
+"#;
+
+    #[test]
+    fn validates_every_setting_type_and_uses_defaults_for_bad_config() {
+        use settings::Value::{Number, Text, Toggle};
+        let id = Id::parse("test@wisp").unwrap();
+        let base = "id = 'test@wisp'
+api = '0.1'
+extension = 'dock-section'
+executable = 'test.exe'
+";
+        let text = format!("{base}{SETTINGS}");
+        let package = parse(&text, id).unwrap();
+        let config = crate::config::Config::parse(
+            r#"
+[plugin-settings]
+"broken@wisp" = false
+[plugin-settings."test@wisp"]
+show-title = "true"
+width = 320
+size = "huge"
+caption = ["hello"]
+unknown = "ignored"
+"#,
+        )
+        .unwrap();
+        let saved = config.plugin_settings.get(id.as_str());
+        assert!(!config.plugin_settings.contains_key("broken@wisp"));
+        assert!(crate::config::Config::parse("plugin-settings = 42").is_ok());
+        assert_eq!(
+            package
+                .settings
+                .iter()
+                .map(|setting| setting.value(saved).clone())
+                .collect::<Vec<_>>(),
+            [Toggle(true), Number(200), Text("small".into()), Text(String::new())],
+        );
+        assert_eq!(settings::snapshot(&package.settings, saved).unwrap().iter().len(), 4);
+        assert!(settings::snapshot(&[], saved).is_none());
+    }
+
+    #[test]
+    fn malformed_settings_invalidate_the_package() {
+        let id = Id::parse("test@wisp").unwrap();
+        let text = format!(
+            "id = 'test@wisp'
+api = '0.1'
+extension = 'dock-section'
+executable = 'test.exe'
+{SETTINGS}"
+        );
+        for (old, invalid) in [
+            ("toggle", "mystery"),
+            ("show-title", "Show_title"),
+            ("show-title", ""),
+            ("show-title", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+            (r#"key = "size""#, r#"key = "width""#),
+            ("Show title", ""),
+            ("Show title", "abcdefghijklmnopqrstuvwxyzabcdefghijklmno"),
+            ("Show title", r"Two\nlines"),
+            ("Show title", r"Two\u2028lines"),
+            ("default = true", "default = 1"),
+            ("default = true", "default = true\nmax-length = 4"),
+            ("default = true", "default = true\nextra = 1"),
+            ("default = 200", "default = 301"),
+            ("default = 200", "default = 99"),
+            ("default = 200", "default = 200.0"),
+            ("min = 100", ""),
+            ("max = 300", ""),
+            ("min = 100", "min = 400"),
+            ("step = 10", "step = 0"),
+            ("step = 10", "step = -1"),
+            (r#"unit = "px""#, "unit = 1"),
+            (r#"unit = "px""#, r#"unit = "abcdefghijklmnopq""#),
+            (r#"default = "small""#, r#"default = "huge""#),
+            (r#", { value = "large", label = "Large" }"#, ""),
+            (r#"value = "large""#, r#"value = "small""#),
+            (r#"value = "large""#, r#"value = """#),
+            (r#"label = "Large""#, r#"label = """#),
+            (r#"label = "Large""#, r#"label = "Large", extra = 1"#),
+            (r#"default = """#, "default = false"),
+            (r#"default = """#, r#"default = "abcdefghijklmnopqrstuvwxyzabcdefg""#),
+            ("max-length = 32", ""),
+            ("max-length = 32", "max-length = 257"),
+        ] {
+            assert!(text.contains(old));
+            assert!(parse(&text.replace(old, invalid), id).is_err(), "accepted {invalid:?}");
+        }
+        let mut too_many = text;
+        for i in 0..9 {
+            too_many.push_str(&format!(
+                "
+[[setting]]
+key = 'x{i}'
+label = 'X'
+type = 'toggle'
+default = true
+"
+            ));
+        }
+        assert!(parse(&too_many, id).is_err());
+    }
+
+    #[test]
+    fn display_text_is_optional_single_line_and_byte_limited() {
+        let id = Id::parse("tray-list@wisp").unwrap();
+        let base = "id = 'tray-list@wisp'\napi = '0.1'\nextension = 'tray-flyout'\npresentation = 'list'";
+        let package = parse(base, id).unwrap();
+        assert_eq!(package.name, None);
+        assert_eq!(package.description, None);
+        let name = "\u{e9}".repeat(20);
+        let description = "\u{e9}".repeat(60);
+        let package = parse(&format!("{base}\nname = '{name}'\ndescription = '{description}'"), id).unwrap();
+        assert_eq!(package.name.as_deref(), Some(name.as_str()));
+        assert_eq!(package.description.as_deref(), Some(description.as_str()));
+        for (field, value) in [
+            ("name", format!("{name}x")),
+            ("description", format!("{description}x")),
+            ("name", r"a\tb".into()),
+            ("description", r"a\nb".into()),
+            ("name", r"a\u0085b".into()),
+            ("description", r"a\u2028b".into()),
+        ] {
+            assert!(
+                parse(
+                    &format!(
+                        r#"{base}
+{field} = "{value}""#
+                    ),
+                    id
+                )
+                .is_err(),
+                "{field}: {value}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_manifests_larger_than_the_limit() {
+        let data = tempfile::tempdir().unwrap();
+        let folder = data.path().join("plugins/tray@wisp");
+        fs::create_dir_all(&folder).unwrap();
+        let id = Id::parse("tray@wisp").unwrap();
+        let base = "id = 'tray@wisp'\napi = '0.1'\nextension = 'tray-flyout'\npresentation = 'list'\n#";
+        let mut manifest = format!("{base}{}", "x".repeat(MAX_MANIFEST as usize - base.len()));
+        let path = folder.join("plugin.toml");
+        fs::write(&path, &manifest).unwrap();
+        assert_eq!(
+            package(data.path(), id).and_then(|package| package.contribution),
+            Ok(Contribution::TrayList)
+        );
+        manifest.push('x');
+        fs::write(&path, &manifest).unwrap();
+        assert!(
+            package(data.path(), id)
+                .and_then(|package| package.contribution)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn validates_package_identity_api_extension_and_entry_point() {
+        let id = Id::parse("media@wisp").unwrap();
+        let valid = "id = 'media@wisp'\napi = '0.1'\nextension = 'dock-section'\nexecutable = 'wisp-media.exe'";
+        assert_eq!(
+            contribution_from_text(valid, id),
+            Ok(Contribution::DockSection {
+                executable: "wisp-media.exe".into()
+            })
+        );
+        for (from, to) in [
+            ("media@wisp", "media@other"),
+            ("0.1", "0.2"),
+            ("dock-section", "dock-apps"),
+            ("dock-section", "tray-flyout"),
+            ("wisp-media.exe", "sub/wisp-media.exe"),
+            ("wisp-media.exe", "C:\\wisp-media.exe"),
+            ("wisp-media.exe", "../wisp-media.exe"),
+            ("wisp-media.exe", "COM1.exe"),
+        ] {
+            assert!(contribution_from_text(&valid.replace(from, to), id).is_err(), "{to}");
+        }
+        assert!(contribution_from_text(&format!("{valid}\nextra = true"), id).is_err());
+        assert!(contribution_from_text(&format!("{valid}\npresentation = 'list'"), id).is_err());
+    }
+
+    #[test]
+    fn presenters_declare_a_presentation_and_no_process() {
+        let tray = Id::parse("tray-list@wisp").unwrap();
+        let list = "id = 'tray-list@wisp'\napi = '0.1'\nextension = 'tray-flyout'\npresentation = 'list'";
+        assert_eq!(contribution_from_text(list, tray), Ok(Contribution::TrayList));
+        assert!(contribution_from_text(&list.replace("'list'", "'grid'"), tray).is_err());
+        assert!(contribution_from_text(&format!("{list}\nexecutable = 'x.exe'"), tray).is_err());
+        assert!(contribution_from_text(&format!("{list}\nmax-width = 100"), tray).is_err());
+
+        let apps = Id::parse("labelled-icons@wisp").unwrap();
+        let labelled = "id = 'labelled-icons@wisp'\napi = '0.1'\nextension = 'dock-apps'\npresentation = 'labelled'";
+        assert_eq!(
+            contribution_from_text(labelled, apps),
+            Ok(Contribution::LabelledIcons { max_width: None })
+        );
+        assert_eq!(
+            contribution_from_text(&format!("{labelled}\nmax-width = 140"), apps),
+            Ok(Contribution::LabelledIcons { max_width: Some(140) })
+        );
+        assert!(contribution_from_text(&format!("{labelled}\nexecutable = 'x.exe'"), apps).is_err());
+        assert!(contribution_from_text(&format!("{labelled}\nmax-width = -1"), apps).is_err());
+    }
+}

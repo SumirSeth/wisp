@@ -8,45 +8,116 @@ impl State {
         &self.hidden[..self.hidden.len().min(self.flyout_limit)]
     }
 
+    pub(super) fn flyout_layout(&self) -> motion::FlyoutLayout {
+        match self.flyout_presenter {
+            TrayFlyoutPresenter::Grid => motion::FlyoutLayout::Grid {
+                columns: self.flyout_columns,
+            },
+            TrayFlyoutPresenter::List { .. } => motion::FlyoutLayout::List {
+                scroll: self.flyout_scroll,
+            },
+        }
+    }
+
     pub(super) fn flyout_geometry(&self) -> motion::FlyoutGeometry {
         motion::FlyoutGeometry::new(
             self.flyout_size(),
-            self.flyout_columns,
+            self.flyout_layout(),
             self.flyout_settle,
             self.motion_sample,
         )
     }
 
-    pub(super) fn flyout_cell(&self, geometry: &motion::FlyoutGeometry, index: usize) -> ([f32; 4], f32) {
+    fn flyout_cell(&self, geometry: &motion::FlyoutGeometry, index: usize) -> motion::FlyoutCell {
         let key = self.tray[self.hidden[index]].icon.key();
         geometry.cell(index, self.tray_motion.get(&key), self.motion_sample)
     }
 
-    /// A flyout cell's animated rectangle on screen, in physical pixels.
-    pub(super) fn cell_rect(&self, index: usize) -> RECT {
+    /// The visible part of the animated icon cell, in physical screen pixels.
+    pub(super) fn cell_rect(&self, geometry: &motion::FlyoutGeometry, window: RECT, index: usize) -> Option<RECT> {
+        self.flyout_icons().get(index)?;
+        let [left, top, right, bottom] = geometry.published_icon(&self.flyout_cell(geometry, index))?;
         let scale = self.scale();
-        let mut flyout = RECT::default();
-        let _ = unsafe { GetWindowRect(self.flyout, &mut flyout) };
-        let ([left, top, right, bottom], _) = self.flyout_cell(&self.flyout_geometry(), index);
         let px = |dip: f32| (dip * scale).round() as i32;
-        RECT {
-            left: flyout.left + px(left),
-            top: flyout.top + px(top),
-            right: flyout.left + px(right),
-            bottom: flyout.top + px(bottom),
-        }
+        let rect = RECT {
+            left: window.left + px(left),
+            top: window.top + px(top),
+            right: window.left + px(right),
+            bottom: window.top + px(bottom),
+        };
+        (!geometry.is_list() || (rect.left < rect.right && rect.top < rect.bottom)).then_some(rect)
+    }
+
+    pub(super) fn flyout_window_rect(&self) -> RECT {
+        let mut window = RECT::default();
+        let _ = unsafe { GetWindowRect(self.flyout, &mut window) };
+        window
     }
 
     pub(super) fn flyout_hit(&self, lp: LPARAM) -> Option<usize> {
         let (x, y) = self.client_dips(lp);
         let geometry = self.flyout_geometry();
-        if geometry.zoom == 1.0 && self.tray_motion.is_empty() {
-            return logic::flyout_hit_with_columns(x, y, self.flyout_icons().len(), self.flyout_columns);
+        let count = self.flyout_icons().len();
+        if !geometry.is_list() && geometry.zoom == 1.0 && self.tray_motion.is_empty() {
+            let index = logic::flyout_hit_with_columns(x, y, count, self.flyout_columns)?;
+            return geometry
+                .hits(&self.flyout_cell(&geometry, index), x, y)
+                .then_some(index);
         }
-        (0..self.flyout_icons().len()).rev().find(|&index| {
-            let (rect, opacity) = self.flyout_cell(&geometry, index);
-            opacity > 0.0 && motion::contains(rect, x, y)
-        })
+        (0..count)
+            .rev()
+            .find(|&index| geometry.hits(&self.flyout_cell(&geometry, index), x, y))
+    }
+
+    pub(super) fn refresh_flyout_labels(&mut self) {
+        if self.flyout_open && self.flyout_presenter.is_list() {
+            self.flyout_labels = self
+                .tray
+                .iter()
+                .map(|shown| {
+                    let app = shown
+                        .icon
+                        .exes
+                        .iter()
+                        .find_map(|exe| logic::match_app(&self.apps, exe, None));
+                    let shared_owner = shown.icon.exes.iter().any(|exe| {
+                        let name = open_windows::program_name(exe);
+                        flyout_presenter::shared_app(name)
+                    });
+                    let label =
+                        flyout_presenter::label(app.map(|app| app.name.as_str()), &shown.icon.tip, shared_owner);
+                    let width = self.flyout_renderer.measure_tray_label(&label).unwrap_or(0.0);
+                    (label, width)
+                })
+                .collect();
+        }
+    }
+
+    fn max_flyout_scroll(&self) -> f32 {
+        (self.hidden.len() as f32 * motion::LIST_ROW - self.flyout_list_size.1).max(0.0)
+    }
+
+    pub(super) fn scroll_flyout(&mut self, delta: i16, lp: LPARAM) {
+        let scroll = (self.flyout_scroll - f32::from(delta) * (3.0 * motion::LIST_ROW / WHEEL_DELTA as f32))
+            .clamp(0.0, self.max_flyout_scroll());
+        if self.flyout_scroll == scroll {
+            return;
+        }
+        self.flyout_scroll = scroll;
+        let mut point = POINT {
+            x: (lp.0 as i16).into(),
+            y: ((lp.0 >> 16) as i16).into(),
+        };
+        unsafe {
+            let _ = ScreenToClient(self.flyout, &mut point);
+        }
+        self.hide_tip();
+        self.flyout_hover = self.flyout_hit(point_lparam(point));
+        self.hover_tip(self.flyout_hover.map(tray::Tip::Flyout));
+        self.publish_rects();
+        unsafe {
+            let _ = InvalidateRect(Some(self.flyout), None, false);
+        }
     }
 
     pub(super) fn toggle_flyout(&mut self) {
@@ -64,6 +135,8 @@ impl State {
         self.hide_tip();
         self.hide_windows();
         self.flyout_open = true;
+        self.flyout_scroll = 0.0;
+        self.refresh_flyout_labels();
         self.flyout_hover = None;
         self.flyout_settle = self.animations_enabled.then(Instant::now);
         if self.flyout_settle.is_some() {
@@ -95,6 +168,9 @@ impl State {
     }
 
     pub(super) fn flyout_size(&self) -> (f32, f32) {
+        if self.flyout_presenter.is_list() {
+            return self.flyout_list_size;
+        }
         let mut size = logic::flyout_size_with_columns(self.flyout_icons().len(), self.flyout_columns);
         for (x, y) in self
             .tray_motion
@@ -118,13 +194,30 @@ impl State {
     pub(super) fn layout_flyout(&mut self) {
         let info = self.window_monitor_info().unwrap_or_default();
         let scale = self.scale();
-        let bounds = if self.edge.vertical() {
+        let bounds = if self.flyout_presenter.is_list() || self.edge.vertical() {
             info.rcWork
         } else {
             info.rcMonitor
         };
         let margin = (logic::FLYOUT_GAP * scale).round() as i32;
-        if self.edge.vertical() {
+        if let TrayFlyoutPresenter::List { max_width } = self.flyout_presenter {
+            let available = self.side_popup_width(bounds, margin) as f32 / scale;
+            let work_height = (bounds.bottom - bounds.top) as f32 / scale;
+            let label_width = self
+                .hidden
+                .iter()
+                .filter_map(|&index| self.flyout_labels.get(index))
+                .map(|(_, width)| *width)
+                .fold(0.0, f32::max);
+            self.flyout_list_size =
+                motion::list_size(self.hidden.len(), label_width, available, work_height, max_width);
+            let scroll = self.flyout_scroll.min(self.max_flyout_scroll());
+            if scroll != self.flyout_scroll {
+                self.flyout_scroll = scroll;
+                self.flyout_hover = None;
+                self.hide_tip();
+            }
+        } else if self.edge.vertical() {
             let wide = self.side_popup_width(bounds, margin) as f32 / scale;
             let tall = (bounds.bottom - bounds.top - 2 * margin) as f32 / scale;
             let (columns, limit) = logic::side_flyout_grid(self.hidden.len(), wide, tall);
@@ -133,10 +226,10 @@ impl State {
                 return;
             }
             if (self.flyout_columns, self.flyout_limit) != (columns, limit) {
-                let old = tray_positions(&self.tray, &self.inline, self.flyout_icons(), self.flyout_columns);
+                let old = tray_positions(&self.tray, &self.inline, self.flyout_icons(), self.flyout_layout());
                 self.flyout_columns = columns;
                 self.flyout_limit = limit;
-                let next = tray_positions(&self.tray, &self.inline, self.flyout_icons(), columns);
+                let next = tray_positions(&self.tray, &self.inline, self.flyout_icons(), self.flyout_layout());
                 self.update_tray_motion(&[], old, &next);
                 if self.flyout_hover.is_some_and(|i| i >= self.flyout_icons().len()) {
                     self.flyout_hover = None;
@@ -172,6 +265,7 @@ impl State {
         self.flyout_hover = None;
         self.end_flyout_menu();
         self.flyout_settle = None;
+        self.flyout_labels.clear();
         if matches!(self.tip_target, Some(tray::Tip::Flyout(_))) {
             self.hide_tip();
         }

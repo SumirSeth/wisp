@@ -554,6 +554,10 @@ impl Renderer {
         }
     }
 
+    pub(crate) fn text_factory(&self) -> &IDWriteFactory {
+        &self.dwrite
+    }
+
     /// An independent, on-demand target for the retained Settings window.
     pub fn settings_canvas(
         &mut self,
@@ -574,6 +578,12 @@ impl Renderer {
             self.target = None;
         }
         result.and(end)
+    }
+
+    pub fn forget_icon(&mut self, key: &str) {
+        if let Some(target) = &mut self.target {
+            target.bitmaps.remove(key);
+        }
     }
 
     pub fn clear_icons(&mut self) {

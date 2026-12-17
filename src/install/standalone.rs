@@ -632,7 +632,7 @@ pub fn dispatch(args: &[String]) -> Result<bool, String> {
     let mut remove_settings = false;
     match first {
         Launch::Run => return paths.run_in_place(started),
-        Launch::OpenInstalled => return check_installed(&paths).map(|()| true),
+        Launch::OpenInstalled => return check_installed(&paths, flag("--no-plugins")).map(|()| true),
         Launch::IgnoreUninstall => return Err("Run uninstall from the installed copy of Wisp.".into()),
         Launch::OfferInstall => match confirm_install(&paths)? {
             Choice::Install => intent = Intent::Install,
@@ -697,7 +697,7 @@ pub fn dispatch(args: &[String]) -> Result<bool, String> {
         Launch::OpenInstalled => {
             // The installed app may need the lock for its own startup.
             drop(lock);
-            check_installed(&paths)?;
+            check_installed(&paths, flag("--no-plugins"))?;
         }
         Launch::Uninstall => uninstall_copy(&paths, remove_settings)?,
         Launch::IgnoreUninstall => return Err("Run uninstall from the installed copy of Wisp.".into()),
@@ -786,12 +786,14 @@ fn quit(exe: Option<&Path>) -> Result<Option<PathBuf>, String> {
     Ok(Some(path))
 }
 
-fn check_installed(paths: &Locations) -> Result<(), String> {
+fn check_installed(paths: &Locations, no_plugins: bool) -> Result<(), String> {
     let start = || {
-        Command::new(&paths.exe)
-            .current_dir(paths.exe.parent().unwrap())
-            .arg("--check-updates-now")
-            .spawn()
+        let mut cmd = Command::new(&paths.exe);
+        cmd.current_dir(paths.exe.parent().unwrap()).arg("--check-updates-now");
+        if no_plugins {
+            cmd.arg("--no-plugins");
+        }
+        cmd.spawn()
             .map(|_| ())
             .map_err(|e| format!("Cannot start the installed Wisp: {e}"))
     };

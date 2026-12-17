@@ -13,6 +13,7 @@ mod status_options;
 
 mod deferred;
 mod dock;
+mod download;
 mod drag;
 mod ease;
 mod editor;
@@ -28,6 +29,7 @@ mod minimize;
 mod morph;
 mod native_settings;
 mod panic_log;
+mod plugins;
 mod render;
 mod screens;
 mod search;

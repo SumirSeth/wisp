@@ -10,10 +10,8 @@ impl State {
             let _ = KillTimer(Some(self.hwnd), WINDOWS_HIDE_TIMER);
         }
         let slot = slot.filter(|&slot| {
-            self.window_list_mode != WindowListMode::Off
-                && self
-                    .item_at(slot)
-                    .is_some_and(|item| logic::show_window_list(self.window_list_mode, item.windows.len()))
+            self.button_at(slot)
+                .is_some_and(|button| self.show_button_windows(button))
         });
         if self.windows_slot == slot {
             // Returning to the same icon during a fade out should keep it open.
@@ -30,6 +28,35 @@ impl State {
             unsafe {
                 let _ = SetTimer(Some(self.hwnd), WINDOWS_TIMER, if shown { 0 } else { TIP_MS }, None);
             }
+        }
+    }
+
+    pub(super) fn sync_name_hook(&mut self) {
+        if self.presenter.is_none() && self.windows_slot.is_none() {
+            self.remove_name_hook();
+            return;
+        }
+        if self.name_hook.is_invalid() {
+            self.name_hook = unsafe {
+                SetWinEventHook(
+                    EVENT_OBJECT_NAMECHANGE,
+                    EVENT_OBJECT_NAMECHANGE,
+                    None,
+                    Some(window_event),
+                    0,
+                    0,
+                    WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+                )
+            };
+        }
+    }
+
+    fn remove_name_hook(&mut self) {
+        if !self.name_hook.is_invalid() {
+            unsafe {
+                let _ = UnhookWinEvent(self.name_hook);
+            }
+            self.name_hook = HWINEVENTHOOK::default();
         }
     }
 
@@ -83,11 +110,8 @@ impl State {
             let _ = ShowWindow(self.windows, SW_HIDE);
         }
         self.clear_thumbnails();
-        if !self.name_hook.is_invalid() {
-            unsafe {
-                let _ = UnhookWinEvent(self.name_hook);
-            }
-            self.name_hook = HWINEVENTHOOK::default();
+        if self.presenter.is_none() {
+            self.remove_name_hook();
         }
         self.windows_slot = None;
         self.windows_hover = None;
@@ -128,36 +152,19 @@ impl State {
             return;
         }
         let Some(slot) = self.windows_slot else { return };
-        let count = self.item_at(slot).map_or(0, |item| item.windows.len());
-        if !logic::show_window_list(self.window_list_mode, count) {
-            self.hide_windows();
-            return;
-        }
-        let Some(item) = self.item_at(slot) else {
+        let Some(button) = self.button_at(slot).filter(|&button| self.show_button_windows(button)) else {
             self.hide_windows();
             return;
         };
-        let rows = item.window_rows();
-        let targets: Vec<isize> = item.windows.iter().map(|window| window.hwnd).collect();
+        let rows = button.window_rows();
+        let targets: Vec<isize> = button.windows().iter().map(|window| window.hwnd).collect();
         if rows.is_empty() {
             self.hide_windows();
             return;
         }
         self.windows_hover = None;
         self.windows_close_hover = None;
-        if self.name_hook.is_invalid() {
-            self.name_hook = unsafe {
-                SetWinEventHook(
-                    EVENT_OBJECT_NAMECHANGE,
-                    EVENT_OBJECT_NAMECHANGE,
-                    None,
-                    Some(window_event),
-                    0,
-                    0,
-                    WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
-                )
-            };
-        }
+        self.sync_name_hook();
         self.layout_windows(slot, rows, targets);
         self.windows_aim.clear();
         if let Some(cursor) = cursor_pos() {
@@ -196,23 +203,23 @@ impl State {
         let Some(slot) = self.windows_slot.filter(|_| !self.windows_rows.is_empty()) else {
             return;
         };
-        let Some(item) = self.item_at(slot) else { return };
+        let Some(button) = self.button_at(slot) else { return };
         if self.window_list_mode != WindowListMode::Thumbnails {
             let mut rows = self.windows_rows.clone();
             for (row, target) in rows.iter_mut().zip(&self.windows_targets) {
-                let Some(window) = item.windows.iter().find(|window| window.hwnd == *target) else {
+                let Some(window) = button.windows().iter().find(|window| window.hwnd == *target) else {
                     self.hide_windows();
                     return;
                 };
-                *row = item.window_row(window);
+                *row = button.item.window_row(window);
             }
             if rows != self.windows_rows {
                 self.layout_windows(slot, rows, self.windows_targets.clone());
             }
             return;
         }
-        let targets: Vec<_> = item.windows.iter().map(|window| window.hwnd).collect();
-        let rows = item.window_rows();
+        let targets: Vec<_> = button.windows().iter().map(|window| window.hwnd).collect();
+        let rows = button.window_rows();
         // Re-layout cached registrations as sources resize or become minimized.
         self.layout_windows(slot, rows, targets);
     }
@@ -256,7 +263,9 @@ impl State {
         }
         // Keep the first (most recently used) windows. The last place only
         // reports the rest and has no target or hover highlight.
-        let total = self.item_at(slot).map_or(targets.len(), |item| item.windows.len());
+        let total = self
+            .button_at(slot)
+            .map_or(targets.len(), |button| button.windows().len());
         let (width, height) = if thumbnails {
             let Some((tiles, grid)) = logic::thumbnail_fit(&self.thumbnails.widths, wide, available, scale) else {
                 self.hide_windows();

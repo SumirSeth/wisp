@@ -185,6 +185,15 @@ pub fn update_state() -> update_notice::State {
     })
 }
 
+pub(crate) fn plugin_failures() -> std::collections::BTreeMap<crate::plugins::Id, crate::plugins::Status> {
+    LAUNCHER.with(|cell| {
+        cell.try_borrow()
+            .ok()
+            .and_then(|l| l.as_ref()?.dock.as_ref().map(Dock::plugin_failures))
+            .unwrap_or_default()
+    })
+}
+
 /// Runs `f`, or posts the message again once the launcher is free.
 fn with_launcher_or_requeue(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM, f: impl FnOnce(&mut Launcher)) {
     if with_launcher(f).is_none() {
@@ -2473,6 +2482,13 @@ impl Launcher {
                     }
                     changed |= !icons.is_empty() || self.command_state != *state;
                     let saver_changed = self.command_state.power_saver != state.power_saver;
+                    let art = |state: &commands::State| state.media.as_ref().and_then(|m| m.as_ref()?.art.clone());
+                    if let Some(old) = art(&self.command_state)
+                        && art(&state).as_ref() != Some(&old)
+                    {
+                        self.icons.remove(&old);
+                        self.renderer.forget_icon(&old);
+                    }
                     self.command_state = *state;
                     if saver_changed {
                         self.apply_theme();
@@ -3383,7 +3399,11 @@ impl Launcher {
         {
             open.widgets.push(surface::back_widget());
         }
+        // Without art, the app's icon. A logo in place of art is often the
+        // browser's, not the site's, so neither shows and the note does.
         if let Some(Some(media)) = &self.command_state.media
+            && media.art.is_none()
+            && !media.logo
             && let Some(app) = self.apps.iter().find(|app| app.name.eq_ignore_ascii_case(&media.app))
             && let Some(widget) = open
                 .widgets
@@ -4168,6 +4188,9 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                 l.reload_config_if_changed();
                 l.read_update_notice();
                 if let Some(dock) = &mut l.dock {
+                    if wparam.0 == crate::settings_system::PLUGIN_PACKAGES_CHANGED {
+                        dock.configure(&dock::DockConfig::from(&l.config));
+                    }
                     dock.reload_pins();
                 }
             });

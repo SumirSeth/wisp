@@ -240,18 +240,33 @@ fn worker(
     };
     let scanning = Arc::new(AtomicBool::new(false));
     let mut icons_sent = HashSet::new();
+    let mut media_art: Option<String> = None;
     let mut ran = 0;
     let mut night_light_written = 0;
     let mut refresh = |ran: u64| {
         let state = read_state();
         let windows = state.windows.iter().map(|w| (w.icon_key(), &w.exe));
         let sessions = state.sessions.iter().map(|s| (s.icon_key(), &s.exe));
-        let icons = windows
+        let mut icons = windows
             .chain(sessions)
             .filter_map(|(key, exe)| Some((key?, exe.clone())))
             .filter(|(key, _)| icons_sent.insert(key.clone()))
             .filter_map(|(key, exe)| Some((key, Arc::new(exe_icon(&exe, icon_size)?))))
-            .collect();
+            .collect::<Vec<_>>();
+        // A new track's art replaces the last one, which the app drops.
+        let art = state.media.as_ref().and_then(|media| media.as_ref()?.art.clone());
+        if art != media_art {
+            if let Some(old) = media_art.take() {
+                icons_sent.remove(&old);
+            }
+            media_art = art;
+        }
+        if let Some(key) = &media_art
+            && icons_sent.insert(key.clone())
+            && let Some(pixels) = media::art_pixels(key)
+        {
+            icons.push((key.clone(), pixels));
+        }
         send(Event::State(Box::new(state), icons, ran));
     };
     // Requests read ahead while checking for newer toggles; handled first.
@@ -443,6 +458,8 @@ fn read_state() -> State {
                 artist: "M83".into(),
                 app: "Spotify".into(),
                 playing: true,
+                art: media::mock_art(),
+                logo: false,
             })),
             battery: Some(Some(battery::State {
                 percent: 82,
@@ -1231,6 +1248,8 @@ mod tests {
                 artist: "Band".into(),
                 app: "Spotify".into(),
                 playing: true,
+                art: None,
+                logo: false,
             })),
             windows: vec![open_windows::Window {
                 hwnd: 1,

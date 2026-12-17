@@ -2,6 +2,10 @@
 use std::{ops::Deref, rc::Rc};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 
+pub const STORE_SEARCH: &str = "store-search";
+pub const GEAR: &str = "\u{e713}";
+pub const TRASH: &str = "\u{e74d}";
+
 #[derive(Clone)]
 pub enum Kind {
     Toggle(bool),
@@ -18,12 +22,32 @@ pub enum Kind {
     Button(String),
     Link(String),
     Heading,
+    PluginListing {
+        /// Shown only for unofficial plugins; official ones are all Wisp's.
+        author: String,
+        unofficial: bool,
+        /// A line under the description: why it can't install, or an error.
+        status: String,
+        /// Quiet text where a button would be: "Installed", "Installing…".
+        badge: &'static str,
+        /// Width of the buttons right of the badge.
+        badge_offset: f32,
+    },
+    PluginPrompt,
+    PluginButton {
+        label: &'static str,
+        icon: Option<&'static str>,
+        width: f32,
+        offset: f32,
+        destructive: bool,
+    },
 }
 #[derive(Clone)]
 pub struct Control {
     data: Rc<ControlData>,
     pub enabled: bool,
     pub rect: D2D_RECT_F,
+    pub badge_rect: Option<D2D_RECT_F>,
 }
 #[derive(Clone)]
 pub struct ControlData {
@@ -31,6 +55,12 @@ pub struct ControlData {
     pub label: String,
     pub hint: String,
     pub kind: Kind,
+    pub trailing: f32,
+    pub tooltip: Option<&'static str>,
+    pub official: bool,
+    pub indent: f32,
+    pub unit: String,
+    pub selected: bool,
 }
 impl Deref for Control {
     type Target = ControlData;
@@ -47,9 +77,16 @@ impl Control {
                 label: label.into(),
                 hint: hint.into(),
                 kind,
+                trailing: 0.,
+                tooltip: None,
+                official: false,
+                indent: 0.,
+                unit: String::new(),
+                selected: false,
             }),
             enabled,
             rect: D2D_RECT_F::default(),
+            badge_rect: None,
         }
     }
     pub fn matches(&self, query: &str) -> bool {
@@ -57,7 +94,50 @@ impl Control {
             Kind::Button(s) | Kind::Link(s) if self.label.is_empty() => s,
             _ => &self.label,
         };
-        matched(caption, query).is_some() || matched(&self.hint, query).is_some()
+        matched(caption, query).is_some()
+            || matched(&self.hint, query).is_some()
+            || self
+                .id
+                .strip_prefix("plugin:")
+                .is_some_and(|id| matched(id, query).is_some())
+    }
+
+    pub fn indented(mut self) -> Self {
+        Rc::make_mut(&mut self.data).indent = 20.;
+        self
+    }
+
+    pub fn with_unit(mut self, unit: &str) -> Self {
+        Rc::make_mut(&mut self.data).unit = unit.into();
+        self
+    }
+
+    pub fn with_selected(mut self, selected: bool) -> Self {
+        Rc::make_mut(&mut self.data).selected = selected;
+        self
+    }
+
+    pub fn reserve_trailing(mut self, width: f32) -> Self {
+        Rc::make_mut(&mut self.data).trailing = width;
+        self
+    }
+
+    pub fn with_tooltip(mut self, text: &'static str) -> Self {
+        Rc::make_mut(&mut self.data).tooltip = Some(text);
+        self
+    }
+
+    pub fn with_official(mut self, official: bool) -> Self {
+        Rc::make_mut(&mut self.data).official = official;
+        self
+    }
+
+    pub fn tooltip(&self) -> Option<(&'static str, D2D_RECT_F)> {
+        if self.official {
+            self.badge_rect.map(|rect| ("Official plugin", rect))
+        } else {
+            self.tooltip.map(|text| (text, self.rect))
+        }
     }
 
     pub fn set_slider_value(&mut self, value: i64) {
@@ -67,7 +147,12 @@ impl Control {
     }
 
     pub fn focusable(&self) -> bool {
-        self.enabled && !matches!(self.kind, Kind::Heading)
+        self.enabled
+            && match self.kind {
+                Kind::PluginListing { .. } => self.official,
+                Kind::Heading | Kind::PluginPrompt => false,
+                _ => true,
+            }
     }
 }
 pub const SIDEBAR: f32 = 184.;
@@ -81,6 +166,18 @@ pub fn rect(left: f32, top: f32, right: f32, bottom: f32) -> D2D_RECT_F {
         top,
         right,
         bottom,
+    }
+}
+
+pub fn contains(r: D2D_RECT_F, x: f32, y: f32) -> bool {
+    x >= r.left && x < r.right && y >= r.top && y < r.bottom
+}
+
+pub fn label_top(c: &Control, r: D2D_RECT_F) -> f32 {
+    if matches!(c.kind, Kind::PluginListing { .. }) {
+        r.top + 14.
+    } else {
+        (r.top + r.bottom) / 2. - if c.hint.is_empty() { 10. } else { 22. }
     }
 }
 
@@ -101,6 +198,11 @@ pub fn layout(controls: &mut [Control], width: f32, welcome: bool) -> f32 {
                 y += 32.;
             }
             c.rect = rect(main, y + 4., left - 8., y + 34.);
+            continue;
+        }
+        if let Kind::PluginButton { width, offset, .. } = c.kind {
+            let right = previous.right - offset;
+            c.rect = right_field(&rect(previous.left, previous.top, right, previous.bottom), width, 28.);
             continue;
         }
         if inline(&c.id) {
@@ -128,13 +230,27 @@ pub fn layout(controls: &mut [Control], width: f32, welcome: bool) -> f32 {
             continue;
         }
         channel = 0;
-        let height = match c.kind {
+        let height = match &c.kind {
+            Kind::PluginListing { unofficial, status, .. } => {
+                let status_lines = if status.is_empty() {
+                    0.
+                } else if status.contains('\n') || status.chars().count() > 65 {
+                    2.
+                } else {
+                    1.
+                };
+                72. + if *unofficial { 24. } else { 0. } + 20. * status_lines
+            }
+            Kind::PluginPrompt if c.label.chars().count() > 64 || right - left < 360. => 84.,
+            Kind::PluginPrompt => 62.,
             Kind::Heading if c.label.len() > 100 => 74.,
             Kind::Text(_) if matches!(c.id.as_str(), "search_url" | "folder") => 84.,
+            Kind::Text(_) if c.id == STORE_SEARCH => 44.,
+            _ if c.hint.contains('\n') => 90.,
             _ if !c.hint.is_empty() => 72.,
             _ => 54.,
         };
-        c.rect = rect(left, y, right, y + height);
+        c.rect = rect(left + c.indent, y, right, y + height);
         previous = c.rect;
         y += height;
     }
@@ -195,6 +311,7 @@ pub fn slider_track(r: &D2D_RECT_F) -> D2D_RECT_F {
 pub fn text_field(c: &Control, r: &D2D_RECT_F) -> D2D_RECT_F {
     match c.id.as_str() {
         "find" => *r,
+        STORE_SEARCH => rect(r.left, r.top + 4., r.right, r.top + 36.),
         "hotkey" | "dock_hotkey" => {
             let field = right_field(r, ((r.right - r.left) * 0.62).clamp(185., 280.), 28.);
             rect(field.left, field.top, field.right - 126., field.bottom)
