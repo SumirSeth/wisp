@@ -698,7 +698,7 @@ impl Settings {
             ));
         }
         let busy = self.plugin_store.editing.is_some();
-        if on_page && query.is_empty() && !self.plugin_store.updates.is_empty() {
+        if on_page && query.is_empty() && self.plugin_store.updates.len() > 1 {
             rows.push(Control::new(
                 "store-update-all",
                 "",
