@@ -86,7 +86,7 @@ Unknown fields or invalid settings make the package invalid. Choice values and t
 
 Wisp saves changes in `config.toml` under `[plugin-settings."labelled-icons@wisp"]` (one table per plugin ID). It writes values that differ from their defaults. **Reset** removes the declared overrides. Removing a plugin in Settings removes its whole table. Unknown keys and invalid saved values are ignored.
 
-Presenters apply settings on config reload. The [Labelled Icons manifest](../plugins/labelled-icons@wisp/plugin.toml) declares a button-width setting that takes precedence over the legacy top-level `max-width`. The [Tray List manifest](../plugins/tray-list@wisp/plugin.toml) declares a flyout-width cap. Its default of 0 fits the flyout to its contents and the available screen space.
+Presenters apply settings on config reload. Labelled Icons declares `max-width`, the widest button, which takes precedence over the older top-level `max-width` field. Tray List declares `max-width`, the widest the list grows; it still fits its contents and the screen below that.
 
 For a process plugin with declarations, Wisp sends the full settings snapshot after `initialized` and again when an effective value changes. The snapshot includes defaults. The companion can use it before sending its first view and can publish a new view in response. Settings messages have no reply. Companions with no declarations receive the original API 0.1 messages.
 

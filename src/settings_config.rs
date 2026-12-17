@@ -508,7 +508,7 @@ dock_apps = [\"old.app\"]
         std::fs::create_dir_all(&path).unwrap();
         std::fs::write(
             path.join("plugin.toml"),
-            include_str!("../plugins/labelled-icons@wisp/plugin.toml"),
+            include_str!("../tests/fixtures/plugins/labelled-icons@wisp/plugin.toml"),
         )
         .unwrap();
         let packages = installed(dir.path());

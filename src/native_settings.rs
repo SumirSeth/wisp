@@ -2363,7 +2363,7 @@ show = true
         std::fs::create_dir_all(&package).unwrap();
         std::fs::write(
             package.join("plugin.toml"),
-            include_str!("../plugins/labelled-icons@wisp/plugin.toml"),
+            include_str!("../tests/fixtures/plugins/labelled-icons@wisp/plugin.toml"),
         )
         .unwrap();
         let mut s = plugin_fixture(dir.path().join("config.toml"));

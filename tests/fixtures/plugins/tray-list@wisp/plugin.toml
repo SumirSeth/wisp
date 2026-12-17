@@ -7,10 +7,10 @@ presentation = "list"
 
 [[setting]]
 key = "max-width"
-label = "Widest row (0 for automatic)"
+label = "Widest list"
 type = "number"
-default = 0
-min = 0
-max = 1200
-step = 10
+default = 600
+min = 200
+max = 600
+step = 20
 unit = "px"

@@ -62,7 +62,7 @@ presentation = 'list'
   foreach($id in 'labelled-icons@wisp','tray-list@wisp') {
    $package=Join-Path $data "plugins/$id"
    New-Item -ItemType Directory -Force $package | Out-Null
-   Copy-Item -LiteralPath (Join-Path $PSScriptRoot "../plugins/$id/plugin.toml") -Destination $package
+   Copy-Item -LiteralPath (Join-Path $PSScriptRoot "../tests/fixtures/plugins/$id/plugin.toml") -Destination $package
   }
  }
  $start.EnvironmentVariables['WISP_RELEASE_URL']='file:///nonexistent-native-settings-fixture.json'

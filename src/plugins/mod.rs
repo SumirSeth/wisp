@@ -570,12 +570,12 @@ mod tests {
         );
         std::fs::write(
             data.path().join("plugins/tray-list@wisp/plugin.toml"),
-            include_str!("../../plugins/tray-list@wisp/plugin.toml"),
+            include_str!("../../tests/fixtures/plugins/tray-list@wisp/plugin.toml"),
         )
         .unwrap();
         std::fs::write(
             data.path().join("plugins/labelled-icons@wisp/plugin.toml"),
-            include_str!("../../plugins/labelled-icons@wisp/plugin.toml")
+            include_str!("../../tests/fixtures/plugins/labelled-icons@wisp/plugin.toml")
                 .replace("\n[[setting]]", "\nmax-width = 120\n[[setting]]"),
         )
         .unwrap();
@@ -594,7 +594,7 @@ mod tests {
         assert_eq!(updated.labelled_icons, Some(Some(170)));
         let (_, defaults) = resolve(&config, &BTreeMap::new(), data.path());
         assert_eq!(defaults.labelled_icons, Some(Some(160)));
-        assert_eq!(defaults.tray_list, Some(None));
+        assert_eq!(defaults.tray_list, Some(Some(600)));
         let (_, off) = resolve(
             &BTreeMap::from([("tray-list@wisp".into(), false)]),
             &BTreeMap::new(),
