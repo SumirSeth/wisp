@@ -17,8 +17,8 @@ use windows::{
             DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_FLAG_DELETE,
             FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
             FILE_DISPOSITION_INFO_EX, FILE_DISPOSITION_INFO_EX_FLAGS, FILE_FLAG_BACKUP_SEMANTICS,
-            FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FileDispositionInfoEx,
-            MOVE_FILE_FLAGS, MoveFileExW, SetFileInformationByHandle,
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
+            FileDispositionInfoEx, MOVE_FILE_FLAGS, MoveFileExW, SetFileInformationByHandle,
         },
     },
     core::HSTRING,
@@ -98,7 +98,8 @@ fn sharing_violation(error: &io::Error) -> bool {
 }
 
 fn open_plugins_root(path: &Path) -> io::Result<fs::File> {
-    let root = open_without_following(path, FILE_READ_ATTRIBUTES.0)?;
+    // Attribute-only access does not enforce the share mode.
+    let root = open_without_following(path, FILE_LIST_DIRECTORY.0 | FILE_READ_ATTRIBUTES.0)?;
     let attributes = root.metadata()?.file_attributes();
     if attributes & FILE_ATTRIBUTE_DIRECTORY.0 == 0 || attributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
         return Err(io::Error::other("The plugins folder must be a regular directory."));
@@ -160,4 +161,22 @@ fn remove_entry(path: &Path, entry: fs::File) -> io::Result<()> {
         )
     }
     .map_err(io::Error::from)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_plugins_root_cannot_be_renamed_during_traversal() {
+        let data = tempfile::tempdir().unwrap();
+        let root = data.path().join("plugins");
+        let renamed = data.path().join("renamed");
+        fs::create_dir(&root).unwrap();
+
+        let guard = open_plugins_root(&root).unwrap();
+        assert!(fs::rename(&root, &renamed).is_err());
+        drop(guard);
+        fs::rename(&root, &renamed).unwrap();
+    }
 }
