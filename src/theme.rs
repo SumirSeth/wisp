@@ -167,8 +167,30 @@ fn dark_glass(usual: f32, percent: u32) -> D2D1_COLOR_F {
     if percent <= USUAL_TRANSPARENCY {
         return rgba(0x1C1B21, fill_alpha(usual, percent));
     }
-    let past = (percent.min(100) - USUAL_TRANSPARENCY) as f32 / (100 - USUAL_TRANSPARENCY) as f32;
-    rgba(0x1C1B21, usual * (1.0 - past).powi(2))
+    rgba(0x1C1B21, usual * (1.0 - past_usual(percent)).powi(2))
+}
+
+/// The light fill over the blur. Past the usual transparency it thins slower
+/// than the plain fade, so the surface stays light over dark wallpapers.
+fn light_glass(usual: f32, percent: u32) -> D2D1_COLOR_F {
+    rgba(0xF7F7FA, light_alpha(usual, percent))
+}
+
+fn light_alpha(usual: f32, percent: u32) -> f32 {
+    if percent <= USUAL_TRANSPARENCY {
+        return fill_alpha(usual, percent);
+    }
+    usual * (1.0 - past_usual(percent)).sqrt()
+}
+
+/// A light theme's secondary ink for a fill `past` the usual transparency.
+fn light_ink(rgb: u32, past: f32) -> u32 {
+    mix(rgb, 0x1B1B1F, 0.6 * past)
+}
+
+/// How far `percent` is past the usual transparency: 0 there, 1 at 100.
+fn past_usual(percent: u32) -> f32 {
+    percent.min(100).saturating_sub(USUAL_TRANSPARENCY) as f32 / (100 - USUAL_TRANSPARENCY) as f32
 }
 
 /// `rgb` at opacity `alpha` laid over `below`, as one color.
@@ -280,7 +302,6 @@ impl Palette {
 
     /// `new`, over mica's more solid fill when `mica`.
     fn new_on(dark: bool, translucent: bool, mica: bool) -> Self {
-        let fill = fill_alpha(usual_fill(dark, mica), transparency());
         let accent = accent_for(dark);
         let mut palette = if dark {
             Self {
@@ -306,15 +327,20 @@ impl Palette {
                 acrylic_tint: rgba(0x1C1B21, ACCENT_ALPHA),
             }
         } else {
+            // A thinner fill lets more of the backdrop through, so the
+            // secondary inks darken toward the text to keep their contrast.
+            let past = if translucent { past_usual(transparency()) } else { 0.0 };
+            let ink = |rgb: u32| rgba(light_ink(rgb, past), 1.0);
+            let subtext = light_ink(0x5F5F6B, past);
             Self {
                 background: if translucent {
-                    rgba(0xF7F7FA, fill)
+                    light_glass(usual_fill(dark, mica), transparency())
                 } else {
                     rgba(0xF7F7FA, 1.0)
                 },
                 text: rgba(0x1B1B1F, 1.0),
-                subtext: rgba(0x5F5F6B, 1.0),
-                placeholder: rgba(0x5F5F6B, 0.75),
+                subtext: rgba(subtext, 1.0),
+                placeholder: rgba(subtext, 0.75),
                 // Over #F7F7FA the selected row is #E6E4EC and the scrollbar
                 // #DAD8E2; tiles are lighter than the surface, as in Windows'
                 // quick settings, so a selected tile stands apart from the rest.
@@ -325,8 +351,8 @@ impl Palette {
                 text_selection: rgba(accent, 0.3),
                 tile: rgba(0xFFFFFF, 0.7),
                 scrollbar: rgba(0x4D396E, 0.17),
-                icon: rgba(0x3E3E48, 1.0),
-                indicator: rgba(0x6A6A76, 1.0),
+                icon: ink(0x3E3E48),
+                indicator: ink(0x6A6A76),
                 warning: rgba(0xA8430A, 1.0),
                 background_solid: rgba(0xFFFFFF, 1.0),
                 acrylic_tint: rgba(0xFFFFFF, ACCENT_ALPHA),
@@ -722,6 +748,25 @@ mod tests {
     }
 
     #[test]
+    fn light_glass_stays_light_past_the_usual_transparency() {
+        assert_eq!(light_alpha(0.9, 60), 0.9);
+        let steps: Vec<_> = (60..=100).step_by(10).map(|t| light_alpha(0.9, t)).collect();
+        assert!(steps.windows(2).all(|w| w[1] < w[0]), "{steps:?}");
+        assert!(light_alpha(0.9, 80) > fill_alpha(0.9, 80));
+        assert_eq!(light_alpha(0.9, 100), 0.0);
+    }
+
+    #[test]
+    fn light_secondary_inks_darken_as_the_fill_thins() {
+        assert_eq!(past_usual(USUAL_TRANSPARENCY), 0.0);
+        assert_eq!(light_ink(0x5F5F6B, past_usual(40)), 0x5F5F6B);
+        let ink = |past| luminance(rgba(light_ink(0x5F5F6B, past), 1.0));
+        assert!(ink(past_usual(90)) < ink(past_usual(70)));
+        // Still a grey, not the text color, at full transparency.
+        assert_ne!(light_ink(0x5F5F6B, 1.0), 0x1B1B1F);
+    }
+
+    #[test]
     fn each_surface_falls_back_only_when_its_own_blur_fails() {
         // Windows 10: no system backdrop, composition blur still works.
         assert!(backdrop_call_succeeded(true, false, true));
@@ -814,7 +859,7 @@ mod tests {
         let palette = Palette::with_tint(false, true, Tint::parse("#101010"));
         assert!(palette.text.r > 0.5);
         // The default strength over the light theme's fill at the default transparency.
-        let fill = fill_alpha(usual_fill(false, false), DEFAULT_TRANSPARENCY);
+        let fill = light_alpha(usual_fill(false, false), DEFAULT_TRANSPARENCY);
         assert!((palette.background.a - (Tint::DEFAULT_ALPHA + fill * (1.0 - Tint::DEFAULT_ALPHA))).abs() < 1e-6);
         // A solid surface is always opaque.
         assert_eq!(
