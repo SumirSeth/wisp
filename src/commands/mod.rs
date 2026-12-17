@@ -147,6 +147,7 @@ pub struct State {
     pub media: Option<Option<media::State>>,
     pub battery: Option<Option<battery::State>>,
     pub windows: Vec<open_windows::Window>,
+    pub can_hibernate: bool,
     /// Apps that play sound on the default output device.
     pub sessions: Vec<audio::Session>,
     /// Active output devices, the default first.
@@ -154,9 +155,11 @@ pub struct State {
 }
 
 pub enum Event {
-    /// New state, icons for new programs, and how many commands the worker
-    /// had run when it read the state.
-    State(Box<State>, Vec<(String, Arc<IconPixels>)>, u64),
+    /// New state and how many commands the worker had run when it read it.
+    State(Box<State>, u64),
+    /// Localized Settings and time zone names are ready for search.
+    SearchCatalog,
+    Icons(Vec<(String, Arc<IconPixels>)>),
     /// The items of a list that Tab opened.
     List(Drill, Vec<ResultItem>),
     Failed(String),
@@ -232,12 +235,14 @@ fn worker(
     if let Err(error) = power_saver::restore_pending() {
         eprintln!("Power saver recovery: {error}");
     }
-    settings::preload();
     let send = |event| {
         if events.send(event).is_ok() {
             notify();
         }
     };
+    settings::preload();
+    time::preload();
+    send(Event::SearchCatalog);
     let scanning = Arc::new(AtomicBool::new(false));
     let mut icons_sent = HashSet::new();
     let mut media_art: Option<String> = None;
@@ -247,12 +252,11 @@ fn worker(
         let state = read_state();
         let windows = state.windows.iter().map(|w| (w.icon_key(), &w.exe));
         let sessions = state.sessions.iter().map(|s| (s.icon_key(), &s.exe));
-        let mut icons = windows
+        let pending: Vec<_> = windows
             .chain(sessions)
             .filter_map(|(key, exe)| Some((key?, exe.clone())))
             .filter(|(key, _)| icons_sent.insert(key.clone()))
-            .filter_map(|(key, exe)| Some((key, Arc::new(exe_icon(&exe, icon_size)?))))
-            .collect::<Vec<_>>();
+            .collect();
         // A new track's art replaces the last one, which the app drops.
         let art = state.media.as_ref().and_then(|media| media.as_ref()?.art.clone());
         if art != media_art {
@@ -261,13 +265,20 @@ fn worker(
             }
             media_art = art;
         }
-        if let Some(key) = &media_art
-            && icons_sent.insert(key.clone())
-            && let Some(pixels) = media::art_pixels(key)
-        {
-            icons.push((key.clone(), pixels));
+        let art = media_art
+            .as_ref()
+            .filter(|key| icons_sent.insert((*key).clone()))
+            .and_then(|key| Some((key.clone(), media::art_pixels(key)?)));
+        send(Event::State(Box::new(state), ran));
+        // Results go out first; icons follow once they're loaded.
+        let mut icons: Vec<_> = pending
+            .into_iter()
+            .filter_map(|(key, exe)| Some((key, Arc::new(exe_icon(&exe, icon_size)?))))
+            .collect();
+        icons.extend(art);
+        if !icons.is_empty() {
+            send(Event::Icons(icons));
         }
-        send(Event::State(Box::new(state), icons, ran));
     };
     // Requests read ahead while checking for newer toggles; handled first.
     let mut queued = VecDeque::new();
@@ -487,6 +498,7 @@ fn read_state() -> State {
         media: Some(media::state()),
         battery: Some(battery::state()),
         windows: open_windows::list(),
+        can_hibernate: power::can_hibernate(),
         sessions: audio::sessions(),
         outputs: audio::outputs().unwrap_or_default(),
     }
@@ -544,7 +556,7 @@ pub fn search(query: &str, state: &State) -> Vec<ResultItem> {
     items.extend(bluetooth_items(&words, state.bluetooth.as_ref()));
     items.extend(volume_items(&words, state.audio.as_ref()));
     items.extend(media_items(&words, state.media.as_ref()));
-    items.extend(power_items(query));
+    items.extend(power_items_with_capability(query, state.can_hibernate));
     items.extend(wisp_settings_item(query));
     items.extend(quit_item(query));
     items.extend(time_items(&words));
@@ -820,14 +832,6 @@ fn media_items(words: &[&str], state: Option<&Option<media::State>>) -> Vec<Resu
     }
 }
 
-fn power_items(query: &str) -> Vec<ResultItem> {
-    let asks_hibernate = Power::Hibernate
-        .keywords()
-        .iter()
-        .any(|keyword| keyword.starts_with(query));
-    power_items_with_capability(query, asks_hibernate && power::can_hibernate())
-}
-
 fn power_items_with_capability(query: &str, can_hibernate: bool) -> Vec<ResultItem> {
     if query.chars().count() < 3 {
         return Vec::new();
@@ -925,7 +929,7 @@ fn time_items(words: &[&str]) -> Vec<ResultItem> {
         [place @ .., "time"] if !place.is_empty() => place.join(" "),
         _ => return Vec::new(),
     };
-    time::find(&place)
+    time::find_ready(&place)
         .into_iter()
         .filter_map(|(zone, city)| {
             let clock = time::in_zone(zone)?;
@@ -1349,6 +1353,7 @@ mod tests {
             "Restarts the PC · Press Enter twice"
         );
         assert!(search("time", &state)[0].title.contains(" · "));
+        time::preload();
         assert_eq!(search("time tokyo", &state)[0].glyph, Some(glyph::CLOCK));
         assert!(search("time tokyo", &state)[0].subtitle.starts_with("Tokyo · "));
         assert!(search("time vienna", &state)[0].subtitle.starts_with("Vienna · "));

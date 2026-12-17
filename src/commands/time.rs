@@ -146,8 +146,13 @@ pub fn in_zone(zone: &Zone) -> Option<Clock> {
     }
 }
 
-pub fn zones() -> &'static [Zone] {
-    static ZONES: OnceLock<Vec<Zone>> = OnceLock::new();
+static ZONES: OnceLock<Vec<Zone>> = OnceLock::new();
+
+pub fn preload() {
+    zones();
+}
+
+fn zones() -> &'static [Zone] {
     ZONES.get_or_init(|| {
         let mut zones = Vec::new();
         for index in 0.. {
@@ -162,6 +167,11 @@ pub fn zones() -> &'static [Zone] {
         }
         zones
     })
+}
+
+/// Search never waits for the registry reads that populate the catalog.
+pub fn find_ready(query: &str) -> Vec<(&'static Zone, &'static str)> {
+    find_in(ZONES.get().map_or(&[], Vec::as_slice), query)
 }
 
 /// Zones with a city that starts with `query`, and that city's name.

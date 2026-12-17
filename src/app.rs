@@ -806,6 +806,7 @@ impl Launcher {
         preview::host::reclaim();
         preview::look_for_previewer();
         self.indexer.rescan();
+        self.commands.refresh();
         self.last_scan = Instant::now();
     }
 
@@ -2485,10 +2486,11 @@ impl Launcher {
 
     fn drain_command_events(&mut self) {
         let mut changed = self.radios.wifi.is_some();
+        let mut icons_changed = false;
         self.radios.take();
         while let Ok(event) = self.command_events.try_recv() {
             match event {
-                commands::Event::State(mut state, icons, ran) => {
+                commands::Event::State(mut state, ran) => {
                     self.commands_ran = ran;
                     // The worker read this before running every command sent,
                     // so keep what the launcher shows for those.
@@ -2506,6 +2508,7 @@ impl Launcher {
                             media.playing = old.playing;
                         }
                         state.outputs = shown.outputs.clone();
+                        state.windows = shown.windows.clone();
                         for session in &mut state.sessions {
                             if let Some(old) = shown.sessions.iter().find(|s| s.pid == session.pid) {
                                 session.volume = old.volume;
@@ -2524,7 +2527,7 @@ impl Launcher {
                             self.command_state.brightness
                         };
                     }
-                    changed |= !icons.is_empty() || self.command_state != *state;
+                    changed |= self.command_state != *state;
                     let saver_changed = self.command_state.power_saver != state.power_saver;
                     let art = |state: &commands::State| state.media.as_ref().and_then(|m| m.as_ref()?.art.clone());
                     if let Some(old) = art(&self.command_state)
@@ -2537,6 +2540,10 @@ impl Launcher {
                     if saver_changed {
                         self.apply_theme();
                     }
+                }
+                commands::Event::SearchCatalog => changed = true,
+                commands::Event::Icons(icons) => {
+                    icons_changed |= !icons.is_empty();
                     self.icons.extend(icons);
                 }
                 commands::Event::List(drill, items) => {
@@ -2550,6 +2557,8 @@ impl Launcher {
         }
         if changed && self.visible {
             self.refresh_results();
+        } else if icons_changed {
+            self.invalidate();
         }
     }
 
