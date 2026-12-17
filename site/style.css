@@ -59,6 +59,17 @@ nav {
 nav ul { display: flex; gap: clamp(16px, 2.6vw, 32px); list-style: none; font-weight: 500; font-size: 15px }
 nav ul a { color: var(--ink-2); text-decoration: none; transition: color 160ms }
 nav ul a:hover, nav ul a[aria-current] { color: var(--ink) }
+@media (max-width: 560px) {
+  .mark { font-size: 22px; gap: 8px }
+  .mark img { width: 26px; height: 26px }
+  nav ul { gap: 14px; font-size: 14px }
+  nav ul .wide { display: none }
+}
+@media (max-width: 370px) {
+  .mark { font-size: 20px }
+  .mark img { width: 24px; height: 24px }
+  nav ul { gap: 10px; font-size: 13px }
+}
 
 /* the big lowercase word with a full stop */
 .word {
@@ -253,7 +264,7 @@ footer.site {
   font-size: 14px;
   color: var(--ink-3);
 }
-footer.site nav { padding: 0; display: flex; gap: 24px }
+footer.site nav { padding: 0; display: flex; flex-wrap: wrap; gap: 8px 24px }
 footer.site a { text-decoration: none; color: var(--ink-2) }
 footer.site a:hover { color: var(--ink) }
 .made i { font-style: normal; color: #d0455b }
