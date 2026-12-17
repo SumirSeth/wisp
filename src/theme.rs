@@ -344,7 +344,15 @@ impl Palette {
 
     fn update_match_text(&mut self) {
         // Use the surface fill and its selected row as the nominal backgrounds.
-        let fill = self.background;
+        // A translucent fill is judged over the theme's own solid color: its
+        // RGB alone can be a thin white layer on a dark surface.
+        let (top, solid) = (self.background, self.background_solid);
+        let fill = D2D1_COLOR_F {
+            r: top.r * top.a + solid.r * (1.0 - top.a),
+            g: top.g * top.a + solid.g * (1.0 - top.a),
+            b: top.b * top.a + solid.b * (1.0 - top.a),
+            a: 1.0,
+        };
         let row = self.row_selected;
         let selected = D2D1_COLOR_F {
             r: fill.r + (row.r - fill.r) * row.a,
@@ -693,6 +701,21 @@ fn rim(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn matched_letters_stay_light_on_clear_dark_glass() {
+        // The glass's thin white layer must not read as a white surface.
+        for percent in [70, 85, 100] {
+            let mut palette = Palette::new_on(true, true, false);
+            palette.background = dark_glass(usual_fill(true, false), percent);
+            palette.update_match_text();
+            assert!(
+                luminance(palette.match_text) > 0.3,
+                "{percent}: {:?}",
+                palette.match_text
+            );
+        }
+    }
 
     #[test]
     fn dark_glass_lightens_past_the_usual_transparency() {
