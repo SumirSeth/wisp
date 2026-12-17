@@ -340,6 +340,28 @@ impl NameMatcher {
         self.indices.dedup();
         is_clean_match(text, &self.indices, words.max(1)).then_some(score)
     }
+
+    fn score_app(&mut self, pattern: &Pattern, name: &str) -> Option<u32> {
+        self.indices.clear();
+        let text = haystack(name, &mut self.buf);
+        if pattern.atoms.len() <= 1 {
+            let score = pattern.indices(text, &mut self.matcher, &mut self.indices)?;
+            return is_compact_app_match(text, &self.indices).then_some(score);
+        }
+        let mut score = 0;
+        for atom in &pattern.atoms {
+            let start = self.indices.len();
+            score += u32::from(atom.indices(text, &mut self.matcher, &mut self.indices)?);
+            if !is_compact_app_match(text, &self.indices[start..]) {
+                return None;
+            }
+        }
+        // Each atom appends ordered indices. Different atoms can overlap or
+        // match out of order, as in `code visual`.
+        self.indices.sort_unstable();
+        self.indices.dedup();
+        Some(score)
+    }
 }
 
 pub struct Searcher {
@@ -457,16 +479,27 @@ impl Searcher {
 
         let pattern = Pattern::parse(query, CaseMatching::Ignore, Normalization::Smart);
         let lower = query.to_lowercase();
+        // Whole-word and acronym ranks need two letters; one letter would only
+        // cost time on the broadest queries.
+        let single_word = lower.len() > 1 && lower.chars().all(char::is_alphanumeric);
+        let rank = |tier, score, app: &AppEntry, order| {
+            (
+                std::cmp::Reverse(tier),
+                std::cmp::Reverse(score + history.boost(&app.id, now)),
+                app.name.len(),
+                order,
+            )
+        };
         self.app_indices.clear();
         let mut scored: Vec<_> = apps
             .iter()
             .enumerate()
             .filter_map(|(order, app)| {
                 let start = self.app_indices.len();
-                let mut best = self.names.score_indices(&pattern, &app.name, 1).map(|score| {
+                let mut best = self.names.score_app(&pattern, &app.name).map(|score| {
                     self.app_indices.extend_from_slice(&self.names.indices);
-                    let (exact, prefix) = name_rank(&app.name, &lower);
-                    (exact, score + 40 * u32::from(prefix))
+                    let (tier, prefix) = name_rank(&app.name, &lower, single_word);
+                    (tier, score + 40 * u32::from(prefix))
                 });
                 // Aliases are literal prefixes only: no fuzzy path/extension matches.
                 for alias in &app.aliases {
@@ -474,23 +507,30 @@ impl Searcher {
                         continue;
                     }
                     if let Some(score) = self.names.score_indices(&pattern, alias, 1) {
-                        let candidate = (alias == &lower, score + 40);
+                        let candidate = (2 * u8::from(alias == &lower), score + 40);
                         if best.is_none_or(|rank| candidate > rank) {
                             best = Some(candidate);
                             self.app_indices.truncate(start);
                         }
                     }
                 }
-                let (exact, score) = best?;
-                let rank = (
-                    !exact,
-                    std::cmp::Reverse(score + history.boost(&app.id, now)),
-                    app.name.len(),
-                    order,
-                );
-                Some((rank, app, start..self.app_indices.len()))
+                let (tier, score) = best?;
+                Some((rank(tier, score, app, order), app, start..self.app_indices.len()))
             })
             .collect();
+        if scored.is_empty() && results.is_empty() && lower.len() >= 5 && lower.bytes().all(|b| b.is_ascii_alphabetic())
+        {
+            // Check equal-length spellings once, only when ordinary search
+            // found no app. No new fuzzy passes or temporary strings.
+            scored.extend(
+                apps.iter()
+                    .enumerate()
+                    .filter(|(_, app)| {
+                        is_transposed(&lower, &app.name) || app.aliases.iter().any(|alias| is_transposed(&lower, alias))
+                    })
+                    .map(|(order, app)| (rank(0, 0, app, order), app, 0..0)),
+            );
+        }
         // The input position breaks ties, including at the top-40 boundary.
         if scored.len() > MAX_APP_RESULTS {
             scored.select_nth_unstable_by_key(MAX_APP_RESULTS, |(rank, _, _)| *rank);
@@ -514,19 +554,88 @@ impl Searcher {
 
 /// The query is already lowercased. Unicode names need full case conversion,
 /// which can change the length of the name.
-fn name_rank(name: &str, lower: &str) -> (bool, bool) {
-    let (prefix, len) = if name.is_ascii() {
-        (
-            name.as_bytes()
-                .get(..lower.len())
-                .is_some_and(|start| start.eq_ignore_ascii_case(lower.as_bytes())),
-            name.len(),
-        )
-    } else {
-        let name = name.to_lowercase();
-        (name.starts_with(lower), name.len())
+fn name_rank(name: &str, lower: &str, single_word: bool) -> (u8, bool) {
+    if name.is_ascii() {
+        let prefix = name
+            .get(..lower.len())
+            .is_some_and(|start| start.eq_ignore_ascii_case(lower));
+        if prefix && name.len() == lower.len() {
+            return (2, true);
+        }
+        if single_word && lower.is_ascii() && ascii_word_or_acronym(name, lower, prefix) {
+            return (1, prefix);
+        }
+        return (0, prefix);
+    }
+    let name = name.to_lowercase();
+    let prefix = name.starts_with(lower);
+    if prefix && name.len() == lower.len() {
+        return (2, true);
+    }
+    if single_word {
+        let mut letters = lower.chars();
+        let mut acronym = lower.chars().nth(1).is_some();
+        for word in name
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|word| !word.is_empty())
+        {
+            if word == lower {
+                return (1, prefix);
+            }
+            acronym = acronym && letters.next() == word.chars().next();
+        }
+        if acronym && letters.next().is_none() {
+            return (1, prefix);
+        }
+    }
+    (0, prefix)
+}
+
+fn ascii_word_or_acronym(name: &str, lower: &str, prefix: bool) -> bool {
+    let bytes = name.as_bytes();
+    let first = lower.as_bytes()[0];
+    // Search for the shortest distinguishing byte before checking the word.
+    // str's ASCII character search skips over spans without that byte.
+    let whole_word = |start: usize| {
+        let end = start + lower.len();
+        (start == 0 || !bytes[start - 1].is_ascii_alphanumeric())
+            && !bytes.get(end).is_some_and(u8::is_ascii_alphanumeric)
+            && bytes
+                .get(start..end)
+                .is_some_and(|word| word.eq_ignore_ascii_case(lower.as_bytes()))
     };
-    (prefix && len == lower.len(), prefix)
+    if prefix && whole_word(0) {
+        return true;
+    }
+    let upper = first.to_ascii_uppercase();
+    if name.match_indices(char::from(first)).any(|(i, _)| whole_word(i))
+        || (upper != first && name.match_indices(char::from(upper)).any(|(i, _)| whole_word(i)))
+    {
+        return true;
+    }
+    lower.len() > 1
+        && bytes
+            .first()
+            .is_some_and(|b| !b.is_ascii_alphanumeric() || b.eq_ignore_ascii_case(&first))
+        && bytes
+            .split(|b| !b.is_ascii_alphanumeric())
+            .filter_map(|word| word.first().map(u8::to_ascii_lowercase))
+            .eq(lower.bytes())
+}
+
+fn is_transposed(lower: &str, name: &str) -> bool {
+    if lower.len() != name.len() {
+        return false;
+    }
+    let query = lower.as_bytes();
+    let name = name.as_bytes();
+    let Some(i) = query.iter().zip(name).position(|(a, b)| !a.eq_ignore_ascii_case(b)) else {
+        return false;
+    };
+    i + 1 < name.len()
+        && query[i].eq_ignore_ascii_case(&name[i + 1])
+        && query[i + 1].eq_ignore_ascii_case(&name[i])
+        && query[i + 2..].eq_ignore_ascii_case(&name[i + 2..])
 }
 
 /// Searches `bang`'s site for `query`, or opens the site without one.
@@ -627,21 +736,11 @@ fn haystack<'a>(text: &'a str, buf: &'a mut Vec<char>) -> Utf32Str<'a> {
 /// within a word. With one, accepts `vsc` for Visual Studio Code and rejects
 /// `code` for Recorder. `char_indices` must be sorted and distinct.
 fn is_clean_match(text: Utf32Str<'_>, char_indices: &[u32], mut allowed: usize) -> bool {
-    let mid_word = |i: usize| match text {
-        Utf32Str::Ascii(text) => {
-            let previous = text[i - 1];
-            previous.is_ascii_alphanumeric() && !(previous.is_ascii_lowercase() && text[i].is_ascii_uppercase())
-        }
-        Utf32Str::Unicode(text) => {
-            let previous = text[i - 1];
-            previous.is_alphanumeric() && !(previous.is_lowercase() && text[i].is_uppercase())
-        }
-    };
     let mut next = 0;
     for &index in char_indices {
         let index = index as usize;
         // A run starts at a matched character that follows an unmatched one.
-        if index != next && mid_word(index) {
+        if index != next && is_mid_word(text, index) {
             if allowed == 0 {
                 return false;
             }
@@ -650,6 +749,30 @@ fn is_clean_match(text: Utf32Str<'_>, char_indices: &[u32], mut allowed: usize) 
         next = index + 1;
     }
     true
+}
+
+fn is_mid_word(text: Utf32Str<'_>, i: usize) -> bool {
+    match text {
+        Utf32Str::Ascii(text) => {
+            let previous = text[i - 1];
+            previous.is_ascii_alphanumeric() && !(previous.is_ascii_lowercase() && text[i].is_ascii_uppercase())
+        }
+        Utf32Str::Unicode(text) => {
+            let previous = text[i - 1];
+            previous.is_alphanumeric() && !(previous.is_lowercase() && text[i].is_uppercase())
+        }
+    }
+}
+
+fn is_compact_app_match(text: Utf32Str<'_>, indices: &[u32]) -> bool {
+    let [first, .., last] = *indices else { return true };
+    // Contiguous text and runs at word starts cover literal matches,
+    // acronyms and abbreviations made of several word prefixes.
+    if (last - first) as usize + 1 == indices.len() || is_clean_match(text, indices, 0) {
+        return true;
+    }
+    // A gap within a word can be a typo, but it cannot connect several words.
+    is_clean_match(text, indices, 1) && (first as usize + 1..=last as usize).all(|i| is_mid_word(text, i))
 }
 
 /// DirectWrite needs UTF-16 ranges rather than the matcher's `char` indices.
@@ -681,17 +804,37 @@ fn utf16_ranges(text: &str, char_indices: &[u32]) -> Vec<(u32, u32)> {
 }
 
 fn as_url(query: &str) -> Option<String> {
-    if query.contains(char::is_whitespace) {
+    if query.contains(|c: char| c.is_whitespace() || c.is_control() || c == '\\') {
         return None;
     }
-    let lower = query.to_ascii_lowercase();
-    if lower.starts_with("http://") || lower.starts_with("https://") {
-        Some(query.into())
-    } else if lower.starts_with("www.") && query.len() > 4 {
-        Some(format!("https://{query}"))
-    } else {
-        None
+    let starts_with = |prefix: &str| {
+        query
+            .get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+    };
+    if starts_with("https://") || starts_with("http://") {
+        return Some(query.into());
     }
+    if starts_with("www.") && query.len() > 4 {
+        return Some(format!("https://{query}"));
+    }
+    // Without a scheme, only common web endings count, so file names such as
+    // `lib.rs`, `main.go` or `notes.txt` stay searches.
+    const ENDINGS: &str = "ai app au be biz blog br ca cc ch cloud cn co com de dev dk edu es eu fi fm fr gg gov \
+        info io it jp kr link me net nl no nz org page pl pt ru se site store tech tv uk us wiki xyz";
+    let host = query.split(['/', '?', '#']).next()?;
+    let (labels, tld) = host.rsplit_once('.')?;
+    let known = ENDINGS
+        .split_ascii_whitespace()
+        .any(|ending| tld.eq_ignore_ascii_case(ending));
+    (known
+        && labels.split('.').all(|label| {
+            !label.is_empty()
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        }))
+    .then(|| format!("https://{query}"))
 }
 
 fn host(url: &str) -> Option<&str> {
@@ -888,7 +1031,11 @@ mod tests {
                     let start = Instant::now();
                     let pattern = Pattern::parse(query, CaseMatching::Ignore, Normalization::Smart);
                     for app in &apps {
-                        black_box(matcher.score(&pattern, &app.name));
+                        black_box(
+                            matcher
+                                .score_app(&pattern, &app.name)
+                                .map(|score| (score, utf16_ranges(&app.name, &matcher.indices))),
+                        );
                     }
                     *matching += start.elapsed();
 
