@@ -127,25 +127,93 @@ impl Store {
         self.edit_plugin(id, None, false).map(|_| ())
     }
 
+    pub(crate) fn set_plugin_setting(
+        &self,
+        id: crate::plugins::Id,
+        setting: &crate::plugins::settings::Setting,
+        value: crate::plugins::settings::Value,
+    ) -> Result<Config, String> {
+        if !setting.accepts(&value) {
+            return Err(format!("Enter a valid value for {}.", setting.label));
+        }
+        self.edit_plugin_settings(
+            id,
+            &[setting.key.as_str()],
+            (value != setting.default).then_some(&value),
+        )
+    }
+
+    pub(crate) fn reset_plugin_settings(
+        &self,
+        id: crate::plugins::Id,
+        settings: &[crate::plugins::settings::Setting],
+    ) -> Result<Config, String> {
+        let keys: Vec<_> = settings.iter().map(|setting| setting.key.as_str()).collect();
+        self.edit_plugin_settings(id, &keys, None)
+    }
+
+    fn edit_plugin_settings(
+        &self,
+        id: crate::plugins::Id,
+        keys: &[&str],
+        value: Option<&crate::plugins::settings::Value>,
+    ) -> Result<Config, String> {
+        use crate::plugins::settings::SECTION;
+
+        let _edit = EDIT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let text = self.text()?;
+        let config = parse(&text)?;
+        let mut doc: DocumentMut = text
+            .parse()
+            .map_err(|error| format!("Cannot parse config.toml: {error}"))?;
+
+        if let Some(value) = value {
+            let section = edit_table(doc.as_table_mut(), SECTION);
+            let plugin = edit_table(section, id.as_str());
+            write::replace(plugin, keys[0], value.into());
+        } else if let Some(plugin) = doc
+            .get_mut(SECTION)
+            .and_then(Item::as_table_like_mut)
+            .and_then(|section| section.get_mut(id.as_str()))
+            .and_then(Item::as_table_like_mut)
+        {
+            let mut changed = false;
+            for key in keys {
+                changed |= plugin.remove(key).is_some();
+            }
+            if !changed {
+                return Ok(config);
+            }
+        } else {
+            return Ok(config);
+        }
+        self.save_document(&doc)
+    }
+
     fn edit_plugin(&self, id: &str, value: Option<bool>, only_enabled: bool) -> Result<(Config, bool), String> {
         let _edit = EDIT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let text = self.text()?;
         let config = parse(&text)?;
         let current = config.plugins.get(id).copied();
-        if current == value || (only_enabled && current != Some(true)) {
+        if value.is_some() && (current == value || (only_enabled && current != Some(true))) {
             return Ok((config, false));
         }
         let mut doc: DocumentMut = text
             .parse()
             .map_err(|error| format!("Cannot parse config.toml: {error}"))?;
-        let plugins = doc.entry("plugins").or_insert_with(|| Item::Table(Table::new()));
-        let table = plugins
-            .as_table_like_mut()
-            .ok_or("The plugins setting must be a table.")?;
         if let Some(enabled) = value {
-            write::replace(table, id, enabled.into());
+            let plugins = edit_table(doc.as_table_mut(), "plugins");
+            write::replace(plugins, id, enabled.into());
         } else {
-            table.remove(id);
+            let mut changed = false;
+            for key in ["plugins", crate::plugins::settings::SECTION] {
+                if let Some(table) = doc.get_mut(key).and_then(Item::as_table_like_mut) {
+                    changed |= table.remove(id).is_some();
+                }
+            }
+            if !changed {
+                return Ok((config, false));
+            }
         }
         self.save_document(&doc).map(|config| (config, true))
     }
@@ -155,6 +223,18 @@ impl Store {
         write::save(&self.path, doc)?;
         Ok(config)
     }
+}
+
+fn edit_table<'a>(table: &'a mut dyn toml_edit::TableLike, key: &str) -> &'a mut dyn toml_edit::TableLike {
+    if !table.get(key).is_some_and(Item::is_table_like) {
+        let mut child = Table::new();
+        child.set_implicit(key == crate::plugins::settings::SECTION);
+        table.insert(key, Item::Table(child));
+    }
+    table
+        .get_mut(key)
+        .and_then(Item::as_table_like_mut)
+        .expect("created a table")
 }
 
 /// Whether a new launcher or dock lock shortcut `text` for `key` would clash
@@ -417,6 +497,80 @@ dock_apps = [\"old.app\"]
         assert!(std::fs::read_to_string(&store.path).unwrap().contains("custom = 99"));
         assert!(!store.load().unwrap().show_recent);
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn plugin_settings_write_overrides_preserve_comments_and_remove_with_the_plugin() {
+        use crate::plugins::{Id, installed, settings::Value};
+        let dir = tempfile::tempdir().unwrap();
+        let id = Id::parse("labelled-icons@wisp").unwrap();
+        let path = dir.path().join("plugins").join(id.as_str());
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(
+            path.join("plugin.toml"),
+            include_str!("../plugins/labelled-icons@wisp/plugin.toml"),
+        )
+        .unwrap();
+        let packages = installed(dir.path());
+        let settings = &packages[id.as_str()].settings;
+        let width = &settings[0];
+        let store = Store::new(dir.path().join("config.toml"));
+        let initial = r#"# Keep
+[plugin-settings."labelled-icons@wisp"] # Width preferences
+max-width = 150 # Keep the note
+future-setting = true
+[plugin-settings."other@wisp"]
+enabled = true
+"#;
+        std::fs::write(&store.path, initial).unwrap();
+
+        store.set_plugin_setting(id, width, Value::Number(170)).unwrap();
+        let saved = std::fs::read_to_string(&store.path).unwrap();
+        assert!(saved.contains("max-width = 170 # Keep the note"));
+        assert!(saved.contains("# Width preferences"));
+        assert!(store.set_plugin_setting(id, width, Value::Number(177)).is_err());
+        assert_eq!(std::fs::read_to_string(&store.path).unwrap(), saved);
+        store.set_plugin_setting(id, width, width.default.clone()).unwrap();
+        let saved = std::fs::read_to_string(&store.path).unwrap();
+        assert!(!saved.contains("max-width"));
+        assert!(saved.contains("future-setting = true"));
+
+        store.set_plugin_setting(id, width, Value::Number(170)).unwrap();
+        store.reset_plugin_settings(id, settings).unwrap();
+        assert!(!std::fs::read_to_string(&store.path).unwrap().contains("max-width"));
+        store.remove_plugin(id.as_str()).unwrap();
+        let saved = std::fs::read_to_string(&store.path).unwrap();
+        assert!(!saved.contains(id.as_str()));
+        assert!(saved.contains(r#"[plugin-settings."other@wisp"]"#));
+
+        std::fs::write(
+            &store.path,
+            "# Empty
+",
+        )
+        .unwrap();
+        store.set_plugin_setting(id, width, width.default.clone()).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&store.path).unwrap(),
+            "# Empty
+"
+        );
+        store.set_plugin_setting(id, width, Value::Number(166)).unwrap();
+        assert!(
+            std::fs::read_to_string(&store.path)
+                .unwrap()
+                .contains(r#"[plugin-settings."labelled-icons@wisp"]"#)
+        );
+
+        std::fs::write(
+            &store.path,
+            "plugin-settings = { 'labelled-icons@wisp' = { max-width = 150 } } # Inline
+",
+        )
+        .unwrap();
+        store.set_plugin_setting(id, width, Value::Number(168)).unwrap();
+        let saved = std::fs::read_to_string(&store.path).unwrap();
+        assert!(saved.contains("max-width = 168") && saved.contains("# Inline"));
     }
 
     #[test]

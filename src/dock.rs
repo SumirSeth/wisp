@@ -924,6 +924,7 @@ pub struct DockConfig {
     placement: logic::StatusPlacement,
     order: Vec<logic::Section>,
     plugins: std::collections::BTreeMap<String, bool>,
+    plugin_settings: crate::plugins::settings::ConfigValues,
     size: f32,
     mode: WindowListMode,
     search: bool,
@@ -938,7 +939,8 @@ impl From<&crate::config::Config> for DockConfig {
     fn from(config: &crate::config::Config) -> Self {
         let placement = logic::StatusPlacement::new(&config.dock_status_group, &config.dock_status_icons);
         let mut order = logic::section_order(config.dock_order.iter().map(String::as_str));
-        let (plugins, presenters) = crate::plugins::resolve(&config.plugins, &crate::util::data_path());
+        let (plugins, presenters) =
+            crate::plugins::resolve(&config.plugins, &config.plugin_settings, &crate::util::data_path());
         for id in crate::plugins::enabled_ids(&plugins) {
             let section = logic::Section::Plugin(id);
             if !order.contains(&section) {
@@ -955,11 +957,12 @@ impl From<&crate::config::Config> for DockConfig {
         let edge = logic::Edge::parse(&config.dock_edge);
         Self {
             presenter: presenters.labelled_icons.map(presenter::Labelled::new),
-            tray: if presenters.tray_list {
-                TrayFlyoutPresenter::List
-            } else {
-                TrayFlyoutPresenter::Grid
-            },
+            tray: presenters
+                .tray_list
+                .map_or(TrayFlyoutPresenter::Grid, |max_width| TrayFlyoutPresenter::List {
+                    max_width,
+                }),
+            plugin_settings: config.plugin_settings.clone(),
             win_number_keys: config.win_number_keys,
             clock_zones: config.clock_zones.clone(),
             placement,
@@ -1563,6 +1566,7 @@ impl Dock {
             placement,
             order,
             plugins,
+            plugin_settings,
             size,
             mode,
             search,
@@ -1594,7 +1598,9 @@ impl Dock {
                 // The still view stands in for the companion.
                 plugins.remove(id.as_str());
             }
-            let mut plugins_changed = s.plugins.configure(s.hwnd, &plugins, crate::util::data_path);
+            let mut plugins_changed = s
+                .plugins
+                .configure(s.hwnd, &plugins, plugin_settings, crate::util::data_path);
             if let Some((id, view)) = still {
                 plugins_changed |= s.plugins.show_still(id, view);
             }
@@ -3072,7 +3078,7 @@ impl State {
         self.hover_part_level += (part_goal - self.hover_part_level).clamp(-step, step);
         moving |= self.hover_part_level != part_goal;
         let publish_list = self.flyout_open
-            && self.flyout_presenter == TrayFlyoutPresenter::List
+            && self.flyout_presenter.is_list()
             && (self.flyout_settle.is_some() || !self.tray_motion.is_empty());
         moving |= self.step_collection_motion();
         moving |= self.step_flyout_settle();
@@ -3641,7 +3647,7 @@ impl State {
         }
         let flyout_empty = match self.flyout_presenter {
             TrayFlyoutPresenter::Grid => self.flyout_size() == (0.0, 0.0),
-            TrayFlyoutPresenter::List => self.hidden.is_empty(),
+            TrayFlyoutPresenter::List { .. } => self.hidden.is_empty(),
         };
         if self.tray_host.is_none() || flyout_empty {
             self.close_flyout();
@@ -5350,7 +5356,7 @@ unsafe fn popup_wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
                 let _ = InvalidateRect(Some(hwnd), None, false);
                 return LRESULT(0);
             }
-            WM_MOUSEWHEEL if s.flyout_presenter == TrayFlyoutPresenter::List => {
+            WM_MOUSEWHEEL if s.flyout_presenter.is_list() => {
                 s.scroll_flyout((wp.0 >> 16) as i16, lp);
                 return LRESULT(0);
             }

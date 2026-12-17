@@ -692,7 +692,12 @@ impl Canvas<'_> {
                 self.chip(r, 7.);
                 let red = color(if self.dark { 0xF4A4A2 } else { 0x9E2A2A }, 1.);
                 if let Some(icon) = icon {
-                    self.text(icon, r, &self.fm.icon, fg);
+                    self.text(
+                        icon,
+                        r,
+                        &self.fm.icon,
+                        if c.selected && c.enabled { &p.accent } else { fg },
+                    );
                 } else {
                     self.text(label, r, &self.fm.center, if *destructive { &red } else { fg });
                 }
@@ -883,8 +888,10 @@ impl Canvas<'_> {
         }
         let value = if c.id == "dock_icon_size" {
             format!("{value} DIP")
-        } else {
+        } else if c.unit.is_empty() {
             value.to_string()
+        } else {
+            format!("{value} {}", c.unit)
         };
         self.text(
             &value,

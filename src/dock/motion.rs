@@ -75,11 +75,19 @@ impl FlyoutLayout {
     }
 }
 
-pub(super) fn list_size(count: usize, label_width: f32, available: f32, work_height: f32) -> (f32, f32) {
+pub(super) fn list_size(
+    count: usize,
+    label_width: f32,
+    available: f32,
+    work_height: f32,
+    max_width: Option<u16>,
+) -> (f32, f32) {
     if count == 0 {
         return (0.0, 0.0);
     }
-    let width = (LIST_LABEL_START + label_width + LIST_LABEL_END).min(available.max(0.0));
+    let width = (LIST_LABEL_START + label_width + LIST_LABEL_END)
+        .min(available.max(0.0))
+        .min(max_width.map_or(f32::INFINITY, f32::from));
     let height = (count as f32 * LIST_ROW).min((work_height - 80.0).max(120.0));
     (width, height)
 }
@@ -275,7 +283,7 @@ mod tests {
     #[test]
     fn list_geometry_shares_scrolled_rows_between_hits_and_published_icons() {
         let now = Instant::now();
-        let size = list_size(10, 180.0, 400.0, 180.0);
+        let size = list_size(10, 180.0, 400.0, 180.0, None);
         assert_eq!(size, (240.0, 120.0));
         let geometry = FlyoutGeometry::new(size, FlyoutLayout::List { scroll: 40.0 }, None, now);
         let hidden = geometry.cell(0, None, now);
@@ -294,10 +302,12 @@ mod tests {
 
     #[test]
     fn width_fits_single_long_label_and_clamps_to_available_space() {
-        assert_eq!(list_size(1, 180.0, 500.0, 900.0), (240.0, 33.0));
-        assert_eq!(list_size(1, 180.0, 190.0, 900.0), (190.0, 33.0));
-        assert_eq!(list_size(40, 100.0, 500.0, 900.0), (160.0, 820.0));
-        assert_eq!(list_size(0, 180.0, 190.0, 900.0), (0.0, 0.0));
+        assert_eq!(list_size(1, 180.0, 500.0, 900.0, None), (240.0, 33.0));
+        assert_eq!(list_size(1, 180.0, 190.0, 900.0, None), (190.0, 33.0));
+        assert_eq!(list_size(40, 100.0, 500.0, 900.0, None), (160.0, 820.0));
+        assert_eq!(list_size(1, 180.0, 500.0, 900.0, Some(160)), (160.0, 33.0));
+        assert_eq!(list_size(1, 180.0, 150.0, 900.0, Some(160)), (150.0, 33.0));
+        assert_eq!(list_size(0, 180.0, 190.0, 900.0, None), (0.0, 0.0));
     }
 
     #[test]

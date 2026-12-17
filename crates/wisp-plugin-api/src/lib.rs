@@ -9,6 +9,10 @@ mod wire;
 pub use wire::{HEADER, MAX_FRAME, decode, encode, payload_len};
 
 pub const API: &str = "0.1";
+pub const MAX_SETTINGS: usize = 12;
+pub const MAX_SETTING_KEY: usize = 32;
+pub const MAX_SETTING_TEXT: usize = 256;
+
 pub const MAX_ID: usize = 48;
 pub const MAX_BUTTONS: usize = 3;
 pub const MAX_MENU: usize = 6;
@@ -108,6 +112,63 @@ impl<T, const N: usize> Deref for List<T, N> {
 
     fn deref(&self) -> &[T] {
         &self.items[..self.len]
+    }
+}
+
+/// A full snapshot of a companion's declared settings, including defaults.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Settings(List<Option<(Text<MAX_SETTING_KEY>, SettingValue)>, MAX_SETTINGS>);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)] // Settings use bounded inline storage without an allocator.
+pub enum SettingValue {
+    Toggle(bool),
+    Number(i64),
+    Text(Text<MAX_SETTING_TEXT>),
+}
+
+pub fn valid_setting_key(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= MAX_SETTING_KEY
+        && key
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+}
+
+pub fn valid_setting_text(text: &str) -> bool {
+    text.len() <= MAX_SETTING_TEXT
+        && !text
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+}
+
+impl SettingValue {
+    pub fn text(text: &str) -> Result<Self, Error> {
+        if !valid_setting_text(text) {
+            return Err(Error::Text);
+        }
+        let mut bytes = [0; MAX_SETTING_TEXT];
+        bytes[..text.len()].copy_from_slice(text.as_bytes());
+        Ok(Self::Text(Text { bytes, len: text.len() }))
+    }
+}
+
+impl Settings {
+    pub fn push(&mut self, key: &str, value: SettingValue) -> Result<(), Error> {
+        if !valid_setting_key(key)
+            || self.iter().any(|(existing, _)| existing == key)
+            || matches!(&value, SettingValue::Text(text) if !valid_setting_text(text.as_str()))
+        {
+            return Err(Error::Text);
+        }
+        self.0.push(Some((Text::new(key)?, value)))
+    }
+
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = (&str, &SettingValue)> {
+        self.0.iter().map(|slot| {
+            let (key, value) = slot.as_ref().expect("initialized settings entry");
+            (key.as_str(), value)
+        })
     }
 }
 
@@ -314,6 +375,7 @@ pub enum Message {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[allow(clippy::large_enum_variant)] // Inline view storage keeps the wire path allocation free.
 pub enum Route {
+    Settings(Settings),
     Initialize { id: Number, plugin: PluginId },
     Initialized { id: Number },
     DockView { revision: Number, view: Option<DockView> },

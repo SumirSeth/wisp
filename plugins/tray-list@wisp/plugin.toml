@@ -1,0 +1,16 @@
+id = "tray-list@wisp"
+api = "0.1"
+name = "Tray List"
+description = "Show hidden tray icons in a labelled list."
+extension = "tray-flyout"
+presentation = "list"
+
+[[setting]]
+key = "max-width"
+label = "Widest row (0 for automatic)"
+type = "number"
+default = 0
+min = 0
+max = 1200
+step = 10
+unit = "px"

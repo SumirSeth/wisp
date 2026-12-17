@@ -3,6 +3,7 @@ use std::{ops::Deref, rc::Rc};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 
 pub const STORE_SEARCH: &str = "store-search";
+pub const GEAR: &str = "\u{e713}";
 pub const TRASH: &str = "\u{e74d}";
 
 #[derive(Clone)]
@@ -57,6 +58,9 @@ pub struct ControlData {
     pub trailing: f32,
     pub tooltip: Option<&'static str>,
     pub official: bool,
+    pub indent: f32,
+    pub unit: String,
+    pub selected: bool,
 }
 impl Deref for Control {
     type Target = ControlData;
@@ -76,6 +80,9 @@ impl Control {
                 trailing: 0.,
                 tooltip: None,
                 official: false,
+                indent: 0.,
+                unit: String::new(),
+                selected: false,
             }),
             enabled,
             rect: D2D_RECT_F::default(),
@@ -93,6 +100,21 @@ impl Control {
                 .id
                 .strip_prefix("plugin:")
                 .is_some_and(|id| matched(id, query).is_some())
+    }
+
+    pub fn indented(mut self) -> Self {
+        Rc::make_mut(&mut self.data).indent = 20.;
+        self
+    }
+
+    pub fn with_unit(mut self, unit: &str) -> Self {
+        Rc::make_mut(&mut self.data).unit = unit.into();
+        self
+    }
+
+    pub fn with_selected(mut self, selected: bool) -> Self {
+        Rc::make_mut(&mut self.data).selected = selected;
+        self
     }
 
     pub fn reserve_trailing(mut self, width: f32) -> Self {
@@ -228,7 +250,7 @@ pub fn layout(controls: &mut [Control], width: f32, welcome: bool) -> f32 {
             _ if !c.hint.is_empty() => 72.,
             _ => 54.,
         };
-        c.rect = rect(left, y, right, y + height);
+        c.rect = rect(left + c.indent, y, right, y + height);
         previous = c.rect;
         y += height;
     }

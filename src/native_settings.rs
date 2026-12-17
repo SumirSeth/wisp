@@ -12,7 +12,7 @@ mod visuals;
 use crate::{
     config::{Backdrop, Config, Position, Theme},
     editor::Editor,
-    plugins::{self, Id as PluginId, InstalledPackage, Status as PluginStatus},
+    plugins::{self, Id as PluginId, InstalledPackage, Status as PluginStatus, settings as plugin_settings},
     settings_config::Store,
     settings_system as system,
 };
@@ -122,6 +122,7 @@ struct Settings {
     plugin_store: plugin_store::PluginStore,
     installed_plugins: Option<BTreeMap<String, InstalledPackage>>,
     plugin_failures: BTreeMap<PluginId, PluginStatus>,
+    expanded_plugin_settings: std::collections::BTreeSet<PluginId>,
     controls: Vec<Control>,
     catalog: [Vec<Control>; PAGES.len()],
     sidebar: Vec<Control>,
@@ -266,6 +267,7 @@ fn open_path(page: usize, path: PathBuf, preview_dpi: Option<u32>, preview: bool
             plugin_store: plugin_store::PluginStore::new(preview),
             installed_plugins: None,
             plugin_failures: BTreeMap::new(),
+            expanded_plugin_settings: Default::default(),
             controls: Vec::new(),
             catalog: Default::default(),
             sidebar: Vec::new(),
@@ -658,7 +660,7 @@ impl Settings {
     /// launcher reload it, so a drag saves when it pauses or ends, not on
     /// every step.
     fn queue_slider(&mut self, id: &str, value: i64) {
-        if !show_slider(&mut self.config, id, value) {
+        if self.plugin_setting(id).is_none() && !show_slider(&mut self.config, id, value) {
             return;
         }
         self.pending_slider = Some((id.to_owned(), value));
@@ -674,6 +676,32 @@ impl Settings {
             }
         }
     }
+    fn step_plugin_number(&mut self, index: usize, direction: i64) -> bool {
+        let id = self.controls[index].id.clone();
+        let Some((plugin, setting)) = self.plugin_setting(&id) else {
+            return false;
+        };
+        let plugin_settings::Kind::Number { min, max, step, .. } = setting.kind else {
+            return false;
+        };
+        let plugin_settings::Value::Number(current) = setting.value(self.config.plugin_settings.get(plugin.as_str()))
+        else {
+            return false;
+        };
+        let current = self.editor.text().trim().parse::<i64>().unwrap_or(*current);
+        let next = current.saturating_add(direction * step).clamp(min, max);
+        self.editor.set_text(&next.to_string());
+        self.save(&id, next.into());
+        true
+    }
+
+    fn slider_step(&self, id: &str) -> i64 {
+        match self.plugin_setting(id).map(|(_, setting)| &setting.kind) {
+            Some(plugin_settings::Kind::Number { step, .. }) => *step,
+            _ => 1,
+        }
+    }
+
     fn cancel_slider(&mut self) {
         self.pending_slider = None;
         if !self.hwnd.is_invalid() {
@@ -687,6 +715,15 @@ impl Settings {
             self.save(&id, value.into());
         }
     }
+    fn plugin_setting(&self, control_id: &str) -> Option<(PluginId, &plugin_settings::Setting)> {
+        let (id, key) = control_id.strip_prefix("plugin-setting:")?.split_once(':')?;
+        let package = self.installed_plugins.as_ref()?.get(id)?;
+        Some((
+            PluginId::parse(id)?,
+            package.settings.iter().find(|setting| setting.key == key)?,
+        ))
+    }
+
     fn save(&mut self, key: &str, value: toml_edit::Value) {
         // The saved config replaces the shown one, so a slider still waiting
         // is saved first. A new value for the same slider takes its place.
@@ -694,12 +731,26 @@ impl Settings {
             self.flush_slider();
         }
         self.cancel_slider();
-        let saved = match key.strip_prefix("plugin:") {
-            Some(id) => self
-                .store
-                .set_plugin(id, value.as_bool().expect("plugin switch uses a boolean")),
-            None => self.store.set(key, value),
+        let saved = if let Some((id, setting)) = self.plugin_setting(key) {
+            let number = match &setting.kind {
+                plugin_settings::Kind::Number { .. } => {
+                    value.as_integer().or_else(|| value.as_str()?.trim().parse().ok())
+                }
+                _ => None,
+            };
+            plugin_settings::Value::read(value.as_bool(), number, value.as_str())
+                .ok_or_else(|| format!("Enter a valid value for {}.", setting.label))
+                .and_then(|value| self.store.set_plugin_setting(id, setting, value))
+        } else if let Some(id) = key.strip_prefix("plugin:") {
+            self.store
+                .set_plugin(id, value.as_bool().expect("plugin switch uses a boolean"))
+        } else {
+            self.store.set(key, value)
         };
+        self.finish_save(saved);
+    }
+
+    fn finish_save(&mut self, saved: std::result::Result<Config, String>) {
         match saved {
             Ok(c) => {
                 self.config = c;
@@ -714,9 +765,13 @@ impl Settings {
         self.rebuild();
     }
     fn commit_text(&mut self) {
-        let Some(id) = self.focus.and_then(|i| self.controls.get(i)).map(|c| c.id.clone()) else {
+        let Some(control) = self.focus.and_then(|i| self.controls.get(i)) else {
             return;
         };
+        let Kind::Text(shown) = &control.kind else {
+            return;
+        };
+        let id = control.id.clone();
         if matches!(id.as_str(), "find" | controls::STORE_SEARCH) {
             return;
         }
@@ -728,6 +783,11 @@ impl Settings {
             "dock_hotkey" if text == self.config.dock_hotkey && self.error.is_none() => {}
             "search_url" if text == self.config.search_url && self.error.is_none() => {}
             "hotkey" | "dock_hotkey" | "search_url" => self.save(&id, text.into()),
+            _ if id.starts_with("plugin-setting:") => {
+                if *shown != text || self.error.is_some() {
+                    self.save(&id, text.into());
+                }
+            }
             "folder" => {
                 self.folder = text;
                 self.rebuild();
@@ -756,6 +816,25 @@ impl Settings {
             self.autostart = !self.preview && system::autostart_enabled();
             self.recording = None;
             self.show_page(p);
+            return;
+        }
+        if let Some(id) = c.id.strip_prefix("plugin-expand:").and_then(PluginId::parse) {
+            if !self.expanded_plugin_settings.remove(&id) {
+                self.expanded_plugin_settings.insert(id);
+            }
+            self.layout_rows();
+            return;
+        }
+        if let Some(id) = c.id.strip_prefix("plugin-reset:").and_then(PluginId::parse) {
+            self.flush_slider();
+            if let Some(package) = self
+                .installed_plugins
+                .as_ref()
+                .and_then(|packages| packages.get(id.as_str()))
+            {
+                let saved = self.store.reset_plugin_settings(id, &package.settings);
+                self.finish_save(saved);
+            }
             return;
         }
         if self.plugin_store_action(&c.id) || self.page_action(&c, delta, popup, choice) {
@@ -847,7 +926,13 @@ impl Settings {
                         (if c.id == "dock_autohide" { *v } else { !*v }).into()
                     },
                 ),
-                Kind::Slider { value, min, max } => self.queue_slider(&c.id, (value + delta).clamp(*min, *max)),
+                Kind::Slider { value, min, max } => {
+                    let step = self.slider_step(&c.id);
+                    self.queue_slider(
+                        &c.id,
+                        value.saturating_add(delta.saturating_mul(step)).clamp(*min, *max),
+                    );
+                }
                 Kind::Select { choices, selected } => {
                     let next = self.choose(&c.rect, choices, *selected, delta, popup, choice);
                     if let Some(next) = next
@@ -1095,6 +1180,7 @@ impl Settings {
                 0x2e => {
                     self.active_editor().delete(ctrl);
                 }
+                0x26 | 0x28 if self.step_plugin_number(i, if vk == 0x26 { 1 } else { -1 }) => {}
                 0x25 => self.active_editor().left(ctrl, shift),
                 0x27 => self.active_editor().right(ctrl, shift),
                 0x24 => self.active_editor().home(shift),
@@ -1226,10 +1312,14 @@ fn show_slider(config: &mut Config, id: &str, value: i64) -> bool {
     }
     true
 }
-fn slider_value(row: &D2D_RECT_F, min: i64, max: i64, x: f32) -> i64 {
+fn slider_value(row: &D2D_RECT_F, min: i64, max: i64, step: i64, x: f32) -> i64 {
     let track = controls::slider_track(row);
-    let along = (x - track.left) / (track.right - track.left);
-    ((min as f32 + along * (max - min) as f32).round() as i64).clamp(min, max)
+    let along = ((x - track.left) / (track.right - track.left)).clamp(0., 1.);
+    if along == 1. {
+        return max;
+    }
+    let offset = (along * (max - min) as f32 / step as f32).round() as i64;
+    min.saturating_add(offset.saturating_mul(step)).min(max)
 }
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if msg == WM_NCDESTROY {
@@ -1381,7 +1471,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 {
                     let scale = s.dpi() as f32 / 96.;
                     let x = (lp.0 as u16 as i16) as f32 / scale;
-                    let next = slider_value(&c.rect, *min, *max, x);
+                    let next = slider_value(&c.rect, *min, *max, s.slider_step(&c.id), x);
                     if next != *value {
                         s.queue_slider(&id, next);
                     }
@@ -1432,7 +1522,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     if let Some(c) = s.controls.get(i)
                         && let Kind::Slider { min, max, .. } = &c.kind
                     {
-                        let value = slider_value(&c.rect, *min, *max, x);
+                        let value = slider_value(&c.rect, *min, *max, s.slider_step(&c.id), x);
                         s.dragging = Some(c.id.clone());
                         unsafe {
                             SetCapture(hwnd);
@@ -1475,6 +1565,7 @@ mod tests {
             plugin_store: plugin_store::PluginStore::new(false),
             installed_plugins: None,
             plugin_failures: BTreeMap::new(),
+            expanded_plugin_settings: Default::default(),
             controls: Vec::new(),
             catalog: Default::default(),
             sidebar: Vec::new(),
@@ -2176,11 +2267,21 @@ mod tests {
     }
 
     #[test]
-    fn removing_prompts_and_deletes_only_the_selected_config_key() {
+    fn removing_prompts_and_deletes_only_the_selected_plugin_config() {
         let dir = tempfile::tempdir().unwrap();
         let id = PluginId::parse("media@wisp").unwrap();
         test_package(dir.path(), id, "Media", "").unwrap();
         let mut s = plugin_fixture(dir.path().join("config.toml"));
+        std::fs::write(
+            &s.store.path,
+            r#"
+[plugin-settings."media@wisp"]
+show = false
+[plugin-settings."other@wisp"]
+show = true
+"#,
+        )
+        .unwrap();
         s.store.set_plugin("other@wisp", false).unwrap();
         s.config = s.store.set_plugin(id.as_str(), true).unwrap();
         s.show_page(PLUGINS);
@@ -2206,9 +2307,11 @@ mod tests {
         wait_for_plugins(&mut s);
         assert!(!s.controls.iter().any(|c| c.id == "plugin:media@wisp"));
         assert!(plugin_control(&s, "store-install:media@wisp").focusable());
-        let plugins = s.store.load().unwrap().plugins;
-        assert!(!plugins.contains_key(id.as_str()));
-        assert!(!plugins["other@wisp"]);
+        let config = s.store.load().unwrap();
+        assert!(!config.plugins.contains_key(id.as_str()));
+        assert!(!config.plugins["other@wisp"]);
+        assert!(!config.plugin_settings.contains_key(id.as_str()));
+        assert!(config.plugin_settings.contains_key("other@wisp"));
     }
 
     #[test]
@@ -2251,6 +2354,58 @@ mod tests {
         s.show_page(PLUGINS);
         assert!(matches!(s.plugin_store.browse, plugin_store::Browse::Loading));
         wait_for_plugins(&mut s);
+    }
+
+    #[test]
+    fn plugin_settings_expand_save_reset_and_appear_in_sidebar_search() {
+        let dir = tempfile::tempdir().unwrap();
+        let package = dir.path().join("plugins/labelled-icons@wisp");
+        std::fs::create_dir_all(&package).unwrap();
+        std::fs::write(
+            package.join("plugin.toml"),
+            include_str!("../plugins/labelled-icons@wisp/plugin.toml"),
+        )
+        .unwrap();
+        let mut s = plugin_fixture(dir.path().join("config.toml"));
+        s.show_page(PLUGINS);
+        wait_for_plugins(&mut s);
+        let gear = "plugin-expand:labelled-icons@wisp";
+        let setting = "plugin-setting:labelled-icons@wisp:max-width";
+        let reset = "plugin-reset:labelled-icons@wisp";
+        assert_eq!(plugin_control(&s, gear).tooltip().unwrap().0, "Settings");
+        assert!(matches!(
+            plugin_control(&s, "plugin:labelled-icons@wisp").kind,
+            Kind::Toggle(false)
+        ));
+        assert!(!s.controls.iter().any(|c| c.id == setting));
+        activate(&mut s, gear, 1);
+        assert!(plugin_control(&s, setting).rect.left > plugin_control(&s, "plugin:labelled-icons@wisp").rect.left);
+        assert!(matches!(
+            plugin_control(&s, setting).kind,
+            Kind::Slider { value: 160, .. }
+        ));
+        let slider = s.controls.iter().position(|c| c.id == setting).unwrap();
+        s.focus_to(Some(slider));
+        activate(&mut s, setting, 1);
+        s.flush_slider();
+        s.focus_to(s.controls.iter().position(|c| c.id == gear));
+        assert!(s.error.is_none());
+        assert!(plugin_control(&s, reset).focusable());
+        assert_eq!(
+            s.store.load().unwrap().plugin_settings["labelled-icons@wisp"]["max-width"],
+            plugin_settings::Value::Number(162),
+        );
+        activate(&mut s, reset, 1);
+        assert!(!s.controls.iter().any(|c| c.id == reset));
+        assert!(matches!(
+            plugin_control(&s, setting).kind,
+            Kind::Slider { value: 160, .. }
+        ));
+        activate(&mut s, gear, 1);
+        s.show_page(GENERAL);
+        s.filter.set_text("widest button");
+        s.filter_changed();
+        assert!(plugin_control(&s, setting).focusable());
     }
 
     #[test]

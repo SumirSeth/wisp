@@ -603,6 +603,84 @@ impl Settings {
         }
     }
 
+    fn plugin_setting_rows(
+        &self,
+        rows: &mut Vec<Control>,
+        id: PluginId,
+        settings: &[plugin_settings::Setting],
+        query: &str,
+    ) {
+        use plugin_settings::{Kind as SettingKind, Value};
+
+        let saved = self.config.plugin_settings.get(id.as_str());
+        let mut modified = false;
+        for setting in settings {
+            let value = setting.value(saved);
+            modified |= *value != setting.default;
+            if !query.is_empty() && controls::matched(&setting.label, query).is_none() {
+                continue;
+            }
+            let mut unit = "";
+            let kind = match (&setting.kind, value) {
+                (SettingKind::Toggle, Value::Toggle(value)) => Kind::Toggle(*value),
+                (
+                    SettingKind::Number {
+                        min, max, unit: units, ..
+                    },
+                    Value::Number(value),
+                ) => {
+                    unit = units;
+                    // The slider reserves a compact readout beside its track.
+                    if min < max && *min >= -999 && *max <= 999 && units.len() <= 3 {
+                        Kind::Slider {
+                            value: *value,
+                            min: *min,
+                            max: *max,
+                        }
+                    } else {
+                        Kind::Text(value.to_string())
+                    }
+                }
+                (SettingKind::Choice(choices), Value::Text(value)) => Kind::Select {
+                    selected: choices
+                        .iter()
+                        .position(|choice| choice.value == *value)
+                        .expect("valid choice"),
+                    choices: choices
+                        .iter()
+                        .map(|choice| (choice.value.clone(), choice.label.clone()))
+                        .collect(),
+                },
+                (SettingKind::Text { .. }, Value::Text(value)) => Kind::Text(value.clone()),
+                _ => unreachable!("validated plugin setting"),
+            };
+            let hint = if matches!(kind, Kind::Text(_)) { unit } else { "" };
+            rows.push(
+                Control::new(
+                    &format!("plugin-setting:{}:{}", id.as_str(), setting.key),
+                    &setting.label,
+                    hint,
+                    kind,
+                    true,
+                )
+                .indented()
+                .with_unit(unit),
+            );
+        }
+        if modified {
+            rows.push(
+                Control::new(
+                    &format!("plugin-reset:{}", id.as_str()),
+                    "",
+                    "",
+                    Kind::Button("Reset".into()),
+                    true,
+                )
+                .indented(),
+            );
+        }
+    }
+
     pub(super) fn plugin_rows(&self, rows: &mut Vec<Control>, query: &str) {
         use plugin_store::{Action, Browse};
 
@@ -639,7 +717,15 @@ impl Settings {
                 // Match against the regular row even while its actions and text change.
                 let toggle_id = format!("plugin:{}", row.id);
                 let toggle = Control::new(&toggle_id, row.name, &hint, Kind::Toggle(row.enabled), true);
-                if !query.is_empty() && !toggle.matches(query) {
+                let settings = installed
+                    .get(row.id)
+                    .map_or(&[][..], |package| package.settings.as_slice());
+                let setting_matches = !query.is_empty()
+                    && settings
+                        .iter()
+                        .any(|setting| controls::matched(&setting.label, query).is_some());
+                let row_matches = query.is_empty() || toggle.matches(query);
+                if !row_matches && !setting_matches {
                     continue;
                 }
                 let Some(id) = id else {
@@ -665,6 +751,8 @@ impl Settings {
                     append_notice(&mut hint, error);
                 }
                 let busy = self.plugin_store.editing.is_some();
+                let gear = !settings.is_empty() && !setting_matches;
+                let expanded = self.expanded_plugin_settings.contains(&id);
                 rows.push(
                     Control::new(
                         &toggle_id,
@@ -673,7 +761,7 @@ impl Settings {
                         Kind::Toggle(row.enabled),
                         !self.plugin_store.editing.is_some_and(|(active, _)| active == id),
                     )
-                    .reserve_trailing(92.)
+                    .reserve_trailing(if gear { 128. } else { 92. })
                     .with_official(row.id.ends_with("@wisp")),
                 );
                 rows.push(
@@ -692,6 +780,29 @@ impl Settings {
                     )
                     .with_tooltip("Remove"),
                 );
+                if gear {
+                    rows.push(
+                        Control::new(
+                            &format!("plugin-expand:{}", id.as_str()),
+                            "",
+                            "",
+                            Kind::PluginButton {
+                                label: "",
+                                icon: Some(controls::GEAR),
+                                width: 28.,
+                                offset: 82.,
+                                destructive: false,
+                            },
+                            !busy,
+                        )
+                        .with_tooltip("Settings")
+                        .with_selected(expanded),
+                    );
+                }
+                if expanded || setting_matches {
+                    let query = if row_matches { "" } else { query };
+                    self.plugin_setting_rows(rows, id, settings, query);
+                }
             }
         } else if query.is_empty() {
             rows.push(Control::new(

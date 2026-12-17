@@ -57,7 +57,7 @@ fn stop(mut worker: Worker) {
 }
 
 fn start(root: &Path, id: Id) -> Worker {
-    Worker::start_with(HWND::default(), root, id, RETRY).unwrap()
+    Worker::start_with(HWND::default(), root, id, None, RETRY).unwrap()
 }
 
 fn children() -> Vec<u32> {

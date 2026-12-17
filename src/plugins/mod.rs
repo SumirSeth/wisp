@@ -1,5 +1,6 @@
 mod framing;
 mod manifest;
+pub(crate) mod settings;
 pub(crate) mod store;
 mod supervisor;
 mod transport;
@@ -28,7 +29,7 @@ pub(crate) fn enabled_ids(config: &BTreeMap<String, bool>) -> impl Iterator<Item
 /// Plugins that change how Wisp draws parts it already has. They run no process.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Presenters {
-    pub tray_list: bool,
+    pub tray_list: Option<Option<u16>>,
     /// Labelled dock buttons, with the package's widest button if it set one.
     pub labelled_icons: Option<Option<u16>>,
 }
@@ -115,16 +116,33 @@ pub(crate) fn listing<'a>(
 /// Reads the manifests of enabled plugins. Presenters are returned; the rest
 /// stay in the map the host uses to start dock sections, so a package that
 /// cannot be read still reports its error from the plugin thread.
-pub(crate) fn resolve(config: &BTreeMap<String, bool>, data: &Path) -> (BTreeMap<String, bool>, Presenters) {
+pub(crate) fn resolve(
+    config: &BTreeMap<String, bool>,
+    saved: &settings::ConfigValues,
+    data: &Path,
+) -> (BTreeMap<String, bool>, Presenters) {
     let mut presenters = Presenters::default();
     if disabled() {
         return (config.clone(), presenters);
     }
     let mut sections = config.clone();
     for id in enabled_ids(config) {
-        match manifest::contribution(data, id) {
-            Ok(manifest::Contribution::TrayList) => presenters.tray_list = true,
-            Ok(manifest::Contribution::LabelledIcons { max_width }) => presenters.labelled_icons = Some(max_width),
+        let Ok(package) = manifest::package(data, id) else {
+            continue;
+        };
+        let width = package
+            .settings
+            .iter()
+            .find(|setting| setting.key == "max-width")
+            .and_then(|setting| match setting.value(saved.get(id.as_str())) {
+                settings::Value::Number(width) => u16::try_from(*width).ok().filter(|width| *width > 0),
+                _ => None,
+            });
+        match package.contribution {
+            Ok(manifest::Contribution::TrayList) => presenters.tray_list = Some(width),
+            Ok(manifest::Contribution::LabelledIcons { max_width }) => {
+                presenters.labelled_icons = Some(width.or(max_width));
+            }
             Ok(manifest::Contribution::DockSection { .. }) | Err(_) => continue,
         }
         sections.remove(id.as_str());
@@ -266,6 +284,7 @@ pub(crate) struct Host {
     /// A fixed view for screenshots, shown without a companion.
     still: Option<(Id, View)>,
     failed_starts: BTreeSet<Id>,
+    settings: settings::ConfigValues,
 }
 
 impl Host {
@@ -273,9 +292,20 @@ impl Host {
         &mut self,
         hwnd: HWND,
         config: &BTreeMap<String, bool>,
-        data: impl FnOnce() -> std::path::PathBuf,
+        settings: settings::ConfigValues,
+        data: impl FnOnce() -> PathBuf,
     ) -> bool {
-        self.configure_with(config, disabled, |root, id| Worker::start(hwnd, root, id), data)
+        let changed = self.configure_with(
+            config,
+            disabled,
+            |root, id| Worker::start(hwnd, root, id, settings.get(id.as_str()).cloned()),
+            data,
+        );
+        for (id, worker) in &self.workers {
+            worker.update_settings(settings.get(id.as_str()));
+        }
+        self.settings = settings;
+        changed
     }
 
     fn configure_with(
@@ -334,7 +364,7 @@ impl Host {
             if self.closing.contains_key(id) {
                 return true;
             }
-            if let Some(worker) = Worker::start(hwnd, root, *id) {
+            if let Some(worker) = Worker::start(hwnd, root, *id, self.settings.get(id.as_str()).cloned()) {
                 self.workers.insert(*id, worker);
             } else {
                 self.failed_starts.insert(*id);
@@ -526,11 +556,11 @@ mod tests {
             ]
             .map(|id| (id.into(), true)),
         );
-        let (sections, presenters) = resolve(&config, data.path());
+        let (sections, presenters) = resolve(&config, &BTreeMap::new(), data.path());
         assert_eq!(
             presenters,
             Presenters {
-                tray_list: true,
+                tray_list: Some(None),
                 labelled_icons: Some(Some(120)),
             }
         );
@@ -538,7 +568,38 @@ mod tests {
             sections.keys().map(String::as_str).collect::<Vec<_>>(),
             ["broken@wisp", "media@wisp", "missing@wisp"]
         );
-        let (_, off) = resolve(&BTreeMap::from([("tray-list@wisp".into(), false)]), data.path());
+        std::fs::write(
+            data.path().join("plugins/tray-list@wisp/plugin.toml"),
+            include_str!("../../plugins/tray-list@wisp/plugin.toml"),
+        )
+        .unwrap();
+        std::fs::write(
+            data.path().join("plugins/labelled-icons@wisp/plugin.toml"),
+            include_str!("../../plugins/labelled-icons@wisp/plugin.toml")
+                .replace("\n[[setting]]", "\nmax-width = 120\n[[setting]]"),
+        )
+        .unwrap();
+        let values = settings::ConfigValues::from([
+            (
+                "tray-list@wisp".into(),
+                settings::Values::from([("max-width".into(), settings::Value::Number(320))]),
+            ),
+            (
+                "labelled-icons@wisp".into(),
+                settings::Values::from([("max-width".into(), settings::Value::Number(170))]),
+            ),
+        ]);
+        let (_, updated) = resolve(&config, &values, data.path());
+        assert_eq!(updated.tray_list, Some(Some(320)));
+        assert_eq!(updated.labelled_icons, Some(Some(170)));
+        let (_, defaults) = resolve(&config, &BTreeMap::new(), data.path());
+        assert_eq!(defaults.labelled_icons, Some(Some(160)));
+        assert_eq!(defaults.tray_list, Some(None));
+        let (_, off) = resolve(
+            &BTreeMap::from([("tray-list@wisp".into(), false)]),
+            &BTreeMap::new(),
+            data.path(),
+        );
         assert_eq!(off, Presenters::default());
     }
 

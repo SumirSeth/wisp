@@ -73,8 +73,25 @@ fn view() -> impl Strategy<Value = DockView> {
         })
 }
 
+fn settings() -> impl Strategy<Value = Settings> {
+    let value = prop_oneof![
+        any::<bool>().prop_map(SettingValue::Toggle),
+        any::<i64>().prop_map(SettingValue::Number),
+        proptest::collection::vec(0x20..=0x7e_u8, 0..=MAX_SETTING_TEXT)
+            .prop_map(|bytes| SettingValue::text(core::str::from_utf8(&bytes).unwrap()).unwrap()),
+    ];
+    proptest::collection::btree_map("[a-z0-9-]{1,32}", value, 0..=MAX_SETTINGS).prop_map(|values| {
+        let mut settings = Settings::default();
+        for (key, value) in values {
+            settings.push(&key, value).unwrap();
+        }
+        settings
+    })
+}
+
 fn route() -> impl Strategy<Value = Route> {
     prop_oneof![
+        settings().prop_map(Route::Settings),
         (number(), "[a-z][a-z0-9]{0,12}@[a-z][a-z0-9]{0,12}").prop_map(|(id, plugin)| Route::Initialize {
             id,
             plugin: PluginId::parse(&plugin).unwrap()
@@ -237,4 +254,68 @@ fn card_parts_come_before_the_buttons() {
     assert_eq!(view.action_at(2), None);
     assert!(Art::new(MAX_ART_SIDE + 1, &[]).is_err());
     assert!(Art::new(2, &[0; 11]).is_err());
+}
+
+#[test]
+fn settings_route_is_bounded_and_leaves_existing_tags_unchanged() {
+    let mut settings = Settings::default();
+    for i in 0..MAX_SETTINGS {
+        let key = format!("{i:032}");
+        settings
+            .push(&key, SettingValue::text(&"x".repeat(MAX_SETTING_TEXT)).unwrap())
+            .unwrap();
+    }
+    let message = Message::V01(Route::Settings(settings));
+    let mut frame = [0; HEADER + MAX_FRAME];
+    let len = encode(&message, &mut frame).unwrap();
+    assert_eq!(frame[HEADER..HEADER + 3], [1, 6, 12]);
+    assert_eq!(
+        len,
+        HEADER + 3 + MAX_SETTINGS * (2 + MAX_SETTING_KEY + 1 + 2 + MAX_SETTING_TEXT)
+    );
+    assert_eq!(decode(&frame[..len]), Ok(message));
+    frame[HEADER + 2] += 1;
+    assert_eq!(decode(&frame[..len]), Err(Error::Count));
+    frame[HEADER + 2] -= 1;
+    let entry = 2 + MAX_SETTING_KEY + 1 + 2 + MAX_SETTING_TEXT;
+    let first_key = HEADER + 3 + 2;
+    frame.copy_within(first_key..first_key + MAX_SETTING_KEY, first_key + entry);
+    assert_eq!(decode(&frame[..len]), Err(Error::Text));
+
+    let old = Message::V01(Route::Activated {
+        id: Number::MIN,
+        accepted: true,
+    });
+    let len = encode(&old, &mut frame).unwrap();
+    assert_eq!(&frame[..len], &[11, 0, 0, 0, 1, 5, 1, 0, 0, 0, 0, 0, 0, 0, 1]);
+}
+
+#[test]
+fn companion_accepts_settings_after_initialize_without_changing_its_state() {
+    use wisp_plugin_api::lifecycle::{Plugin, PluginEvent};
+    let mut plugin = Plugin::connected(10);
+    let mut settings = Settings::default();
+    settings.push("text", SettingValue::text("").unwrap()).unwrap();
+    let message = Message::V01(Route::Settings(settings.clone()));
+    assert!(matches!(
+        plugin.received(1, 10, "test@wisp", message.clone()),
+        Err(Error::State)
+    ));
+    let id = Number::MIN;
+    plugin
+        .received(
+            1,
+            10,
+            "test@wisp",
+            Message::V01(Route::Initialize {
+                id,
+                plugin: PluginId::parse("test@wisp").unwrap(),
+            }),
+        )
+        .unwrap();
+    plugin.reply(2, id, true).unwrap();
+    assert!(
+        matches!(plugin.received(3, 10, "test@wisp", message), Ok(PluginEvent::Settings(actual)) if actual == settings)
+    );
+    assert!(plugin.view(None).is_ok());
 }

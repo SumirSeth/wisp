@@ -1,6 +1,8 @@
 use super::*;
 
 pub const HEADER: usize = 4;
+/// The dock view is larger than a settings snapshot, whose maximum is
+/// 2 + 1 + MAX_SETTINGS * (2 + MAX_SETTING_KEY + 1 + 2 + MAX_SETTING_TEXT).
 /// Largest 0.1 payload: the version and route, revision, option tag, and a
 /// view with its largest tooltip and card, three app buttons and six menu items.
 pub const MAX_FRAME: usize = 2
@@ -13,6 +15,8 @@ pub const MAX_FRAME: usize = 2
     + MAX_BUTTONS * (1 + 2 + MAX_APP_ID + 3)
     + 1
     + MAX_MENU * (2 + MAX_LABEL + 3);
+
+const _: () = assert!(2 + 1 + MAX_SETTINGS * (2 + MAX_SETTING_KEY + 1 + 2 + MAX_SETTING_TEXT) <= MAX_FRAME);
 
 /// A card's tag, title, subtitle, app, image and action.
 const CARD: usize = 1 + (2 + MAX_TITLE) + (1 + 2 + MAX_TITLE) + (1 + 2 + MAX_APP_ID) + (1 + 1 + ART_BYTES) + 3;
@@ -55,6 +59,31 @@ pub fn decode(frame: &[u8]) -> Result<Message, Error> {
             id: input.number()?,
             accepted: input.boolean()?,
         },
+        6 => {
+            let count = usize::from(input.byte()?);
+            if count > MAX_SETTINGS {
+                return Err(Error::Count);
+            }
+            let mut settings = Settings::default();
+            for _ in 0..count {
+                let key = input.string::<MAX_SETTING_KEY>()?;
+                let value = match input.byte()? {
+                    0 => SettingValue::Toggle(input.boolean()?),
+                    1 => SettingValue::Number(i64::from_le_bytes(input.fixed()?)),
+                    2 => {
+                        let len = usize::from(input.short()?);
+                        if len > MAX_SETTING_TEXT {
+                            return Err(Error::Text);
+                        }
+                        let text = core::str::from_utf8(input.take(len)?).map_err(|_| Error::Text)?;
+                        SettingValue::text(text)?
+                    }
+                    _ => return Err(Error::Tag),
+                };
+                settings.push(key, value)?;
+            }
+            Route::Settings(settings)
+        }
         _ => return Err(Error::Tag),
     };
     if !input.0.is_empty() {
@@ -72,6 +101,27 @@ pub fn encode(message: &Message, frame: &mut [u8]) -> Result<usize, Error> {
     let Message::V01(route) = message;
     output.byte(VERSION_01)?;
     match route {
+        Route::Settings(settings) => {
+            output.byte(6)?;
+            output.byte(settings.iter().len() as u8)?;
+            for (key, value) in settings.iter() {
+                output.text(key)?;
+                match value {
+                    SettingValue::Toggle(value) => {
+                        output.byte(0)?;
+                        output.byte(u8::from(*value))?;
+                    }
+                    SettingValue::Number(value) => {
+                        output.byte(1)?;
+                        output.put(&value.to_le_bytes())?;
+                    }
+                    SettingValue::Text(value) => {
+                        output.byte(2)?;
+                        output.text(value.as_str())?;
+                    }
+                }
+            }
+        }
         Route::Initialize { id, plugin } => {
             output.byte(1)?;
             output.number(*id)?;

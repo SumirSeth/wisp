@@ -4,7 +4,15 @@
 pub(crate) enum Presenter {
     #[default]
     Grid,
-    List,
+    List {
+        max_width: Option<u16>,
+    },
+}
+
+impl Presenter {
+    pub(super) fn is_list(self) -> bool {
+        matches!(self, Self::List { .. })
+    }
 }
 
 pub(super) fn shared_app(name: &str) -> bool {

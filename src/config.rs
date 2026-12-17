@@ -120,6 +120,12 @@ pub struct Config {
     pub dock_order: Vec<String>,
     #[serde(default)]
     pub plugins: std::collections::BTreeMap<String, bool>,
+    #[serde(
+        default,
+        rename = "plugin-settings",
+        deserialize_with = "crate::plugins::settings::read_config"
+    )]
+    pub plugin_settings: crate::plugins::settings::ConfigValues,
     pub dock_status_group: Vec<String>,
     pub dock_status_icons: Vec<String>,
     /// `#RRGGBB` or `#RRGGBBAA`, or empty for the theme's colors.

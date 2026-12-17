@@ -257,7 +257,7 @@ pub(crate) fn install(listing: &Listing, data: &Path) -> Result<(), String> {
 
 /// Stops the plugin if it is running, waits for its process to exit, and
 /// removes `<data>/plugins/<id>`, retrying briefly while its files are still
-/// in use. The caller then drops the plugin's entry from the config.
+/// in use. The caller then drops the plugin's enable flag and settings from the config.
 pub(crate) fn uninstall(id: Id, data: &Path) -> Result<(), String> {
     package::uninstall(id, data)
 }

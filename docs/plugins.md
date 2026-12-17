@@ -51,12 +51,44 @@ id = "labelled-icons@wisp"
 api = "0.1"
 extension = "dock-apps"
 presentation = "labelled"
-max-width = 160
 ```
 
-The file is named `plugin.toml` and has a 4 KiB limit. For the Settings page, a package may specify a `name` (up to 40 UTF-8 bytes) and a `description` (up to 120 UTF-8 bytes). Both are single-line text without control characters. Settings uses the ID when there is no name. The ID matches the folder name, is at most 48 ASCII bytes, and has the form `name@publisher`. Each half starts with a lowercase letter, ends with a letter or digit, and can contain lowercase letters, digits and hyphens. An executable is a single filename within the package folder. The name before `.exe` can use up to 64 ASCII letters, digits, hyphens and underscores. Windows device names and redirected package paths are rejected.
+The file is named `plugin.toml` and has a 32 KiB limit. For the Settings page, a package may specify a `name` (up to 40 UTF-8 bytes) and a `description` (up to 120 UTF-8 bytes). Both are single-line text without control characters. Settings uses the ID when there is no name. The ID matches the folder name, is at most 48 ASCII bytes, and has the form `name@publisher`. Each half starts with a lowercase letter, ends with a letter or digit, and can contain lowercase letters, digits and hyphens. An executable is a single filename within the package folder. The name before `.exe` can use up to 64 ASCII letters, digits, hyphens and underscores. Windows device names and redirected package paths are rejected.
 
 API 0.x is experimental. Wisp requires an exact match between the manifest version, the version it requests, and the version the companion accepts. A package built for a different version stays hidden. The shared Rust types and frame helpers live in `crates/wisp-plugin-api`.
+
+## Plugin settings
+
+Add up to 12 `[[setting]]` tables to the manifest. Wisp draws the controls in **Settings > Plugins**. Open the gear beside an installed plugin, including when the plugin is off.
+
+```toml
+[[setting]]
+key = "max-width"
+label = "Widest button"
+type = "number"
+default = 160
+min = 50
+max = 176
+step = 2
+unit = "px"
+```
+
+Every setting needs a unique key of up to 32 ASCII bytes using lowercase letters, digits or hyphens. Labels are single-line text of up to 40 UTF-8 bytes. Each setting needs a type and a valid default.
+
+| Type | Default and fields |
+| --- | --- |
+| `toggle` | A boolean |
+| `number` | A signed 64-bit integer between the required `min` and `max`. Optional `step` is a positive keyboard or slider increment and defaults to 1. Optional `unit` is single-line text up to 16 bytes. |
+| `choice` | A string from `choices`, a list of 2 to 8 `{ value = "a", label = "A" }` entries. Values are unique, nonempty strings up to 256 bytes. Labels follow the setting label limit. |
+| `text` | A single-line string. Set `max-length` to the UTF-8 byte limit, up to 256. An empty value is allowed. |
+
+Unknown fields or invalid settings make the package invalid. Choice values and text exclude control characters and line separators.
+
+Wisp saves changes in `config.toml` under `[plugin-settings."labelled-icons@wisp"]` (one table per plugin ID). It writes values that differ from their defaults. **Reset** removes the declared overrides. Removing a plugin in Settings removes its whole table. Unknown keys and invalid saved values are ignored.
+
+Presenters apply settings on config reload. The [Labelled Icons manifest](../plugins/labelled-icons@wisp/plugin.toml) declares a button-width setting that takes precedence over the legacy top-level `max-width`. The [Tray List manifest](../plugins/tray-list@wisp/plugin.toml) declares a flyout-width cap. Its default of 0 fits the flyout to its contents and the available screen space.
+
+For a process plugin with declarations, Wisp sends the full settings snapshot after `initialized` and again when an effective value changes. The snapshot includes defaults. The companion can use it before sending its first view and can publish a new view in response. Settings messages have no reply. Companions with no declarations receive the original API 0.1 messages.
 
 ## Lifecycle and limits
 
@@ -70,7 +102,7 @@ Each contribution has a latest-value mailbox. Its first update posts a window me
 
 ## Wire format
 
-The pipe carries one frame at a time. A frame starts with a four-byte unsigned little-endian payload length. Valid payloads are 2 to 1,433 bytes. Receivers check the length before reading the body. The first payload byte is the wire version, which is `1` for API 0.1. The second byte is the route. All integer fields are unsigned little-endian. Fields occur in the listed order, with no padding. A receiver rejects unknown versions and tags, invalid lengths, missing fields and trailing bytes.
+The pipe carries one frame at a time. A frame starts with a four-byte unsigned little-endian payload length. Valid payloads are 2 to 14,509 bytes. Receivers check the length before reading the body. The first payload byte is the wire version, which is `1` for API 0.1. The second byte is the route. Integer fields are little-endian and unsigned unless specified. Fields occur in the listed order, with no padding. A receiver rejects unknown versions and tags, invalid lengths, missing fields and trailing bytes.
 
 | Route byte | Direction | Fields after the route byte |
 | --- | --- | --- |
@@ -79,8 +111,11 @@ The pipe carries one frame at a time. A frame starts with a four-byte unsigned l
 | 3, dock view | Companion to Wisp | View revision (u64), presence (byte), optional view |
 | 4, activate | Wisp to companion | Request ID (u64), view revision (u64), action (u16) |
 | 5, activated | Companion to Wisp | Request ID (u64), accepted (byte) |
+| 6, settings | Wisp to companion | Entry count (byte, max 12), then key and value for each entry |
 
 A text field is a u16 byte length followed by UTF-8. Length zero and Unicode control characters are invalid. A boolean or presence byte must be 0 or 1. Request IDs and revisions are nonzero. A companion replies to `initialize` before publishing its first view, even if that view is empty. Revisions increase within a connection. Each reply echoes its request ID. If an action fails or is stale, the companion can reply with `accepted = 0`.
+
+A settings key uses the text format and the manifest's key rules. Each value starts with a tag byte. Tag 0 carries a boolean byte, tag 1 a signed 64-bit integer, and tag 2 a u16 byte length and 0 to 256 UTF-8 bytes. Choice and text both use tag 2. Duplicate keys are rejected.
 
 The codec uses fixed-capacity values and caller-owned buffers. It has no runtime dependencies and is usable from a Rust `no_std` program. Decode accepts one representation of each message and rejects everything outside the schema. Lists have fixed maximum counts and nesting depth. There are no arbitrary objects, strings, recursion or encoded file paths.
 

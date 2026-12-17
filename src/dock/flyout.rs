@@ -13,7 +13,7 @@ impl State {
             TrayFlyoutPresenter::Grid => motion::FlyoutLayout::Grid {
                 columns: self.flyout_columns,
             },
-            TrayFlyoutPresenter::List => motion::FlyoutLayout::List {
+            TrayFlyoutPresenter::List { .. } => motion::FlyoutLayout::List {
                 scroll: self.flyout_scroll,
             },
         }
@@ -70,7 +70,7 @@ impl State {
     }
 
     pub(super) fn refresh_flyout_labels(&mut self) {
-        if self.flyout_open && self.flyout_presenter == TrayFlyoutPresenter::List {
+        if self.flyout_open && self.flyout_presenter.is_list() {
             self.flyout_labels = self
                 .tray
                 .iter()
@@ -168,7 +168,7 @@ impl State {
     }
 
     pub(super) fn flyout_size(&self) -> (f32, f32) {
-        if self.flyout_presenter == TrayFlyoutPresenter::List {
+        if self.flyout_presenter.is_list() {
             return self.flyout_list_size;
         }
         let mut size = logic::flyout_size_with_columns(self.flyout_icons().len(), self.flyout_columns);
@@ -194,14 +194,13 @@ impl State {
     pub(super) fn layout_flyout(&mut self) {
         let info = self.window_monitor_info().unwrap_or_default();
         let scale = self.scale();
-        let list = self.flyout_presenter == TrayFlyoutPresenter::List;
-        let bounds = if list || self.edge.vertical() {
+        let bounds = if self.flyout_presenter.is_list() || self.edge.vertical() {
             info.rcWork
         } else {
             info.rcMonitor
         };
         let margin = (logic::FLYOUT_GAP * scale).round() as i32;
-        if list {
+        if let TrayFlyoutPresenter::List { max_width } = self.flyout_presenter {
             let available = self.side_popup_width(bounds, margin) as f32 / scale;
             let work_height = (bounds.bottom - bounds.top) as f32 / scale;
             let label_width = self
@@ -210,7 +209,8 @@ impl State {
                 .filter_map(|&index| self.flyout_labels.get(index))
                 .map(|(_, width)| *width)
                 .fold(0.0, f32::max);
-            self.flyout_list_size = motion::list_size(self.hidden.len(), label_width, available, work_height);
+            self.flyout_list_size =
+                motion::list_size(self.hidden.len(), label_width, available, work_height, max_width);
             let scroll = self.flyout_scroll.min(self.max_flyout_scroll());
             if scroll != self.flyout_scroll {
                 self.flyout_scroll = scroll;

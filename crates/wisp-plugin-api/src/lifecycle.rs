@@ -1,4 +1,4 @@
-use crate::{DockView, Error, Message, Number, PluginId, Route};
+use crate::{DockView, Error, Message, Number, PluginId, Route, Settings};
 
 pub type Tick = u64;
 
@@ -211,8 +211,10 @@ pub struct Plugin {
     phase: PluginPhase,
 }
 
+#[allow(clippy::large_enum_variant)] // Keeps the protocol usable without an allocator.
 pub enum PluginEvent {
     Initialize(Number),
+    Settings(Settings),
     Activate { id: Number, action: u16, current: bool },
 }
 
@@ -226,6 +228,7 @@ impl Plugin {
     pub fn received(&mut self, now: Tick, until: Tick, expected: &str, message: Message) -> Result<PluginEvent, Error> {
         let Message::V01(route) = message;
         match (self.phase, route) {
+            (PluginPhase::Ready { .. }, Route::Settings(settings)) => Ok(PluginEvent::Settings(settings)),
             (PluginPhase::Handshake(deadline), Route::Initialize { id, plugin }) => {
                 if now >= deadline {
                     return Err(Error::Deadline);

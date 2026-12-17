@@ -1,5 +1,6 @@
 use super::{
     Id, Mailbox, Revision, Update, View, manifest,
+    settings::{self, Setting, Values},
     transport::{Process, Stop},
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -28,6 +29,7 @@ mod windows_tests;
 #[allow(clippy::large_enum_variant)] // There are only QUEUE preallocated message slots.
 enum Event {
     Stop,
+    SettingsChanged,
     Activate(Revision, u16),
     Received(u64, Message),
     Disconnected(u64),
@@ -43,6 +45,7 @@ pub(super) struct Worker {
 struct Control {
     events: SyncSender<Event>,
     stopping: Stop,
+    settings: Mutex<Option<Values>>,
 }
 
 impl Control {
@@ -137,18 +140,22 @@ pub(super) fn remove_with_worker_stopped(
 }
 
 impl Worker {
-    pub fn start(hwnd: HWND, data: &Path, id: Id) -> Option<Self> {
-        Self::start_with(hwnd, data, id, Duration::from_secs(1))
+    pub fn start(hwnd: HWND, data: &Path, id: Id, settings: Option<Values>) -> Option<Self> {
+        Self::start_with(hwnd, data, id, settings, Duration::from_secs(1))
     }
 
-    fn start_with(hwnd: HWND, data: &Path, id: Id, retry: Duration) -> Option<Self> {
+    fn start_with(hwnd: HWND, data: &Path, id: Id, settings: Option<Values>, retry: Duration) -> Option<Self> {
         let mailbox = Arc::new(Mailbox {
             hwnd: hwnd.0 as isize,
             state: Mutex::default(),
         });
         let stopping = Stop::new().ok()?;
         let (events, receiver) = mpsc::sync_channel(QUEUE);
-        let control = Arc::new(Control { events, stopping });
+        let control = Arc::new(Control {
+            events,
+            stopping,
+            settings: Mutex::new(settings),
+        });
         let thread = {
             let mailbox = mailbox.clone();
             let control = control.clone();
@@ -161,8 +168,8 @@ impl Worker {
                         let Some(_registration) = Registration::new(root.join(id.as_str()), &control) else {
                             return Ok::<(), String>(());
                         };
-                        let exe = manifest::executable(&root, id)?;
-                        supervise(&exe, id, &mailbox, &control.stopping, &control.events, &receiver, retry);
+                        let (exe, settings) = manifest::executable(&root, id)?;
+                        supervise(&exe, id, &mailbox, &control, &receiver, &settings, retry);
                         Ok(())
                     };
                     if let Err(error) = run() {
@@ -179,6 +186,15 @@ impl Worker {
             control,
             thread: Some(thread),
         })
+    }
+
+    pub fn update_settings(&self, settings: Option<&Values>) {
+        let mut current = self.control.settings.lock().unwrap();
+        if current.as_ref() != settings {
+            *current = settings.cloned();
+            // An already queued event also wakes the connection when the queue is full.
+            let _ = self.control.events.try_send(Event::SettingsChanged);
+        }
     }
 
     pub fn activate(&self, revision: Revision, action: u16) {
@@ -233,9 +249,9 @@ fn supervise(
     exe: &Path,
     id: Id,
     mailbox: &Mailbox,
-    stopping: &Stop,
-    events: &SyncSender<Event>,
+    control: &Control,
     input: &Receiver<Event>,
+    settings: &[Setting],
     retry: Duration,
 ) {
     let mut delay = retry;
@@ -243,13 +259,13 @@ fn supervise(
         let Ok(epoch) = GENERATION.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1)) else {
             return;
         };
-        if stopping.is_set() {
+        if control.stopping.is_set() {
             return;
         }
         let started = Instant::now();
         mailbox.starting();
-        if let Err(error) = run(exe, id, mailbox, stopping, events, input, epoch)
-            && !stopping.is_set()
+        if let Err(error) = run(exe, id, mailbox, control, input, settings, epoch)
+            && !control.stopping.is_set()
         {
             mailbox.fail(error.kind());
             eprintln!("Plugin {}: {error}", id.as_str());
@@ -260,7 +276,7 @@ fn supervise(
         }
         let until = Instant::now() + delay;
         loop {
-            match receive(input, || stopping.is_set(), Some(until)) {
+            match receive(input, || control.stopping.is_set(), Some(until)) {
                 Ok(_) => {}
                 Err(error) if error.kind() == io::ErrorKind::TimedOut => break,
                 Err(_) => return,
@@ -274,20 +290,20 @@ fn run(
     exe: &Path,
     id: Id,
     mailbox: &Mailbox,
-    stopping: &Stop,
-    events: &SyncSender<Event>,
+    control: &Control,
     input: &Receiver<Event>,
+    settings: &[Setting],
     epoch: u64,
 ) -> io::Result<()> {
     let started = Instant::now();
-    let (process, pipe) = Process::start(exe, STARTUP, stopping)?;
-    if stopping.is_set() {
+    let (process, pipe) = Process::start(exe, STARTUP, &control.stopping)?;
+    if control.stopping.is_set() {
         return Err(io::ErrorKind::Interrupted.into());
     }
     let connected = Arc::new(AtomicBool::new(true));
     let reader = {
         let mut pipe = pipe.clone();
-        let events = events.clone();
+        let events = control.events.clone();
         let connected = connected.clone();
         thread::Builder::new()
             .name("plugin pipe reader".into())
@@ -304,7 +320,8 @@ fn run(
     let connection = Connection {
         mailbox,
         input,
-        stopping,
+        control,
+        settings,
         connected: &connected,
         epoch,
     };
@@ -318,7 +335,8 @@ fn run(
 struct Connection<'a> {
     mailbox: &'a Mailbox,
     input: &'a Receiver<Event>,
-    stopping: &'a Stop,
+    control: &'a Control,
+    settings: &'a [Setting],
     connected: &'a AtomicBool,
     epoch: u64,
 }
@@ -331,6 +349,9 @@ impl Connection<'_> {
             let init = host.connected(tick(), id).map_err(io::Error::other)?;
             super::write_message(&init, &mut output)?;
             let mut latest = None;
+            let mut initialized = false;
+            let mut checked = None;
+            let mut sent = None;
             // Allow bursts of 16 views and refill at 32 per second.
             let mut budget = 16.0_f32;
             let mut last_view = Instant::now();
@@ -338,8 +359,23 @@ impl Connection<'_> {
                 if !self.connected.load(Ordering::Acquire) {
                     return Err(io::ErrorKind::BrokenPipe.into());
                 }
+                if initialized && !self.settings.is_empty() {
+                    let saved = self.control.settings.lock().unwrap();
+                    if checked.as_ref() != Some(&*saved) {
+                        let message = settings::snapshot(self.settings, saved.as_ref())
+                            .map(|snapshot| Message::V01(api::Route::Settings(snapshot)));
+                        checked = Some(saved.clone());
+                        drop(saved);
+                        if message != sent
+                            && let Some(message) = &message
+                        {
+                            super::write_message(message, &mut output)?;
+                        }
+                        sent = message;
+                    }
+                }
                 let deadline = host.deadline().map(|until| started + Duration::from_millis(until));
-                match receive(self.input, || self.stopping.is_set(), deadline)? {
+                match receive(self.input, || self.control.stopping.is_set(), deadline)? {
                     Event::Disconnected(epoch) if epoch == self.epoch => return Err(io::ErrorKind::BrokenPipe.into()),
                     Event::Received(epoch, message) if epoch == self.epoch => {
                         match host.received(epoch, tick(), message).map_err(io::Error::other)? {
@@ -353,7 +389,8 @@ impl Connection<'_> {
                                 latest.clone_from(&view);
                                 self.mailbox.publish(Update::View(revision, view));
                             }
-                            HostEvent::Initialized | HostEvent::Replied(_) => {}
+                            HostEvent::Initialized => initialized = true,
+                            HostEvent::Replied(_) => {}
                         }
                     }
                     Event::Activate(revision, action)
@@ -381,9 +418,118 @@ mod tests {
     use super::*;
 
     #[test]
+    fn connection_sends_settings_after_handshake_and_only_when_effective_values_change() {
+        let data = tempfile::tempdir().unwrap();
+        let id = Id::parse("test@wisp").unwrap();
+        let folder = data.path().join("plugins").join(id.as_str());
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(
+            folder.join("plugin.toml"),
+            r#"
+id = "test@wisp"
+api = "0.1"
+extension = "dock-section"
+executable = "test.exe"
+[[setting]]
+key = "show"
+label = "Show"
+type = "toggle"
+default = true
+"#,
+        )
+        .unwrap();
+        let package = manifest::package(data.path(), id).unwrap();
+        let ready = Message::V01(api::Route::Initialized { id: api::Number::MIN });
+        for declared in [&package.settings[..], &[][..]] {
+            let (events, input) = mpsc::sync_channel(QUEUE);
+            let control = Control {
+                events,
+                stopping: Stop::new().unwrap(),
+                settings: Mutex::new(Some(Values::from([("show".into(), settings::Value::Number(1))]))),
+            };
+            let connected = AtomicBool::new(true);
+            let mailbox = Mailbox {
+                hwnd: 0,
+                state: Mutex::default(),
+            };
+            let connection = Connection {
+                mailbox: &mailbox,
+                input: &input,
+                control: &control,
+                settings: declared,
+                connected: &connected,
+                epoch: 1,
+            };
+            for event in [
+                Event::Received(1, ready.clone()),
+                Event::SettingsChanged,
+                Event::SettingsChanged,
+                Event::Disconnected(1),
+            ] {
+                control.events.send(event).unwrap();
+            }
+            struct Output<'a> {
+                control: &'a Control,
+                sent: Vec<Message>,
+            }
+            impl io::Write for Output<'_> {
+                fn write(&mut self, frame: &[u8]) -> io::Result<usize> {
+                    let message = api::decode(frame).unwrap();
+                    if let Message::V01(api::Route::Settings(values)) = &message {
+                        let (_, value) = values.iter().next().unwrap();
+                        *self.control.settings.lock().unwrap() = Some(Values::from([
+                            ("show".into(), settings::Value::Toggle(false)),
+                            (
+                                "unknown".into(),
+                                settings::Value::Toggle(*value == api::SettingValue::Toggle(true)),
+                            ),
+                        ]));
+                    }
+                    self.sent.push(message);
+                    Ok(frame.len())
+                }
+                fn flush(&mut self) -> io::Result<()> {
+                    Ok(())
+                }
+            }
+            let mut output = Output {
+                control: &control,
+                sent: Vec::new(),
+            };
+            let error = connection
+                .exchange(id, Instant::now(), STARTUP, &mut output)
+                .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+            assert!(matches!(output.sent[0], Message::V01(api::Route::Initialize { .. })));
+            let sent: Vec<_> = output.sent[1..]
+                .iter()
+                .map(|message| {
+                    let Message::V01(api::Route::Settings(values)) = message else {
+                        panic!("expected settings")
+                    };
+                    values.iter().next().unwrap()
+                })
+                .collect();
+            let expected: &[_] = if declared.is_empty() {
+                &[]
+            } else {
+                &[
+                    ("show", &api::SettingValue::Toggle(true)),
+                    ("show", &api::SettingValue::Toggle(false)),
+                ]
+            };
+            assert_eq!(sent, expected);
+        }
+    }
+
+    #[test]
     fn startup_deadline_expires_without_a_response() {
-        let (_send, input) = mpsc::sync_channel(1);
-        let stopping = Stop::new().unwrap();
+        let (events, input) = mpsc::sync_channel(1);
+        let control = Control {
+            events,
+            stopping: Stop::new().unwrap(),
+            settings: Mutex::default(),
+        };
         let connected = AtomicBool::new(true);
         let mailbox = Mailbox {
             hwnd: 0,
@@ -392,7 +538,8 @@ mod tests {
         let connection = Connection {
             mailbox: &mailbox,
             input: &input,
-            stopping: &stopping,
+            control: &control,
+            settings: &[],
             connected: &connected,
             epoch: 1,
         };
