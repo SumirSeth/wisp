@@ -2,10 +2,11 @@ use super::{
     Id, Mailbox, Revision, Update, View, manifest,
     transport::{Process, Stop},
 };
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{
-    Arc, Mutex,
+    Arc, Condvar, Mutex,
     atomic::{AtomicBool, AtomicU64, Ordering},
     mpsc::{self, Receiver, SyncSender},
 };
@@ -35,9 +36,104 @@ enum Event {
 pub(super) struct Worker {
     pub mailbox: Arc<Mailbox>,
     pub view: Option<View>,
+    control: Arc<Control>,
+    thread: Option<JoinHandle<()>>,
+}
+
+struct Control {
     events: SyncSender<Event>,
     stopping: Stop,
-    thread: Option<JoinHandle<()>>,
+}
+
+impl Control {
+    fn stop(&self) {
+        self.stopping.set();
+        let _ = self.events.try_send(Event::Stop);
+    }
+}
+
+#[derive(Default)]
+struct Workers {
+    active: BTreeMap<PathBuf, Vec<Arc<Control>>>,
+    removing: BTreeSet<PathBuf>,
+}
+
+static WORKERS: Mutex<Workers> = Mutex::new(Workers {
+    active: BTreeMap::new(),
+    removing: BTreeSet::new(),
+});
+static WORKER_EXIT: Condvar = Condvar::new();
+
+/// Lives on the supervisor thread until its process and pipe have closed.
+struct Registration<'a> {
+    package: PathBuf,
+    control: &'a Arc<Control>,
+}
+
+impl<'a> Registration<'a> {
+    fn new(package: PathBuf, control: &'a Arc<Control>) -> Option<Self> {
+        let mut workers = WORKERS.lock().unwrap();
+        if workers.removing.contains(&package) {
+            return None;
+        }
+        workers.active.entry(package.clone()).or_default().push(control.clone());
+        Some(Self { package, control })
+    }
+}
+
+impl Drop for Registration<'_> {
+    fn drop(&mut self) {
+        let mut workers = WORKERS.lock().unwrap();
+        if let std::collections::btree_map::Entry::Occupied(mut entry) = workers.active.entry(self.package.clone()) {
+            let active = entry.get_mut();
+            active.retain(|control| !Arc::ptr_eq(control, self.control));
+            if active.is_empty() {
+                entry.remove();
+            }
+        }
+        WORKER_EXIT.notify_all();
+    }
+}
+
+struct Removal<'a>(&'a Path);
+
+impl Drop for Removal<'_> {
+    fn drop(&mut self) {
+        WORKERS.lock().unwrap().removing.remove(self.0);
+    }
+}
+
+/// Reserves the package against new supervisors for the duration of deletion.
+/// The caller only waits for workers that belong to this on-disk package.
+pub(super) fn remove_with_worker_stopped(
+    package: &Path,
+    remove: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    let removal = {
+        let mut workers = WORKERS.lock().unwrap();
+        if !workers.removing.insert(package.to_owned()) {
+            return Err("This plugin is already being removed.".into());
+        }
+        for control in workers.active.get(package).into_iter().flatten() {
+            control.stop();
+        }
+        Removal(package)
+    };
+    let workers = WORKERS.lock().unwrap();
+    let (workers, _) = WORKER_EXIT
+        .wait_timeout_while(workers, Duration::from_secs(4), |workers| {
+            workers.active.contains_key(package)
+        })
+        .unwrap();
+    let stopped = !workers.active.contains_key(package);
+    drop(workers);
+    let result = if stopped {
+        remove()
+    } else {
+        Err("The plugin process did not stop in time.".into())
+    };
+    drop(removal);
+    result
 }
 
 impl Worker {
@@ -52,20 +148,26 @@ impl Worker {
         });
         let stopping = Stop::new().ok()?;
         let (events, receiver) = mpsc::sync_channel(QUEUE);
+        let control = Arc::new(Control { events, stopping });
         let thread = {
             let mailbox = mailbox.clone();
-            let stopping = stopping.clone();
-            let events = events.clone();
+            let control = control.clone();
             let data = data.to_owned();
             thread::Builder::new()
                 .name(format!("plugin {}", id.as_str()))
                 .spawn(move || {
-                    match manifest::executable(&data, id) {
-                        Ok(exe) => supervise(&exe, id, &mailbox, &stopping, &events, &receiver, retry),
-                        Err(error) => {
-                            mailbox.fail(io::ErrorKind::InvalidData);
-                            eprintln!("Plugin {}: {error}", id.as_str());
-                        }
+                    let run = || {
+                        let root = manifest::plugins_dir(&data)?;
+                        let Some(_registration) = Registration::new(root.join(id.as_str()), &control) else {
+                            return Ok::<(), String>(());
+                        };
+                        let exe = manifest::executable(&root, id)?;
+                        supervise(&exe, id, &mailbox, &control.stopping, &control.events, &receiver, retry);
+                        Ok(())
+                    };
+                    if let Err(error) = run() {
+                        mailbox.fail(io::ErrorKind::InvalidData);
+                        eprintln!("Plugin {}: {error}", id.as_str());
                     }
                     mailbox.finish();
                 })
@@ -74,14 +176,13 @@ impl Worker {
         Some(Self {
             mailbox,
             view: None,
-            events,
-            stopping,
+            control,
             thread: Some(thread),
         })
     }
 
     pub fn activate(&self, revision: Revision, action: u16) {
-        let _ = self.events.try_send(Event::Activate(revision, action));
+        let _ = self.control.events.try_send(Event::Activate(revision, action));
     }
 
     pub fn finished(&self) -> bool {
@@ -90,8 +191,7 @@ impl Worker {
 
     pub(super) fn stop(&self) {
         self.mailbox.close();
-        self.stopping.set();
-        let _ = self.events.try_send(Event::Stop);
+        self.control.stop();
     }
 }
 

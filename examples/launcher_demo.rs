@@ -24,6 +24,8 @@ mod status_options;
 mod deferred;
 #[path = "../src/dock.rs"]
 mod dock;
+#[path = "../src/download.rs"]
+mod download;
 #[path = "../src/drag.rs"]
 mod drag;
 #[path = "../src/ease.rs"]

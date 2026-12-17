@@ -13,11 +13,9 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use windows::{
     Win32::{
         Foundation::{CloseHandle, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0},
-        Networking::WinHttp::*,
         System::Threading::*,
     },
     core::{PCWSTR, w},
@@ -472,107 +470,17 @@ pub fn is_newer(latest: &str, current: &str) -> bool {
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
-    Sha256::digest(bytes).iter().map(|byte| format!("{byte:02x}")).collect()
+    crate::download::sha256(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
-/// Requests an https URL and returns the body. WinHTTP follows redirects and
-/// uses the system proxy settings.
 fn get(url: &str) -> Result<Vec<u8>, String> {
     if let Some(path) = url.strip_prefix("file://") {
         return std::fs::read(path).map_err(|e| e.to_string());
     }
-    let rest = url
-        .strip_prefix("https://")
-        .ok_or("Only https downloads are allowed.")?;
-    let (host, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
-    let path = if path.is_empty() { "/" } else { path };
-    let (host, path) = (wide(host), wide(path));
-    let fail = |step: &str| format!("{step} failed: {}", windows::core::Error::from_thread().message());
-
-    struct Handle(*mut core::ffi::c_void);
-    impl Drop for Handle {
-        fn drop(&mut self) {
-            if !self.0.is_null() {
-                unsafe {
-                    let _ = WinHttpCloseHandle(self.0);
-                }
-            }
-        }
-    }
-
-    unsafe {
-        let agent = wide(format!("Wisp/{}", env!("CARGO_PKG_VERSION")));
-        let session = Handle(WinHttpOpen(
-            PCWSTR(agent.as_ptr()),
-            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-            PCWSTR::null(),
-            PCWSTR::null(),
-            0,
-        ));
-        if session.0.is_null() {
-            return Err(fail("Opening a connection"));
-        }
-        WinHttpSetTimeouts(session.0, 10_000, 10_000, 30_000, 30_000).map_err(|e| e.to_string())?;
-        let connection = Handle(WinHttpConnect(
-            session.0,
-            PCWSTR(host.as_ptr()),
-            INTERNET_DEFAULT_HTTPS_PORT,
-            0,
-        ));
-        if connection.0.is_null() {
-            return Err(fail("Connecting"));
-        }
-        let request = Handle(WinHttpOpenRequest(
-            connection.0,
-            w!("GET"),
-            PCWSTR(path.as_ptr()),
-            PCWSTR::null(),
-            PCWSTR::null(),
-            std::ptr::null(),
-            WINHTTP_FLAG_SECURE,
-        ));
-        if request.0.is_null() {
-            return Err(fail("Creating the request"));
-        }
-        let headers: Vec<u16> = "Accept: application/vnd.github+json, application/octet-stream\r\n"
-            .encode_utf16()
-            .collect();
-        WinHttpSendRequest(request.0, Some(&headers), None, 0, 0, 0)
-            .and_then(|()| WinHttpReceiveResponse(request.0, std::ptr::null_mut()))
-            .map_err(|error| format!("The download failed: {}", error.message()))?;
-
-        let mut status = 0u32;
-        let mut size = size_of::<u32>() as u32;
-        WinHttpQueryHeaders(
-            request.0,
-            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-            PCWSTR::null(),
-            Some((&raw mut status).cast()),
-            &mut size,
-            std::ptr::null_mut(),
-        )
-        .map_err(|error| error.message())?;
-        if status != 200 {
-            return Err(format!("GitHub returned HTTP {status}."));
-        }
-
-        let mut body = Vec::new();
-        let mut buffer = vec![0u8; 64 * 1024];
-        loop {
-            let mut read = 0u32;
-            WinHttpReadData(request.0, buffer.as_mut_ptr().cast(), buffer.len() as u32, &mut read)
-                .map_err(|error| format!("The download failed: {}", error.message()))?;
-            if read == 0 {
-                break;
-            }
-            body.extend_from_slice(&buffer[..read as usize]);
-        }
-        Ok(body)
-    }
-}
-
-fn wide(value: impl AsRef<str>) -> Vec<u16> {
-    value.as_ref().encode_utf16().chain(Some(0)).collect()
+    crate::download::get(url, usize::MAX)
 }
 
 #[cfg(test)]

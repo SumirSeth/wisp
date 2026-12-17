@@ -1,20 +1,27 @@
 //! The plugin store: the public index in SumirSeth/wisp-plugins, and
 //! installing and removing packages from it.
 //!
-//! This file is the contract between the store's backend and the Settings
-//! page. Types and signatures are fixed; bodies are filled in by the backend.
 //! Every function that touches the network or disk blocks, so callers run it
 //! on a worker thread.
 
-#![allow(dead_code, unused_variables)]
-
 use std::path::Path;
 
-use super::Id;
+use serde::Deserialize;
+use windows::Win32::Globalization::{CSTR_EQUAL, CompareStringOrdinal};
+
+use super::{Id, manifest};
+use crate::download;
+
+mod package;
+
+const MAX_INDEX_BYTES: usize = 1024 * 1024;
+const MAX_LISTINGS: usize = 500;
+const MAX_FILES: usize = 16;
+const MAX_FILE_BYTES: usize = 32 * 1024 * 1024;
+const OFFICIAL_RELEASES: &str = "https://github.com/SumirSeth/wisp-plugins/releases/download/";
 
 /// Where the index is read from. Plain HTTPS, no sign-in.
-pub(crate) const INDEX_URL: &str =
-    "https://raw.githubusercontent.com/SumirSeth/wisp-plugins/main/index.toml";
+pub(crate) const INDEX_URL: &str = "https://raw.githubusercontent.com/SumirSeth/wisp-plugins/main/index.toml";
 
 /// Who stands behind a listing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,27 +68,200 @@ struct File {
 
 /// Reads the index. Listings that fail validation are left out rather than
 /// failing the whole index.
+#[allow(dead_code)] // Called by the Settings store page.
 pub(crate) fn fetch() -> Result<Vec<Listing>, String> {
-    todo!()
+    parse_index(&download::get(INDEX_URL, MAX_INDEX_BYTES)?)
+}
+
+#[derive(Deserialize)]
+struct Index {
+    schema: u32,
+    #[serde(default)]
+    plugin: Vec<toml::Value>,
+}
+
+#[derive(Deserialize)]
+struct IndexListing {
+    id: String,
+    name: String,
+    description: String,
+    author: String,
+    version: String,
+    api: String,
+    homepage: Option<String>,
+    file: Vec<IndexFile>,
+}
+
+#[derive(Deserialize)]
+struct IndexFile {
+    name: String,
+    url: String,
+    sha256: String,
+}
+
+fn parse_index(bytes: &[u8]) -> Result<Vec<Listing>, String> {
+    if bytes.len() > MAX_INDEX_BYTES {
+        return Err("The plugin index is too large.".into());
+    }
+    let text = std::str::from_utf8(bytes).map_err(|error| error.to_string())?;
+    let index: Index = toml::from_str(text).map_err(|error| error.message().to_owned())?;
+    if index.schema != 1 {
+        return Err("Unsupported plugin index schema.".into());
+    }
+    if index.plugin.len() > MAX_LISTINGS {
+        return Err("The plugin index has too many listings.".into());
+    }
+    Ok(index
+        .plugin
+        .into_iter()
+        .filter_map(|entry| entry.try_into::<IndexListing>().ok()?.validate())
+        .collect())
+}
+
+impl IndexListing {
+    fn validate(self) -> Option<Listing> {
+        let id = Id::parse(&self.id)?;
+        for (value, limit) in [(&self.name, 40), (&self.description, 120), (&self.author, 40)] {
+            if !manifest::valid_display_text(value, limit) {
+                return None;
+            }
+        }
+        if !(1..=MAX_FILES).contains(&self.file.len()) {
+            return None;
+        }
+        let mut files: Vec<File> = Vec::with_capacity(self.file.len());
+        for file in self.file {
+            if !valid_file_name(&file.name)
+                || files.iter().any(|other| same_file_name(&file.name, &other.name))
+                || !download::is_https_url(&file.url)
+            {
+                return None;
+            }
+            files.push(File {
+                name: file.name,
+                url: file.url,
+                sha256: parse_hash(&file.sha256)?,
+            });
+        }
+        if !files.iter().any(|file| file.name == "plugin.toml") {
+            return None;
+        }
+        let channel = if self.id.ends_with("@wisp") && files.iter().all(|file| file.url.starts_with(OFFICIAL_RELEASES))
+        {
+            Channel::Official
+        } else {
+            Channel::Unofficial
+        };
+        Some(Listing {
+            id,
+            name: self.name,
+            description: self.description,
+            author: self.author,
+            version: self.version,
+            channel,
+            api: self.api,
+            homepage: self.homepage,
+            files,
+        })
+    }
+}
+
+fn parse_hash(hex: &str) -> Option<[u8; 32]> {
+    if hex.len() != 64 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut hash = [0; 32];
+    for (i, byte) in hash.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).ok()?;
+    }
+    Some(hash)
+}
+
+fn valid_file_name(name: &str) -> bool {
+    if name.is_empty()
+        || name.ends_with([' ', '.'])
+        || name.contains("..")
+        || name.chars().any(|c| c.is_control() || "<>:\"/\\|?*".contains(c))
+    {
+        return false;
+    }
+    let stem = name.split('.').next().unwrap_or_default().trim_end_matches(' ');
+    let stem = stem.to_ascii_uppercase();
+    !matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
+        && !stem
+            .strip_prefix("COM")
+            .or_else(|| stem.strip_prefix("LPT"))
+            .is_some_and(|suffix| {
+                matches!(suffix.as_bytes(), [b'0'..=b'9']) || matches!(suffix, "\u{b9}" | "\u{b2}" | "\u{b3}")
+            })
+}
+
+fn same_file_name(left: &str, right: &str) -> bool {
+    let left: Vec<_> = left.encode_utf16().collect();
+    let right: Vec<_> = right.encode_utf16().collect();
+    unsafe { CompareStringOrdinal(&left, &right, true) == CSTR_EQUAL }
 }
 
 /// Listings matching `query` in name, ID, description or author, best first.
 /// An empty query returns every listing: official before unofficial, then
 /// by name.
+#[allow(dead_code)] // Called by the Settings store page.
 pub(crate) fn search<'a>(listings: &'a [Listing], query: &str) -> Vec<&'a Listing> {
-    todo!()
+    let query = query.to_lowercase();
+    let words: Vec<_> = query.split_whitespace().collect();
+    let mut matches = Vec::new();
+    for listing in listings {
+        let name = listing.name.to_lowercase();
+        let description = listing.description.to_lowercase();
+        let author = listing.author.to_lowercase();
+        let Some(mut ranks) = words
+            .iter()
+            .map(|word| rank(word, &name, listing.id.as_str(), &description, &author))
+            .collect::<Option<Vec<_>>>()
+        else {
+            continue;
+        };
+        // Prefer the strongest weakest match when a query has several words.
+        ranks.sort_unstable_by(|a, b| b.cmp(a));
+        let unofficial = words.is_empty() && listing.channel == Channel::Unofficial;
+        matches.push(((ranks, unofficial, name, listing.id), listing));
+    }
+    matches.sort_by(|(a, _), (b, _)| a.cmp(b));
+    matches.into_iter().map(|(_, listing)| listing).collect()
+}
+
+fn rank(word: &str, name: &str, id: &str, description: &str, author: &str) -> Option<u8> {
+    if name.starts_with(word) {
+        Some(0)
+    } else if name
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|part| part.starts_with(word))
+    {
+        Some(1)
+    } else if id.contains(word) {
+        Some(2)
+    } else if description.contains(word) || author.contains(word) {
+        Some(3)
+    } else {
+        None
+    }
 }
 
 /// Downloads every file, checks each against its SHA-256, and moves the
 /// package into `<data>/plugins/<id>` in one step. Fails without leaving a
 /// partial folder. Does not enable the plugin.
+#[allow(dead_code)] // Called by the Settings store page.
 pub(crate) fn install(listing: &Listing, data: &Path) -> Result<(), String> {
-    todo!()
+    package::install_with(listing, data, download::get)
 }
 
 /// Stops the plugin if it is running, waits for its process to exit, and
 /// removes `<data>/plugins/<id>`, retrying briefly while its files are still
 /// in use. The caller then drops the plugin's entry from the config.
+#[allow(dead_code)] // Called by the Settings store page.
 pub(crate) fn uninstall(id: Id, data: &Path) -> Result<(), String> {
-    todo!()
+    package::uninstall(id, data)
 }
+
+#[cfg(test)]
+mod tests;

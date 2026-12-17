@@ -52,12 +52,7 @@ fn parse(text: &str, expected: Id) -> Result<Package, String> {
         ("name", &manifest.name, 40),
         ("description", &manifest.description, 120),
     ] {
-        if value.as_ref().is_some_and(|value| {
-            value.len() > max
-                || value
-                    .chars()
-                    .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
-        }) {
+        if value.as_ref().is_some_and(|value| !valid_display_text(value, max)) {
             return Err(format!(
                 "plugin {field} must be single-line text of at most {max} bytes"
             ));
@@ -77,6 +72,13 @@ fn parse(text: &str, expected: Id) -> Result<Package, String> {
         contribution,
         compatible,
     })
+}
+
+pub(super) fn valid_display_text(value: &str, max: usize) -> bool {
+    value.len() <= max
+        && !value
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
 }
 
 fn parse_contribution(manifest: Manifest) -> Result<Contribution, String> {
@@ -133,14 +135,17 @@ fn child(parent: &Path, name: &str, directory: bool) -> Result<PathBuf, String> 
     Ok(path)
 }
 
-fn plugins_dir(data: &Path) -> Result<PathBuf, String> {
+pub(super) fn plugins_dir(data: &Path) -> Result<PathBuf, String> {
     let root = fs::canonicalize(data).map_err(|error| error.to_string())?;
     child(&root, "plugins", true)
 }
 
 fn read(data: &Path, id: Id) -> Result<(PathBuf, Package), String> {
-    let plugins = plugins_dir(data)?;
-    let folder = child(&plugins, id.as_str(), true)?;
+    read_from_plugins_dir(&plugins_dir(data)?, id)
+}
+
+fn read_from_plugins_dir(plugins: &Path, id: Id) -> Result<(PathBuf, Package), String> {
+    let folder = child(plugins, id.as_str(), true)?;
     let path = child(&folder, "plugin.toml", false)?;
     let package = read_manifest(&path, id)?;
     Ok((folder, package))
@@ -157,12 +162,16 @@ fn read_manifest(path: &Path, id: Id) -> Result<Package, String> {
     parse(&text, id)
 }
 
+pub(super) fn validate_for_install(path: &Path, id: Id) -> Result<(), String> {
+    read_manifest(path, id)?.contribution.map(|_| ())
+}
+
 pub(crate) fn contribution(data: &Path, id: Id) -> Result<Contribution, String> {
     read(data, id)?.1.contribution
 }
 
-pub(super) fn executable(data: &Path, id: Id) -> Result<PathBuf, String> {
-    let (folder, package) = read(data, id)?;
+pub(super) fn executable(plugins: &Path, id: Id) -> Result<PathBuf, String> {
+    let (folder, package) = read_from_plugins_dir(plugins, id)?;
     match package.contribution? {
         Contribution::DockSection { executable } => child(&folder, &executable, false),
         _ => Err("plugin has no executable".into()),
@@ -176,8 +185,7 @@ pub(crate) fn create_plugins_dir(data: &Path) -> Result<PathBuf, String> {
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
         Err(error) => return Err(error.to_string()),
     }
-    plugins_dir(data)?;
-    Ok(data.join("plugins"))
+    plugins_dir(data)
 }
 
 pub(crate) struct InstalledPackage {

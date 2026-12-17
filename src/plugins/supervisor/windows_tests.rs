@@ -170,6 +170,28 @@ fn settled(baseline: &Resources) -> Resources {
 
 #[test]
 #[ignore = "requires an isolated APPDATA and the built plugin_test_companion example"]
+fn windows_uninstall_stops_only_the_target_worker() {
+    let (root, id) = package("fixture@wisp", "WISP_PLUGIN_TEST_FIXTURE");
+    let (other_root, _) = package("fixture@wisp", "WISP_PLUGIN_TEST_FIXTURE");
+    let baseline = children();
+    let other = start(other_root.path(), id);
+    let _ = view(&other, 0);
+    let with_other = children();
+    assert_eq!(with_other.len(), baseline.len() + 1);
+    let worker = start(root.path(), id);
+    let _ = view(&worker, 0);
+    assert_eq!(children().len(), baseline.len() + 2);
+
+    crate::plugins::store::uninstall(id, root.path()).unwrap();
+    assert!(!root.path().join("plugins").join(id.as_str()).exists());
+    assert_eq!(children(), with_other);
+    assert!(!other.finished());
+    stop(worker);
+    stop(other);
+}
+
+#[test]
+#[ignore = "requires an isolated APPDATA and the built plugin_test_companion example"]
 fn windows_plugin_soak() {
     let (root, id) = package("fixture@wisp", "WISP_PLUGIN_TEST_FIXTURE");
     let cycle = |crash| {

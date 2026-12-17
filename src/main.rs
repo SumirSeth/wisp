@@ -13,6 +13,7 @@ mod status_options;
 
 mod deferred;
 mod dock;
+mod download;
 mod drag;
 mod ease;
 mod editor;
