@@ -835,9 +835,19 @@ impl Target {
 pub fn target_items(query: &str, target: Option<&Target>) -> Vec<crate::search::ResultItem> {
     use super::{Command, glyph, row};
     use crate::search::Action;
-    // The query is checked first: it costs nothing, and the window check asks Windows.
     let query = query.trim().to_lowercase();
-    if query.len() < 3 {
+    if query.len() < 3
+        || (query != "window"
+            && ![
+                "minimize window",
+                "maximize window",
+                "restore window",
+                "close window",
+                "always on top",
+            ]
+            .iter()
+            .any(|keyword| keyword.starts_with(&query)))
+    {
         return Vec::new();
     }
     let Some(target) = target.filter(|t| t.valid()) else {
