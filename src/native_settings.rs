@@ -1934,7 +1934,7 @@ mod tests {
             Kind::Toggle(false)
         ));
         assert!(matches!(&plugin_control(&s, "store-listing:media@wisp").kind,
-            Kind::PluginListing { status, .. } if status == "Installed"));
+            Kind::PluginListing { badge, .. } if *badge == "Installed"));
         assert!(matches!(&plugin_control(&s, "store-listing:workspace@wisp").kind,
             Kind::PluginListing { status, .. } if status == "Needs a different Wisp version"));
         assert!(!s.controls.iter().any(|c| c.id == "store-install:workspace@wisp"));
@@ -1961,7 +1961,7 @@ mod tests {
         wait_for_plugins(&mut s);
         activate(&mut s, "store-install:focus@wisp", 1);
         assert!(matches!(&plugin_control(&s, "store-listing:focus@wisp").kind,
-            Kind::PluginListing { status, .. } if status == "Installing…"));
+            Kind::PluginListing { badge, .. } if *badge == "Installing…"));
         wait_for_plugins(&mut s);
         assert!(!s.store.load().unwrap().plugins["focus@wisp"]);
         assert!(matches!(
@@ -1969,7 +1969,7 @@ mod tests {
             Kind::Toggle(false)
         ));
         assert!(matches!(&plugin_control(&s, "store-listing:focus@wisp").kind,
-            Kind::PluginListing { status, .. } if status == "Installed"));
+            Kind::PluginListing { badge, .. } if *badge == "Installed"));
         activate(&mut s, "store-remove:focus@wisp", 1);
         s.key(VK_RETURN.0);
         wait_for_plugins(&mut s);

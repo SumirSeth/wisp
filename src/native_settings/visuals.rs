@@ -519,39 +519,50 @@ impl Canvas<'_> {
                 author,
                 unofficial,
                 status,
+                badge,
+                badge_offset,
             } => {
-                let label_right = r.right - c.trailing;
-                self.row_text(
-                    &c.label,
-                    rect(r.left, r.top + 7., label_right, r.top + 29.),
-                    &self.fm.body,
-                    fg,
-                );
-                let mut author_left = r.left;
-                if *unofficial {
-                    let tag = rect(r.left, r.top + 31., r.left + 64., r.top + 50.);
-                    self.fill(tag, 5., &p.divider);
-                    self.text("Unofficial", tag, &self.fm.center, &p.subtext);
-                    author_left = tag.right + 8.;
-                }
-                self.row_text(
-                    author,
-                    rect(author_left, r.top + 30., label_right, r.top + 51.),
-                    &self.fm.small,
-                    &p.subtext,
-                );
+                // The same name and description lines as every other row.
+                let label_right = r.right - c.trailing - 12.;
+                let top = r.top + 14.;
+                self.row_text(&c.label, rect(r.left, top, label_right, top + 20.), &self.fm.body, fg);
                 self.row_text(
                     &c.hint,
-                    rect(r.left, r.top + 52., r.right, r.top + 71.),
+                    rect(r.left, top + 20., label_right, top + 40.),
                     &self.fm.small,
                     &p.subtext,
                 );
-                self.row_text(
-                    status,
-                    rect(r.left, r.top + 73., r.right, r.bottom - 4.),
-                    &self.fm.hint,
-                    &p.subtext,
-                );
+                let mut y = top + 44.;
+                if *unofficial {
+                    let tag = rect(r.left, y, r.left + 64., y + 19.);
+                    self.fill(tag, 5., &p.divider);
+                    self.text("Unofficial", tag, &self.fm.center, &p.subtext);
+                    self.row_text(
+                        author,
+                        rect(tag.right + 8., y, label_right, y + 19.),
+                        &self.fm.small,
+                        &p.subtext,
+                    );
+                    y += 24.;
+                }
+                if !status.is_empty() {
+                    self.row_text(
+                        status,
+                        rect(r.left, y, label_right, r.bottom - 4.),
+                        &self.fm.hint,
+                        &p.subtext,
+                    );
+                }
+                if !badge.is_empty() {
+                    let right = r.right - badge_offset;
+                    let mid = (r.top + r.bottom) / 2.;
+                    self.text(
+                        badge,
+                        rect(right - 110., mid - 10., right, mid + 10.),
+                        &self.fm.number,
+                        &p.subtext,
+                    );
+                }
                 return Ok(());
             }
             Kind::PluginPrompt => {

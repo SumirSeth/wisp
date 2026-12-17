@@ -670,7 +670,7 @@ impl Settings {
                     )
                     .reserve_trailing(136.),
                 );
-                rows.push(plugin_button("store-remove", id, "Uninstall", 78., 46., !busy));
+                rows.push(plugin_button("store-remove", id, "Remove", 72., 46., !busy));
             }
         } else if query.is_empty() {
             rows.push(Control::new(
@@ -729,21 +729,26 @@ impl Settings {
                         .as_ref()
                         .is_some_and(|packages| packages.contains_key(id.as_str()));
                     let editing = self.plugin_store.editing.filter(|(active, _)| *active == id);
-                    let status = match editing {
+                    let badge = match editing {
                         Some((_, Action::Install)) => "Installing…",
                         Some((_, Action::Remove)) => "Removing…",
                         None if installed => "Installed",
-                        None if !row.compatible => "Needs a different Wisp version",
                         None => "",
                     };
-                    let mut status = status.to_owned();
+                    let mut status = if !installed && !row.compatible {
+                        "Needs a different Wisp version".to_owned()
+                    } else {
+                        String::new()
+                    };
                     if let Some(error) = self.plugin_store.errors.get(&id) {
                         append_notice(&mut status, error);
                     }
                     let can_install = !installed && row.compatible && self.installed_plugins.is_some();
                     let busy = self.plugin_store.editing.is_some();
                     let website = row.homepage.is_some();
-                    let buttons = if can_install { 72. } else { 0. } + if website { 82. } else { 0. };
+                    let install_button = can_install && editing.is_none();
+                    let buttons = if install_button { 72. } else { 0. } + if website { 82. } else { 0. };
+                    let badge_width = if badge.is_empty() { 0. } else { 110. };
                     rows.push(
                         Control::new(
                             &format!("store-listing:{}", id.as_str()),
@@ -753,10 +758,12 @@ impl Settings {
                                 author: row.author.into(),
                                 unofficial: row.channel == crate::plugins::store::Channel::Unofficial,
                                 status,
+                                badge,
+                                badge_offset: buttons,
                             },
                             true,
                         )
-                        .reserve_trailing(buttons),
+                        .reserve_trailing(buttons + badge_width),
                     );
                     if website {
                         rows.push(plugin_button(
@@ -764,11 +771,11 @@ impl Settings {
                             id,
                             "Website",
                             74.,
-                            if can_install { 72. } else { 0. },
+                            if install_button { 72. } else { 0. },
                             true,
                         ));
                     }
-                    if can_install && editing.is_none() {
+                    if install_button {
                         rows.push(plugin_button("store-install", id, "Install", 64., 0., !busy));
                     }
                 }

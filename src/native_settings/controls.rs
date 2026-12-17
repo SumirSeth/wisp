@@ -19,9 +19,15 @@ pub enum Kind {
     Link(String),
     Heading,
     PluginListing {
+        /// Shown only for unofficial plugins; official ones are all Wisp's.
         author: String,
         unofficial: bool,
+        /// A line under the description: why it can't install, or an error.
         status: String,
+        /// Quiet text where a button would be: "Installed", "Installing…".
+        badge: &'static str,
+        /// Width of the buttons right of the badge.
+        badge_offset: f32,
     },
     PluginPrompt,
     PluginButton {
@@ -162,9 +168,16 @@ pub fn layout(controls: &mut [Control], width: f32, welcome: bool) -> f32 {
         }
         channel = 0;
         let height = match &c.kind {
-            Kind::PluginListing { status, .. } if status.contains('\n') || status.chars().count() > 65 => 130.,
-            Kind::PluginListing { status, .. } if !status.is_empty() => 98.,
-            Kind::PluginListing { .. } => 76.,
+            Kind::PluginListing { unofficial, status, .. } => {
+                let status_lines = if status.is_empty() {
+                    0.
+                } else if status.contains('\n') || status.chars().count() > 65 {
+                    2.
+                } else {
+                    1.
+                };
+                72. + if *unofficial { 24. } else { 0. } + 20. * status_lines
+            }
             Kind::PluginPrompt if c.label.chars().count() > 64 || right - left < 360. => 84.,
             Kind::PluginPrompt => 62.,
             Kind::Heading if c.label.len() > 100 => 74.,
