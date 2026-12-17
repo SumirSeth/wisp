@@ -1184,6 +1184,10 @@ mod dock_action_tests {
 }
 
 #[cfg(test)]
+#[path = "search/ranking_tests.rs"]
+mod ranking_tests;
+
+#[cfg(test)]
 mod more_tests {
     use super::*;
 
