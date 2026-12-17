@@ -124,3 +124,57 @@ Wisp reads presenter manifests when it loads its config, and never starts a proc
 **Tray list.** The hidden-icon flyout becomes a list. Each row shows the icon and a label: the indexed app that owns the icon, then the icon's tooltip, then "Application". Known shared owners, such as Explorer, prefer the tooltip. Order, clicks and menus are the same as in the grid.
 
 **Labelled icons.** Each window gets its own dock button with the app icon and the window title, as on the Windows 11 taskbar. A blank title shows the app name. Windows of one app stay together in the order they opened. A pin with no windows shows only its icon. `max-width` sets the widest button in DIPs (default 160, from 50 to 176). The row shrinks buttons before it scrolls. Side docks use the full dock width. A click activates or minimizes that window. Menus, Jump Lists, pin drag and Win+number still work by app.
+
+## Plugin store
+
+Settings › Plugins lists the plugins in the public index at
+`https://raw.githubusercontent.com/SumirSeth/wisp-plugins/main/index.toml`
+and installs them without a sign-in.
+
+The index:
+
+```toml
+schema = 1
+
+[[plugin]]
+id = "media@wisp"
+name = "Media"
+description = "What's playing, with art and controls, in the dock."
+author = "Wisp"
+version = "0.1.0"
+api = "0.1"
+homepage = "https://github.com/SumirSeth/wisp-plugins/tree/main/plugins/media"
+
+[[plugin.file]]
+name = "plugin.toml"
+url = "https://github.com/SumirSeth/wisp-plugins/releases/download/media-v0.1.0/plugin.toml"
+sha256 = "<64 hex digits>"
+
+[[plugin.file]]
+name = "wisp-media.exe"
+url = "https://github.com/SumirSeth/wisp-plugins/releases/download/media-v0.1.0/wisp-media.exe"
+sha256 = "<64 hex digits>"
+```
+
+Rules Wisp enforces when it reads the index:
+
+- The index is at most 1 MiB and lists at most 500 plugins. A listing that
+  breaks a rule is skipped; the rest still show.
+- `id` follows the plugin ID rules. `name` is at most 40 bytes, `description`
+  at most 120, `author` at most 40, all single-line.
+- Each listing has 1 to 16 files. `name` is a plain file name, never a path,
+  and one of them is `plugin.toml`. `url` is `https://`. `sha256` is the
+  file's hash in hex. A file is at most 32 MiB.
+- A listing is official only if its ID ends in `@wisp` and every file comes
+  from `https://github.com/SumirSeth/wisp-plugins/releases/download/`.
+  Every other listing is shown as unofficial.
+- A listing whose `api` differs from Wisp's plugin API is shown but cannot be
+  installed.
+
+Installing downloads every file, checks its SHA-256, and moves the package
+into the plugins folder in one step, so a failed install leaves nothing
+behind. Installing does not turn the plugin on.
+
+Third-party plugins are listed by a pull request to SumirSeth/wisp-plugins
+that adds an entry to `index.toml`, with files hosted in the author's own
+release. The pull request's checks verify the entry and the hashes.

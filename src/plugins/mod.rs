@@ -1,5 +1,6 @@
 mod framing;
 mod manifest;
+pub(crate) mod store;
 mod supervisor;
 mod transport;
 
