@@ -1063,6 +1063,7 @@ unsafe fn draw_frame(
             brush.SetColor(&p.divider);
             rt.FillRectangle(&rect(0.0, divider, width, divider + 1.0), brush);
         } else if f.rows > 0 {
+            let _span = crate::util::perf::Span::new("draw_rows");
             brush.SetColor(&p.divider);
             rt.FillRectangle(&rect(0.0, divider, width, divider + 1.0), brush);
             if t.rows.len() < f.rows {
