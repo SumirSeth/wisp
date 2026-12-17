@@ -20,10 +20,12 @@ pub(super) struct Scene<'a> {
     pub extent: f32,
     pub editor: &'a Editor,
     pub filter: &'a Editor,
+    pub store_query: &'a Editor,
     pub focus: Option<usize>,
     pub focus_visible: bool,
     pub hover: Option<usize>,
     pub pressed: Option<usize>,
+    pub tooltip: Option<(&'static str, D2D_RECT_F)>,
 }
 
 #[derive(Default)]
@@ -47,6 +49,7 @@ struct Formats {
     hint: IDWriteTextFormat,
     prompt: IDWriteTextFormat,
     center: IDWriteTextFormat,
+    icon: IDWriteTextFormat,
     number: IDWriteTextFormat,
     title: IDWriteTextFormat,
     brand: IDWriteTextFormat,
@@ -66,6 +69,8 @@ impl Formats {
             prompt.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP)?;
             let center = text(12.5, DWRITE_FONT_WEIGHT_MEDIUM)?;
             center.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
+            let icon = crate::render::text_format(dw, fonts.icons, 14., DWRITE_FONT_WEIGHT_NORMAL)?;
+            icon.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
             let number = text(12.5, DWRITE_FONT_WEIGHT_NORMAL)?;
             number.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING)?;
             let display = |size| crate::render::text_format(dw, fonts.display, size, DWRITE_FONT_WEIGHT_BLACK);
@@ -75,6 +80,7 @@ impl Formats {
                 hint,
                 prompt,
                 center,
+                icon,
                 number,
                 title: display(58.)?,
                 brand: display(24.)?,
@@ -185,6 +191,26 @@ impl Target {
 }
 
 impl Resources {
+    pub(super) fn layout_official_badges(&mut self, dw: &IDWriteFactory, rows: &mut [Control]) -> Result<()> {
+        let mut official = rows.iter_mut().filter(|c| c.official).peekable();
+        if official.peek().is_none() {
+            return Ok(());
+        }
+        if self.formats.is_none() {
+            self.formats = Some(Formats::new(dw)?);
+        }
+        let body = &self.formats.as_ref().unwrap().body;
+        for c in official {
+            let r = c.rect;
+            let available = (r.right - c.trailing - 12. - r.left - 17.).max(1.);
+            let width = text_width(dw, body, &c.label, available, 20.)?;
+            let x = r.left + width.min(available) + 6.;
+            let y = controls::label_top(c, r) + 4.5;
+            c.badge_rect = Some(rect(x, y, x + 11., y + 11.));
+        }
+        Ok(())
+    }
+
     pub(super) fn draw(&mut self, rt: &ID2D1HwndRenderTarget, dw: &IDWriteFactory, scene: &Scene<'_>) -> Result<()> {
         if self.formats.is_none() {
             self.formats = Some(Formats::new(dw)?);
@@ -204,6 +230,16 @@ impl Resources {
             dark: scene.dark,
         }
         .draw(scene)
+    }
+}
+
+fn text_width(dw: &IDWriteFactory, format: &IDWriteTextFormat, text: &str, width: f32, height: f32) -> Result<f32> {
+    let units: Vec<_> = text.encode_utf16().collect();
+    unsafe {
+        let layout = dw.CreateTextLayout(&units, format, width.max(1.), height)?;
+        let mut metrics = DWRITE_TEXT_METRICS::default();
+        layout.GetMetrics(&mut metrics)?;
+        Ok(metrics.width)
     }
 }
 
@@ -450,6 +486,32 @@ impl Canvas<'_> {
             self.fill(rect(width - 7., y + 2., width - 4., y + thumb - 2.), 1.5, &p.scrollbar);
         }
         unsafe { t.rt.FillRectangle(&bounds, &t.noise) };
+        if let Some((text, anchor)) = scene.tooltip {
+            self.tooltip(text, anchor, width, height)?;
+        }
+        Ok(())
+    }
+
+    fn tooltip(&self, text: &str, anchor: D2D_RECT_F, width: f32, height: f32) -> Result<()> {
+        let available = (width - 16.).max(1.);
+        let bubble_width = (text_width(self.dw, &self.fm.small, text, available, 26.)? + 18.).min(available);
+        let x = ((anchor.left + anchor.right - bubble_width) / 2.).clamp(8., 8. + available - bubble_width);
+        let y = if anchor.top >= 40. {
+            anchor.top - 32.
+        } else {
+            (anchor.bottom + 6.).clamp(8., (height - 34.).max(8.))
+        };
+        let r = rect(x, y, x + bubble_width, y + 26.);
+        let p = &self.palette;
+        self.fill(rect(r.left, r.top + 2., r.right, r.bottom + 2.), 7., &color(0, 0.14));
+        self.fill(r, 7., &p.tile);
+        self.outline(r, 7., 1., &p.divider);
+        self.text(
+            text,
+            rect(r.left + 9., r.top, r.right - 8., r.bottom),
+            &self.fm.small,
+            &p.text,
+        );
         Ok(())
     }
 
@@ -490,11 +552,30 @@ impl Canvas<'_> {
                 }
                 let focus = scene.focus == Some(i);
                 let is_text = matches!(c.kind, Kind::Text(_));
-                let surface = rect(r.left - 5., r.top + 3., r.right + 3., r.bottom - 3.);
+                let mut badge = c.badge_rect;
+                if let Some(r) = &mut badge {
+                    r.top -= scene.scroll;
+                    r.bottom -= scene.scroll;
+                }
+                let surface = if let Some(badge) = badge.filter(|_| matches!(c.kind, Kind::PluginListing { .. })) {
+                    rect(badge.left - 3., badge.top - 3., badge.right + 3., badge.bottom + 3.)
+                } else if matches!(c.kind, Kind::PluginButton { icon: Some(_), .. }) {
+                    rect(r.left - 2., r.top - 2., r.right + 2., r.bottom + 2.)
+                } else {
+                    rect(r.left - 5., r.top + 3., r.right + 3., r.bottom - 3.)
+                };
                 if c.focusable() && !is_text && (scene.hover == Some(i) || scene.pressed == Some(i)) {
                     self.fill(surface, 6., &p.divider);
                 }
-                self.row(c, r, focus.then_some(scene.editor))?;
+                let editor = if c.id == controls::STORE_SEARCH {
+                    scene.store_query
+                } else {
+                    scene.editor
+                };
+                self.row(c, r, badge, focus.then_some(editor))?;
+                if let Some(badge) = badge {
+                    self.official_badge(badge);
+                }
                 if focus && scene.focus_visible && !is_text {
                     self.outline(surface, 6., 1.5, &p.accent);
                 }
@@ -507,12 +588,35 @@ impl Canvas<'_> {
         Ok(())
     }
 
-    fn row(&self, c: &Control, r: D2D_RECT_F, editor: Option<&Editor>) -> Result<()> {
+    fn official_badge(&self, badge: D2D_RECT_F) {
+        let x = badge.left + 5.5;
+        let y = badge.top + 5.5;
+        let accent = self.palette.accent;
+        // Keep the white check distinct on light accent colors.
+        let scale = 0.58 / accent.r.max(accent.g).max(accent.b).max(0.58);
+        self.disc(
+            x,
+            y,
+            5.5,
+            &D2D1_COLOR_F {
+                r: accent.r * scale,
+                g: accent.g * scale,
+                b: accent.b * scale,
+                ..accent
+            },
+        );
+        let white = color(0xFFFFFF, 1.);
+        self.line(point(x - 2.5, y), point(x - 0.7, y + 1.8), 1.15, &white);
+        self.line(point(x - 0.7, y + 1.8), point(x + 2.6, y - 1.8), 1.15, &white);
+    }
+
+    fn row(&self, c: &Control, r: D2D_RECT_F, official: Option<D2D_RECT_F>, editor: Option<&Editor>) -> Result<()> {
         let p = &self.palette;
         let fg = if c.enabled { &p.text } else { &p.placeholder };
         let mid = (r.top + r.bottom) / 2.;
         let mut content_left = r.right + 12. - c.trailing;
-        let mut label_top = mid - if c.hint.is_empty() { 10. } else { 22. };
+        let mut label_top = controls::label_top(c, r);
+        let name_right = |right: f32| official.map_or(right, |b| right.min(b.left - 5.));
 
         match &c.kind {
             Kind::PluginListing {
@@ -524,8 +628,13 @@ impl Canvas<'_> {
             } => {
                 // The same name and description lines as every other row.
                 let label_right = r.right - c.trailing - 12.;
-                let top = r.top + 14.;
-                self.row_text(&c.label, rect(r.left, top, label_right, top + 20.), &self.fm.body, fg);
+                let top = label_top;
+                self.row_text(
+                    &c.label,
+                    rect(r.left, top, name_right(label_right), top + 20.),
+                    &self.fm.body,
+                    fg,
+                );
                 self.row_text(
                     &c.hint,
                     rect(r.left, top + 20., label_right, top + 40.),
@@ -574,10 +683,19 @@ impl Canvas<'_> {
                 );
                 return Ok(());
             }
-            Kind::PluginButton { label, destructive, .. } => {
+            Kind::PluginButton {
+                label,
+                icon,
+                destructive,
+                ..
+            } => {
                 self.chip(r, 7.);
                 let red = color(if self.dark { 0xF4A4A2 } else { 0x9E2A2A }, 1.);
-                self.text(label, r, &self.fm.center, if *destructive { &red } else { fg });
+                if let Some(icon) = icon {
+                    self.text(icon, r, &self.fm.icon, fg);
+                } else {
+                    self.text(label, r, &self.fm.center, if *destructive { &red } else { fg });
+                }
                 return Ok(());
             }
             Kind::Heading if c.hint.is_empty() => {
@@ -658,7 +776,7 @@ impl Canvas<'_> {
         let label_right = content_left - 12.;
         self.row_text(
             &c.label,
-            rect(r.left, label_top, label_right, label_top + 20.),
+            rect(r.left, label_top, name_right(label_right), label_top + 20.),
             &self.fm.body,
             fg,
         );
@@ -783,23 +901,29 @@ impl Canvas<'_> {
             self.outline(r, 8., 1.5, &p.accent);
         }
         let empty = value.is_empty() && editor.is_none_or(|editor| editor.text().is_empty());
-        let (left, right) = if find {
+        let store_search = c.id == controls::STORE_SEARCH;
+        let (left, right) = if find || store_search {
             let x = r.left + 12.;
             let y = (r.top + r.bottom) / 2. - 1.;
             self.outline(rect(x - 3.5, y - 3.5, x + 3.5, y + 3.5), 4., 1., &p.placeholder);
             self.line(point(x + 2., y + 2.), point(x + 6., y + 6.), 1., &p.placeholder);
-            if empty && editor.is_none() {
+            if find && empty && editor.is_none() {
                 let hint = rect(r.right - 18., r.top + 7., r.right - 5., r.bottom - 7.);
                 self.outline(hint, 4., 1., &p.divider);
                 self.text("/", hint, &self.fm.center, &p.placeholder);
             }
-            (r.left + 23., r.right - if empty && editor.is_none() { 20. } else { 8. })
+            (
+                r.left + 23.,
+                r.right - if find && empty && editor.is_none() { 20. } else { 8. },
+            )
         } else {
             (r.left + 9., r.right - 9.)
         };
         let value = editor.map_or(value, Editor::text);
         let placeholder = if find {
             "find a setting"
+        } else if store_search {
+            "Search plugins"
         } else if c.id == "folder" {
             "Folder name"
         } else {
@@ -808,13 +932,22 @@ impl Canvas<'_> {
         let bounds = rect(left, r.top, right, r.bottom);
         let fg = if c.enabled { &p.text } else { &p.placeholder };
         if let Some(editor) = editor {
+            if store_search && empty {
+                self.text(placeholder, bounds, &self.fm.small, &p.subtext);
+            }
             self.edit(bounds, value, editor, fg)?;
         } else {
             self.text(
                 if empty { placeholder } else { value },
                 bounds,
                 &self.fm.small,
-                if empty { &p.placeholder } else { fg },
+                if empty && store_search {
+                    &p.subtext
+                } else if empty {
+                    &p.placeholder
+                } else {
+                    fg
+                },
             );
         }
         Ok(())

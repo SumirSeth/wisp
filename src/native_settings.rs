@@ -5,6 +5,8 @@ mod controls;
 mod pages;
 #[path = "native_settings/plugin_store.rs"]
 mod plugin_store;
+#[path = "native_settings/tooltip.rs"]
+mod tooltip;
 #[path = "native_settings/visuals.rs"]
 mod visuals;
 use crate::{
@@ -125,6 +127,7 @@ struct Settings {
     sidebar: Vec<Control>,
     messages: Vec<Control>,
     filter: Editor,
+    store_query: Editor,
     focus: Option<usize>,
     scroll: f32,
     extent: f32,
@@ -147,6 +150,7 @@ struct Settings {
     pending_slider: Option<(String, i64)>,
     welcome: Option<usize>,
     hover: Option<usize>,
+    tooltip: tooltip::Tooltip,
     /// The focus ring shows only after Tab, never after a click.
     focus_visible: bool,
     pressed: Option<usize>,
@@ -267,6 +271,7 @@ fn open_path(page: usize, path: PathBuf, preview_dpi: Option<u32>, preview: bool
             sidebar: Vec::new(),
             messages: Vec::new(),
             filter: Editor::default(),
+            store_query: Editor::default(),
             focus: None,
             scroll: 0.,
             extent: 0.,
@@ -288,6 +293,7 @@ fn open_path(page: usize, path: PathBuf, preview_dpi: Option<u32>, preview: bool
             pending_slider: None,
             welcome: (page == WELCOME).then_some(0),
             hover: None,
+            tooltip: tooltip::Tooltip::default(),
             focus_visible: false,
             pressed: None,
             updates: Updates::Idle,
@@ -540,6 +546,8 @@ impl Settings {
 
     /// Reuses the cached controls and their text while the query changes.
     fn layout_rows(&mut self) {
+        self.dismiss_tooltip();
+        self.hover = None;
         let focused = self.focus.and_then(|i| self.controls.get(i)).cloned();
         let query = self.filter.text().trim();
         let mut plugin_rows = Vec::new();
@@ -598,6 +606,9 @@ impl Settings {
             }
         }
         self.extent = controls::layout(&mut rows[SIDEBAR_COUNT..], self.width, self.welcome.is_some());
+        let _ = self
+            .visuals
+            .layout_official_badges(self.renderer.text_factory(), &mut rows[SIDEBAR_COUNT..]);
         if self.welcome.is_some() {
             for c in &mut rows[..SIDEBAR_COUNT] {
                 c.enabled = false;
@@ -628,11 +639,17 @@ impl Settings {
         self.layout_rows();
     }
 
+    fn scroll_wheel(&mut self, delta: i16) {
+        self.dismiss_tooltip();
+        self.hover = None;
+        self.scroll = (self.scroll - f32::from(delta) / 120. * 48.).clamp(0., (self.extent - self.height).max(0.));
+    }
+
     fn active_editor(&mut self) -> &mut Editor {
-        if self.focus == Some(0) {
-            &mut self.filter
-        } else {
-            &mut self.editor
+        match self.focus.and_then(|i| self.controls.get(i)).map(|c| c.id.as_str()) {
+            Some("find") => &mut self.filter,
+            Some(controls::STORE_SEARCH) => &mut self.store_query,
+            _ => &mut self.editor,
         }
     }
 
@@ -700,7 +717,7 @@ impl Settings {
         let Some(id) = self.focus.and_then(|i| self.controls.get(i)).map(|c| c.id.clone()) else {
             return;
         };
-        if id == "find" {
+        if matches!(id.as_str(), "find" | controls::STORE_SEARCH) {
             return;
         }
         let text = self.editor.text().to_owned();
@@ -947,23 +964,29 @@ impl Settings {
         self.recording = None;
         self.focus = next;
         if let Some(c) = next.and_then(|i| self.controls.get(i)) {
-            if c.id != "find"
+            if !matches!(c.id.as_str(), "find" | controls::STORE_SEARCH)
                 && let Kind::Text(text) = &c.kind
             {
                 self.editor = Editor::default();
                 self.editor.insert(text);
             }
             if next.is_some_and(|i| i >= SIDEBAR_COUNT) {
-                if c.rect.top < self.scroll + controls::HEADER {
-                    self.scroll = (c.rect.top - controls::HEADER).max(0.);
+                let bounds = if matches!(c.kind, Kind::PluginListing { .. }) {
+                    c.badge_rect.unwrap_or(c.rect)
+                } else {
+                    c.rect
+                };
+                if bounds.top < self.scroll + controls::HEADER {
+                    self.scroll = (bounds.top - controls::HEADER).max(0.);
                 }
-                if c.rect.bottom > self.scroll + self.height {
-                    self.scroll = c.rect.bottom - self.height;
+                if bounds.bottom > self.scroll + self.height {
+                    self.scroll = bounds.bottom - self.height;
                 }
             }
         }
     }
     fn key(&mut self, vk: u16) {
+        self.dismiss_tooltip();
         let pressed = |key: VIRTUAL_KEY| unsafe { GetKeyState(key.0 as i32) < 0 };
         let shift = pressed(VK_SHIFT);
         let ctrl = pressed(VK_CONTROL);
@@ -1031,6 +1054,11 @@ impl Settings {
             self.filter_changed();
             return;
         }
+        if vk == VK_ESCAPE.0 && self.page == PLUGINS && !self.store_query.text().is_empty() {
+            self.store_query.clear();
+            self.layout_rows();
+            return;
+        }
         if vk == VK_ESCAPE.0 && self.picker {
             self.picker = false;
             self.rebuild();
@@ -1040,6 +1068,7 @@ impl Settings {
             self.focus_visible = true;
             let next = controls::next_focus(&self.controls, self.focus, shift);
             self.focus_to(next);
+            self.focus_tooltip();
             return;
         }
         if vk == VK_PRIOR.0 {
@@ -1166,10 +1195,12 @@ impl Settings {
             extent: self.extent,
             editor: &self.editor,
             filter: &self.filter,
+            store_query: &self.store_query,
             focus: self.focus,
             focus_visible: self.focus_visible,
             hover: self.hover.filter(|_| self.dragging.is_none()),
             pressed: self.pressed,
+            tooltip: self.visible_tooltip(),
         };
         let result = self
             .renderer
@@ -1275,9 +1306,22 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             WM_ACTIVATE if wp.0 & 0xffff != WA_INACTIVE as usize => {
                 s.rebuild();
             }
-            WM_SYSKEYDOWN if s.recording.is_none() => return false,
+            WM_SYSKEYDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN | WM_NCLBUTTONDOWN | WM_NCRBUTTONDOWN
+            | WM_NCMBUTTONDOWN | WM_NCXBUTTONDOWN
+                if msg != WM_SYSKEYDOWN || s.recording.is_none() =>
+            {
+                if s.dismiss_tooltip() {
+                    unsafe {
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    }
+                }
+                return false;
+            }
             WM_KEYDOWN | WM_SYSKEYDOWN => s.key(wp.0 as u16),
             WM_CHAR => {
+                if wp.0 >= 32 {
+                    s.dismiss_tooltip();
+                }
                 if s.focus
                     .and_then(|i| s.controls.get(i))
                     .is_some_and(|c| matches!(c.id.as_str(), "red" | "green" | "blue" | "alpha"))
@@ -1308,6 +1352,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             WM_TIMER if wp.0 == SLIDER_TIMER => {
                 s.flush_slider();
+            }
+            WM_TIMER if wp.0 == tooltip::TIMER => {
+                if !s.show_hover_tooltip(std::time::Instant::now()) {
+                    return true;
+                }
             }
             WM_CLOSE => {
                 s.flush_color();
@@ -1340,6 +1389,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             WM_MOUSEMOVE => {
                 let hover = s.hit(lp);
+                let tooltip_changed = s.hover_tooltip(lp, std::time::Instant::now());
                 unsafe {
                     let mut track = TRACKMOUSEEVENT {
                         cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
@@ -1350,24 +1400,26 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     let _ = TrackMouseEvent(&mut track);
                 }
                 // Only a move onto another row changes what is drawn.
-                if std::mem::replace(&mut s.hover, hover) == hover {
+                if std::mem::replace(&mut s.hover, hover) == hover && !tooltip_changed {
                     return true;
                 }
             }
             windows::Win32::UI::Controls::WM_MOUSELEAVE => {
+                s.dismiss_tooltip();
                 s.hover = None;
                 s.pressed = None;
             }
             WM_MOUSEWHEEL => {
-                s.scroll = (s.scroll - ((wp.0 >> 16) as u16 as i16) as f32 / 120. * 48.)
-                    .clamp(0., (s.extent - s.height).max(0.));
+                s.scroll_wheel((wp.0 >> 16) as u16 as i16);
             }
             WM_KILLFOCUS => {
+                s.dismiss_tooltip();
                 s.recording = None;
                 s.flush_slider();
                 s.commit_text();
             }
             WM_LBUTTONDOWN => {
+                s.dismiss_tooltip();
                 let scale = s.dpi() as f32 / 96.;
                 let x = (lp.0 as u16 as i16) as f32 / scale;
                 let hit = s.hit(lp);
@@ -1428,6 +1480,7 @@ mod tests {
             sidebar: Vec::new(),
             messages: Vec::new(),
             filter: Editor::default(),
+            store_query: Editor::default(),
             focus: None,
             scroll: 0.,
             extent: 0.,
@@ -1449,6 +1502,7 @@ mod tests {
             pending_slider: None,
             welcome: None,
             hover: None,
+            tooltip: tooltip::Tooltip::default(),
             focus_visible: false,
             pressed: None,
             updates: Updates::Idle,
@@ -1916,6 +1970,147 @@ mod tests {
             .iter()
             .find(|c| c.id == id)
             .unwrap_or_else(|| panic!("Missing {id}"))
+    }
+
+    #[test]
+    fn store_search_leaves_installed_plugins_and_sidebar_search_independent() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = PluginId::parse("media@wisp").unwrap();
+        test_package(dir.path(), id, "Media", "Play media from the dock.").unwrap();
+        let mut s = plugin_fixture(dir.path().join("config.toml"));
+        s.show_page(PLUGINS);
+        wait_for_plugins(&mut s);
+        s.focus_to(s.controls.iter().position(|c| c.id == controls::STORE_SEARCH));
+        for (query, listing) in [
+            ("Focus timer", "focus@wisp"),
+            ("focus@wisp", "focus@wisp"),
+            ("active desktop", "workspace@wisp"),
+            ("Northwind", "weather@northwind"),
+        ] {
+            s.active_editor().set_text(query);
+            s.text_changed();
+            assert_eq!(s.page, PLUGINS);
+            assert!(s.filter.text().is_empty());
+            assert!(plugin_control(&s, "plugin:media@wisp").focusable());
+            assert_eq!(
+                s.controls
+                    .iter()
+                    .filter_map(|c| c.id.strip_prefix("store-listing:"))
+                    .collect::<Vec<_>>(),
+                [listing],
+            );
+        }
+        s.active_editor().set_text("no matching package");
+        s.text_changed();
+        assert_eq!(plugin_control(&s, "store-empty").label, "No plugins match.");
+        s.key(VK_ESCAPE.0);
+        assert!(s.store_query.text().is_empty());
+        assert!(plugin_control(&s, "store-listing:focus@wisp").official);
+
+        s.active_editor().set_text("Focus timer");
+        s.text_changed();
+        s.focus_to(Some(0));
+        s.active_editor().set_text("Media");
+        s.text_changed();
+        assert!(s.controls.iter().all(|c| c.id != controls::STORE_SEARCH));
+        assert!(plugin_control(&s, "plugin:media@wisp").focusable());
+        assert!(plugin_control(&s, "store-listing:media@wisp").official);
+        s.key(VK_ESCAPE.0);
+        assert_eq!(s.store_query.text(), "Focus timer");
+        assert!(s.controls.iter().all(|c| c.id != "store-listing:media@wisp"));
+    }
+
+    #[test]
+    fn official_badges_use_the_listing_channel_and_installed_id() {
+        use crate::plugins::store::Channel;
+        use plugin_store::{Browse, Index, Offer};
+
+        let dir = tempfile::tempdir().unwrap();
+        let official = PluginId::parse("media@wisp").unwrap();
+        let unofficial = PluginId::parse("weather@northwind").unwrap();
+        test_package(dir.path(), official, "Media", "").unwrap();
+        test_package(dir.path(), unofficial, "Weather", "").unwrap();
+        let mut s = plugin_fixture(dir.path().join("config.toml"));
+        s.show_page(PLUGINS);
+        wait_for_plugins(&mut s);
+        let offer = |id, name, channel| Offer {
+            id,
+            name,
+            description: "Description",
+            author: "Example",
+            channel,
+            compatible: true,
+            homepage: None,
+        };
+        // Cross the channels and ID suffixes so each source is tested independently.
+        s.plugin_store.browse = Browse::Ready(Index::Fixture(vec![
+            offer(official, "Media", Channel::Unofficial),
+            offer(unofficial, "Weather", Channel::Official),
+        ]));
+        s.layout_rows();
+        assert!(plugin_control(&s, "plugin:media@wisp").badge_rect.is_some());
+        assert!(plugin_control(&s, "plugin:weather@northwind").badge_rect.is_none());
+        let media = plugin_control(&s, "store-listing:media@wisp");
+        assert!(media.badge_rect.is_none());
+        assert!(matches!(&media.kind, Kind::PluginListing { unofficial: true, author, .. } if author == "Example"));
+        let weather = plugin_control(&s, "store-listing:weather@northwind");
+        let badge = weather.badge_rect.unwrap();
+        assert!(badge.left > weather.rect.left && badge.right < weather.rect.right);
+        assert_eq!(weather.tooltip().unwrap().0, "Official plugin");
+    }
+
+    #[test]
+    fn tooltips_wait_for_the_pointer_and_dismiss_on_move_scroll_or_key() {
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir().unwrap();
+        let id = PluginId::parse("media@wisp").unwrap();
+        test_package(dir.path(), id, "Media", "Media controls.").unwrap();
+        let mut s = plugin_fixture(dir.path().join("config.toml"));
+        s.show_page(PLUGINS);
+        wait_for_plugins(&mut s);
+        let point = |x: f32, y: f32| LPARAM(((y as isize) << 16) | (x as isize));
+        let remove = plugin_control(&s, "store-remove:media@wisp").rect;
+        let on_remove = point(remove.left + 5., remove.top + 5.);
+        assert_eq!(s.controls[s.hit(on_remove).unwrap()].id, "store-remove:media@wisp");
+        let next_point = point(remove.left + 6., remove.top + 5.);
+        let off = point(1., 1.);
+        let now = Instant::now();
+        let dwell = Duration::from_millis(500);
+        let motion = Duration::from_millis(200);
+        assert!(!s.hover_tooltip(on_remove, now));
+        assert!(matches!(s.tooltip, tooltip::Tooltip::Waiting { .. }));
+        s.hover_tooltip(next_point, now + motion);
+        assert!(!s.show_hover_tooltip(now + dwell));
+        assert!(s.show_hover_tooltip(now + motion + dwell));
+        assert_eq!(s.visible_tooltip().unwrap().0, "Remove");
+        assert!(s.hover_tooltip(off, now + motion + dwell));
+        assert!(s.visible_tooltip().is_none());
+
+        let badge = plugin_control(&s, "plugin:media@wisp").badge_rect.unwrap();
+        let on_badge = point(badge.left + 5., badge.top + 5.);
+        assert!(s.hit(on_badge).is_none());
+        s.hover_tooltip(on_badge, now);
+        assert!(s.show_hover_tooltip(now + dwell));
+        assert_eq!(s.visible_tooltip().unwrap().0, "Official plugin");
+        s.scroll_wheel(-120);
+        assert!(s.visible_tooltip().is_none());
+        s.scroll_wheel(120);
+
+        s.focus_to(s.controls.iter().position(|c| c.id == "plugin:media@wisp"));
+        s.key(VK_TAB.0);
+        assert_eq!(s.visible_tooltip().unwrap().0, "Remove");
+        s.key(VK_RETURN.0);
+        assert!(s.visible_tooltip().is_none());
+        assert_eq!(plugin_control(&s, "store-prompt:media@wisp").label, "Remove Media?");
+        assert!(matches!(
+            plugin_control(&s, "store-confirm:media@wisp").kind,
+            Kind::PluginButton {
+                label: "Remove",
+                icon: None,
+                ..
+            }
+        ));
     }
 
     #[test]

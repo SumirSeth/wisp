@@ -1,4 +1,4 @@
-param([Parameter(Mandatory=$true)][string]$Exe,[Parameter(Mandatory=$true)][string]$Name,[switch]$Native,[int]$Wheel=0,[ValidateSet("general","dock","launcher","appearance","search","plugins","about")][string]$Page="general",[switch]$Welcome,[switch]$Advanced,[switch]$Picker,[ValidateSet("none","latest","available","error")][string]$UpdateState="none",[int]$Tab=0,[ValidateSet(0,96,144)][int]$Dpi=0,[ValidateSet("none","browse","search","remove-confirm","unofficial-confirm","installing","load-failure")][string]$PluginStoreState="none")
+param([Parameter(Mandatory=$true)][string]$Exe,[Parameter(Mandatory=$true)][string]$Name,[switch]$Native,[int]$Wheel=0,[ValidateSet("general","dock","launcher","appearance","search","plugins","about")][string]$Page="general",[switch]$Welcome,[switch]$Advanced,[switch]$Picker,[ValidateSet("none","latest","available","error")][string]$UpdateState="none",[int]$Tab=0,[ValidateSet(0,96,144)][int]$Dpi=0,[ValidateSet("none","browse","search","store-search","store-empty","official-tooltip","remove-tooltip","remove-confirm","unofficial-confirm","installing","load-failure")][string]$PluginStoreState="none")
 $ErrorActionPreference='Stop'
 if($PluginStoreState -ne 'none' -and (!$Native -or $Page -ne 'plugins' -or $Welcome)) {
  throw 'Plugin store captures require -Native -Page plugins.'
@@ -84,19 +84,28 @@ presentation = 'list'
    # Resize and send input only to the window owned by the capture process.
    $bounds=New-Object SettingsWindowCapture+Rect
    [void][SettingsWindowCapture]::GetWindowRect($script:settingsCaptureHandle,[ref]$bounds)
-   $scale=[SettingsWindowCapture]::GetDpiForWindow($script:settingsCaptureHandle)/96.0
+   $scale=if($Dpi){$Dpi/96.0}else{[SettingsWindowCapture]::GetDpiForWindow($script:settingsCaptureHandle)/96.0}
    [void][SettingsWindowCapture]::SetWindowPos($script:settingsCaptureHandle,[IntPtr]::Zero,0,0,($bounds.Right-$bounds.Left),[int](740 * $scale),0x16)
    $steps=switch($PluginStoreState) {
     'search' {1}
+    'store-search' {11}
+    'store-empty' {11}
+    'official-tooltip' {8}
+    'remove-tooltip' {9}
     'remove-confirm' {9}
-    'installing' {12}
-    'unofficial-confirm' {14}
+    'installing' {15}
+    'unofficial-confirm' {18}
     default {0}
    }
    for($k=0;$k -lt $steps;$k++) {[void][SettingsWindowCapture]::PostMessageW($script:settingsCaptureHandle,0x0100,[IntPtr]9,[IntPtr]::Zero)}
-   if($PluginStoreState -eq 'search') {
-    foreach($letter in 'Media'.ToCharArray()) {[void][SettingsWindowCapture]::PostMessageW($script:settingsCaptureHandle,0x0102,[IntPtr][int]$letter,[IntPtr]::Zero)}
-   } elseif($steps) {
+   $query=switch($PluginStoreState) {
+    'search' {'Media'}
+    'store-search' {'focus'}
+    'store-empty' {'calendar'}
+   }
+   if($query) {
+    foreach($letter in $query.ToCharArray()) {[void][SettingsWindowCapture]::PostMessageW($script:settingsCaptureHandle,0x0102,[IntPtr][int]$letter,[IntPtr]::Zero)}
+   } elseif($steps -and $PluginStoreState -notin 'official-tooltip','remove-tooltip') {
     [void][SettingsWindowCapture]::PostMessageW($script:settingsCaptureHandle,0x0100,[IntPtr]13,[IntPtr]::Zero)
    }
    Start-Sleep -Milliseconds 250

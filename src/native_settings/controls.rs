@@ -2,6 +2,9 @@
 use std::{ops::Deref, rc::Rc};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 
+pub const STORE_SEARCH: &str = "store-search";
+pub const TRASH: &str = "\u{e74d}";
+
 #[derive(Clone)]
 pub enum Kind {
     Toggle(bool),
@@ -32,6 +35,7 @@ pub enum Kind {
     PluginPrompt,
     PluginButton {
         label: &'static str,
+        icon: Option<&'static str>,
         width: f32,
         offset: f32,
         destructive: bool,
@@ -42,6 +46,7 @@ pub struct Control {
     data: Rc<ControlData>,
     pub enabled: bool,
     pub rect: D2D_RECT_F,
+    pub badge_rect: Option<D2D_RECT_F>,
 }
 #[derive(Clone)]
 pub struct ControlData {
@@ -50,6 +55,8 @@ pub struct ControlData {
     pub hint: String,
     pub kind: Kind,
     pub trailing: f32,
+    pub tooltip: Option<&'static str>,
+    pub official: bool,
 }
 impl Deref for Control {
     type Target = ControlData;
@@ -67,9 +74,12 @@ impl Control {
                 hint: hint.into(),
                 kind,
                 trailing: 0.,
+                tooltip: None,
+                official: false,
             }),
             enabled,
             rect: D2D_RECT_F::default(),
+            badge_rect: None,
         }
     }
     pub fn matches(&self, query: &str) -> bool {
@@ -90,6 +100,24 @@ impl Control {
         self
     }
 
+    pub fn with_tooltip(mut self, text: &'static str) -> Self {
+        Rc::make_mut(&mut self.data).tooltip = Some(text);
+        self
+    }
+
+    pub fn with_official(mut self, official: bool) -> Self {
+        Rc::make_mut(&mut self.data).official = official;
+        self
+    }
+
+    pub fn tooltip(&self) -> Option<(&'static str, D2D_RECT_F)> {
+        if self.official {
+            self.badge_rect.map(|rect| ("Official plugin", rect))
+        } else {
+            self.tooltip.map(|text| (text, self.rect))
+        }
+    }
+
     pub fn set_slider_value(&mut self, value: i64) {
         if let Kind::Slider { value: shown, .. } = &mut Rc::make_mut(&mut self.data).kind {
             *shown = value;
@@ -98,10 +126,11 @@ impl Control {
 
     pub fn focusable(&self) -> bool {
         self.enabled
-            && !matches!(
-                self.kind,
-                Kind::Heading | Kind::PluginListing { .. } | Kind::PluginPrompt
-            )
+            && match self.kind {
+                Kind::PluginListing { .. } => self.official,
+                Kind::Heading | Kind::PluginPrompt => false,
+                _ => true,
+            }
     }
 }
 pub const SIDEBAR: f32 = 184.;
@@ -115,6 +144,18 @@ pub fn rect(left: f32, top: f32, right: f32, bottom: f32) -> D2D_RECT_F {
         top,
         right,
         bottom,
+    }
+}
+
+pub fn contains(r: D2D_RECT_F, x: f32, y: f32) -> bool {
+    x >= r.left && x < r.right && y >= r.top && y < r.bottom
+}
+
+pub fn label_top(c: &Control, r: D2D_RECT_F) -> f32 {
+    if matches!(c.kind, Kind::PluginListing { .. }) {
+        r.top + 14.
+    } else {
+        (r.top + r.bottom) / 2. - if c.hint.is_empty() { 10. } else { 22. }
     }
 }
 
@@ -182,6 +223,7 @@ pub fn layout(controls: &mut [Control], width: f32, welcome: bool) -> f32 {
             Kind::PluginPrompt => 62.,
             Kind::Heading if c.label.len() > 100 => 74.,
             Kind::Text(_) if matches!(c.id.as_str(), "search_url" | "folder") => 84.,
+            Kind::Text(_) if c.id == STORE_SEARCH => 44.,
             _ if c.hint.contains('\n') => 90.,
             _ if !c.hint.is_empty() => 72.,
             _ => 54.,
@@ -247,6 +289,7 @@ pub fn slider_track(r: &D2D_RECT_F) -> D2D_RECT_F {
 pub fn text_field(c: &Control, r: &D2D_RECT_F) -> D2D_RECT_F {
     match c.id.as_str() {
         "find" => *r,
+        STORE_SEARCH => rect(r.left, r.top + 4., r.right, r.top + 36.),
         "hotkey" | "dock_hotkey" => {
             let field = right_field(r, ((r.right - r.left) * 0.62).clamp(185., 280.), 28.);
             rect(field.left, field.top, field.right - 126., field.bottom)

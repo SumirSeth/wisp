@@ -24,6 +24,7 @@ fn plugin_button(action: &str, id: PluginId, label: &'static str, width: f32, of
         "",
         Kind::PluginButton {
             label,
+            icon: None,
             width,
             offset,
             destructive: false,
@@ -46,6 +47,7 @@ fn plugin_prompt(rows: &mut Vec<Control>, id: PluginId, text: &str, confirm: &'s
         "",
         Kind::PluginButton {
             label: confirm,
+            icon: None,
             width: 72.,
             offset: 0.,
             destructive,
@@ -645,7 +647,10 @@ impl Settings {
                     continue;
                 };
                 if self.plugin_store.editing == Some((id, Action::Remove)) {
-                    rows.push(Control::new(&toggle_id, row.name, "Removing…", Kind::Heading, true));
+                    rows.push(
+                        Control::new(&toggle_id, row.name, "Removing…", Kind::Heading, true)
+                            .with_official(row.id.ends_with("@wisp")),
+                    );
                     continue;
                 }
                 if self
@@ -668,9 +673,25 @@ impl Settings {
                         Kind::Toggle(row.enabled),
                         !self.plugin_store.editing.is_some_and(|(active, _)| active == id),
                     )
-                    .reserve_trailing(136.),
+                    .reserve_trailing(92.)
+                    .with_official(row.id.ends_with("@wisp")),
                 );
-                rows.push(plugin_button("store-remove", id, "Remove", 72., 46., !busy));
+                rows.push(
+                    Control::new(
+                        &format!("store-remove:{}", id.as_str()),
+                        "",
+                        "",
+                        Kind::PluginButton {
+                            label: "",
+                            icon: Some(controls::TRASH),
+                            width: 28.,
+                            offset: 46.,
+                            destructive: false,
+                        },
+                        !busy,
+                    )
+                    .with_tooltip("Remove"),
+                );
             }
         } else if query.is_empty() {
             rows.push(Control::new(
@@ -692,6 +713,20 @@ impl Settings {
         let browse_start = rows.len();
         let heading = if on_page { "Browse" } else { "Browse plugins" };
         rows.push(Control::new("group:browse", heading, "", Kind::Heading, true));
+        let local_search = on_page && query.is_empty();
+        let browse_query = if local_search {
+            rows.push(Control::new(
+                controls::STORE_SEARCH,
+                "",
+                "",
+                Kind::Text(self.store_query.text().into()),
+                true,
+            ));
+            self.store_query.text().trim()
+        } else {
+            query
+        };
+        let listings_start = rows.len();
         match &self.plugin_store.browse {
             Browse::Idle | Browse::Loading if query.is_empty() => rows.push(Control::new(
                 "store-loading",
@@ -708,7 +743,7 @@ impl Settings {
                 true,
             )),
             Browse::Ready(index) => {
-                for row in index.search(query) {
+                for row in index.search(browse_query) {
                     let id = row.id;
                     if self
                         .plugin_store
@@ -763,7 +798,8 @@ impl Settings {
                             },
                             true,
                         )
-                        .reserve_trailing(buttons + badge_width),
+                        .reserve_trailing(buttons + badge_width)
+                        .with_official(row.channel == crate::plugins::store::Channel::Official),
                     );
                     if website {
                         rows.push(plugin_button(
@@ -782,17 +818,21 @@ impl Settings {
             }
             _ => {}
         }
-        if rows.len() == browse_start + 1 {
+        if rows.len() == listings_start {
             if query.is_empty() {
                 rows.push(Control::new(
                     "store-empty",
-                    "No plugins to browse.",
+                    if browse_query.is_empty() {
+                        "No plugins to browse."
+                    } else {
+                        "No plugins match."
+                    },
                     "",
                     Kind::Heading,
                     true,
                 ));
             } else {
-                rows.pop();
+                rows.truncate(browse_start);
             }
         }
     }
@@ -1059,6 +1099,10 @@ impl Settings {
             .and_then(|i| self.controls.get(i))
             .map(|c| c.id.clone())
             .unwrap_or_default();
+        if id == controls::STORE_SEARCH {
+            self.layout_rows();
+            return;
+        }
         let text = self.editor.text().to_owned();
         match id.as_str() {
             "hotkey" => {
@@ -1082,18 +1126,22 @@ impl Settings {
         self.rebuild();
     }
     pub(super) fn hit(&self, lp: LPARAM) -> Option<usize> {
-        let scale = self.dpi() as f32 / 96.;
-        let x = (lp.0 as u16 as i16) as f32 / scale;
-        let y = ((lp.0 >> 16) as u16 as i16) as f32 / scale;
+        let (x, y) = self.pointer(lp);
         self.controls.iter().enumerate().rposition(|(i, c)| {
             let yy = y + if i >= SIDEBAR_COUNT { self.scroll } else { 0. };
             c.focusable()
+                && !matches!(c.kind, Kind::PluginListing { .. })
                 && (i < SIDEBAR_COUNT || y >= controls::HEADER)
-                && x >= c.rect.left
-                && x < c.rect.right
-                && yy >= c.rect.top
-                && yy < c.rect.bottom
+                && controls::contains(c.rect, x, yy)
+                && !c.badge_rect.is_some_and(|r| controls::contains(r, x, yy))
         })
+    }
+
+    pub(super) fn pointer(&self, lp: LPARAM) -> (f32, f32) {
+        let scale = self.dpi() as f32 / 96.;
+        let x = (lp.0 as u16 as i16) as f32 / scale;
+        let y = ((lp.0 >> 16) as u16 as i16) as f32 / scale;
+        (x, y)
     }
 }
 pub(super) fn rgba(text: &str) -> [u8; 4] {
