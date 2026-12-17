@@ -4,6 +4,8 @@ User-facing changes in each release. Each release on GitHub lists these notes an
 
 ## Unreleased
 
+## 0.11.1 - 2026-12-18
+
 ### New
 
 - Set a **Dock lock shortcut** under **Settings → Dock** to keep the dock hidden, even at the screen edge. Press it again to bring the dock back. It is off until you set one. (#207, by @dogancemd)
@@ -16,10 +18,10 @@ User-facing changes in each release. Each release on GitHub lists these notes an
 
 ### Fixes
 
-- Wisp no longer needs the Visual C++ runtime, so it starts on a fresh Windows install. The program is 0.14 MB larger.
-- Number keys no longer open dock apps after you release Win. (#219, reported by @SorbetMango)
-- A change to `config.toml` is no longer skipped when another program is still saving the file.
-- The Settings footer shows "·" between the version and the update status, not "Â·".
+- Wisp no longer needs the Visual C++ runtime, so it starts on a fresh Windows install. The program is 0.14 MB larger. (#221)
+- Number keys no longer open dock apps after you release Win. (#220, fixes #219, reported by @SorbetMango)
+- A change to `config.toml` is no longer skipped when another program is still saving the file. (#224)
+- The Settings footer shows "·" between the version and the update status, not "Â·". (#224)
 
 ## 0.11.0 - 2026-12-14
 
