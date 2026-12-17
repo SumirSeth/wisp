@@ -86,7 +86,7 @@ Apps you opened recently rank higher. With the box empty, the launcher shows the
 | `code` | Find apps, then files. `vsc` finds Visual Studio Code. |
 | `cmd` · `taskmgr` · `regedit` | Find Windows tools by program name, in any Windows language |
 | `?invoice` | Find files only |
-| `^vis` · `term$` · `'note` · `!edge` | Match the start · the end · exactly · exclude |
+| `^vis` · `pad$` · `'note` · `!edge` | Match the start · the end · exactly · exclude |
 | `!yt cats` · `cats !w` | Search a site with a bang, anywhere in the query. `!yt` alone opens the site. |
 | `w code` | Switch to an open window |
 | `sqrt(2) * 10` | Calculate. <kbd>Enter</kbd> copies the result. |
