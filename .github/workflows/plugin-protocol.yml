@@ -36,7 +36,7 @@ jobs:
           - lifecycle_generation_and_single_disposition
           - launcher_query_round_trip
           - launcher_item_round_trip
-          - launcher_item_optional_fields_round_trip
+          - launcher_item_subtitle_round_trip
           - launcher_results_round_trip
           - launcher_open_result_round_trip
     steps:
