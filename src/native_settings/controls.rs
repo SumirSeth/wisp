@@ -41,6 +41,8 @@ pub enum Kind {
         offset: f32,
         destructive: bool,
     },
+    /// A hex colour with a swatch of its last saved value.
+    Color(String),
 }
 #[derive(Clone)]
 pub struct Control {
@@ -206,7 +208,10 @@ pub fn layout(controls: &mut [Control], width: f32, welcome: bool) -> f32 {
             continue;
         }
         if inline(&c.id) {
-            c.rect = if matches!(c.id.as_str(), "record" | "record_dock") {
+            c.rect = if matches!(c.id.as_str(), "record" | "record_dock")
+                || c.id.starts_with("plugin-shortcut-record:")
+                || c.id.starts_with("plugin-path:")
+            {
                 right_field(&previous, 120., 28.)
             } else {
                 rect(
@@ -309,7 +314,7 @@ pub fn slider_track(r: &D2D_RECT_F) -> D2D_RECT_F {
 }
 
 pub fn text_field(c: &Control, r: &D2D_RECT_F) -> D2D_RECT_F {
-    match c.id.as_str() {
+    let field = match c.id.as_str() {
         "find" => *r,
         STORE_SEARCH => rect(r.left, r.top + 4., r.right, r.top + 36.),
         "hotkey" | "dock_hotkey" => {
@@ -324,6 +329,12 @@ pub fn text_field(c: &Control, r: &D2D_RECT_F) -> D2D_RECT_F {
         ),
         id if is_channel(id) => rect(r.left, r.top + 24., r.right, r.top + 52.),
         _ => select_field(r),
+    };
+    // Leave room for a button laid out on the same row.
+    if c.trailing > 0. {
+        rect(field.left, field.top, field.right - c.trailing, field.bottom)
+    } else {
+        field
     }
 }
 
@@ -333,6 +344,8 @@ pub fn section(c: &Control) -> bool {
 
 pub fn inline(id: &str) -> bool {
     matches!(id, "record" | "record_dock" | "add-folder")
+        || id.starts_with("plugin-shortcut-record:")
+        || id.starts_with("plugin-path:")
 }
 
 pub fn is_channel(id: &str) -> bool {

@@ -703,19 +703,7 @@ mod proofs {
         assert!(input.view_header() == Ok((section, revision, present)) && input.0.is_empty());
     }
 
-    #[kani::proof]
-    #[kani::unwind(4)]
-    fn setting_value_round_trip() {
-        let tag: u8 = kani::any();
-        kani::assume(tag < 6);
-        let value = match tag {
-            0 => SettingValue::Toggle(kani::any()),
-            1 => SettingValue::Number(kani::any()),
-            2 => SettingValue::text("ab").unwrap(),
-            3 => SettingValue::color("ab").unwrap(),
-            4 => SettingValue::path("ab").unwrap(),
-            _ => SettingValue::secret("ab").unwrap(),
-        };
+    fn setting_value_round_trip(value: SettingValue) {
         let mut bytes = [0; 10];
         let mut output = Output {
             bytes: &mut bytes,
@@ -724,6 +712,50 @@ mod proofs {
         output.setting_value(&value).ok().unwrap();
         let written = output.written;
         let mut input = Input(&bytes[..written]);
-        assert!(input.setting_value() == Ok(value) && input.0.is_empty());
+        let decoded = input.setting_value().ok().unwrap();
+        assert!(input.0.is_empty());
+        // Compare fields: whole values would compare the full 256-byte text
+        // buffer and need a much larger unwind bound.
+        match (&value, &decoded) {
+            (SettingValue::Toggle(left), SettingValue::Toggle(right)) => assert!(left == right),
+            (SettingValue::Number(left), SettingValue::Number(right)) => assert!(left == right),
+            _ => assert!(value.as_text().is_some() && value.as_text() == decoded.as_text()),
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn setting_toggle_round_trip() {
+        setting_value_round_trip(SettingValue::Toggle(kani::any()));
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn setting_number_round_trip() {
+        setting_value_round_trip(SettingValue::Number(kani::any()));
+    }
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn setting_text_round_trip() {
+        setting_value_round_trip(SettingValue::text("ab").unwrap());
+    }
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn setting_color_round_trip() {
+        setting_value_round_trip(SettingValue::color("ab").unwrap());
+    }
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn setting_path_round_trip() {
+        setting_value_round_trip(SettingValue::path("ab").unwrap());
+    }
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn setting_secret_round_trip() {
+        setting_value_round_trip(SettingValue::secret("ab").unwrap());
     }
 }

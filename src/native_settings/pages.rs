@@ -673,14 +673,24 @@ impl Settings {
                         .map(|choice| (choice.value.clone(), choice.label.clone()))
                         .collect(),
                 },
-                (SettingKind::Color | SettingKind::Path { .. }, Value::Text(value)) => Kind::Text(value.clone()),
+                (SettingKind::Color, Value::Text(value)) => Kind::Color(value.clone()),
+                (SettingKind::Path { .. }, Value::Text(value)) => Kind::Text(value.clone()),
                 (SettingKind::Secret, Value::Text(value)) => {
                     Kind::Text(if value.is_empty() { String::new() } else { MASKED.into() })
                 }
                 (SettingKind::Text { .. }, Value::Text(value)) => Kind::Text(value.clone()),
                 _ => unreachable!("validated plugin setting"),
             };
-            let hint = if matches!(kind, Kind::Text(_)) { unit } else { "" };
+            let hint = if matches!(kind, Kind::Text(_) | Kind::Color(_)) {
+                unit
+            } else {
+                ""
+            };
+            let trailing = if matches!(&setting.kind, SettingKind::Path { .. }) {
+                126.
+            } else {
+                0.
+            };
             rows.push(
                 Control::new(
                     &format!("plugin-setting:{}:{}", id.as_str(), setting.key),
@@ -690,7 +700,8 @@ impl Settings {
                     true,
                 )
                 .indented()
-                .with_unit(unit),
+                .with_unit(unit)
+                .reserve_trailing(trailing),
             );
             match &setting.kind {
                 SettingKind::Path { .. } => rows.push(
@@ -731,7 +742,11 @@ impl Settings {
                 .and_then(|assigned| assigned.problem.clone())
                 .unwrap_or_default();
             let target = format!("plugin-shortcut:{}:{}", id.as_str(), shortcut.id);
-            rows.push(Control::new(&target, &shortcut.name, &hint, Kind::Text(spec.to_owned()), true).indented());
+            rows.push(
+                Control::new(&target, &shortcut.name, &hint, Kind::Text(spec.to_owned()), true)
+                    .indented()
+                    .reserve_trailing(126.),
+            );
             let recording = self.recording.as_deref() == Some(target.as_str());
             rows.push(
                 Control::new(

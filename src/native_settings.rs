@@ -824,7 +824,7 @@ impl Settings {
         let Some(control) = self.focus.and_then(|i| self.controls.get(i)) else {
             return;
         };
-        let Kind::Text(shown) = &control.kind else {
+        let (Kind::Text(shown) | Kind::Color(shown)) = &control.kind else {
             return;
         };
         let id = control.id.clone();
@@ -1145,7 +1145,7 @@ impl Settings {
                 .plugin_setting(&c.id)
                 .is_some_and(|(_, setting)| matches!(&setting.kind, plugin_settings::Kind::Secret));
             if !matches!(c.id.as_str(), "find" | controls::STORE_SEARCH)
-                && let Kind::Text(text) = &c.kind
+                && let Kind::Text(text) | Kind::Color(text) = &c.kind
             {
                 self.editor = Editor::default();
                 if !secret {
@@ -1262,7 +1262,10 @@ impl Settings {
             return;
         }
         let Some(i) = self.focus else { return };
-        let text = self.controls.get(i).is_some_and(|c| matches!(c.kind, Kind::Text(_)));
+        let text = self
+            .controls
+            .get(i)
+            .is_some_and(|c| matches!(c.kind, Kind::Text(_) | Kind::Color(_)));
         if text {
             match vk {
                 0x0d => {
@@ -1520,7 +1523,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let editing = s
                     .focus
                     .and_then(|i| s.controls.get(i))
-                    .is_some_and(|c| matches!(c.kind, Kind::Text(_)));
+                    .is_some_and(|c| matches!(c.kind, Kind::Text(_) | Kind::Color(_)));
                 if s.recording.is_none() {
                     if editing && s.active_editor().push_utf16(wp.0 as u16) {
                         s.text_changed();
@@ -1630,7 +1633,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                             SetCapture(hwnd);
                         }
                         s.queue_slider(&c.id.clone(), value);
-                    } else if !s.controls.get(i).is_some_and(|c| matches!(c.kind, Kind::Text(_))) {
+                    } else if !s
+                        .controls
+                        .get(i)
+                        .is_some_and(|c| matches!(c.kind, Kind::Text(_) | Kind::Color(_)))
+                    {
                         let choice = s.controls.get(i).and_then(|c| controls::choice_at(c, x));
                         s.activate(i, 1, true, choice);
                     }

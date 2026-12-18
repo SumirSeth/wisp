@@ -793,6 +793,15 @@ impl Canvas<'_> {
                 }
                 self.text_box(c, field, value, editor, false)?;
             }
+            Kind::Color(value) => {
+                let field = controls::text_field(c, &r);
+                content_left = field.left;
+                self.text_box(c, field, value, editor, false)?;
+                // The last saved colour stays while invalid text is edited.
+                if let Some(tint) = crate::theme::Tint::parse(value) {
+                    self.disc(field.right - 12., mid, 6., &color(tint.rgb, 1.));
+                }
+            }
         }
         let label_right = content_left - 12.;
         self.row_text(

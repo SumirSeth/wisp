@@ -26,6 +26,30 @@ public static class SettingsWindowCapture {
 }
 '@
 }
+if (-not ('DpapiFixture' -as [type])) {
+Add-Type @'
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+public static class DpapiFixture {
+ [StructLayout(LayoutKind.Sequential)] public struct Blob { public int cbData; public IntPtr pbData; }
+ [DllImport("crypt32.dll", SetLastError=true)] static extern bool CryptProtectData(ref Blob pIn, IntPtr desc, IntPtr entropy, IntPtr reserved, IntPtr prompt, int flags, out Blob pOut);
+ [DllImport("kernel32.dll")] static extern IntPtr LocalFree(IntPtr h);
+ public static string Protect(string text) {
+  var bytes=System.Text.Encoding.UTF8.GetBytes(text);
+  var input=new Blob{cbData=bytes.Length,pbData=Marshal.AllocHGlobal(bytes.Length)};
+  Marshal.Copy(bytes,0,input.pbData,bytes.Length);
+  Blob output;
+  if(!CryptProtectData(ref input,IntPtr.Zero,IntPtr.Zero,IntPtr.Zero,IntPtr.Zero,0,out output)) throw new Win32Exception();
+  var result=new byte[output.cbData]; Marshal.Copy(output.pbData,result,0,output.cbData);
+  LocalFree(output.pbData); Marshal.FreeHGlobal(input.pbData);
+  var hex=new System.Text.StringBuilder(result.Length*2);
+  foreach(var b in result) hex.Append(b.ToString("x2"));
+  return "dpapi:"+hex.ToString();
+ }
+}
+'@
+}
 $shots=Join-Path $PSScriptRoot $(if($PluginSettingsState -ne 'none') {'../target/plugin-settings-shots'} elseif($PluginStoreState -eq 'none') {'../target/native-settings-shots'} else {'../target/plugin-store-shots'})
 New-Item -ItemType Directory -Force $shots | Out-Null
 foreach($theme in 'dark','light') {
@@ -136,6 +160,8 @@ id = 'clash'
 name = 'Launcher clash'
 default = 'Alt+Space'
 '@)
+   $token=[DpapiFixture]::Protect('hunter2')
+   Add-Content -LiteralPath $config -Value "`n[plugin-settings.`"kitchen-sink@wisp`"]`ntoken = `"$token`""
   }
  }
  $start.EnvironmentVariables['WISP_RELEASE_URL']='file:///nonexistent-native-settings-fixture.json'
