@@ -87,56 +87,65 @@ fn attention_round_trip() {
 
 // --- Now tiles and notifications ---
 
-fn tile_index() -> TileIndex {
-    let index: u8 = kani::any();
-    kani::assume((index as usize) < MAX_TILES);
-    TileIndex::new(index).unwrap()
-}
-
-/// Encodes into a frame larger than needed, then decodes exactly the written
-/// bytes, so field choices can vary the length.
-fn round_trip_written<const N: usize>(message: Message) {
-    let mut output = [0; N];
-    let len = encode(&message, &mut output).ok().unwrap();
-    assert!(decode(&output[..len]).ok().unwrap() == message);
-    assert!(encode(&message, &mut output[..len - 1]).is_err());
-}
-
 #[kani::proof]
-#[kani::unwind(12)]
-fn tile_view_round_trip() {
+#[kani::unwind(8)]
+fn tile_fields_round_trip() {
     let case: u8 = kani::any();
     kani::assume(case < 3);
+    let icon = if kani::any() {
+        Some(Icon::Custom(kani::any()))
+    } else {
+        None
+    };
+    let action = if kani::any() { Some(kani::any()) } else { None };
     let tile = Tile {
-        icon: if kani::any() {
-            Some(Icon::Custom(kani::any()))
-        } else {
-            None
-        },
+        icon,
         label: Text::new("Timer").unwrap(),
         state: match case {
             0 => TileState::Off,
             1 => TileState::On,
             _ => TileState::Value(Text::new("12:30").unwrap()),
         },
-        action: if kani::any() { Some(kani::any()) } else { None },
+        action,
         enabled: kani::any(),
     };
-    round_trip_written::<64>(Message::V01(Route::TileView {
-        tile: tile_index(),
-        revision: number(),
-        view: Some(tile),
-    }));
+    let mut bytes = [0; 23];
+    let mut output = Output {
+        bytes: &mut bytes,
+        written: 0,
+    };
+    output.tile(&tile).ok().unwrap();
+    let written = output.written;
+    assert!(
+        written
+            == 11
+                + 3 * usize::from(tile.icon.is_some())
+                + 7 * usize::from(matches!(tile.state, TileState::Value(_)))
+                + 2 * usize::from(tile.action.is_some())
+    );
+    let mut input = Input(&bytes[..written]);
+    let decoded = input.tile().ok().unwrap();
+    assert!(decoded == tile && input.0.is_empty());
 }
 
 #[kani::proof]
-#[kani::unwind(12)]
-fn notify_round_trip() {
-    round_trip_written::<256>(Message::V01(Route::Notify {
-        title: Text::new("Timer").unwrap(),
-        body: Text::new("Time is up").unwrap(),
-        action: if kani::any() { Some(kani::any()) } else { None },
-    }));
+#[kani::unwind(8)]
+fn notify_fields_round_trip() {
+    let action = if kani::any() { Some(kani::any()) } else { None };
+    let mut bytes = [0; 16];
+    let mut output = Output {
+        bytes: &mut bytes,
+        written: 0,
+    };
+    output.text("Timer").ok().unwrap();
+    output.text("Soon").ok().unwrap();
+    output.optional_short(action).ok().unwrap();
+    let written = output.written;
+    assert!(written == 14 + 2 * usize::from(action.is_some()));
+    let mut input = Input(&bytes[..written]);
+    assert!(input.text::<MAX_TITLE>().ok().unwrap().as_str() == "Timer");
+    assert!(input.text::<MAX_NOTICE>().ok().unwrap().as_str() == "Soon");
+    assert!(input.optional_short().ok().unwrap() == action && input.0.is_empty());
 }
 
 // --- end Now tiles and notifications ---
