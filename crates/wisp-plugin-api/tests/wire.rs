@@ -61,13 +61,55 @@ fn icon() -> impl Strategy<Value = Icon> {
     ]
 }
 
+fn badge() -> impl Strategy<Value = Badge> {
+    prop_oneof![Just(Badge::Dot), any::<u16>().prop_map(Badge::Count)]
+}
+
+fn hover_icon() -> impl Strategy<Value = HoverIcon> {
+    prop_oneof![
+        Just(HoverIcon::Music),
+        Just(HoverIcon::Play),
+        Just(HoverIcon::Pause),
+        Just(HoverIcon::Previous),
+        Just(HoverIcon::Next),
+        Just(HoverIcon::Timer),
+        any::<u16>().prop_map(HoverIcon::Custom),
+        any::<u16>().prop_map(HoverIcon::CustomAccent),
+        text().prop_map(HoverIcon::Label),
+    ]
+}
+
+fn hover_row() -> impl Strategy<Value = HoverRow> {
+    prop_oneof![
+        (text(), text()).prop_map(|(label, value)| HoverRow::Text { label, value }),
+        (hover_icon(), text()).prop_map(|(icon, text)| HoverRow::IconText { icon, text }),
+        (text(), 0..=PROGRESS_STEPS).prop_map(|(label, fraction)| HoverRow::Progress { label, fraction }),
+    ]
+}
+
+fn hover() -> impl Strategy<Value = HoverCard> {
+    (text(), proptest::collection::vec(hover_row(), 0..=MAX_HOVER_ROWS)).prop_map(|(title, rows)| {
+        let mut card = HoverCard::new(title);
+        for row in rows {
+            card.push(row).unwrap();
+        }
+        card
+    })
+}
+
 fn view() -> impl Strategy<Value = DockView> {
     let button = (
         icon(),
         proptest::option::of(action()),
         proptest::option::of(any::<u16>()),
+        proptest::option::of(badge()),
     )
-        .prop_map(|(icon, action, scroll)| Button { icon, action, scroll });
+        .prop_map(|(icon, action, scroll, badge)| Button {
+            icon,
+            action,
+            scroll,
+            badge,
+        });
     let item = prop_oneof![
         Just(MenuItem::Separator),
         (
@@ -90,8 +132,10 @@ fn view() -> impl Strategy<Value = DockView> {
         proptest::option::of(card()),
         proptest::collection::vec(button, 1..=MAX_BUTTONS),
         proptest::collection::vec(item, 0..=MAX_MENU),
+        proptest::option::of(hover()),
+        proptest::option::of(badge()),
     )
-        .prop_map(|(tooltip, card, buttons, menu)| {
+        .prop_map(|(tooltip, card, buttons, menu, hover, badge)| {
             let mut buttons_list = Buttons::default();
             let mut menu_list = Menu::default();
             for button in buttons {
@@ -102,6 +146,8 @@ fn view() -> impl Strategy<Value = DockView> {
             }
             let mut view = DockView::new(tooltip, buttons_list, menu_list).unwrap();
             view.card = card;
+            view.hover = hover;
+            view.badge = badge;
             view
         })
 }
@@ -237,6 +283,7 @@ fn exact_frame_limit_includes_a_full_dock_view() {
                 icon: Icon::App(Text::new(&"a".repeat(MAX_APP_ID)).unwrap()),
                 action: Some(Action::Plugin(u16::MAX)),
                 scroll: Some(u16::MAX),
+                badge: Some(Badge::Count(u16::MAX)),
             })
             .unwrap();
     }
@@ -261,6 +308,17 @@ fn exact_frame_limit_includes_a_full_dock_view() {
         action: Some(Action::Plugin(u16::MAX)),
         scroll: Some(u16::MAX),
     });
+    let mut hover = HoverCard::new(Text::new(&"h".repeat(MAX_LABEL)).unwrap());
+    for _ in 0..MAX_HOVER_ROWS {
+        hover
+            .push(HoverRow::Text {
+                label: Text::new(&"i".repeat(MAX_LABEL)).unwrap(),
+                value: Text::new(&"j".repeat(MAX_LABEL)).unwrap(),
+            })
+            .unwrap();
+    }
+    view.hover = Some(hover);
+    view.badge = Some(Badge::Count(u16::MAX));
     let message = Message::V01(Route::DockView {
         section: Section::FIRST,
         revision: Number::MAX,
@@ -286,6 +344,7 @@ fn wire_cost() {
             icon: Icon::App(Text::new("Spotify.exe").unwrap()),
             action: Some(Action::OpenNow),
             scroll: None,
+            badge: None,
         })
         .unwrap();
     buttons
@@ -293,6 +352,7 @@ fn wire_cost() {
             icon: Icon::Pause,
             action: Some(Action::Plugin(2)),
             scroll: Some(7),
+            badge: None,
         })
         .unwrap();
     let mut menu = Menu::default();
@@ -345,6 +405,7 @@ fn card_parts_come_before_the_buttons() {
             icon: Icon::Pause,
             action: Some(Action::Plugin(2)),
             scroll: Some(7),
+            badge: None,
         })
         .unwrap();
     let mut view = DockView::new(Text::new("Track").unwrap(), buttons, Menu::default()).unwrap();
@@ -432,6 +493,77 @@ fn companion_accepts_settings_after_initialize_without_changing_its_state() {
         matches!(plugin.received(3, 10, "test@wisp", message), Ok(PluginEvent::Settings(actual)) if actual == settings)
     );
     assert!(plugin.view(None).is_ok());
+}
+
+#[test]
+fn hover_cards_and_badges_are_bounded() {
+    let mut frame = [0; HEADER + MAX_FRAME];
+    let mut buttons = Buttons::default();
+    buttons
+        .push(Button {
+            icon: Icon::Label(Text::new("4:58").unwrap()),
+            action: None,
+            scroll: Some(1),
+            badge: Some(Badge::Count(150)),
+        })
+        .unwrap();
+    let mut view = DockView::new(Text::new("Focus Timer").unwrap(), buttons, Menu::default()).unwrap();
+    let mut hover = HoverCard::new(Text::new("Ends at 16:36").unwrap());
+    hover
+        .push(HoverRow::Text {
+            label: Text::new("Total").unwrap(),
+            value: Text::new("25:00").unwrap(),
+        })
+        .unwrap();
+    hover
+        .push(HoverRow::IconText {
+            icon: HoverIcon::Timer,
+            text: Text::new("Running").unwrap(),
+        })
+        .unwrap();
+    hover
+        .push(HoverRow::Progress {
+            label: Text::new("Time left").unwrap(),
+            fraction: 500,
+        })
+        .unwrap();
+    view.hover = Some(hover);
+    view.badge = Some(Badge::Dot);
+    let message = Message::V01(Route::DockView {
+        section: Section::FIRST,
+        revision: Number::MIN,
+        view: Some(view),
+    });
+    let len = encode(&message, &mut frame).unwrap();
+    assert_eq!(decode(&frame[..len]), Ok(message));
+
+    // The section badge follows the hover card, so the last progress value ends two bytes before it.
+    frame[len - 3..len - 1].copy_from_slice(&(PROGRESS_STEPS + 1).to_le_bytes());
+    assert_eq!(decode(&frame[..len]), Err(Error::Number));
+
+    let mut full = HoverCard::new(Text::new("Title").unwrap());
+    for _ in 0..MAX_HOVER_ROWS {
+        full.push(HoverRow::Progress {
+            label: Text::new("Left").unwrap(),
+            fraction: 1,
+        })
+        .unwrap();
+    }
+    assert!(
+        full.push(HoverRow::Progress {
+            label: Text::new("Left").unwrap(),
+            fraction: 1,
+        })
+        .is_err()
+    );
+    assert!(
+        HoverCard::new(Text::new("Title").unwrap())
+            .push(HoverRow::Progress {
+                label: Text::new("Left").unwrap(),
+                fraction: PROGRESS_STEPS + 1,
+            })
+            .is_err()
+    );
 }
 
 #[test]

@@ -30,6 +30,7 @@ jobs:
           - environment_round_trip
           - register_icon_round_trip
           - view_header_round_trip
+          - hover_card_round_trip
           - section_revisions_are_independent
           - companion_rejects_duplicate_and_expired_requests
           - checked_text_validates_every_two_byte_input
@@ -59,7 +60,7 @@ jobs:
       - uses: actions/checkout@v4
       - run: rustup toolchain install nightly --profile minimal
       - run: cargo +stable install cargo-fuzz --locked
-      - run: cargo +nightly fuzz run decode -- -max_total_time=60 -max_len=21000
+      - run: cargo +nightly fuzz run decode -- -max_total_time=60 -max_len=23000
         working-directory: crates/wisp-plugin-api
 
   windows-supervisor:
