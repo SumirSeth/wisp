@@ -280,6 +280,15 @@ impl IconFormat {
             Self::Rgba => 4,
         }
     }
+
+    fn valid_pixels(self, pixels: &[u8]) -> bool {
+        self == Self::Mask
+            || pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|[r, g, b, a]| r <= a && g <= a && b <= a)
+    }
 }
 
 /// A square alpha mask or premultiplied RGBA image, top row first.
@@ -298,13 +307,7 @@ impl IconImage {
         if pixels.len() != side * side * format.channels() {
             return Err(Error::Length);
         }
-        if format == IconFormat::Rgba
-            && pixels
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .any(|pixel| pixel[..3].iter().any(|&channel| channel > pixel[3]))
-        {
+        if !format.valid_pixels(pixels) {
             return Err(Error::Number);
         }
         let mut image = Self {

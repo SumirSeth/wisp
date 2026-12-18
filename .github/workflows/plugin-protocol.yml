@@ -29,7 +29,7 @@ jobs:
           - attention_round_trip
           - environment_round_trip
           - register_icon_round_trip
-          - empty_view_round_trip
+          - view_header_round_trip
           - section_revisions_are_independent
           - companion_rejects_duplicate_and_expired_requests
           - checked_text_validates_every_two_byte_input

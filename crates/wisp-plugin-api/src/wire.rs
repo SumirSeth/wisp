@@ -45,11 +45,14 @@ pub fn decode(frame: &[u8]) -> Result<Message, Error> {
             plugin: PluginId::parse(input.string::<MAX_ID>()?).ok_or(Error::Text)?,
         },
         2 => Route::Initialized { id: input.number()? },
-        3 => Route::DockView {
-            section: Section::new(input.byte()?).ok_or(Error::Count)?,
-            revision: input.number()?,
-            view: if input.boolean()? { Some(input.view()?) } else { None },
-        },
+        3 => {
+            let (section, revision, present) = input.view_header()?;
+            Route::DockView {
+                section,
+                revision,
+                view: if present { Some(input.view()?) } else { None },
+            }
+        }
         4 => Route::Activate {
             section: Section::new(input.byte()?).ok_or(Error::Count)?,
             id: input.number()?,
@@ -97,32 +100,11 @@ pub fn decode(frame: &[u8]) -> Result<Message, Error> {
             section: Section::new(input.byte()?).ok_or(Error::Count)?,
             active: input.boolean()?,
         },
-        9 => Route::Environment(Environment {
-            dark: input.boolean()?,
-            accent: input.fixed()?,
-            edge: match input.byte()? {
-                0 => Edge::Bottom,
-                1 => Edge::Left,
-                2 => Edge::Right,
-                _ => return Err(Error::Tag),
-            },
-            dpi: core::num::NonZeroU16::new(input.short()?).ok_or(Error::Number)?,
-            language: input.text()?,
-            reduced_motion: input.boolean()?,
-        }),
+        9 => Route::Environment(input.environment()?),
         10 => {
-            let id = input.short()?;
-            let format = match input.byte()? {
-                0 => IconFormat::Mask,
-                1 => IconFormat::Rgba,
-                _ => return Err(Error::Tag),
-            };
-            let side = usize::from(input.byte()?);
-            if !(1..=MAX_ICON_SIDE).contains(&side) {
-                return Err(Error::Count);
-            }
-            let image = IconImage::new(side, format, input.take(side * side * format.channels())?)?;
-            Route::RegisterIcon { id, image }
+            let icon = input.registration()?;
+            let image = IconImage::new(icon.side, icon.format, icon.pixels)?;
+            Route::RegisterIcon { id: icon.id, image }
         }
         _ => return Err(Error::Tag),
     };
@@ -177,9 +159,7 @@ pub fn encode(message: &Message, frame: &mut [u8]) -> Result<usize, Error> {
             view,
         } => {
             output.byte(3)?;
-            output.byte(section.0)?;
-            output.number(*revision)?;
-            output.byte(u8::from(view.is_some()))?;
+            output.view_header(*section, *revision, view.is_some())?;
             if let Some(view) = view {
                 output.view(view)?;
             }
@@ -223,30 +203,27 @@ pub fn encode(message: &Message, frame: &mut [u8]) -> Result<usize, Error> {
         }
         Route::Environment(environment) => {
             output.byte(9)?;
-            output.byte(u8::from(environment.dark))?;
-            output.put(&environment.accent)?;
-            output.byte(match environment.edge {
-                Edge::Bottom => 0,
-                Edge::Left => 1,
-                Edge::Right => 2,
-            })?;
-            output.put(&environment.dpi.get().to_le_bytes())?;
-            output.text(environment.language.as_str())?;
-            output.byte(u8::from(environment.reduced_motion))?;
+            output.environment(environment)?;
         }
         Route::RegisterIcon { id, image } => {
             output.byte(10)?;
-            output.put(&id.to_le_bytes())?;
-            output.byte(match image.format() {
-                IconFormat::Mask => 0,
-                IconFormat::Rgba => 1,
+            output.registration(IconRegistration {
+                id: *id,
+                side: image.side(),
+                format: image.format(),
+                pixels: image.pixels(),
             })?;
-            output.byte(image.side)?;
-            output.put(image.pixels())?;
         }
     }
     header.copy_from_slice(&(output.written as u32).to_le_bytes());
     Ok(HEADER + output.written)
+}
+
+struct IconRegistration<'a> {
+    id: u16,
+    side: usize,
+    format: IconFormat,
+    pixels: &'a [u8],
 }
 
 struct Input<'a>(&'a [u8]);
@@ -359,6 +336,47 @@ impl<'a> Input<'a> {
             icon: self.optional_icon()?,
             action: self.action()?,
             scroll: self.scroll()?,
+        })
+    }
+
+    fn view_header(&mut self) -> Result<(Section, Number, bool), Error> {
+        let section = Section::new(self.byte()?).ok_or(Error::Count)?;
+        Ok((section, self.number()?, self.boolean()?))
+    }
+
+    fn environment(&mut self) -> Result<Environment, Error> {
+        Ok(Environment {
+            dark: self.boolean()?,
+            accent: self.fixed()?,
+            edge: match self.byte()? {
+                0 => Edge::Bottom,
+                1 => Edge::Left,
+                2 => Edge::Right,
+                _ => return Err(Error::Tag),
+            },
+            dpi: core::num::NonZeroU16::new(self.short()?).ok_or(Error::Number)?,
+            language: self.text()?,
+            reduced_motion: self.boolean()?,
+        })
+    }
+
+    fn registration(&mut self) -> Result<IconRegistration<'a>, Error> {
+        let id = self.short()?;
+        let format = match self.byte()? {
+            0 => IconFormat::Mask,
+            1 => IconFormat::Rgba,
+            _ => return Err(Error::Tag),
+        };
+        let side = usize::from(self.byte()?);
+        if !(1..=MAX_ICON_SIDE).contains(&side) {
+            return Err(Error::Count);
+        }
+        let pixels = self.take(side * side * format.channels())?;
+        Ok(IconRegistration {
+            id,
+            side,
+            format,
+            pixels,
         })
     }
 
@@ -497,6 +515,35 @@ impl Output<'_> {
         self.scroll(card.scroll)
     }
 
+    fn view_header(&mut self, section: Section, revision: Number, present: bool) -> Result<(), Error> {
+        self.byte(section.0)?;
+        self.number(revision)?;
+        self.byte(u8::from(present))
+    }
+
+    fn environment(&mut self, environment: &Environment) -> Result<(), Error> {
+        self.byte(u8::from(environment.dark))?;
+        self.put(&environment.accent)?;
+        self.byte(match environment.edge {
+            Edge::Bottom => 0,
+            Edge::Left => 1,
+            Edge::Right => 2,
+        })?;
+        self.put(&environment.dpi.get().to_le_bytes())?;
+        self.text(environment.language.as_str())?;
+        self.byte(u8::from(environment.reduced_motion))
+    }
+
+    fn registration(&mut self, icon: IconRegistration<'_>) -> Result<(), Error> {
+        self.put(&icon.id.to_le_bytes())?;
+        self.byte(match icon.format {
+            IconFormat::Mask => 0,
+            IconFormat::Rgba => 1,
+        })?;
+        self.byte(icon.side as u8)?;
+        self.put(icon.pixels)
+    }
+
     fn view(&mut self, view: &DockView) -> Result<(), Error> {
         self.text(view.tooltip.as_str())?;
         self.byte(u8::from(view.card.is_some()))?;
@@ -530,5 +577,98 @@ impl Output<'_> {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn environment_round_trip() {
+        let edge: u8 = kani::any();
+        kani::assume(edge < 3);
+        let dpi: u16 = kani::any();
+        kani::assume(dpi != 0);
+        let environment = Environment {
+            dark: kani::any(),
+            accent: kani::any(),
+            edge: [Edge::Bottom, Edge::Left, Edge::Right][edge as usize],
+            dpi: core::num::NonZeroU16::new(dpi).unwrap(),
+            language: Text::new("en").unwrap(),
+            reduced_motion: kani::any(),
+        };
+        let mut bytes = [0; 12];
+        let mut output = Output {
+            bytes: &mut bytes,
+            written: 0,
+        };
+        output.environment(&environment).ok().unwrap();
+        assert!(output.written == bytes.len());
+        let mut input = Input(&bytes);
+        let decoded = input.environment().ok().unwrap();
+        assert!(decoded.dark == environment.dark);
+        assert!(decoded.accent == environment.accent);
+        assert!(decoded.edge == environment.edge);
+        assert!(decoded.dpi == environment.dpi);
+        assert!(decoded.language.as_str() == "en");
+        assert!(decoded.reduced_motion == environment.reduced_motion && input.0.is_empty());
+    }
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn register_icon_round_trip() {
+        let id: u16 = kani::any();
+        let pixel: [u8; 4] = kani::any();
+        let format = if kani::any() {
+            IconFormat::Rgba
+        } else {
+            IconFormat::Mask
+        };
+        let pixels = &pixel[..format.channels()];
+        let mut bytes = [0; 8];
+        let mut output = Output {
+            bytes: &mut bytes,
+            written: 0,
+        };
+        output
+            .registration(IconRegistration {
+                id,
+                side: 1,
+                format,
+                pixels,
+            })
+            .ok()
+            .unwrap();
+        let written = output.written;
+        assert!(written == 4 + pixels.len());
+        let mut input = Input(&bytes[..written]);
+        let decoded = input.registration().ok().unwrap();
+        assert!(decoded.id == id && decoded.side == 1 && decoded.format == format);
+        assert!(decoded.pixels == pixels && input.0.is_empty());
+        let premultiplied = format == IconFormat::Mask || pixel[..3].iter().all(|channel| *channel <= pixel[3]);
+        assert!(format.valid_pixels(pixels) == premultiplied);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn view_header_round_trip() {
+        let index: u8 = kani::any();
+        kani::assume((index as usize) < MAX_SECTIONS);
+        let section = Section::new(index).unwrap();
+        let revision: u64 = kani::any();
+        kani::assume(revision != 0);
+        let revision = Number::new(revision).unwrap();
+        let present = kani::any();
+        let mut bytes = [0; 10];
+        let mut output = Output {
+            bytes: &mut bytes,
+            written: 0,
+        };
+        output.view_header(section, revision, present).ok().unwrap();
+        assert!(output.written == bytes.len());
+        let mut input = Input(&bytes);
+        assert!(input.view_header() == Ok((section, revision, present)) && input.0.is_empty());
     }
 }
