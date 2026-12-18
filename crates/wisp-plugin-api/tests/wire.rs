@@ -54,6 +54,8 @@ fn icon() -> impl Strategy<Value = Icon> {
         Just(Icon::Previous),
         Just(Icon::Next),
         Just(Icon::Timer),
+        Just(Icon::Game),
+        Just(Icon::Note),
         any::<u16>().prop_map(Icon::Custom),
         any::<u16>().prop_map(Icon::CustomAccent),
         text().prop_map(Icon::Label),

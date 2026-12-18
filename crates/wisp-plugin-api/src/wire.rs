@@ -1315,113 +1315,68 @@ mod proofs {
 
     /// Compares rows by their text, so Kani doesn't unwind a byte compare over
     /// each row's full fixed buffer.
-    fn same_row(left: &HoverRow, right: &HoverRow) -> bool {
-        match (left, right) {
-            (
-                HoverRow::Text { label, value },
-                HoverRow::Text {
-                    label: other_label,
-                    value: other_value,
-                },
-            ) => label.as_str() == other_label.as_str() && value.as_str() == other_value.as_str(),
-            (
-                HoverRow::IconText { icon, text },
-                HoverRow::IconText {
-                    icon: other_icon,
-                    text: other_text,
-                },
-            ) => icon == other_icon && text.as_str() == other_text.as_str(),
-            (
-                HoverRow::Progress { label, fraction },
-                HoverRow::Progress {
-                    label: other_label,
-                    fraction: other_fraction,
-                },
-            ) => label.as_str() == other_label.as_str() && fraction == other_fraction,
-            (HoverRow::Line { text }, HoverRow::Line { text: other_text }) => text.as_str() == other_text.as_str(),
-            (
-                HoverRow::Timeline {
-                    position_ms,
-                    duration_ms,
-                    playing,
-                },
-                HoverRow::Timeline {
-                    position_ms: other_position,
-                    duration_ms: other_duration,
-                    playing: other_playing,
-                },
-            ) => position_ms == other_position && duration_ms == other_duration && playing == other_playing,
-            _ => false,
-        }
+    fn round_trip_hover_row<const N: usize>(row: &HoverRow) -> HoverRow {
+        let mut bytes = [0; N];
+        let mut output = Output {
+            bytes: &mut bytes,
+            written: 0,
+        };
+        output.hover_row(row).ok().unwrap();
+        assert_eq!(output.written, bytes.len());
+        let mut input = Input(&bytes);
+        let decoded = input.hover_row().ok().unwrap();
+        assert!(input.0.is_empty());
+        decoded
     }
 
     #[kani::proof]
     #[kani::unwind(4)]
     fn hover_row_round_trip() {
-        let text_row = HoverRow::Text {
+        let row = HoverRow::Text {
             label: Text::new("a").unwrap(),
             value: Text::new("b").unwrap(),
         };
-        let mut bytes = [0; 7];
-        let mut output = Output {
-            bytes: &mut bytes,
-            written: 0,
-        };
-        output.hover_row(&text_row).ok().unwrap();
-        assert!(output.written == bytes.len());
-        let mut input = Input(&bytes);
-        let decoded = input.hover_row().ok().unwrap();
-        assert!(same_row(&decoded, &text_row) && input.0.is_empty());
+        assert!(
+            matches!(round_trip_hover_row::<7>(&row), HoverRow::Text { label, value }
+            if label.as_str() == "a" && value.as_str() == "b")
+        );
+    }
 
-        let icon_row = HoverRow::IconText {
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn hover_icon_round_trip() {
+        let row = HoverRow::IconText {
             icon: Icon::Music,
             text: Text::new("c").unwrap(),
         };
-        let mut bytes = [0; 5];
-        let mut output = Output {
-            bytes: &mut bytes,
-            written: 0,
-        };
-        output.hover_row(&icon_row).ok().unwrap();
-        assert!(output.written == bytes.len());
-        let mut input = Input(&bytes);
-        let decoded = input.hover_row().ok().unwrap();
-        assert!(same_row(&decoded, &icon_row) && input.0.is_empty());
+        assert!(
+            matches!(round_trip_hover_row::<5>(&row), HoverRow::IconText { icon: Icon::Music, text }
+            if text.as_str() == "c")
+        );
+    }
 
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn hover_progress_round_trip() {
         let fraction: u16 = kani::any();
         kani::assume(fraction <= PROGRESS_STEPS);
-        let progress_row = HoverRow::Progress {
+        let row = HoverRow::Progress {
             label: Text::new("d").unwrap(),
             fraction,
         };
-        let mut bytes = [0; 6];
-        let mut output = Output {
-            bytes: &mut bytes,
-            written: 0,
-        };
-        output.hover_row(&progress_row).ok().unwrap();
-        assert!(output.written == bytes.len());
-        let mut input = Input(&bytes);
-        let decoded = input.hover_row().ok().unwrap();
-        assert!(same_row(&decoded, &progress_row) && input.0.is_empty());
+        assert!(
+            matches!(round_trip_hover_row::<6>(&row), HoverRow::Progress { label, fraction: decoded }
+            if label.as_str() == "d" && decoded == fraction)
+        );
     }
 
     #[kani::proof]
     #[kani::unwind(4)]
     fn hover_line_round_trip() {
-        let line_row = HoverRow::Line {
+        let row = HoverRow::Line {
             text: Text::new("e").unwrap(),
         };
-        let mut bytes = [0; 4];
-        let mut output = Output {
-            bytes: &mut bytes,
-            written: 0,
-        };
-        output.hover_row(&line_row).ok().unwrap();
-        assert!(output.written == bytes.len());
-        let mut input = Input(&bytes);
-        let decoded = input.hover_row().ok().unwrap();
-        assert!(same_row(&decoded, &line_row) && input.0.is_empty());
+        assert!(matches!(round_trip_hover_row::<4>(&row), HoverRow::Line { text } if text.as_str() == "e"));
     }
 
     #[kani::proof]
@@ -1431,21 +1386,14 @@ mod proofs {
         let duration_ms: u32 = kani::any();
         kani::assume(duration_ms > 0 && position_ms <= duration_ms);
         let playing: bool = kani::any();
-        let timeline_row = HoverRow::Timeline {
+        let row = HoverRow::Timeline {
             position_ms,
             duration_ms,
             playing,
         };
-        let mut bytes = [0; 10];
-        let mut output = Output {
-            bytes: &mut bytes,
-            written: 0,
-        };
-        output.hover_row(&timeline_row).ok().unwrap();
-        assert!(output.written == bytes.len());
-        let mut input = Input(&bytes);
-        let decoded = input.hover_row().ok().unwrap();
-        assert!(same_row(&decoded, &timeline_row) && input.0.is_empty());
+        assert!(matches!(round_trip_hover_row::<10>(&row),
+            HoverRow::Timeline { position_ms: pos, duration_ms: dur, playing: active }
+                if pos == position_ms && dur == duration_ms && active == playing));
     }
 
     #[kani::proof]

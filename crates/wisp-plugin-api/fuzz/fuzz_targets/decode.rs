@@ -2,8 +2,8 @@
 
 use libfuzzer_sys::fuzz_target;
 use wisp_plugin_api::{
-    HEADER, MAX_FRAME, decode, encode, Action, Badge, Button, Buttons, DockView, HoverCard,
-    Error, HoverRow, Icon, Menu, Message, Number, PROGRESS_STEPS, Route, Section, Text,
+    Action, Badge, Button, Buttons, DockView, Error, HEADER, HoverCard, HoverRow, Icon, MAX_FRAME, Menu, Message,
+    Number, PROGRESS_STEPS, Route, Section, Text, decode, encode,
 };
 
 fuzz_target!(|input: &[u8]| {

@@ -38,6 +38,8 @@ jobs:
           - register_icon_round_trip
           - view_header_round_trip
           - hover_row_round_trip
+          - hover_icon_round_trip
+          - hover_progress_round_trip
           - hover_line_round_trip
           - hover_timeline_round_trip
           - badge_round_trip
