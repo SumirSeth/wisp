@@ -234,6 +234,8 @@ impl Worker {
                 .name(format!("plugin {}", id.as_str()))
                 .stack_size(STACK)
                 .spawn(move || {
+                    #[cfg(test)]
+                    let _thread = windows_tests::PluginThread::start();
                     let mut registration = None;
                     let mut run = || {
                         let root = manifest::plugins_dir(&data)?;
@@ -446,6 +448,8 @@ fn run(
             .name("plugin pipe reader".into())
             .stack_size(STACK)
             .spawn(move || {
+                #[cfg(test)]
+                let _thread = windows_tests::PluginThread::start();
                 while let Ok(message) = super::read_message(&mut pipe) {
                     if events.try_send(Event::Received(epoch, message)).is_err() {
                         break;

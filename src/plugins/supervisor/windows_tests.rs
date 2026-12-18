@@ -1,6 +1,7 @@
 use super::*;
 use crate::plugins::Host;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicUsize;
 use tempfile::TempDir;
 use windows::Win32::Foundation::{FILETIME, HANDLE};
 use windows::Win32::System::{
@@ -14,6 +15,22 @@ use windows::Win32::System::{
 use windows::core::Owned;
 
 const RETRY: Duration = Duration::from_millis(30);
+static PLUGIN_THREADS: AtomicUsize = AtomicUsize::new(0);
+
+pub(super) struct PluginThread;
+
+impl PluginThread {
+    pub(super) fn start() -> Self {
+        PLUGIN_THREADS.fetch_add(1, Ordering::Relaxed);
+        Self
+    }
+}
+
+impl Drop for PluginThread {
+    fn drop(&mut self) {
+        PLUGIN_THREADS.fetch_sub(1, Ordering::Relaxed);
+    }
+}
 
 fn package(id: &str, executable_var: &str) -> (TempDir, Id) {
     let exe = PathBuf::from(std::env::var_os(executable_var).expect(executable_var));
@@ -100,26 +117,6 @@ fn children() -> Vec<u32> {
     }
 }
 
-fn thread_count() -> usize {
-    unsafe {
-        let threads = Owned::new(CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0).unwrap());
-        let mut thread = THREADENTRY32 {
-            dwSize: size_of::<THREADENTRY32>() as u32,
-            ..Default::default()
-        };
-        Thread32First(*threads, &mut thread).unwrap();
-        let mut count = 0;
-        loop {
-            count += usize::from(thread.th32OwnerProcessID == std::process::id());
-            thread.dwSize = size_of::<THREADENTRY32>() as u32;
-            if Thread32Next(*threads, &mut thread).is_err() {
-                break;
-            }
-        }
-        count
-    }
-}
-
 fn private_bytes(process: HANDLE) -> usize {
     let mut value = PROCESS_MEMORY_COUNTERS_EX {
         cb: size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32,
@@ -148,7 +145,7 @@ fn cpu_ticks(process: HANDLE) -> u64 {
 #[derive(Debug)]
 struct Resources {
     handles: u32,
-    threads: usize,
+    plugin_threads: usize,
     children: Vec<u32>,
     private_bytes: usize,
 }
@@ -159,7 +156,7 @@ fn resources() -> Resources {
     unsafe { GetProcessHandleCount(process, &mut handles).unwrap() };
     Resources {
         handles,
-        threads: thread_count(),
+        plugin_threads: PLUGIN_THREADS.load(Ordering::Relaxed),
         children: children(),
         private_bytes: private_bytes(process),
     }
@@ -169,10 +166,7 @@ fn settled(baseline: &Resources) -> Resources {
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
         let live = resources();
-        if live.handles <= baseline.handles + 2
-            && live.threads <= baseline.threads
-            && live.children == baseline.children
-        {
+        if live.handles <= baseline.handles + 2 && live.plugin_threads == 0 && live.children == baseline.children {
             // These are the actual Wisp-owned job, process, pipe, cancellation
             // and event handles. The total process count can also include
             // transient Windows runtime and test-runner handles.
