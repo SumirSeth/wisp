@@ -1,5 +1,5 @@
 use super::{
-    Id, Mailbox, Revision, Update, View, manifest,
+    Bitmap, Id, Mailbox, Revision, SectionKey, Update, View, manifest,
     settings::{self, Setting, Values},
     transport::{Process, Stop},
 };
@@ -21,7 +21,7 @@ use wisp_plugin_api::{self as api, Message};
 const STARTUP: Duration = Duration::from_secs(5);
 const REQUEST: Duration = Duration::from_secs(2);
 const STABLE: Duration = Duration::from_secs(60);
-const QUEUE: usize = 16;
+const QUEUE: usize = api::MAX_ICONS + api::MAX_SECTIONS + 8;
 static GENERATION: AtomicU64 = AtomicU64::new(1);
 
 #[cfg(test)]
@@ -30,7 +30,7 @@ mod windows_tests;
 #[allow(clippy::large_enum_variant)] // There are only QUEUE preallocated message slots.
 enum Event {
     Stop,
-    SettingsChanged,
+    ContextChanged,
     Activate(Revision, u16),
     Interact(Revision, Interaction),
     Received(u64, Message),
@@ -46,7 +46,10 @@ enum Interaction {
 impl Interaction {
     fn available(self, view: &api::DockView) -> bool {
         match self {
-            Self::Menu(action) => view.menu.iter().any(|item| item.action == api::Action::Plugin(action)),
+            Self::Menu(action) => view
+                .menu
+                .iter()
+                .any(|item| item.action() == Some(api::Action::Plugin(action))),
             Self::Scroll { part, action, .. } => view.scroll_at(usize::from(part)) == Some(action),
         }
     }
@@ -54,8 +57,10 @@ impl Interaction {
 
 pub(super) struct Worker {
     pub mailbox: Arc<Mailbox>,
-    pub view: Option<View>,
-    pub attention: bool,
+    pub views: BTreeMap<SectionKey, View>,
+    pub attention: BTreeSet<SectionKey>,
+    pub icons: BTreeMap<u16, Arc<Bitmap>>,
+    pub keys: Box<[SectionKey]>,
     control: Arc<Control>,
     thread: Option<JoinHandle<()>>,
 }
@@ -64,6 +69,7 @@ struct Control {
     events: SyncSender<Event>,
     stopping: Stop,
     settings: Mutex<Option<Values>>,
+    environment: Mutex<Option<api::Environment>>,
 }
 
 impl Control {
@@ -158,11 +164,24 @@ pub(super) fn remove_with_worker_stopped(
 }
 
 impl Worker {
-    pub fn start(hwnd: HWND, data: &Path, id: Id, settings: Option<Values>) -> Option<Self> {
-        Self::start_with(hwnd, data, id, settings, Duration::from_secs(1))
+    pub fn start(
+        hwnd: HWND,
+        data: &Path,
+        id: Id,
+        settings: Option<Values>,
+        environment: Option<api::Environment>,
+    ) -> Option<Self> {
+        Self::start_with(hwnd, data, id, settings, environment, Duration::from_secs(1))
     }
 
-    fn start_with(hwnd: HWND, data: &Path, id: Id, settings: Option<Values>, retry: Duration) -> Option<Self> {
+    fn start_with(
+        hwnd: HWND,
+        data: &Path,
+        id: Id,
+        settings: Option<Values>,
+        environment: Option<api::Environment>,
+        retry: Duration,
+    ) -> Option<Self> {
         let mailbox = Arc::new(Mailbox::new(hwnd));
         let stopping = Stop::new().ok()?;
         let (events, receiver) = mpsc::sync_channel(QUEUE);
@@ -170,6 +189,7 @@ impl Worker {
             events,
             stopping,
             settings: Mutex::new(settings),
+            environment: Mutex::new(environment),
         });
         let thread = {
             let mailbox = mailbox.clone();
@@ -183,8 +203,22 @@ impl Worker {
                         let root = manifest::plugins_dir(&data)?;
                         registration = Registration::new(root.join(id.as_str()), &control);
                         if registration.is_some() {
-                            let (exe, settings) = manifest::executable(&root, id)?;
-                            supervise(&exe, id, &mailbox, &control, &receiver, &settings, retry);
+                            let (exe, settings, sections) = manifest::executable(&root, id)?;
+                            let keys: Box<[_]> = sections
+                                .iter()
+                                .map(|section| SectionKey::new(id, &section.id).expect("validated section ID"))
+                                .collect();
+                            let section_count = keys.len();
+                            mailbox.sections(keys);
+                            supervise(
+                                &exe,
+                                id,
+                                &mailbox,
+                                &control,
+                                &receiver,
+                                (&settings, section_count),
+                                retry,
+                            );
                         }
                         Ok::<(), String>(())
                     };
@@ -201,8 +235,10 @@ impl Worker {
         };
         Some(Self {
             mailbox,
-            view: None,
-            attention: false,
+            views: BTreeMap::new(),
+            attention: BTreeSet::new(),
+            icons: BTreeMap::new(),
+            keys: Box::default(),
             control,
             thread: Some(thread),
         })
@@ -213,7 +249,15 @@ impl Worker {
         if current.as_ref() != settings {
             *current = settings.cloned();
             // An already queued event also wakes the connection when the queue is full.
-            let _ = self.control.events.try_send(Event::SettingsChanged);
+            let _ = self.control.events.try_send(Event::ContextChanged);
+        }
+    }
+
+    pub fn update_environment(&self, environment: &api::Environment) {
+        let mut current = self.control.environment.lock().unwrap();
+        if current.as_ref() != Some(environment) {
+            *current = Some(environment.clone());
+            let _ = self.control.events.try_send(Event::ContextChanged);
         }
     }
 
@@ -285,7 +329,7 @@ fn supervise(
     mailbox: &Mailbox,
     control: &Control,
     input: &Receiver<Event>,
-    settings: &[Setting],
+    context: (&[Setting], usize),
     retry: Duration,
 ) {
     let mut delay = retry;
@@ -298,7 +342,7 @@ fn supervise(
         }
         let started = Instant::now();
         mailbox.starting();
-        if let Err(error) = run(exe, id, mailbox, control, input, settings, epoch)
+        if let Err(error) = run(exe, id, mailbox, control, input, context, epoch)
             && !control.stopping.is_set()
         {
             mailbox.fail(error.kind());
@@ -326,7 +370,7 @@ fn run(
     mailbox: &Mailbox,
     control: &Control,
     input: &Receiver<Event>,
-    settings: &[Setting],
+    context: (&[Setting], usize),
     epoch: u64,
 ) -> io::Result<()> {
     let started = Instant::now();
@@ -355,7 +399,8 @@ fn run(
         mailbox,
         input,
         control,
-        settings,
+        settings: context.0,
+        section_count: context.1,
         connected: &connected,
         epoch,
     };
@@ -371,6 +416,7 @@ struct Connection<'a> {
     input: &'a Receiver<Event>,
     control: &'a Control,
     settings: &'a [Setting],
+    section_count: usize,
     connected: &'a AtomicBool,
     epoch: u64,
 }
@@ -382,17 +428,31 @@ impl Connection<'_> {
         let result = (|| {
             let init = host.connected(tick(), id).map_err(io::Error::other)?;
             super::write_message(&init, &mut output)?;
-            let mut latest: Option<(Revision, api::DockView)> = None;
+            let mut latest: BTreeMap<api::Section, (Revision, api::DockView)> = BTreeMap::new();
+            let mut icons = BTreeSet::new();
             let mut interactions: VecDeque<(Revision, Interaction)> = VecDeque::new();
             let mut initialized = false;
+            let mut environment_sent = None;
             let mut checked = None;
             let mut sent = None;
-            // Allow bursts of 16 views and refill at 32 per second.
+            // Keep normal section updates bounded separately from one-time icon registrations.
             let mut budget = 16.0_f32;
             let mut last_update = Instant::now();
             loop {
                 if !self.connected.load(Ordering::Acquire) {
                     return Err(io::ErrorKind::BrokenPipe.into());
+                }
+                if initialized {
+                    let current = self.control.environment.lock().unwrap().clone();
+                    if current != environment_sent {
+                        if let Some(environment) = &current {
+                            super::write_message(
+                                &Message::V01(api::Route::Environment(environment.clone())),
+                                &mut output,
+                            )?;
+                        }
+                        environment_sent = current;
+                    }
                 }
                 if initialized && !self.settings.is_empty() {
                     let saved = self.control.settings.lock().unwrap();
@@ -413,8 +473,8 @@ impl Connection<'_> {
                 // selection while a previous request is awaiting its reply.
                 if host.deadline().is_none() {
                     while let Some((observed, interaction)) = interactions.pop_front() {
-                        let Some((revision, body)) = &latest else {
-                            break;
+                        let Some((revision, body)) = latest.get(&observed.section) else {
+                            continue;
                         };
                         if observed.generation != revision.generation || !interaction.available(body) {
                             continue;
@@ -438,7 +498,7 @@ impl Connection<'_> {
                     Event::Disconnected(epoch) if epoch == self.epoch => return Err(io::ErrorKind::BrokenPipe.into()),
                     Event::Received(epoch, message) if epoch == self.epoch => {
                         let event = host.received(epoch, tick(), message).map_err(io::Error::other)?;
-                        if matches!(event, HostEvent::View(..) | HostEvent::Attention(_)) {
+                        if matches!(event, HostEvent::View(..) | HostEvent::Attention(..)) {
                             let now = Instant::now();
                             budget = (budget + now.duration_since(last_update).as_secs_f32() * 32.0).min(16.0) - 1.0;
                             last_update = now;
@@ -448,10 +508,28 @@ impl Connection<'_> {
                         }
                         match event {
                             HostEvent::View(revision, view) => {
-                                latest = view.as_ref().map(|body| (revision, body.clone()));
+                                if revision.section.index() >= self.section_count {
+                                    return Err(io::Error::new(io::ErrorKind::InvalidData, "undeclared dock section"));
+                                }
+                                if let Some(body) = &view {
+                                    latest.insert(revision.section, (revision, body.clone()));
+                                } else {
+                                    latest.remove(&revision.section);
+                                }
                                 self.mailbox.publish(Update::View(revision, view));
                             }
-                            HostEvent::Attention(active) => self.mailbox.attention(active && latest.is_some()),
+                            HostEvent::Attention(section, active) => {
+                                self.mailbox.attention(section, active && latest.contains_key(&section))
+                            }
+                            HostEvent::RegisterIcon(id, image) => {
+                                if icons.len() >= api::MAX_ICONS || !icons.insert(id) {
+                                    return Err(io::Error::new(
+                                        io::ErrorKind::InvalidData,
+                                        "too many or duplicate icon registrations",
+                                    ));
+                                }
+                                self.mailbox.icon(id, &image);
+                            }
                             HostEvent::Initialized => initialized = true,
                             HostEvent::Replied(_) => {}
                         }
@@ -463,7 +541,7 @@ impl Connection<'_> {
                     }
                     Event::Activate(revision, action)
                         if latest
-                            .as_ref()
+                            .get(&revision.section)
                             .is_some_and(|(_, view)| view.has_action(api::Action::Plugin(action))) =>
                     {
                         let now = tick();
@@ -513,6 +591,7 @@ default = true
             let control = Control {
                 events,
                 stopping: Stop::new().unwrap(),
+                environment: Mutex::default(),
                 settings: Mutex::new(Some(Values::from([("show".into(), settings::Value::Number(1))]))),
             };
             let connected = AtomicBool::new(true);
@@ -522,13 +601,14 @@ default = true
                 input: &input,
                 control: &control,
                 settings: declared,
+                section_count: 1,
                 connected: &connected,
                 epoch: 1,
             };
             for event in [
                 Event::Received(1, ready.clone()),
-                Event::SettingsChanged,
-                Event::SettingsChanged,
+                Event::ContextChanged,
+                Event::ContextChanged,
                 Event::Disconnected(1),
             ] {
                 control.events.send(event).unwrap();
@@ -588,12 +668,97 @@ default = true
     }
 
     #[test]
+    fn environment_is_sent_after_handshake_and_coalesces_changes() {
+        let (events, input) = mpsc::sync_channel(QUEUE);
+        let initial = api::Environment {
+            dark: true,
+            accent: [18, 40, 90],
+            edge: api::Edge::Bottom,
+            dpi: std::num::NonZeroU16::new(96).unwrap(),
+            language: api::Text::new("en-US").unwrap(),
+            reduced_motion: false,
+        };
+        let mut updated = initial.clone();
+        updated.dpi = std::num::NonZeroU16::new(144).unwrap();
+        updated.edge = api::Edge::Left;
+        let control = Control {
+            events,
+            stopping: Stop::new().unwrap(),
+            settings: Mutex::default(),
+            environment: Mutex::new(Some(initial.clone())),
+        };
+        for event in [
+            Event::ContextChanged,
+            Event::Received(1, Message::V01(api::Route::Initialized { id: api::Number::MIN })),
+            Event::ContextChanged,
+            Event::ContextChanged,
+            Event::ContextChanged,
+            Event::Disconnected(1),
+        ] {
+            control.events.send(event).unwrap();
+        }
+        let connected = AtomicBool::new(true);
+        let mailbox = Mailbox::new(HWND::default());
+        let connection = Connection {
+            mailbox: &mailbox,
+            input: &input,
+            control: &control,
+            settings: &[],
+            section_count: 2,
+            connected: &connected,
+            epoch: 1,
+        };
+
+        struct Output<'a> {
+            environment: &'a Mutex<Option<api::Environment>>,
+            update: Option<api::Environment>,
+            sent: Vec<Message>,
+        }
+        impl io::Write for Output<'_> {
+            fn write(&mut self, frame: &[u8]) -> io::Result<usize> {
+                let message = api::decode(frame).unwrap();
+                if matches!(message, Message::V01(api::Route::Environment(_)))
+                    && let Some(updated) = self.update.take()
+                {
+                    let mut current = self.environment.lock().unwrap();
+                    current.as_mut().unwrap().dpi = std::num::NonZeroU16::new(120).unwrap();
+                    *current = Some(updated);
+                }
+                self.sent.push(message);
+                Ok(frame.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut output = Output {
+            environment: &control.environment,
+            update: Some(updated.clone()),
+            sent: Vec::new(),
+        };
+        let error = connection
+            .exchange(Id::parse("test@wisp").unwrap(), Instant::now(), STARTUP, &mut output)
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+        assert!(matches!(output.sent[0], Message::V01(api::Route::Initialize { .. })));
+        assert_eq!(
+            output.sent[1..],
+            [
+                Message::V01(api::Route::Environment(initial)),
+                Message::V01(api::Route::Environment(updated)),
+            ]
+        );
+    }
+
+    #[test]
     fn startup_deadline_expires_without_a_response() {
         let (events, input) = mpsc::sync_channel(1);
         let control = Control {
             events,
             stopping: Stop::new().unwrap(),
             settings: Mutex::default(),
+            environment: Mutex::default(),
         };
         let connected = AtomicBool::new(true);
         let mailbox = Mailbox::new(HWND::default());
@@ -602,6 +767,7 @@ default = true
             input: &input,
             control: &control,
             settings: &[],
+            section_count: 1,
             connected: &connected,
             epoch: 1,
         };

@@ -1,25 +1,24 @@
 use super::*;
 
 pub const HEADER: usize = 4;
-/// The dock view is larger than a settings snapshot, whose maximum is
-/// 2 + 1 + MAX_SETTINGS * (2 + MAX_SETTING_KEY + 1 + 2 + MAX_SETTING_TEXT).
-/// Largest 0.1 payload: the version and route, revision, option tag, and a
-/// view with its largest tooltip and card, three app buttons and six menu items.
+/// Maximum 0.1 payload, including the version and route bytes.
 pub const MAX_FRAME: usize = 2
+    + 1
     + 8
     + 1
     + 2
     + MAX_TOOLTIP
     + CARD
     + 1
-    + MAX_BUTTONS * (1 + 2 + MAX_APP_ID + 3 + 3)
+    + MAX_BUTTONS * (ICON + 3 + 3)
     + 1
-    + MAX_MENU * (2 + MAX_LABEL + 3);
+    + MAX_MENU * (1 + 2 + MAX_LABEL + 1 + ICON + 3 + 2);
 
+const ICON: usize = 1 + 2 + MAX_APP_ID;
+const CARD: usize =
+    1 + (2 + MAX_TITLE) + (1 + 2 + MAX_TITLE) + (1 + 2 + MAX_APP_ID) + (1 + 1 + ART_BYTES) + (1 + ICON) + 3 + 3;
 const _: () = assert!(2 + 1 + MAX_SETTINGS * (2 + MAX_SETTING_KEY + 1 + 2 + MAX_SETTING_TEXT) <= MAX_FRAME);
-
-/// A card's tag, title, subtitle, app, image, glyph, click action and scroll action.
-const CARD: usize = 1 + (2 + MAX_TITLE) + (1 + 2 + MAX_TITLE) + (1 + 2 + MAX_APP_ID) + (1 + 1 + ART_BYTES) + 1 + 3 + 3;
+const _: () = assert!(2 + 2 + 1 + 1 + ICON_BYTES <= MAX_FRAME);
 
 pub fn payload_len(header: [u8; HEADER]) -> Result<usize, Error> {
     let value = u32::from_le_bytes(header);
@@ -47,15 +46,18 @@ pub fn decode(frame: &[u8]) -> Result<Message, Error> {
         },
         2 => Route::Initialized { id: input.number()? },
         3 => Route::DockView {
+            section: Section::new(input.byte()?).ok_or(Error::Count)?,
             revision: input.number()?,
             view: if input.boolean()? { Some(input.view()?) } else { None },
         },
         4 => Route::Activate {
+            section: Section::new(input.byte()?).ok_or(Error::Count)?,
             id: input.number()?,
             revision: input.number()?,
             action: input.short()?,
         },
         5 => Route::Activated {
+            section: Section::new(input.byte()?).ok_or(Error::Count)?,
             id: input.number()?,
             accepted: input.boolean()?,
         },
@@ -85,14 +87,43 @@ pub fn decode(frame: &[u8]) -> Result<Message, Error> {
             Route::Settings(settings)
         }
         7 => Route::Scroll {
+            section: Section::new(input.byte()?).ok_or(Error::Count)?,
             id: input.number()?,
             revision: input.number()?,
             action: input.short()?,
             notches: core::num::NonZeroI16::new(i16::from_le_bytes(input.fixed()?)).ok_or(Error::Number)?,
         },
         8 => Route::Attention {
+            section: Section::new(input.byte()?).ok_or(Error::Count)?,
             active: input.boolean()?,
         },
+        9 => Route::Environment(Environment {
+            dark: input.boolean()?,
+            accent: input.fixed()?,
+            edge: match input.byte()? {
+                0 => Edge::Bottom,
+                1 => Edge::Left,
+                2 => Edge::Right,
+                _ => return Err(Error::Tag),
+            },
+            dpi: core::num::NonZeroU16::new(input.short()?).ok_or(Error::Number)?,
+            language: input.text()?,
+            reduced_motion: input.boolean()?,
+        }),
+        10 => {
+            let id = input.short()?;
+            let format = match input.byte()? {
+                0 => IconFormat::Mask,
+                1 => IconFormat::Rgba,
+                _ => return Err(Error::Tag),
+            };
+            let side = usize::from(input.byte()?);
+            if !(1..=MAX_ICON_SIDE).contains(&side) {
+                return Err(Error::Count);
+            }
+            let image = IconImage::new(side, format, input.take(side * side * format.channels())?)?;
+            Route::RegisterIcon { id, image }
+        }
         _ => return Err(Error::Tag),
     };
     if !input.0.is_empty() {
@@ -140,40 +171,78 @@ pub fn encode(message: &Message, frame: &mut [u8]) -> Result<usize, Error> {
             output.byte(2)?;
             output.number(*id)?;
         }
-        Route::DockView { revision, view } => {
+        Route::DockView {
+            section,
+            revision,
+            view,
+        } => {
             output.byte(3)?;
+            output.byte(section.0)?;
             output.number(*revision)?;
             output.byte(u8::from(view.is_some()))?;
             if let Some(view) = view {
                 output.view(view)?;
             }
         }
-        Route::Activate { id, revision, action } => {
+        Route::Activate {
+            section,
+            id,
+            revision,
+            action,
+        } => {
             output.byte(4)?;
+            output.byte(section.0)?;
             output.number(*id)?;
             output.number(*revision)?;
             output.put(&action.to_le_bytes())?;
         }
-        Route::Activated { id, accepted } => {
+        Route::Activated { section, id, accepted } => {
             output.byte(5)?;
+            output.byte(section.0)?;
             output.number(*id)?;
             output.byte(u8::from(*accepted))?;
         }
         Route::Scroll {
+            section,
             id,
             revision,
             action,
             notches,
         } => {
             output.byte(7)?;
+            output.byte(section.0)?;
             output.number(*id)?;
             output.number(*revision)?;
             output.put(&action.to_le_bytes())?;
             output.put(&notches.get().to_le_bytes())?;
         }
-        Route::Attention { active } => {
+        Route::Attention { section, active } => {
             output.byte(8)?;
+            output.byte(section.0)?;
             output.byte(u8::from(*active))?;
+        }
+        Route::Environment(environment) => {
+            output.byte(9)?;
+            output.byte(u8::from(environment.dark))?;
+            output.put(&environment.accent)?;
+            output.byte(match environment.edge {
+                Edge::Bottom => 0,
+                Edge::Left => 1,
+                Edge::Right => 2,
+            })?;
+            output.put(&environment.dpi.get().to_le_bytes())?;
+            output.text(environment.language.as_str())?;
+            output.byte(u8::from(environment.reduced_motion))?;
+        }
+        Route::RegisterIcon { id, image } => {
+            output.byte(10)?;
+            output.put(&id.to_le_bytes())?;
+            output.byte(match image.format() {
+                IconFormat::Mask => 0,
+                IconFormat::Rgba => 1,
+            })?;
+            output.byte(image.side)?;
+            output.put(image.pixels())?;
         }
     }
     header.copy_from_slice(&(output.written as u32).to_le_bytes());
@@ -245,6 +314,30 @@ impl<'a> Input<'a> {
         }
     }
 
+    fn icon(&mut self) -> Result<Icon, Error> {
+        Ok(match self.byte()? {
+            0 => Icon::Music,
+            1 => Icon::Play,
+            2 => Icon::Pause,
+            3 => Icon::App(self.text()?),
+            4 => Icon::Previous,
+            5 => Icon::Next,
+            6 => Icon::Timer,
+            7 => Icon::Label(self.text()?),
+            8 => Icon::Custom(self.short()?),
+            9 => Icon::CustomAccent(self.short()?),
+            _ => return Err(Error::Tag),
+        })
+    }
+
+    fn optional_icon(&mut self) -> Result<Option<Icon>, Error> {
+        if self.boolean()? {
+            Ok(Some(self.icon()?))
+        } else {
+            Ok(None)
+        }
+    }
+
     fn card(&mut self) -> Result<Card, Error> {
         let title = self.text()?;
         let subtitle = if self.boolean()? { Some(self.text()?) } else { None };
@@ -263,11 +356,7 @@ impl<'a> Input<'a> {
             subtitle,
             app,
             art,
-            glyph: match self.byte()? {
-                0 => None,
-                1 => Some(CardGlyph::Timer),
-                _ => return Err(Error::Tag),
-            },
+            icon: self.optional_icon()?,
             action: self.action()?,
             scroll: self.scroll()?,
         })
@@ -282,17 +371,7 @@ impl<'a> Input<'a> {
         }
         let mut buttons = Buttons::default();
         for _ in 0..count {
-            let icon = match self.byte()? {
-                0 => Icon::Music,
-                1 => Icon::Play,
-                2 => Icon::Pause,
-                3 => Icon::App(self.text()?),
-                4 => Icon::Previous,
-                5 => Icon::Next,
-                6 => Icon::Timer,
-                7 => Icon::Label(self.text()?),
-                _ => return Err(Error::Tag),
-            };
+            let icon = self.icon()?;
             buttons.push(Button {
                 icon,
                 action: self.action()?,
@@ -305,9 +384,16 @@ impl<'a> Input<'a> {
         }
         let mut menu = Menu::default();
         for _ in 0..count {
-            menu.push(MenuItem {
-                label: self.text()?,
-                action: self.action()?.ok_or(Error::Tag)?,
+            menu.push(if self.boolean()? {
+                MenuItem::Item {
+                    label: self.text()?,
+                    icon: self.optional_icon()?,
+                    action: self.action()?.ok_or(Error::Tag)?,
+                    checked: self.boolean()?,
+                    disabled: self.boolean()?,
+                }
+            } else {
+                MenuItem::Separator
             })?;
         }
         let mut view = DockView::new(tooltip, buttons, menu)?;
@@ -369,6 +455,34 @@ impl Output<'_> {
         Ok(())
     }
 
+    fn icon(&mut self, icon: &Icon) -> Result<(), Error> {
+        match icon {
+            Icon::Music => self.byte(0),
+            Icon::Play => self.byte(1),
+            Icon::Pause => self.byte(2),
+            Icon::App(id) => {
+                self.byte(3)?;
+                self.text(id.as_str())
+            }
+            Icon::Previous => self.byte(4),
+            Icon::Next => self.byte(5),
+            Icon::Timer => self.byte(6),
+            Icon::Label(label) => {
+                self.byte(7)?;
+                self.text(label.as_str())
+            }
+            Icon::Custom(id) | Icon::CustomAccent(id) => {
+                self.byte(if matches!(icon, Icon::CustomAccent(_)) { 9 } else { 8 })?;
+                self.put(&id.to_le_bytes())
+            }
+        }
+    }
+
+    fn optional_icon(&mut self, icon: Option<&Icon>) -> Result<(), Error> {
+        self.byte(u8::from(icon.is_some()))?;
+        icon.map_or(Ok(()), |icon| self.icon(icon))
+    }
+
     fn card(&mut self, card: &Card) -> Result<(), Error> {
         self.text(card.title.as_str())?;
         self.optional(card.subtitle.as_ref().map(Text::as_str))?;
@@ -378,10 +492,7 @@ impl Output<'_> {
             self.byte(art.side() as u8)?;
             self.put(art.rgb())?;
         }
-        self.byte(match card.glyph {
-            None => 0,
-            Some(CardGlyph::Timer) => 1,
-        })?;
+        self.optional_icon(card.icon.as_ref())?;
         self.action(card.action)?;
         self.scroll(card.scroll)
     }
@@ -394,29 +505,29 @@ impl Output<'_> {
         }
         self.byte(view.buttons().len() as u8)?;
         for button in view.buttons() {
-            match &button.icon {
-                Icon::Music => self.byte(0)?,
-                Icon::Play => self.byte(1)?,
-                Icon::Pause => self.byte(2)?,
-                Icon::App(id) => {
-                    self.byte(3)?;
-                    self.text(id.as_str())?;
-                }
-                Icon::Previous => self.byte(4)?,
-                Icon::Next => self.byte(5)?,
-                Icon::Timer => self.byte(6)?,
-                Icon::Label(label) => {
-                    self.byte(7)?;
-                    self.text(label.as_str())?;
-                }
-            }
+            self.icon(&button.icon)?;
             self.action(button.action)?;
             self.scroll(button.scroll)?;
         }
         self.byte(view.menu.len() as u8)?;
         for item in &*view.menu {
-            self.text(item.label.as_str())?;
-            self.action(Some(item.action))?;
+            match item {
+                MenuItem::Separator => self.byte(0)?,
+                MenuItem::Item {
+                    label,
+                    icon,
+                    action,
+                    checked,
+                    disabled,
+                } => {
+                    self.byte(1)?;
+                    self.text(label.as_str())?;
+                    self.optional_icon(icon.as_ref())?;
+                    self.action(Some(*action))?;
+                    self.byte(u8::from(*checked))?;
+                    self.byte(u8::from(*disabled))?;
+                }
+            }
         }
         Ok(())
     }

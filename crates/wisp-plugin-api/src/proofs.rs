@@ -18,6 +18,12 @@ fn number() -> Number {
     Number::new(value).unwrap()
 }
 
+fn section() -> Section {
+    let index: u8 = kani::any();
+    kani::assume((index as usize) < MAX_SECTIONS);
+    Section::new(index).unwrap()
+}
+
 fn round_trip<const N: usize>(message: Message) {
     let mut output = [0; N];
     let len = encode(&message, &mut output).ok().unwrap();
@@ -35,7 +41,8 @@ fn initialized_round_trip() {
 #[kani::proof]
 #[kani::unwind(12)]
 fn activate_round_trip() {
-    round_trip::<24>(Message::V01(Route::Activate {
+    round_trip::<25>(Message::V01(Route::Activate {
+        section: section(),
         id: number(),
         revision: number(),
         action: kani::any(),
@@ -45,7 +52,8 @@ fn activate_round_trip() {
 #[kani::proof]
 #[kani::unwind(12)]
 fn activated_round_trip() {
-    round_trip::<15>(Message::V01(Route::Activated {
+    round_trip::<16>(Message::V01(Route::Activated {
+        section: section(),
         id: number(),
         accepted: kani::any(),
     }));
@@ -56,7 +64,8 @@ fn activated_round_trip() {
 fn scroll_round_trip() {
     let steps: i16 = kani::any();
     kani::assume(steps != 0);
-    round_trip::<26>(Message::V01(Route::Scroll {
+    round_trip::<27>(Message::V01(Route::Scroll {
+        section: section(),
         id: number(),
         revision: number(),
         action: kani::any(),
@@ -68,8 +77,11 @@ fn scroll_round_trip() {
 #[kani::unwind(12)]
 fn attention_round_trip() {
     let active: bool = kani::any();
-    round_trip::<7>(Message::V01(Route::Attention { active }));
-    let invalid = [3, 0, 0, 0, 1, 8, 2];
+    round_trip::<8>(Message::V01(Route::Attention {
+        section: section(),
+        active,
+    }));
+    let invalid = [4, 0, 0, 0, 1, 8, 0, 2];
     assert!(matches!(decode(&invalid), Err(Error::Tag)));
 }
 
@@ -109,6 +121,7 @@ fn lifecycle_generation_and_single_disposition() {
     ));
     let view = || {
         Message::V01(Route::DockView {
+            section: Section::FIRST,
             revision: Number::MIN,
             view: None,
         })
@@ -123,7 +136,13 @@ fn lifecycle_generation_and_single_disposition() {
     let Message::V01(Route::Activate { id, .. }) = action else {
         unreachable!()
     };
-    let reply = || Message::V01(Route::Activated { id, accepted: true });
+    let reply = || {
+        Message::V01(Route::Activated {
+            section: Section::FIRST,
+            id,
+            accepted: true,
+        })
+    };
     assert!(matches!(host.activate(revision, 0, 5, 10), Ok(None)));
     let case: u8 = kani::any();
     kani::assume(case < 3);
@@ -173,6 +192,7 @@ fn companion_rejects_duplicate_and_expired_requests() {
     let target = number();
     let action = || {
         Message::V01(Route::Activate {
+            section: Section::FIRST,
             id: request,
             revision: target,
             action: 1,
@@ -184,4 +204,93 @@ fn companion_rejects_duplicate_and_expired_requests() {
     );
     assert!(plugin.reply(7, request, true).is_ok());
     assert!(matches!(plugin.received(7, 8, "a@b", action()), Err(Error::State)));
+}
+
+#[kani::proof]
+#[kani::unwind(8)]
+fn environment_round_trip() {
+    let edge: u8 = kani::any();
+    kani::assume(edge < 3);
+    let dpi: u16 = kani::any();
+    kani::assume(dpi != 0);
+    round_trip::<18>(Message::V01(Route::Environment(Environment {
+        dark: kani::any(),
+        accent: kani::any(),
+        edge: [Edge::Bottom, Edge::Left, Edge::Right][edge as usize],
+        dpi: core::num::NonZeroU16::new(dpi).unwrap(),
+        language: Text::new("en").unwrap(),
+        reduced_motion: kani::any(),
+    })));
+}
+
+#[kani::proof]
+#[kani::unwind(8)]
+fn register_icon_round_trip() {
+    let id = kani::any();
+    let alpha = kani::any();
+    round_trip::<11>(Message::V01(Route::RegisterIcon {
+        id,
+        image: IconImage::new(1, IconFormat::Mask, &[alpha]).unwrap(),
+    }));
+    let pixel: [u8; 4] = kani::any();
+    let image = IconImage::new(1, IconFormat::Rgba, &pixel);
+    if pixel[..3].iter().any(|channel| *channel > pixel[3]) {
+        assert!(matches!(image, Err(Error::Number)));
+    } else {
+        round_trip::<14>(Message::V01(Route::RegisterIcon {
+            id,
+            image: image.unwrap(),
+        }));
+    }
+}
+
+#[kani::proof]
+#[kani::unwind(12)]
+fn empty_view_round_trip() {
+    round_trip::<16>(Message::V01(Route::DockView {
+        section: section(),
+        revision: number(),
+        view: None,
+    }));
+}
+
+#[kani::proof]
+#[kani::unwind(12)]
+fn section_revisions_are_independent() {
+    let mut host = Host::starting(1, 10);
+    host.connected(0, fixture_id()).ok().unwrap();
+    host.received(1, 1, Message::V01(Route::Initialized { id: Number::MIN }))
+        .ok()
+        .unwrap();
+    let first = section();
+    let second = section();
+    kani::assume(first != second);
+    let revision = number();
+    let view = |section| {
+        Message::V01(Route::DockView {
+            section,
+            revision,
+            view: None,
+        })
+    };
+    let HostEvent::View(observed, _) = host.received(1, 2, view(first)).ok().unwrap() else {
+        unreachable!()
+    };
+    assert!(matches!(host.received(1, 3, view(second)), Ok(HostEvent::View(..))));
+    assert!(matches!(host.received(1, 3, view(first)), Err(Error::State)));
+    assert!(
+        matches!(host.activate(observed, 9, 4, 10), Ok(Some(Message::V01(Route::Activate { section, .. }))) if section == first)
+    );
+    assert!(matches!(
+        host.received(
+            1,
+            5,
+            Message::V01(Route::Activated {
+                section: second,
+                id: Number::new(2).unwrap(),
+                accepted: true,
+            })
+        ),
+        Err(Error::State)
+    ));
 }

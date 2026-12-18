@@ -29,13 +29,22 @@ impl Packet {
                 plugin: PluginId::parse(ID).unwrap(),
             },
             Self::InitAck(id) => Route::Initialized { id },
-            Self::View(revision) => Route::DockView { revision, view: None },
+            Self::View(revision) => Route::DockView {
+                section: wisp_plugin_api::Section::FIRST,
+                revision,
+                view: None,
+            },
             Self::Call(id, revision) => Route::Activate {
+                section: wisp_plugin_api::Section::FIRST,
                 id,
                 revision,
                 action: 1,
             },
-            Self::Ack(id) => Route::Activated { id, accepted: true },
+            Self::Ack(id) => Route::Activated {
+                section: wisp_plugin_api::Section::FIRST,
+                id,
+                accepted: true,
+            },
         })
     }
 
@@ -44,13 +53,22 @@ impl Packet {
         match route {
             Route::Initialize { id, .. } => Self::Init(id),
             Route::Initialized { id } => Self::InitAck(id),
-            Route::DockView { revision, view: None } => Self::View(revision),
+            Route::DockView {
+                section: wisp_plugin_api::Section::FIRST,
+                revision,
+                view: None,
+            } => Self::View(revision),
             Route::Activate {
+                section: wisp_plugin_api::Section::FIRST,
                 id,
                 revision,
                 action: 1,
             } => Self::Call(id, revision),
-            Route::Activated { id, accepted: true } => Self::Ack(id),
+            Route::Activated {
+                section: wisp_plugin_api::Section::FIRST,
+                id,
+                accepted: true,
+            } => Self::Ack(id),
             _ => panic!("unexpected fixture route"),
         }
     }
@@ -267,7 +285,9 @@ impl Model for Scenario {
                     let event = plugin.received(state.now, state.now + 2, ID, packet.wire()).unwrap();
                     state.reply = Some(match event {
                         PluginEvent::Initialize(id) | PluginEvent::Activate { id, .. } => id,
-                        PluginEvent::Settings(_) | PluginEvent::Scroll { .. } => return None,
+                        PluginEvent::Settings(_) | PluginEvent::Environment(_) | PluginEvent::Scroll { .. } => {
+                            return None;
+                        }
                     });
                 }
             }
@@ -294,7 +314,7 @@ impl Model for Scenario {
                         HostEvent::View(revision, _) => state.seen = Some(revision),
                         HostEvent::Replied(outcome) => state.terminal(from, outcome),
                         HostEvent::Initialized => {}
-                        HostEvent::Attention(_) => return None,
+                        HostEvent::Attention(..) | HostEvent::RegisterIcon(..) => return None,
                     }
                 }
             }

@@ -2,7 +2,7 @@ name: Plugin protocol
 
 on:
   push:
-    branches: [main, feat/plugins, feat/focus-plugin]
+    branches: [main, feat/plugins, feat/focus-plugin, feat/plugin-foundation]
   pull_request:
   workflow_dispatch:
 
@@ -27,6 +27,10 @@ jobs:
           - activated_round_trip
           - scroll_round_trip
           - attention_round_trip
+          - environment_round_trip
+          - register_icon_round_trip
+          - empty_view_round_trip
+          - section_revisions_are_independent
           - companion_rejects_duplicate_and_expired_requests
           - checked_text_validates_every_two_byte_input
           - lifecycle_generation_and_single_disposition
@@ -55,7 +59,7 @@ jobs:
       - uses: actions/checkout@v4
       - run: rustup toolchain install nightly --profile minimal
       - run: cargo +stable install cargo-fuzz --locked
-      - run: cargo +nightly fuzz run decode -- -max_total_time=60 -max_len=2048
+      - run: cargo +nightly fuzz run decode -- -max_total_time=60 -max_len=21000
         working-directory: crates/wisp-plugin-api
 
   windows-supervisor:

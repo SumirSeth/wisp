@@ -945,8 +945,8 @@ pub struct MaterialKey(
     pub crate::config::Backdrop,
     pub Option<Tint>,
     pub bool,
-    /// The highlight color, so a new one repaints with a new palette.
-    pub Option<u32>,
+    /// The effective highlight colour, including the Windows accent.
+    pub u32,
     /// The transparency, likewise.
     pub u32,
 );
@@ -958,7 +958,7 @@ impl MaterialKey {
             backdrop,
             tint,
             transparency_available(),
-            highlight(),
+            accent_for(dark),
             transparency(),
         )
     }
@@ -972,16 +972,16 @@ pub unsafe fn filter_broadcast(
 ) -> Option<u32> {
     use windows::Win32::UI::WindowsAndMessaging::*;
     if msg == WM_SETTINGCHANGE {
-        let immersive = if lp.0 == 0 {
-            false
+        let name = if lp.0 == 0 {
+            None
         } else {
-            unsafe {
-                windows::core::PCWSTR(lp.0 as _)
-                    .to_string()
-                    .is_ok_and(|name| name == "ImmersiveColorSet")
-            }
+            unsafe { windows::core::PCWSTR(lp.0 as _).to_string().ok() }
         };
-        setting_message(wp.0, immersive)
+        if name.as_deref().is_some_and(|name| name.eq_ignore_ascii_case("intl")) {
+            Some(WM_SETTINGCHANGE)
+        } else {
+            setting_message(wp.0, name.as_deref() == Some("ImmersiveColorSet"))
+        }
     } else if msg == WM_POWERBROADCAST && wp.0 != PBT_APMPOWERSTATUSCHANGE as usize {
         // Only a power status change can be battery saver turning on or off.
         None

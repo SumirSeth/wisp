@@ -10,7 +10,7 @@ use crate::theme::Palette;
 use crate::tray_host::Key;
 use crate::util::with_utf16;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Instant;
 use windows::Win32::Foundation::{D2DERR_RECREATE_TARGET, HWND, RECT};
 use windows::Win32::Graphics::Direct2D::{Common::*, *};
@@ -46,8 +46,15 @@ struct Target {
     /// Notification-area icons, by their tray identity.
     tray: HashMap<Key, (Arc<IconPixels>, ID2D1Bitmap)>,
     /// Card images, by plugin and view revision.
-    art: HashMap<crate::plugins::Id, (crate::plugins::Revision, ID2D1BitmapBrush)>,
+    art: HashMap<crate::plugins::SectionKey, (crate::plugins::Revision, ID2D1BitmapBrush)>,
+    plugin_icons: HashMap<(crate::plugins::Id, u16, bool), PluginBitmap>,
     size: D2D_SIZE_U,
+}
+
+struct PluginBitmap {
+    source: Weak<crate::plugins::Bitmap>,
+    tint: [u8; 3],
+    bitmap: ID2D1Bitmap,
 }
 
 struct Formats {
@@ -404,6 +411,19 @@ impl Renderer {
         Ok(width)
     }
 
+    pub fn prune_plugin_assets(&mut self, plugins: &crate::plugins::Host) {
+        for target in self.target.iter_mut().chain(self.shared_target.iter_mut()) {
+            target
+                .art
+                .retain(|key, (revision, _)| plugins.view(*key).is_some_and(|view| view.revision == *revision));
+            target.plugin_icons.retain(|&(plugin, id, _), cached| {
+                plugins
+                    .icon(plugin, id)
+                    .is_some_and(|bitmap| cached.source.as_ptr() == Arc::as_ptr(bitmap))
+            });
+        }
+    }
+
     pub fn draw(&mut self, hwnd: HWND, frame: &Frame) -> Result<()> {
         self.update_formats(frame.layout_scale)?;
         self.ensure_side_time(frame)?;
@@ -424,6 +444,7 @@ impl Renderer {
                 shield_bitmap: None,
                 tray: HashMap::new(),
                 art: HashMap::new(),
+                plugin_icons: HashMap::new(),
                 size: D2D_SIZE_U::default(),
             });
         }
@@ -977,6 +998,7 @@ impl Renderer {
                     shield_bitmap: None,
                     tray: HashMap::new(),
                     art: HashMap::new(),
+                    plugin_icons: HashMap::new(),
                     size,
                 });
             }
@@ -1643,77 +1665,141 @@ fn draw_plugin_button(
     target: &mut Target,
     formats: &Formats,
     frame: &Frame,
+    key: crate::plugins::SectionKey,
     button: &wisp_plugin_api::Button,
-    left: f32,
-    right: f32,
+    bounds: (f32, f32),
+) -> Result<()> {
+    let (left, right) = bounds;
+    let scale = frame.layout_scale;
+    let opacity = if button.action.is_some() || button.scroll.is_some() {
+        1.0
+    } else {
+        0.35
+    };
+    draw_plugin_icon(
+        target,
+        formats,
+        frame,
+        key,
+        &button.icon,
+        rect(left, TILE_TOP * scale, right, TILE_BOTTOM * scale),
+        opacity,
+    )
+}
+
+fn draw_plugin_icon(
+    target: &mut Target,
+    formats: &Formats,
+    frame: &Frame,
+    key: crate::plugins::SectionKey,
+    icon: &wisp_plugin_api::Icon,
+    bounds: D2D_RECT_F,
+    opacity: f32,
 ) -> Result<()> {
     use wisp_plugin_api::Icon;
-    let scale = frame.layout_scale;
-    let top = TILE_TOP * scale;
-    let bottom = TILE_BOTTOM * scale;
-    if let Icon::App(id) = &button.icon {
-        // Only use icons Wisp already knows. Never resolve a path from a view.
-        let pixels = frame.icons.get_key_value(id.as_str()).or_else(|| {
+    let half = 9.0 * frame.layout_scale;
+    let x = frame.snap((bounds.left + bounds.right) / 2.0 - half);
+    let y = frame.snap((bounds.top + bounds.bottom) / 2.0 - half);
+    let icon_rect = rect(x, y, x + 2.0 * half, y + 2.0 * half);
+    if let Icon::App(id) = icon {
+        // Resolve only icons the host already knows.
+        if let Some((key, pixels)) = frame.icons.get_key_value(id.as_str()).or_else(|| {
             frame
                 .icons
                 .iter()
                 .find(|(key, _)| key.eq_ignore_ascii_case(id.as_str()))
-        });
-        if let Some((key, pixels)) = pixels {
-            let half = 9.0 * scale;
-            let x = frame.snap((left + right) / 2.0 - half);
-            let y = frame.snap((top + bottom) / 2.0 - half);
-            return draw_app_bitmap(
-                target,
-                Some(key),
-                pixels,
-                rect(x, y, x + 2.0 * half, y + 2.0 * half),
-                1.0,
-            );
+        }) {
+            return draw_app_bitmap(target, Some(key), pixels, icon_rect, opacity);
         }
     }
-    if let Icon::Label(label) = &button.icon {
-        unsafe { target.brush.SetColor(&frame.palette.accent) };
-        text(
-            &target.rt,
-            &target.brush,
-            &formats.value,
-            label.as_str(),
-            rect(left, top, right, bottom),
-        );
+    if let Icon::Custom(id) | Icon::CustomAccent(id) = icon
+        && let Some(source) = frame.plugins.icon(key.plugin(), *id)
+    {
+        let accent = matches!(icon, Icon::CustomAccent(_));
+        let tint = if accent {
+            frame.palette.accent
+        } else {
+            frame.palette.icon
+        };
+        let rgb = if source.mask {
+            [tint.r, tint.g, tint.b].map(|channel| (channel * 255.0).round() as u8)
+        } else {
+            [0; 3]
+        };
+        let cache_key = (key.plugin(), *id, accent && source.mask);
+        if target
+            .plugin_icons
+            .get(&cache_key)
+            .is_none_or(|cached| cached.tint != rgb || cached.source.as_ptr() != Arc::as_ptr(source))
+        {
+            let bitmap = plugin_bitmap(&target.rt, source.side, &source.bgra(rgb))?;
+            target.plugin_icons.insert(
+                cache_key,
+                PluginBitmap {
+                    source: Arc::downgrade(source),
+                    tint: rgb,
+                    bitmap,
+                },
+            );
+        }
+        unsafe {
+            target.rt.DrawBitmap(
+                &target.plugin_icons[&cache_key].bitmap,
+                Some(&icon_rect),
+                opacity * if source.mask { tint.a } else { 1.0 },
+                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                None,
+            );
+        }
         return Ok(());
     }
-    // Filled play and pause, as in the Windows media controls.
-    let glyph = match &button.icon {
-        Icon::Music | Icon::App(_) => "\u{E8D6}",
+    let (label, format, color) = match icon {
+        Icon::Label(label) => (label.as_str(), &formats.value, frame.palette.accent),
+        _ => (plugin_glyph(icon), &formats.chevron, frame.palette.icon),
+    };
+    unsafe {
+        target.brush.SetColor(&D2D1_COLOR_F {
+            a: color.a * opacity,
+            ..color
+        })
+    };
+    text(&target.rt, &target.brush, format, label, bounds);
+    Ok(())
+}
+
+pub(super) fn plugin_glyph(icon: &wisp_plugin_api::Icon) -> &str {
+    use wisp_plugin_api::Icon;
+    match icon {
         Icon::Play => "\u{F5B0}",
         Icon::Pause => "\u{F8AE}",
         Icon::Previous => "\u{F8AC}",
         Icon::Next => "\u{F8AD}",
-        Icon::Timer => TIMER_GLYPH,
-        Icon::Label(_) => unreachable!(),
-    };
-    // A button the app does not allow right now stays in place, dimmed.
-    let color = if button.action.is_some() {
-        frame.palette.icon
-    } else {
-        D2D1_COLOR_F {
-            a: frame.palette.icon.a * 0.35,
-            ..frame.palette.icon
-        }
-    };
-    unsafe { target.brush.SetColor(&color) };
-    text(
-        &target.rt,
-        &target.brush,
-        &formats.chevron,
-        glyph,
-        rect(left, top, right, bottom),
-    );
-    Ok(())
+        Icon::Timer => "\u{E916}",
+        Icon::Label(label) => label.as_str(),
+        _ => "\u{E8D6}",
+    }
 }
 
-const TIMER_GLYPH: &str = "\u{E916}";
+fn plugin_bitmap(rt: &ID2D1HwndRenderTarget, side: u32, bgra: &[u8]) -> Result<ID2D1Bitmap> {
+    unsafe {
+        rt.CreateBitmap(
+            D2D_SIZE_U {
+                width: side,
+                height: side,
+            },
+            Some(bgra.as_ptr().cast()),
+            side * 4,
+            &D2D1_BITMAP_PROPERTIES {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+            },
+        )
+    }
+}
 
 /// A plugin's card: its image, then a title over a quieter second line. Down
 /// a side only the image fits.
@@ -1722,7 +1808,7 @@ fn draw_plugin_card(
     target: &mut Target,
     formats: &Formats,
     frame: &Frame,
-    id: crate::plugins::Id,
+    id: crate::plugins::SectionKey,
     view: &crate::plugins::View,
     card: &wisp_plugin_api::Card,
     left: f32,
@@ -1753,31 +1839,17 @@ fn draw_plugin_card(
             target.brush.SetColor(&D2D1_COLOR_F { a: 0.08, ..p.text });
             target.rt.FillRoundedRectangle(&corner, &target.brush);
         }
-        let known = card.app.as_ref().and_then(|app| {
-            frame.icons.get_key_value(app.as_str()).or_else(|| {
-                frame
-                    .icons
-                    .iter()
-                    .find(|(key, _)| key.eq_ignore_ascii_case(app.as_str()))
-            })
-        });
-        if let Some((key, pixels)) = known {
-            let inset = (side - 20.0 * scale) / 2.0;
-            let icon = rect(
-                frame.snap(x + inset),
-                frame.snap(y + inset),
-                frame.snap(x + side - inset),
-                frame.snap(y + side - inset),
-            );
-            draw_app_bitmap(target, Some(key), pixels, icon, 1.0)?;
-        } else {
-            unsafe { target.brush.SetColor(&p.icon) };
-            let glyph = match card.glyph {
-                Some(wisp_plugin_api::CardGlyph::Timer) => TIMER_GLYPH,
-                None => "\u{E8D6}",
-            };
-            text(&target.rt, &target.brush, &formats.chevron, glyph, area);
-        }
+        use wisp_plugin_api::Icon;
+        let fallback = card.app.clone().map_or(Icon::Music, Icon::App);
+        draw_plugin_icon(
+            target,
+            formats,
+            frame,
+            id,
+            card.icon.as_ref().unwrap_or(&fallback),
+            area,
+            1.0,
+        )?;
     }
     if frame.edge.vertical() {
         return Ok(());
@@ -1822,7 +1894,7 @@ const ART_INSET: f32 = 5.0;
 /// The card image's brush, rebuilt when its view changes.
 fn art_brush<'a>(
     target: &'a mut Target,
-    id: crate::plugins::Id,
+    id: crate::plugins::SectionKey,
     revision: crate::plugins::Revision,
     art: &wisp_plugin_api::Art,
 ) -> Result<&'a ID2D1BitmapBrush> {
@@ -2004,7 +2076,7 @@ fn draw_status(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
                     (Some(card), 0) => draw_plugin_card(target, formats, frame, id, view, card, left, right)?,
                     (_, index) => {
                         if let Some(button) = view.body.buttons().get(index - card) {
-                            draw_plugin_button(target, formats, frame, button, left, right)?;
+                            draw_plugin_button(target, formats, frame, id, button, (left, right))?;
                         }
                     }
                 }

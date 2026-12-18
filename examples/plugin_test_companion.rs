@@ -47,8 +47,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => break,
             Err(error) => return Err(error.into()),
         };
-        let PluginEvent::Activate { id, action, current } = protocol.received(0, 100, "fixture@wisp", command)? else {
-            return Err("expected activate".into());
+        let (id, action, current) = match protocol.received(0, 100, "fixture@wisp", command)? {
+            PluginEvent::Activate {
+                id, action, current, ..
+            } => (id, action, current),
+            PluginEvent::Environment(_) => continue,
+            _ => return Err("expected activate".into()),
         };
         if current && action == 1 {
             // Exit mid-request to test crash recovery.

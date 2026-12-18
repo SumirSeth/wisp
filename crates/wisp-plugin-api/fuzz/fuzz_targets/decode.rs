@@ -15,14 +15,23 @@ fuzz_target!(|input: &[u8]| {
         check(&frame[..len]);
         frame[HEADER] = 1;
         check(&frame[..len]);
-        // Reach the new fixed-width payloads with arbitrary field values.
-        let route = match input.len() {
-            22 => 7,
-            3 => 8,
-            _ => return,
-        };
-        frame[HEADER + 1] = route;
-        check(&frame[..len]);
+        // Exercise each parser even when mutations never generate its route tag.
+        for route in 1..=10 {
+            frame[HEADER + 1] = route;
+            check(&frame[..len]);
+        }
+        // Supply valid framing and a bounded side to reach the icon pixel checks.
+        for (tag, channels) in [(0, 1), (1, 4)] {
+            let side = input[0] as usize % wisp_plugin_api::MAX_ICON_SIDE + 1;
+            let pixel_len = side * side * channels;
+            if let Some(pixels) = input.get(..pixel_len) {
+                let payload = 6 + pixel_len;
+                frame[..HEADER].copy_from_slice(&(payload as u32).to_le_bytes());
+                frame[HEADER..HEADER + 6].copy_from_slice(&[1, 10, input[0], input[1], tag, side as u8]);
+                frame[HEADER + 6..HEADER + payload].copy_from_slice(pixels);
+                check(&frame[..HEADER + payload]);
+            }
+        }
     }
 });
 

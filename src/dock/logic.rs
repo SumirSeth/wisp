@@ -1453,7 +1453,7 @@ pub enum Section {
     Status,
     Icon(StatusItem),
     Clock,
-    Plugin(crate::plugins::Id),
+    Plugin(crate::plugins::SectionKey),
 }
 
 pub const DEFAULT_ORDER: [Section; 9] = [
@@ -1490,7 +1490,7 @@ pub fn section_order<'a>(names: impl IntoIterator<Item = &'a str>) -> Vec<Sectio
         DEFAULT_ORDER
             .into_iter()
             .find(|section| section.name() == name)
-            .or_else(|| crate::plugins::Id::parse(name).map(Section::Plugin))
+            .or_else(|| crate::plugins::SectionKey::parse(name).map(Section::Plugin))
     }) {
         if !order.contains(&section) {
             order.push(section);
@@ -1803,13 +1803,13 @@ impl RowLayout<'_> {
     /// How far a part runs along the dock: its own width across the bottom
     /// and for the tray down a side, one band for the other side parts.
     /// Whether the plugin section starts with a card.
-    pub fn has_card(self, id: crate::plugins::Id) -> bool {
+    pub fn has_card(self, id: crate::plugins::SectionKey) -> bool {
         self.plugins.iter().any(|slots| slots.id == id && slots.card)
     }
 
     /// DIPs from a plugin section's start to its part `index`; past the last
     /// part, the section's width.
-    fn plugin_offset(self, id: crate::plugins::Id, index: u8) -> f32 {
+    fn plugin_offset(self, id: crate::plugins::SectionKey, index: u8) -> f32 {
         let parts = self
             .plugins
             .iter()
@@ -2233,7 +2233,7 @@ pub enum Part {
     Status,
     Icon(StatusItem),
     Clock,
-    Plugin(crate::plugins::Id, u8),
+    Plugin(crate::plugins::SectionKey, u8),
 }
 
 impl Part {
@@ -3137,9 +3137,15 @@ mod tests {
 
     #[test]
     fn plugin_sections_share_layout_hits_and_reorder_on_every_edge() {
-        let media = crate::plugins::Id::parse("media@wisp").unwrap();
-        let missing = crate::plugins::Id::parse("missing@wisp").unwrap();
-        let mut order = section_order(["apps", "missing@wisp", "media@wisp", "media@wisp", "clock"]);
+        let media = crate::plugins::SectionKey::parse("plugin:media@wisp/main").unwrap();
+        let missing = crate::plugins::SectionKey::parse("plugin:missing@wisp/main").unwrap();
+        let mut order = section_order([
+            "apps",
+            "plugin:missing@wisp/main",
+            "plugin:media@wisp/main",
+            "plugin:media@wisp/main",
+            "clock",
+        ]);
         let section = Section::Plugin(media);
         assert_eq!(order.iter().filter(|&&item| item == section).count(), 1);
         assert!(order.contains(&Section::Plugin(missing)));
@@ -3185,7 +3191,7 @@ mod tests {
             }
         }
         move_section(&mut order, section, Section::Launcher);
-        assert_eq!(order[0].name(), "media@wisp");
+        assert_eq!(order[0].name(), "plugin:media@wisp/main");
         assert_eq!(section_order(order.iter().map(Section::name)), order);
     }
 

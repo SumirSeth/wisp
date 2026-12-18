@@ -311,25 +311,20 @@ impl Item {
 /// keeps painting and updating, and Windows can't reenter a borrowed state.
 enum Outside {
     AppMenu(Box<AppMenu>),
-    PluginMenu(
-        crate::plugins::Id,
-        crate::plugins::Revision,
-        Vec<wisp_plugin_api::MenuItem>,
-    ),
-    Chevron {
-        owner: HWND,
-    },
-    QuickLink {
-        point: POINT,
-        edge: logic::Edge,
-    },
+    PluginMenu(crate::plugins::SectionKey, crate::plugins::Revision, menu::PluginMenu),
+    Chevron { owner: HWND },
+    QuickLink { point: POINT, edge: logic::Edge },
     Launch(Launch),
 }
 
 /// What a menu choice asks of the dock's state afterwards.
 enum AfterMenu {
     TogglePin(String),
-    Plugin(crate::plugins::Id, crate::plugins::Revision, wisp_plugin_api::Action),
+    Plugin(
+        crate::plugins::SectionKey,
+        crate::plugins::Revision,
+        wisp_plugin_api::Action,
+    ),
 }
 
 impl Outside {
@@ -337,7 +332,7 @@ impl Outside {
         match self {
             Outside::AppMenu(menu) => (*menu).track(hwnd),
             Outside::PluginMenu(id, revision, items) => {
-                menu::track_plugin(hwnd, &items).map(|action| AfterMenu::Plugin(id, revision, action))
+                items.track(hwnd).map(|action| AfterMenu::Plugin(id, revision, action))
             }
             Outside::Chevron { owner } => {
                 chevron_track(hwnd, owner);
@@ -925,18 +920,31 @@ pub struct DockConfig {
     margin: f32,
     edge: logic::Edge,
 }
+fn configured_screen_bounds(screen: &ScreenChoice, autohide: bool) -> Option<RECT> {
+    match screen {
+        ScreenChoice::Pointer if autohide => None,
+        ScreenChoice::Named(id) => crate::screens::find(id)
+            .map(|screen| screen.bounds)
+            .or_else(crate::screens::main),
+        _ => crate::screens::main(),
+    }
+}
+
+fn append_plugin_sections(order: &mut Vec<logic::Section>, slots: &[crate::plugins::Slots]) {
+    for slot in slots {
+        let section = logic::Section::Plugin(slot.id);
+        if !order.contains(&section) {
+            order.push(section);
+        }
+    }
+}
+
 impl From<&crate::config::Config> for DockConfig {
     fn from(config: &crate::config::Config) -> Self {
         let placement = logic::StatusPlacement::new(&config.dock_status_group, &config.dock_status_icons);
-        let mut order = logic::section_order(config.dock_order.iter().map(String::as_str));
+        let order = logic::section_order(config.dock_order.iter().map(String::as_str));
         let (plugins, presenters) =
             crate::plugins::resolve(&config.plugins, &config.plugin_settings, &crate::util::data_path());
-        for id in crate::plugins::enabled_ids(&plugins) {
-            let section = logic::Section::Plugin(id);
-            if !order.contains(&section) {
-                order.push(section);
-            }
-        }
         let size = (config.dock_icon_size as f32).clamp(logic::MIN_APP_ICON_SIZE, logic::MAX_APP_ICON_SIZE);
         let mode = config.window_list;
         let search = config.dock_search_button;
@@ -1550,6 +1558,8 @@ impl Dock {
         plugins.retarget(self.hwnd);
         self.update(Some("restore_plugins"), |s| {
             s.plugins = plugins;
+            append_plugin_sections(&mut s.order, s.plugins.sections());
+            s.sync_plugin_environment();
             s.layout_stale = true;
         });
     }
@@ -1561,7 +1571,7 @@ impl Dock {
             win_number_keys,
             clock_zones,
             placement,
-            order,
+            mut order,
             plugins,
             plugin_settings,
             size,
@@ -1593,14 +1603,32 @@ impl Dock {
             let mut plugins = plugins;
             if let Some((id, _)) = &still {
                 // The still view stands in for the companion.
-                plugins.remove(id.as_str());
+                plugins.remove(id.plugin().as_str());
+            }
+            if crate::plugins::enabled_ids(&plugins).next().is_some() && !crate::plugins::disabled() {
+                let bounds = configured_screen_bounds(&screen, autohide);
+                let monitor = unsafe {
+                    if let Some(bounds) = bounds {
+                        MonitorFromRect(&bounds, MONITOR_DEFAULTTOPRIMARY)
+                    } else {
+                        MonitorFromPoint(cursor_pos().unwrap_or_default(), MONITOR_DEFAULTTOPRIMARY)
+                    }
+                };
+                s.set_plugin_environment(edge, s.plugin_monitor_dpi(monitor));
             }
             let mut plugins_changed = s
                 .plugins
                 .configure(s.hwnd, &plugins, plugin_settings, crate::util::data_path);
             if let Some((id, view)) = still {
                 plugins_changed |= s.plugins.show_still(id, view);
+                if let Some((id, view, [mask, color])) = mock::media_status() {
+                    s.plugins.still_icon(id.plugin(), 1, &mask);
+                    s.plugins.still_icon(id.plugin(), 2, &color);
+                    plugins_changed |= s.plugins.show_still(id, view);
+                }
             }
+            append_plugin_sections(&mut order, s.plugins.sections());
+            s.renderer.prune_plugin_assets(&s.plugins);
             if !plugins_changed
                 && s.presenter == presenter
                 && s.status_placement == placement
@@ -1707,6 +1735,7 @@ impl Dock {
         self.update(Some("apply_theme"), move |s| {
             s.finish_press(false);
             s.apply_material(dark, backdrop, tint);
+            s.sync_plugin_environment();
         });
     }
 
@@ -2613,13 +2642,7 @@ impl State {
     /// Works out the screen the dock stays on, after a setting or display
     /// change, and shares it with the launcher and the dock's other threads.
     fn resolve_screen(&mut self) {
-        self.fixed = match &self.screen {
-            ScreenChoice::Pointer if self.autohide => None,
-            ScreenChoice::Named(id) => crate::screens::find(id)
-                .map(|screen| screen.bounds)
-                .or_else(crate::screens::main),
-            _ => crate::screens::main(),
-        };
+        self.fixed = configured_screen_bounds(&self.screen, self.autohide);
         if let Ok(mut screen) = SCREEN.lock() {
             *screen = (self.fixed, self.screen != ScreenChoice::Pointer);
         }
@@ -3316,6 +3339,9 @@ impl State {
                 );
             }
             self.dpi = self.held_dpi.unwrap_or_else(|| GetDpiForWindow(self.hwnd)).max(96);
+            if self.dpi != previous.0 {
+                self.sync_plugin_environment();
+            }
             let scale = self.scale();
             // Notification icons are rendered for the DPI they are shown at.
             let size = tray::icon_size(self.dpi);
@@ -3874,7 +3900,7 @@ impl State {
 
     fn activate_plugin(
         &self,
-        id: crate::plugins::Id,
+        id: crate::plugins::SectionKey,
         revision: crate::plugins::Revision,
         action: wisp_plugin_api::Action,
     ) {
@@ -3885,7 +3911,7 @@ impl State {
         }
     }
 
-    fn acknowledge_plugin(&mut self, id: crate::plugins::Id) {
+    fn acknowledge_plugin(&mut self, id: crate::plugins::SectionKey) {
         if self.plugins.acknowledge(id) {
             unsafe {
                 let _ = InvalidateRect(Some(self.hwnd), None, false);
@@ -3912,12 +3938,58 @@ impl State {
         scrolling
     }
 
+    fn set_plugin_environment(&mut self, edge: logic::Edge, dpi: u32) {
+        use windows::Win32::Globalization::{GetUserDefaultUILanguage, LCIDToLocaleName};
+        use wisp_plugin_api::{Edge, Environment, Text};
+
+        let mut language = [0; wisp_plugin_api::MAX_LANGUAGE + 1];
+        let len = unsafe { LCIDToLocaleName(u32::from(GetUserDefaultUILanguage()), Some(&mut language), 0) };
+        let language = if len > 1 {
+            String::from_utf16_lossy(&language[..len as usize - 1])
+        } else {
+            "und".to_owned()
+        };
+        let accent = self.palette.accent;
+        self.plugins.environment(Environment {
+            dark: self.dark,
+            accent: [accent.r, accent.g, accent.b].map(|channel| (channel * 255.0).round() as u8),
+            edge: match edge {
+                logic::Edge::Bottom => Edge::Bottom,
+                logic::Edge::Left => Edge::Left,
+                logic::Edge::Right => Edge::Right,
+            },
+            dpi: std::num::NonZeroU16::new(dpi.clamp(1, u16::MAX.into()) as u16).unwrap(),
+            language: Text::new(&language).unwrap_or_else(|_| Text::new("und").unwrap()),
+            reduced_motion: !self.animations_enabled,
+        });
+    }
+
+    fn plugin_monitor_dpi(&self, monitor: HMONITOR) -> u32 {
+        if let Some(dpi) = self.held_dpi {
+            return dpi;
+        }
+        let (mut x, mut y) = (self.dpi, self.dpi);
+        unsafe {
+            let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut x, &mut y);
+        }
+        x
+    }
+
+    fn sync_plugin_environment(&mut self) {
+        if self.plugins.has_workers() {
+            let dpi = self.plugin_monitor_dpi(self.reveal_target_monitor(None));
+            self.set_plugin_environment(self.edge, dpi);
+        }
+    }
+
     fn sync_plugins(&mut self) {
         let (changed, layout) = self.plugins.take_updates(self.hwnd);
+        self.renderer.prune_plugin_assets(&self.plugins);
         if !changed && !layout {
             return;
         }
         if layout {
+            append_plugin_sections(&mut self.order, self.plugins.sections());
             self.plugin_wheel = None;
             self.finish_press(false);
             self.hide_tip();
@@ -4671,6 +4743,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
                     if msg == WM_SETTINGCHANGE {
                         s.sync_animations();
                     }
+                    s.sync_plugin_environment();
                 }
                 WM_DOCK_DODGE => {
                     if s.dodge_windows {
@@ -4839,6 +4912,10 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
                     return LRESULT(0);
                 }
                 WM_DPICHANGED | WM_DISPLAYCHANGE => {
+                    if msg == WM_DPICHANGED && s.plugins.has_workers() {
+                        let edge = s.edge;
+                        s.set_plugin_environment(edge, (wp.0 & 0xffff) as u32);
+                    }
                     if msg == WM_DISPLAYCHANGE {
                         crate::minimize::clear();
                         s.edge_previous = None;
@@ -4846,6 +4923,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
                         s.monitor_bounds = RECT::default();
                         // The chosen screen may have come back, or gone.
                         s.resolve_screen();
+                        s.sync_plugin_environment();
                     }
                     s.sync_minimize_target();
                     s.finish_press(false);
@@ -4972,7 +5050,13 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
                             s.plugins
                                 .view(id)
                                 .filter(|view| !view.body.menu.is_empty())
-                                .map(|view| Outside::PluginMenu(id, view.revision, view.body.menu.to_vec()))
+                                .map(|view| {
+                                    Outside::PluginMenu(
+                                        id,
+                                        view.revision,
+                                        menu::PluginMenu::new(&s, id, &view.body.menu),
+                                    )
+                                })
                         }
                     };
                     s.finish_attention_scroll();
