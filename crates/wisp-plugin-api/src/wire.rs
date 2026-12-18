@@ -791,6 +791,35 @@ mod proofs {
         assert!(format.valid_pixels(pixels) == premultiplied);
     }
 
+    /// Compares rows by their text, so Kani doesn't unwind a byte compare over
+    /// each row's full fixed buffer.
+    fn same_row(left: &HoverRow, right: &HoverRow) -> bool {
+        match (left, right) {
+            (
+                HoverRow::Text { label, value },
+                HoverRow::Text {
+                    label: other_label,
+                    value: other_value,
+                },
+            ) => label.as_str() == other_label.as_str() && value.as_str() == other_value.as_str(),
+            (
+                HoverRow::IconText { icon, text },
+                HoverRow::IconText {
+                    icon: other_icon,
+                    text: other_text,
+                },
+            ) => icon == other_icon && text.as_str() == other_text.as_str(),
+            (
+                HoverRow::Progress { label, fraction },
+                HoverRow::Progress {
+                    label: other_label,
+                    fraction: other_fraction,
+                },
+            ) => label.as_str() == other_label.as_str() && fraction == other_fraction,
+            _ => false,
+        }
+    }
+
     #[kani::proof]
     #[kani::unwind(4)]
     fn hover_row_round_trip() {
@@ -806,7 +835,8 @@ mod proofs {
         output.hover_row(&text_row).ok().unwrap();
         assert!(output.written == bytes.len());
         let mut input = Input(&bytes);
-        assert!(input.hover_row() == Ok(text_row) && input.0.is_empty());
+        let decoded = input.hover_row().ok().unwrap();
+        assert!(same_row(&decoded, &text_row) && input.0.is_empty());
 
         let icon_row = HoverRow::IconText {
             icon: HoverIcon::Music,
@@ -820,7 +850,8 @@ mod proofs {
         output.hover_row(&icon_row).ok().unwrap();
         assert!(output.written == bytes.len());
         let mut input = Input(&bytes);
-        assert!(input.hover_row() == Ok(icon_row) && input.0.is_empty());
+        let decoded = input.hover_row().ok().unwrap();
+        assert!(same_row(&decoded, &icon_row) && input.0.is_empty());
 
         let fraction: u16 = kani::any();
         kani::assume(fraction <= PROGRESS_STEPS);
@@ -836,7 +867,8 @@ mod proofs {
         output.hover_row(&progress_row).ok().unwrap();
         assert!(output.written == bytes.len());
         let mut input = Input(&bytes);
-        assert!(input.hover_row() == Ok(progress_row) && input.0.is_empty());
+        let decoded = input.hover_row().ok().unwrap();
+        assert!(same_row(&decoded, &progress_row) && input.0.is_empty());
     }
 
     #[kani::proof]
