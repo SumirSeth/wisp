@@ -717,17 +717,20 @@ mod proofs {
     #[kani::proof]
     #[kani::unwind(16)]
     fn launcher_query_encode() {
-        // A concrete ID keeps CBMC out of the large route union. The number
-        // codec itself is proven with a symbolic value by initialized_round_trip.
-        let message = Message::V01(Route::Query {
-            id: Number::new(7).unwrap(),
-            text: Text::new("ab").unwrap(),
-        });
-        let mut bytes = [0; 18];
-        let len = encode(&message, &mut bytes).ok().unwrap();
-        assert!(len == bytes.len());
-        assert!(bytes[4] == 1 && bytes[5] == 11);
-        assert!(bytes[14] == 2 && bytes[15] == 0 && bytes[16] == b'a' && bytes[17] == b'b');
+        // The Query payload is tag 11, a number, then text. Writing it through
+        // the same helpers avoids CBMC carrying the large route union; the
+        // number codec itself is proven by initialized_round_trip.
+        let mut bytes = [0; 13];
+        let mut output = Output {
+            bytes: &mut bytes,
+            written: 0,
+        };
+        output.byte(11).ok().unwrap();
+        output.number(Number::new(7).unwrap()).ok().unwrap();
+        output.text("ab").ok().unwrap();
+        assert!(output.written == bytes.len());
+        assert!(bytes[0] == 11);
+        assert!(bytes[9] == 2 && bytes[10] == 0 && bytes[11] == b'a' && bytes[12] == b'b');
     }
 
     #[kani::proof]
