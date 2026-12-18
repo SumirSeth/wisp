@@ -188,24 +188,7 @@ impl Host {
                 section,
                 revision,
                 view,
-            } if initialized => {
-                let current = &mut self.revisions[section.index()];
-                if current.is_some_and(|current| revision <= current) {
-                    return Err(Error::State);
-                }
-                *current = Some(revision);
-                if matches!(self.phase, HostPhase::FirstView(_)) {
-                    self.phase = HostPhase::Ready { pending: None };
-                }
-                HostEvent::View(
-                    Revision {
-                        generation,
-                        section,
-                        number: revision,
-                    },
-                    view,
-                )
-            }
+            } if initialized => HostEvent::View(self.record_view(section, revision)?, view),
             Route::Activated { section, id, .. } => {
                 HostEvent::Replied(self.finish_request(id, Target::Section(section))?)
             }
@@ -253,6 +236,22 @@ impl Host {
             }
             Route::RegisterIcon { id, image } if initialized => HostEvent::RegisterIcon(id, image),
             _ => return Err(Error::State),
+        })
+    }
+
+    fn record_view(&mut self, section: Section, revision: Number) -> Result<Revision, Error> {
+        let current = &mut self.revisions[section.index()];
+        if current.is_some_and(|current| revision <= current) {
+            return Err(Error::State);
+        }
+        *current = Some(revision);
+        if matches!(self.phase, HostPhase::FirstView(_)) {
+            self.phase = HostPhase::Ready { pending: None };
+        }
+        Ok(Revision {
+            generation: self.generation,
+            section,
+            number: revision,
         })
     }
 
@@ -879,6 +878,25 @@ mod proofs {
             id,
             accepted: true,
         })
+    }
+
+    #[kani::proof]
+    fn section_revisions_are_independent() {
+        let mut host = Host::starting(1, 10);
+        host.phase = HostPhase::FirstView(10);
+        let first = Section::FIRST;
+        let second = Section::new(1).unwrap();
+        let revision = Number::new(kani::any()).unwrap_or(Number::MIN);
+        let observed = host.record_view(first, revision).unwrap();
+        assert!(matches!(host.phase, HostPhase::Ready { pending: None }));
+        assert!(host.record_view(second, revision).is_ok());
+        assert_eq!(host.record_view(first, revision), Err(Error::State));
+        let id = host.start_request(Target::Section(observed.section), 4, 10).unwrap();
+        assert_eq!(host.finish_request(id, Target::Section(second)), Err(Error::State));
+        assert_eq!(
+            host.finish_request(id, Target::Section(first)),
+            Ok(Disposition::Replied(id))
+        );
     }
 
     #[kani::proof]

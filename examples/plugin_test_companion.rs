@@ -51,7 +51,11 @@ fn start(protocol: &mut Plugin, pipe: &mut std::fs::File) -> Result<(), Box<dyn 
         .file_stem()
         .is_some_and(|name| name == "clock-companion")
     {
-        framing::write_message(&protocol.clock_view(None)?, &mut *pipe)?;
+        let face = ClockFace {
+            text: Some(Text::new("4:59")?),
+            ..ClockFace::default()
+        };
+        framing::write_message(&protocol.clock_view(Some(face))?, &mut *pipe)?;
     }
     write_tile(protocol, false, pipe)?;
     // Four at once: the host's burst is three, so the fourth is dropped.
@@ -99,6 +103,11 @@ fn serve(protocol: &mut Plugin, pipe: &mut std::fs::File) -> Result<(), Box<dyn 
                 tile_reply(protocol, &mut on, id, current, action, pipe)?;
                 continue;
             }
+            PluginEvent::Shortcut { id, shortcut } => {
+                framing::write_message(&protocol.shortcut_reply(0, id)?, &mut *pipe)?;
+                write_tile(protocol, shortcut == 0, pipe)?;
+                continue;
+            }
             PluginEvent::ClockActivate { id, input } => {
                 let face = match input {
                     ClockInput::Click => None,
@@ -121,6 +130,7 @@ fn serve(protocol: &mut Plugin, pipe: &mut std::fs::File) -> Result<(), Box<dyn 
         }
         if current && action == 2 {
             // Stay alive and withhold a result to exercise the host deadline.
+            write_tile(protocol, on, pipe)?;
             loop {
                 std::thread::park();
             }

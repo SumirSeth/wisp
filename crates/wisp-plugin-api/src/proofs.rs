@@ -1,5 +1,5 @@
 use super::*;
-use crate::lifecycle::{Disposition, Host, HostEvent, Plugin, PluginEvent};
+use crate::lifecycle::{Plugin, PluginEvent};
 
 #[kani::proof]
 fn header_accepts_only_the_declared_range() {
@@ -153,48 +153,6 @@ fn companion_rejects_duplicate_and_expired_requests() {
     );
     assert!(plugin.reply(7, request, true).is_ok());
     assert!(matches!(plugin.received(7, 8, "a@b", action()), Err(Error::State)));
-}
-
-#[kani::proof]
-#[kani::unwind(12)]
-fn section_revisions_are_independent() {
-    let mut host = Host::starting(1, 10);
-    host.connected(0, fixture_id()).ok().unwrap();
-    host.received(1, 1, Message::V01(Route::Initialized { id: Number::MIN }))
-        .ok()
-        .unwrap();
-    // Symbolic indices into the fixed revision table push CBMC past the
-    // proof's memory budget, so exercise two distinct concrete slots instead.
-    let first = Section::FIRST;
-    let second = Section::new(1).unwrap();
-    let revision = number();
-    let view = |section| {
-        Message::V01(Route::DockView {
-            section,
-            revision,
-            view: None,
-        })
-    };
-    let HostEvent::View(observed, _) = host.received(1, 2, view(first)).ok().unwrap() else {
-        unreachable!()
-    };
-    assert!(matches!(host.received(1, 3, view(second)), Ok(HostEvent::View(..))));
-    assert!(matches!(host.received(1, 3, view(first)), Err(Error::State)));
-    assert!(
-        matches!(host.activate(observed, 9, 4, 10), Ok(Some(Message::V01(Route::Activate { section, .. }))) if section == first)
-    );
-    assert!(matches!(
-        host.received(
-            1,
-            5,
-            Message::V01(Route::Activated {
-                section: second,
-                id: Number::new(2).unwrap(),
-                accepted: true,
-            })
-        ),
-        Err(Error::State)
-    ));
 }
 
 #[kani::proof]

@@ -24,7 +24,7 @@ fn package(id: &str, executable_var: &str) -> (TempDir, Id) {
     std::fs::write(
         package.join("plugin.toml"),
         format!(
-            "id = '{id}'\napi = '0.1'\nextension = 'dock-section'\nexecutable = 'companion.exe'\n[[tile]]\nid = 'fixture-tile'\nname = 'Fixture tile'\n"
+            "id = '{id}'\napi = '0.1'\nextension = 'dock-section'\nexecutable = 'companion.exe'\n[[tile]]\nid = 'fixture-tile'\nname = 'Fixture tile'\n[[shortcut]]\nid = 'fixture-shortcut'\nname = 'Fixture shortcut'\n"
         ),
     )
     .unwrap();
@@ -242,11 +242,11 @@ fn windows_clock_accepts_input_and_clears_on_crash() {
         root.path().to_path_buf()
     });
     let timeout = STARTUP + Duration::from_secs(5);
-    let target = wait_for("clock ready with no face", timeout, || {
+    let target = wait_for("first clock face", timeout, || {
         host.take_updates(HWND::default());
         host.clock_target()
     });
-    assert!(host.clock_face().is_none());
+    assert!(host.clock_face().is_some());
     let scroll = api::ClockInput::Scroll(NonZeroI16::MIN);
     assert!(host.clock_activate(scroll));
     wait_for("scroll sets the face", timeout, || {
@@ -255,22 +255,51 @@ fn windows_clock_accepts_input_and_clears_on_crash() {
             .is_some_and(|face| face.progress == Some(640))
             .then_some(())
     });
-    assert!(host.clock_activate(api::ClockInput::Click));
-    wait_for("click clears the face and leaves input active", timeout, || {
-        host.take_updates(HWND::default());
-        (host.clock_target() == Some(target) && host.clock_face().is_none()).then_some(())
-    });
-    assert!(host.clock_activate(scroll));
-    wait_for("second scroll sets the face", timeout, || {
-        host.take_updates(HWND::default());
-        host.clock_face().is_some().then_some(())
-    });
     host.query(id, api::Number::MIN, api::Text::new("crash").unwrap());
-    wait_for("crash clears the face without a clear message", timeout, || {
+    wait_for("clock face from the restarted plugin", timeout, || {
         host.take_updates(HWND::default());
-        (host.clock_target() != Some(target) && host.clock_face().is_none()).then_some(())
+        host.clock_target()
+            .filter(|&(plugin, generation)| plugin == id && generation > target.1)
     });
+    assert!(host.clock_activate(api::ClockInput::Click));
+    wait_for("click withdraws the face", timeout, || {
+        host.take_updates(HWND::default());
+        (host.clock_target().is_none() && host.clock_face().is_none()).then_some(())
+    });
+    assert!(!host.clock_activate(scroll));
     stop(host.workers.remove(&id).unwrap());
+}
+
+#[test]
+#[ignore = "requires an isolated APPDATA and the built plugin_test_companion example"]
+fn windows_queued_shortcut_survives_request_timeout() {
+    let (root, id) = package("fixture@wisp", "WISP_PLUGIN_TEST_FIXTURE");
+    let worker = start(root.path(), id);
+    let (revision, _) = view(&worker, 0);
+    worker.activate(revision, 2);
+    // The fixture republishes its tile before withholding the activation reply.
+    let initial = TileRevision {
+        generation: revision.generation,
+        tile: api::TileIndex::FIRST,
+        number: api::Number::MIN,
+    };
+    let _ = tile_view(&worker, Some(initial));
+    worker.shortcut(0);
+    wait_for(
+        "queued shortcut after restart",
+        STARTUP + REQUEST + Duration::from_secs(5),
+        || {
+            worker
+                .mailbox
+                .take_updates()
+                .tiles
+                .into_values()
+                .find_map(|(tile_revision, tile)| {
+                    (tile_revision.generation > revision.generation && tile?.state == api::TileState::On).then_some(())
+                })
+        },
+    );
+    stop(worker);
 }
 
 #[test]
