@@ -29,6 +29,8 @@ enum Target {
     Section(Section),
     Tile(TileIndex),
     Clock,
+    Shortcut,
+    Notification,
 }
 
 // --- end Now tiles and notifications ---
@@ -205,7 +207,7 @@ impl Host {
                 )
             }
             Route::Activated { section, id, .. } => {
-                HostEvent::Replied(self.finish_request(id, Some(Target::Section(section)))?)
+                HostEvent::Replied(self.finish_request(id, Target::Section(section))?)
             }
             // --- Now tiles and notifications ---
             Route::TileView { tile, revision, view } if initialized => {
@@ -227,9 +229,7 @@ impl Host {
                 )
             }
             Route::Notify { title, body, action } if initialized => HostEvent::Notify { title, body, action },
-            Route::TileActivated { tile, id, .. } => {
-                HostEvent::Replied(self.finish_request(id, Some(Target::Tile(tile)))?)
-            }
+            Route::TileActivated { tile, id, .. } => HostEvent::Replied(self.finish_request(id, Target::Tile(tile))?),
             Route::ClockView { revision, face } if initialized => {
                 if self.clock.is_some_and(|current| revision <= current) {
                     return Err(Error::State);
@@ -240,19 +240,10 @@ impl Host {
                 }
                 HostEvent::Clock(face)
             }
-            Route::ClockActivated { id, .. } => HostEvent::Replied(self.finish_request(id, Some(Target::Clock))?),
-            Route::ShortcutDone { id }
-                if !matches!(
-                    self.phase,
-                    HostPhase::Ready {
-                        pending: Some(Request {
-                            target: Target::Clock,
-                            ..
-                        }),
-                    }
-                ) =>
-            {
-                HostEvent::Replied(self.finish_request(id, None)?)
+            Route::ClockActivated { id, .. } => HostEvent::Replied(self.finish_request(id, Target::Clock)?),
+            Route::ShortcutDone { id } => HostEvent::Replied(self.finish_request(id, Target::Shortcut)?),
+            Route::NotificationActivated { id, .. } => {
+                HostEvent::Replied(self.finish_request(id, Target::Notification)?)
             }
             // --- end Now tiles and notifications ---
             Route::Attention { section, active }
@@ -265,11 +256,11 @@ impl Host {
         })
     }
 
-    fn finish_request(&mut self, id: Number, target: Option<Target>) -> Result<Disposition, Error> {
+    fn finish_request(&mut self, id: Number, target: Target) -> Result<Disposition, Error> {
         let HostPhase::Ready { pending: Some(request) } = self.phase else {
             return Err(Error::State);
         };
-        if request.id != id || target.is_some_and(|target| request.target != target) {
+        if request.id != id || request.target != target {
             return Err(Error::State);
         }
         self.phase = HostPhase::Ready { pending: None };
@@ -361,8 +352,16 @@ impl Host {
         if !matches!(self.phase, HostPhase::Ready { pending: None }) {
             return Ok(None);
         }
-        let id = self.start_request(Target::Section(Section::FIRST), now, until)?;
+        let id = self.start_request(Target::Shortcut, now, until)?;
         Ok(Some(Message::V01(Route::Shortcut { id, shortcut })))
+    }
+
+    pub fn notification_activate(&mut self, action: u16, now: Tick, until: Tick) -> Result<Option<Message>, Error> {
+        if !matches!(self.phase, HostPhase::Ready { pending: None }) {
+            return Ok(None);
+        }
+        let id = self.start_request(Target::Notification, now, until)?;
+        Ok(Some(Message::V01(Route::NotificationActivate { id, action })))
     }
 
     /// Sends input once a companion has announced its clock, including a cleared face.
@@ -386,6 +385,7 @@ impl Host {
             Target::Section(section) => self.revisions[section.index()],
             Target::Tile(tile) => self.tiles[tile.index()],
             Target::Clock => self.clock,
+            Target::Shortcut | Target::Notification => None,
         };
         if !matches!(self.phase, HostPhase::Ready { pending: None })
             || generation != self.generation
@@ -443,6 +443,7 @@ pub struct Plugin {
     clock: Option<Number>,
     /// The newest launcher query, kept apart from dock request IDs.
     launcher_last: Option<Number>,
+    pending_attention: [Option<bool>; MAX_SECTIONS],
 }
 
 #[allow(clippy::large_enum_variant)] // Keeps the protocol usable without an allocator.
@@ -480,6 +481,10 @@ pub enum PluginEvent {
         action: u16,
         current: bool,
     },
+    NotificationActivate {
+        id: Number,
+        action: u16,
+    },
     // Launcher events.
     Query {
         id: Number,
@@ -499,6 +504,7 @@ impl Plugin {
             tiles: [None; MAX_TILES],
             clock: None,
             launcher_last: None,
+            pending_attention: [None; MAX_SECTIONS],
         }
     }
 
@@ -593,12 +599,24 @@ impl Plugin {
                     now,
                     id,
                     Request {
-                        target: Target::Section(Section::FIRST),
+                        target: Target::Shortcut,
                         id,
                         until,
                     },
                 )?;
                 PluginEvent::Shortcut { id, shortcut }
+            }
+            Route::NotificationActivate { id, action } if self.accepts_request(id) => {
+                self.begin_request(
+                    now,
+                    id,
+                    Request {
+                        target: Target::Notification,
+                        id,
+                        until,
+                    },
+                )?;
+                PluginEvent::NotificationActivate { id, action }
             }
             Route::TileActivate {
                 tile,
@@ -634,6 +652,7 @@ impl Plugin {
             Target::Section(section) => self.revisions[section.index()],
             Target::Tile(tile) => self.tiles[tile.index()],
             Target::Clock => self.clock,
+            Target::Shortcut | Target::Notification => None,
         };
         if current.is_none() || !self.accepts_request(id) {
             return Err(Error::State);
@@ -665,7 +684,7 @@ impl Plugin {
         if now >= request.until {
             return Err(Error::Deadline);
         }
-        if request.id != id || request.target == Target::Clock {
+        if request.id != id || request.target != Target::Shortcut {
             return Err(Error::State);
         }
         self.phase = PluginPhase::Ready { last, pending: None };
@@ -692,6 +711,8 @@ impl Plugin {
                     Target::Section(section) => Route::Activated { section, id, accepted },
                     Target::Tile(tile) => Route::TileActivated { tile, id, accepted },
                     Target::Clock => Route::ClockActivated { id, accepted },
+                    Target::Notification => Route::NotificationActivated { id, accepted },
+                    Target::Shortcut => return Err(Error::State),
                 },
             ),
             _ => return Err(Error::State),
@@ -746,15 +767,28 @@ impl Plugin {
         }))
     }
 
-    pub fn attention(&self, active: bool) -> Result<Message, Error> {
+    pub fn attention(&mut self, active: bool) -> Result<Option<Message>, Error> {
         self.section_attention(Section::FIRST, active)
     }
 
-    pub fn section_attention(&self, section: Section, active: bool) -> Result<Message, Error> {
-        if !matches!(self.phase, PluginPhase::Ready { .. }) || self.revisions[section.index()].is_none() {
+    /// Before the section's first view, stores its latest attention request.
+    /// After sending a view, send any message returned by `take_attention`.
+    pub fn section_attention(&mut self, section: Section, active: bool) -> Result<Option<Message>, Error> {
+        if matches!(self.phase, PluginPhase::Closed) {
             return Err(Error::State);
         }
-        Ok(Message::V01(Route::Attention { section, active }))
+        self.pending_attention[section.index()] = Some(active);
+        Ok(self.take_attention(section))
+    }
+
+    /// Takes the queued request once the section has published a view.
+    pub fn take_attention(&mut self, section: Section) -> Option<Message> {
+        if !matches!(self.phase, PluginPhase::Ready { .. }) || self.revisions[section.index()].is_none() {
+            return None;
+        }
+        self.pending_attention[section.index()]
+            .take()
+            .map(|active| Message::V01(Route::Attention { section, active }))
     }
 
     pub fn register_icon(&self, id: u16, image: IconImage) -> Result<Message, Error> {
@@ -845,6 +879,31 @@ mod proofs {
             id,
             accepted: true,
         })
+    }
+
+    #[kani::proof]
+    fn shortcut_replies_match_only_shortcuts() {
+        let (mut host, revision) = ready();
+        let id = activate(&mut host, revision);
+        assert!(matches!(
+            host.received(revision.generation, 5, Message::V01(Route::ShortcutDone { id })),
+            Err(Error::State)
+        ));
+        assert!(matches!(
+            host.received(revision.generation, 5, reply(id)),
+            Ok(HostEvent::Replied(_))
+        ));
+        let Some(Message::V01(Route::Shortcut { id, .. })) = host.shortcut(0, 5, 10).unwrap() else {
+            unreachable!()
+        };
+        assert!(matches!(
+            host.received(revision.generation, 6, reply(id)),
+            Err(Error::State)
+        ));
+        assert!(matches!(
+            host.received(revision.generation, 6, Message::V01(Route::ShortcutDone { id })),
+            Ok(HostEvent::Replied(_))
+        ));
     }
 
     #[kani::proof]

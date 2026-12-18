@@ -56,6 +56,8 @@ pub enum Error {
     Length,
     Version,
     Tag,
+    /// A well-framed API 0.1 message with an unrecognized route and opaque payload.
+    UnknownRoute(u8),
     Text,
     Count,
     Number,
@@ -70,7 +72,8 @@ impl fmt::Display for Error {
         f.write_str(match self {
             Self::Length => "invalid protocol length",
             Self::Version => "unsupported protocol version",
-            Self::Tag => "unknown protocol tag",
+            Self::Tag => "invalid protocol field tag",
+            Self::UnknownRoute(_) => "unknown protocol route",
             Self::Text => "invalid protocol text",
             Self::Count => "invalid protocol item count",
             Self::Number => "invalid protocol number",
@@ -98,6 +101,11 @@ impl<const N: usize> Text<N> {
         let mut bytes = [0; N];
         bytes[..text.len()].copy_from_slice(text.as_bytes());
         Ok(Self { bytes, len: text.len() })
+    }
+
+    /// Converts nonempty, valid text to a value.
+    pub fn optional(text: &str) -> Option<Self> {
+        Self::new(text).ok()
     }
 
     pub fn as_str(&self) -> &str {
@@ -142,7 +150,8 @@ impl<T, const N: usize> Deref for List<T, N> {
     }
 }
 
-/// A full snapshot of a companion's declared settings, including defaults.
+/// A read-only snapshot of the host's effective settings, including defaults.
+/// The companion receives snapshots without replying. Settings edits go through Wisp.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Settings(List<Option<(Text<MAX_SETTING_KEY>, SettingValue)>, MAX_SETTINGS>);
 
@@ -414,6 +423,8 @@ pub enum Icon {
     Previous,
     Next,
     Timer,
+    Game,
+    Note,
     /// Registered icon, using the host's icon colour for a mask.
     Custom(u16),
     /// Registered icon, using the host's accent colour for a mask.
@@ -525,20 +536,6 @@ impl Default for MenuItem {
 
 // --- Hover cards and badges -------------------------------------------------
 
-/// An icon in a hover row: a built-in glyph, a registered icon, or short text.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum HoverIcon {
-    Music,
-    Play,
-    Pause,
-    Previous,
-    Next,
-    Timer,
-    Custom(u16),
-    CustomAccent(u16),
-    Label(Text<8>),
-}
-
 /// A row of a section's hover card. Wisp draws the card; the plugin only
 /// describes its content.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -550,7 +547,7 @@ pub enum HoverRow {
         value: Text<MAX_LABEL>,
     },
     /// An icon, custom or built in, then a line of text.
-    IconText { icon: HoverIcon, text: Text<MAX_LABEL> },
+    IconText { icon: Icon, text: Text<MAX_LABEL> },
     /// A label over a bar filled to `fraction` of [`PROGRESS_STEPS`].
     Progress { label: Text<MAX_LABEL>, fraction: u16 },
     /// A quieter, single line of secondary text, such as an artist or album.
@@ -635,6 +632,18 @@ impl DockView {
             hover: None,
             badge: None,
         })
+    }
+
+    /// A section with a card as its only dock part. The card can also carry input actions.
+    pub fn card_only(tooltip: Text<MAX_TOOLTIP>, card: Card, menu: Menu) -> Self {
+        Self {
+            tooltip,
+            card: Some(card),
+            buttons: Buttons::default(),
+            menu,
+            hover: None,
+            badge: None,
+        }
     }
 
     pub fn buttons(&self) -> &[Button] {
@@ -745,7 +754,7 @@ pub struct ClockFace {
     pub attention: bool,
 }
 
-/// Clock controls stay the same as the displayed face changes.
+/// The displayed clock face receives clicks and wheel scrolls only.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ClockInput {
     Click,
@@ -833,7 +842,7 @@ pub enum Route {
         id: Number,
         accepted: bool,
     },
-    /// A notification, shown by Wisp under the plugin's name.
+    /// A notification shown under the plugin's name. Its optional action is independent of tiles.
     Notify {
         title: Text<MAX_TITLE>,
         body: Text<MAX_NOTICE>,
@@ -859,7 +868,8 @@ pub enum Route {
         id: Number,
         action: u16,
     },
-    /// Replaces the built-in clock face. None restores it without disabling input.
+    /// Publishes a clock face. The lowest-ID enabled plugin with a face receives clock input.
+    /// Send None to withdraw this face and let another plugin or the built-in clock show.
     ClockView {
         revision: Number,
         face: Option<ClockFace>,
@@ -870,6 +880,15 @@ pub enum Route {
         input: ClockInput,
     },
     ClockActivated {
+        id: Number,
+        accepted: bool,
+    },
+    /// A click on an actionable notification. Replied to with NotificationActivated.
+    NotificationActivate {
+        id: Number,
+        action: u16,
+    },
+    NotificationActivated {
         id: Number,
         accepted: bool,
     },

@@ -65,20 +65,6 @@ fn badge() -> impl Strategy<Value = Badge> {
     prop_oneof![Just(Badge::Dot), any::<u16>().prop_map(Badge::Count)]
 }
 
-fn hover_icon() -> impl Strategy<Value = HoverIcon> {
-    prop_oneof![
-        Just(HoverIcon::Music),
-        Just(HoverIcon::Play),
-        Just(HoverIcon::Pause),
-        Just(HoverIcon::Previous),
-        Just(HoverIcon::Next),
-        Just(HoverIcon::Timer),
-        any::<u16>().prop_map(HoverIcon::Custom),
-        any::<u16>().prop_map(HoverIcon::CustomAccent),
-        text().prop_map(HoverIcon::Label),
-    ]
-}
-
 fn timeline() -> impl Strategy<Value = (u32, u32, bool)> {
     (1..=u32::MAX).prop_flat_map(|duration_ms| {
         (0..=duration_ms, any::<bool>()).prop_map(move |(position_ms, playing)| (position_ms, duration_ms, playing))
@@ -88,7 +74,7 @@ fn timeline() -> impl Strategy<Value = (u32, u32, bool)> {
 fn hover_row() -> impl Strategy<Value = HoverRow> {
     prop_oneof![
         (text(), text()).prop_map(|(label, value)| HoverRow::Text { label, value }),
-        (hover_icon(), text()).prop_map(|(icon, text)| HoverRow::IconText { icon, text }),
+        (icon(), text()).prop_map(|(icon, text)| HoverRow::IconText { icon, text }),
         (text(), 0..=PROGRESS_STEPS).prop_map(|(label, fraction)| HoverRow::Progress { label, fraction }),
         text().prop_map(|text| HoverRow::Line { text }),
         timeline().prop_map(|(position_ms, duration_ms, playing)| HoverRow::Timeline {
@@ -439,9 +425,9 @@ fn full_dock_view() -> DockView {
     let mut hover = HoverCard::new(Text::new(&"h".repeat(MAX_LABEL)).unwrap());
     for _ in 0..MAX_HOVER_ROWS {
         hover
-            .push(HoverRow::Text {
-                label: Text::new(&"i".repeat(MAX_LABEL)).unwrap(),
-                value: Text::new(&"j".repeat(MAX_LABEL)).unwrap(),
+            .push(HoverRow::IconText {
+                icon: Icon::App(Text::new(&"i".repeat(MAX_APP_ID)).unwrap()),
+                text: Text::new(&"j".repeat(MAX_LABEL)).unwrap(),
             })
             .unwrap();
     }
@@ -507,6 +493,7 @@ fn every_route_fits_on_a_one_megabyte_stack() {
             };
 
             dock_routes(&mut host, &mut plugin, id, revision);
+            notification_routes(&mut host, &mut plugin, id);
             update_routes(&mut host, &mut plugin, id);
             tile_routes(&mut host, &mut plugin, id);
             launcher_routes(&mut host, &mut plugin, id);
@@ -577,7 +564,7 @@ fn every_route_fits_on_a_one_megabyte_stack() {
         let reply = plugin.reply(0, request, true).unwrap();
         assert!(matches!(receive_host(host, &reply), HostEvent::Replied(_)));
         assert!(matches!(
-            receive_host(host, &plugin.attention(true).unwrap()),
+            receive_host(host, &plugin.attention(true).unwrap().unwrap()),
             HostEvent::Attention(_, true)
         ));
 
@@ -585,7 +572,21 @@ fn every_route_fits_on_a_one_megabyte_stack() {
         let PluginEvent::Shortcut { id: request, .. } = receive_plugin(plugin, id, &shortcut) else {
             panic!("expected a shortcut");
         };
+        assert_eq!(plugin.reply(0, request, true), Err(Error::State));
         let reply = plugin.shortcut_reply(0, request).unwrap();
+        assert!(matches!(receive_host(host, &reply), HostEvent::Replied(_)));
+    }
+
+    fn notification_routes(host: &mut Host, plugin: &mut Plugin, id: PluginId) {
+        let activation = host.notification_activate(918, 0, UNTIL).unwrap().unwrap();
+        let PluginEvent::NotificationActivate {
+            id: request,
+            action: 918,
+        } = receive_plugin(plugin, id, &activation)
+        else {
+            panic!("expected a notification activation");
+        };
+        let reply = plugin.reply(0, request, true).unwrap();
         assert!(matches!(receive_host(host, &reply), HostEvent::Replied(_)));
     }
 
@@ -873,7 +874,7 @@ fn hover_cards_and_badges_are_bounded() {
         .unwrap();
     hover
         .push(HoverRow::IconText {
-            icon: HoverIcon::Timer,
+            icon: Icon::Timer,
             text: Text::new("Running").unwrap(),
         })
         .unwrap();
@@ -1058,7 +1059,7 @@ fn richer_setting_kinds_and_shortcuts_have_bounded_routes() {
         frame[HEADER + 2..HEADER + 10].fill(0);
         assert_eq!(decode(&frame[..len]), Err(Error::Number));
         frame[HEADER + 1] = u8::MAX;
-        assert_eq!(decode(&frame[..len]), Err(Error::Tag));
+        assert_eq!(decode(&frame[..len]), Err(Error::UnknownRoute(u8::MAX)));
     }
 }
 
@@ -1206,7 +1207,7 @@ fn scroll_uses_the_pending_request_and_attention_is_independent() {
         Ok(HostEvent::Replied(Disposition::Replied(actual))) if actual == id
     ));
     assert!(matches!(
-        host.received(7, 7, plugin.attention(false).unwrap()),
+        host.received(7, 7, plugin.attention(false).unwrap().unwrap()),
         Ok(HostEvent::Attention(Section::FIRST, false))
     ));
     assert!(host.close(7).is_none());
@@ -1431,4 +1432,60 @@ fn clock_wire_validates_progress_and_notches() {
     assert_eq!(frame[HEADER + 1], 22);
     frame[len - 1] = 2;
     assert_eq!(decode(&frame[..len]), Err(Error::Tag));
+}
+
+#[test]
+fn card_only_view_round_trips() {
+    let view = DockView::card_only(
+        Text::new("Status").unwrap(),
+        Card {
+            title: Text::new("Ready").unwrap(),
+            subtitle: None,
+            app: None,
+            art: None,
+            icon: Some(Icon::Note),
+            action: Some(Action::Plugin(3)),
+            scroll: Some(4),
+        },
+        Menu::default(),
+    );
+    assert_eq!(view.parts(), 1);
+    assert!(view.buttons().is_empty());
+    assert_eq!(view.action_at(0), Some(Action::Plugin(3)));
+    assert_eq!(view.scroll_at(0), Some(4));
+    assert_eq!(view.action_at(1), None);
+    let mut message = Message::V01(Route::DockView {
+        section: Section::FIRST,
+        revision: Number::MIN,
+        view: Some(view),
+    });
+    let mut frame = [0; HEADER + MAX_FRAME];
+    let len = encode(&message, &mut frame).unwrap();
+    assert_eq!(decode(&frame[..len]), Ok(message.clone()));
+    if let Message::V01(Route::DockView { view: Some(view), .. }) = &mut message {
+        view.card = None;
+    }
+    assert_eq!(encode(&message, &mut frame), Err(Error::Count));
+}
+
+#[test]
+fn attention_requested_early_follows_the_first_section_view() {
+    use wisp_plugin_api::lifecycle::{Host, HostEvent, Plugin};
+    let id = PluginId::parse("test@wisp").unwrap();
+    let mut host = Host::starting(1, 100);
+    let mut plugin = Plugin::connected(100);
+    assert_eq!(plugin.attention(false), Ok(None));
+    let initialize = host.connected(0, id).unwrap();
+    plugin.received(0, 100, id.as_str(), initialize).unwrap();
+    host.received(1, 0, plugin.reply(0, Number::MIN, true).unwrap())
+        .unwrap();
+    assert_eq!(plugin.attention(true), Ok(None));
+    assert!(plugin.take_attention(Section::FIRST).is_none());
+    host.received(1, 0, plugin.view(None).unwrap()).unwrap();
+    let attention = plugin.take_attention(Section::FIRST).unwrap();
+    assert!(matches!(
+        host.received(1, 0, attention),
+        Ok(HostEvent::Attention(Section::FIRST, true))
+    ));
+    assert!(plugin.take_attention(Section::FIRST).is_none());
 }

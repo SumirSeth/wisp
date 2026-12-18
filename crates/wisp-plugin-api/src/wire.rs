@@ -19,8 +19,8 @@ pub const MAX_FRAME: usize = 2
 
 const ICON: usize = 1 + 2 + MAX_APP_ID;
 const BADGE: usize = 1 + 1 + 2;
-/// The widest row is a text pair.
-const HOVER_ROW: usize = 1 + 2 * (2 + MAX_LABEL);
+/// The widest row pairs an app icon with a text label.
+const HOVER_ROW: usize = 1 + ICON + (2 + MAX_LABEL);
 const HOVER_LINE: usize = 1 + (2 + MAX_LABEL);
 const HOVER_TIMELINE: usize = 1 + 4 + 4 + 1;
 const _: () = assert!(HOVER_LINE <= HOVER_ROW);
@@ -52,6 +52,8 @@ pub fn payload_len(header: [u8; HEADER]) -> Result<usize, Error> {
 
 const VERSION_01: u8 = 1;
 
+/// Decodes an API 0.1 frame. Unknown routes have opaque bodies and return
+/// `Error::UnknownRoute` only after the frame length and version are validated.
 pub fn decode(frame: &[u8]) -> Result<Message, Error> {
     let (header, payload) = frame.split_first_chunk::<HEADER>().ok_or(Error::Length)?;
     if payload.len() != payload_len(*header)? {
@@ -88,7 +90,9 @@ pub fn decode(frame: &[u8]) -> Result<Message, Error> {
         20 => input.decode_clock_view(route),
         21 => input.decode_clock_activate(route),
         22 => input.decode_clock_activated(route),
-        _ => return Err(Error::Tag),
+        23 => input.decode_notification_activate(route),
+        24 => input.decode_notification_activated(route),
+        tag => return Err(Error::UnknownRoute(tag)),
     }?;
     if !input.0.is_empty() {
         return Err(Error::Trailing);
@@ -220,6 +224,16 @@ pub fn encode(message: &Message, frame: &mut [u8]) -> Result<usize, Error> {
             for item in &**items {
                 output.launcher_item(item)?;
             }
+        }
+        Route::NotificationActivate { id, action } => {
+            output.byte(23)?;
+            output.number(*id)?;
+            output.put(&action.to_le_bytes())?;
+        }
+        Route::NotificationActivated { id, accepted } => {
+            output.byte(24)?;
+            output.number(*id)?;
+            output.byte(u8::from(*accepted))?;
         }
         Route::OpenResult { id, action } => {
             output.byte(19)?;
@@ -421,6 +435,24 @@ impl<'a> Input<'a> {
     }
 
     #[inline(never)]
+    fn decode_notification_activate(&mut self, route: &mut Route) -> Result<(), Error> {
+        *route = Route::NotificationActivate {
+            id: self.number()?,
+            action: self.short()?,
+        };
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn decode_notification_activated(&mut self, route: &mut Route) -> Result<(), Error> {
+        *route = Route::NotificationActivated {
+            id: self.number()?,
+            accepted: self.boolean()?,
+        };
+        Ok(())
+    }
+
+    #[inline(never)]
     fn decode_query(&mut self, route: &mut Route) -> Result<(), Error> {
         *route = Route::Query {
             id: self.number()?,
@@ -599,21 +631,6 @@ impl<'a> Input<'a> {
         }))
     }
 
-    fn hover_icon(&mut self) -> Result<HoverIcon, Error> {
-        Ok(match self.byte()? {
-            0 => HoverIcon::Music,
-            1 => HoverIcon::Play,
-            2 => HoverIcon::Pause,
-            3 => HoverIcon::Previous,
-            4 => HoverIcon::Next,
-            5 => HoverIcon::Timer,
-            6 => HoverIcon::Custom(self.short()?),
-            7 => HoverIcon::CustomAccent(self.short()?),
-            8 => HoverIcon::Label(self.text()?),
-            _ => return Err(Error::Tag),
-        })
-    }
-
     fn hover_row(&mut self) -> Result<HoverRow, Error> {
         Ok(match self.byte()? {
             0 => HoverRow::Text {
@@ -621,7 +638,7 @@ impl<'a> Input<'a> {
                 value: self.text()?,
             },
             1 => HoverRow::IconText {
-                icon: self.hover_icon()?,
+                icon: self.icon()?,
                 text: self.text()?,
             },
             2 => HoverRow::Progress {
@@ -670,6 +687,8 @@ impl<'a> Input<'a> {
             7 => Icon::Label(self.text()?),
             8 => Icon::Custom(self.short()?),
             9 => Icon::CustomAccent(self.short()?),
+            10 => Icon::Game,
+            11 => Icon::Note,
             _ => return Err(Error::Tag),
         })
     }
@@ -817,7 +836,7 @@ impl<'a> Input<'a> {
             self.card(&mut view.card)?;
         }
         let count = usize::from(self.byte()?);
-        if !(1..=MAX_BUTTONS).contains(&count) {
+        if count > MAX_BUTTONS || (count == 0 && view.card.is_none()) {
             return Err(Error::Count);
         }
         for _ in 0..count {
@@ -945,29 +964,6 @@ impl Output<'_> {
         }
     }
 
-    fn hover_icon(&mut self, icon: &HoverIcon) -> Result<(), Error> {
-        match icon {
-            HoverIcon::Music => self.byte(0),
-            HoverIcon::Play => self.byte(1),
-            HoverIcon::Pause => self.byte(2),
-            HoverIcon::Previous => self.byte(3),
-            HoverIcon::Next => self.byte(4),
-            HoverIcon::Timer => self.byte(5),
-            HoverIcon::Custom(id) => {
-                self.byte(6)?;
-                self.put(&id.to_le_bytes())
-            }
-            HoverIcon::CustomAccent(id) => {
-                self.byte(7)?;
-                self.put(&id.to_le_bytes())
-            }
-            HoverIcon::Label(label) => {
-                self.byte(8)?;
-                self.text(label.as_str())
-            }
-        }
-    }
-
     fn hover_row(&mut self, row: &HoverRow) -> Result<(), Error> {
         match row {
             HoverRow::Text { label, value } => {
@@ -977,7 +973,7 @@ impl Output<'_> {
             }
             HoverRow::IconText { icon, text } => {
                 self.byte(1)?;
-                self.hover_icon(icon)?;
+                self.icon(icon)?;
                 self.text(text.as_str())?;
             }
             HoverRow::Progress { label, fraction } => {
@@ -1037,6 +1033,8 @@ impl Output<'_> {
             Icon::Previous => self.byte(4),
             Icon::Next => self.byte(5),
             Icon::Timer => self.byte(6),
+            Icon::Game => self.byte(10),
+            Icon::Note => self.byte(11),
             Icon::Label(label) => {
                 self.byte(7)?;
                 self.text(label.as_str())
@@ -1153,6 +1151,9 @@ impl Output<'_> {
     }
 
     fn view(&mut self, view: &DockView) -> Result<(), Error> {
+        if view.parts() == 0 {
+            return Err(Error::Count);
+        }
         self.text(view.tooltip.as_str())?;
         self.byte(u8::from(view.card.is_some()))?;
         if let Some(card) = &view.card {
@@ -1373,7 +1374,7 @@ mod proofs {
         assert!(same_row(&decoded, &text_row) && input.0.is_empty());
 
         let icon_row = HoverRow::IconText {
-            icon: HoverIcon::Music,
+            icon: Icon::Music,
             text: Text::new("c").unwrap(),
         };
         let mut bytes = [0; 5];

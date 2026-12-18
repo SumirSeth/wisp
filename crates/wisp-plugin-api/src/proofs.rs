@@ -196,3 +196,31 @@ fn section_revisions_are_independent() {
         Err(Error::State)
     ));
 }
+
+#[kani::proof]
+fn unknown_route_requires_a_valid_frame() {
+    let tag: u8 = kani::any();
+    kani::assume(tag == 0 || tag > 24);
+    let data: u8 = kani::any();
+    let mut frame = [3, 0, 0, 0, 1, tag, data];
+    assert!(matches!(decode(&frame), Err(Error::UnknownRoute(got)) if got == tag));
+    assert!(matches!(decode(&frame[..6]), Err(Error::Length)));
+    frame[HEADER] = 2;
+    assert!(matches!(decode(&frame), Err(Error::Version)));
+}
+
+#[kani::proof]
+fn notification_activate_round_trip() {
+    round_trip::<16>(Message::V01(Route::NotificationActivate {
+        id: number(),
+        action: kani::any(),
+    }));
+}
+
+#[kani::proof]
+fn notification_activated_round_trip() {
+    round_trip::<15>(Message::V01(Route::NotificationActivated {
+        id: number(),
+        accepted: kani::any(),
+    }));
+}

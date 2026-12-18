@@ -3,7 +3,7 @@
 use libfuzzer_sys::fuzz_target;
 use wisp_plugin_api::{
     HEADER, MAX_FRAME, decode, encode, Action, Badge, Button, Buttons, DockView, HoverCard,
-    HoverIcon, HoverRow, Icon, Menu, Message, Number, PROGRESS_STEPS, Route, Section, Text,
+    Error, HoverRow, Icon, Menu, Message, Number, PROGRESS_STEPS, Route, Section, Text,
 };
 
 fuzz_target!(|input: &[u8]| {
@@ -33,7 +33,7 @@ fuzz_target!(|input: &[u8]| {
             .unwrap();
         hover
             .push(HoverRow::IconText {
-                icon: HoverIcon::Custom(count),
+                icon: Icon::Custom(count),
                 text: Text::new("Running").unwrap(),
             })
             .unwrap();
@@ -77,10 +77,13 @@ fuzz_target!(|input: &[u8]| {
         frame[HEADER] = 1;
         check(&frame[..len]);
         // Exercise each parser even when mutations never generate its route tag.
-        for route in 1..=22 {
+        for route in 1..=24 {
             frame[HEADER + 1] = route;
             check(&frame[..len]);
         }
+        frame[HEADER + 1] = 25 + input[0] % 231;
+        assert_eq!(decode(&frame[..len]), Err(Error::UnknownRoute(frame[HEADER + 1])));
+        assert_eq!(decode(&frame[..len - 1]), Err(Error::Length));
         // A bounded Now tile with every field variant, then a notification.
         let tile = [
             1,

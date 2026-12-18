@@ -315,7 +315,7 @@ impl Model for Scenario {
                         | PluginEvent::Query { .. } => {
                             return None;
                         }
-                        PluginEvent::OpenResult { id, .. } => id,
+                        PluginEvent::OpenResult { id, .. } | PluginEvent::NotificationActivate { id, .. } => id,
                     });
                 }
             }

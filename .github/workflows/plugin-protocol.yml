@@ -2,7 +2,7 @@ name: Plugin protocol
 
 on:
   push:
-    branches: [main, feat/plugins, feat/plugins-clock, feat/plugins-stack, feat/focus-plugin, feat/plugin-foundation, feat/plugins-now, feat/plugins-launcher, feat/plugins-icons, feat/plugins-hover2]
+    branches: [main, feat/plugins, feat/plugins-fixes, feat/plugins-clock, feat/plugins-stack, feat/focus-plugin, feat/plugin-foundation, feat/plugins-now, feat/plugins-launcher, feat/plugins-icons, feat/plugins-hover2]
   pull_request:
   workflow_dispatch:
 
@@ -44,6 +44,7 @@ jobs:
           - section_revisions_are_independent
           - companion_rejects_duplicate_and_expired_requests
           - checked_text_validates_every_two_byte_input
+          - shortcut_replies_match_only_shortcuts
           - lifecycle_replied_once
           - lifecycle_canceled_once
           - lifecycle_timed_out_once
@@ -52,6 +53,9 @@ jobs:
           - clock_input_round_trip
           - tile_state_round_trip
           - notify_fields_round_trip
+          - unknown_route_requires_a_valid_frame
+          - notification_activate_round_trip
+          - notification_activated_round_trip
           - launcher_query_encode
           - launcher_query_decode
           - launcher_item_round_trip
@@ -84,7 +88,7 @@ jobs:
       - uses: actions/checkout@v4
       - run: rustup toolchain install nightly --profile minimal
       - run: cargo +stable install cargo-fuzz --locked
-      - run: cargo +nightly fuzz run decode -- -max_total_time=60 -max_len=23000
+      - run: cargo +nightly fuzz run decode -- -max_total_time=60 -max_len=26000
         working-directory: crates/wisp-plugin-api
 
   windows-supervisor:
