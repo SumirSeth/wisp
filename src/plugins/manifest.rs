@@ -1,5 +1,5 @@
 use super::{
-    Id, LauncherPlugin, Status,
+    Id, LauncherPlugin, Status, icon,
     settings::{self, Declaration, Setting},
     shortcuts::{self, Shortcut},
 };
@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 const MAX_MANIFEST: u64 = 32 * 1024;
 
@@ -19,6 +20,7 @@ struct Manifest {
     description: Option<String>,
     extension: Extension,
     executable: Option<String>,
+    icon: Option<toml::Value>,
     presentation: Option<String>,
     max_width: Option<u16>,
     #[serde(default, rename = "setting")]
@@ -78,6 +80,7 @@ pub(super) struct Package {
     pub(super) shortcuts: Vec<Shortcut>,
     name: Option<String>,
     description: Option<String>,
+    icon: Option<String>,
     pub(super) contribution: Result<Contribution, String>,
     pub(super) launcher: Option<LauncherPlugin>,
     compatible: bool,
@@ -102,6 +105,11 @@ pub(super) fn parse(text: &str, expected: Id) -> Result<Package, String> {
     }
     let name = manifest.name.take().filter(|name| !name.trim().is_empty());
     let description = manifest.description.take();
+    let icon = manifest.icon.take().and_then(|value| {
+        let name = value.as_str()?;
+        let (stem, extension) = name.rsplit_once('.')?;
+        (extension.eq_ignore_ascii_case("png") && valid_package_stem(stem)).then(|| name.to_owned())
+    });
     let settings = settings::validate(std::mem::take(&mut manifest.settings))?;
     let shortcuts = shortcuts::validate(std::mem::take(&mut manifest.shortcuts))?;
     let compatible = manifest.api == wisp_plugin_api::API;
@@ -125,6 +133,7 @@ pub(super) fn parse(text: &str, expected: Id) -> Result<Package, String> {
         shortcuts,
         name,
         description,
+        icon,
         contribution,
         launcher: parsed_launcher,
         compatible,
@@ -252,21 +261,24 @@ fn parse_contribution(manifest: Manifest) -> Result<Contribution, String> {
 }
 
 fn check_executable(executable: &str) -> Result<(), String> {
-    let stem = executable.strip_suffix(".exe").unwrap_or_default();
+    if executable.strip_suffix(".exe").is_some_and(valid_package_stem) {
+        Ok(())
+    } else {
+        Err("executable must be a regular .exe filename in the plugin folder".into())
+    }
+}
+
+fn valid_package_stem(stem: &str) -> bool {
     let reserved = ["con", "prn", "aux", "nul", "com", "lpt"];
-    if stem.is_empty()
-        || stem.len() > 64
-        || !stem
+    !stem.is_empty()
+        && stem.len() <= 64
+        && stem
             .bytes()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
-        || reserved[..4].iter().any(|name| stem.eq_ignore_ascii_case(name))
-        || (stem.len() == 4
+        && !reserved[..4].iter().any(|name| stem.eq_ignore_ascii_case(name))
+        && !(stem.len() == 4
             && reserved[4..].iter().any(|name| stem[..3].eq_ignore_ascii_case(name))
             && stem.as_bytes()[3].is_ascii_digit())
-    {
-        return Err("executable must be a regular .exe filename in the plugin folder".into());
-    }
-    Ok(())
 }
 
 // Reject redirected package directories and files. The data directory itself
@@ -359,6 +371,7 @@ pub(crate) struct InstalledPackage {
     pub shortcuts: Vec<Shortcut>,
     pub name: String,
     pub description: String,
+    pub icon: Option<Arc<crate::indexer::IconPixels>>,
     pub status: Option<Status>,
 }
 
@@ -390,11 +403,18 @@ pub(crate) fn installed(data: &Path) -> BTreeMap<String, InstalledPackage> {
             shortcuts: Vec::new(),
             name: id.clone(),
             description: String::new(),
+            icon: None,
             status: Some(Status::InvalidPackage),
         };
         if let Ok(package) = package {
             row.name = package.name.unwrap_or_else(|| id.clone());
             row.description = package.description.unwrap_or_default();
+            row.icon = package
+                .icon
+                .and_then(|name| child(&folder, &name, false).ok())
+                .and_then(|path| icon::read(&path).ok())
+                .and_then(|bytes| icon::decode(&bytes))
+                .map(Arc::new);
             if package.contribution.is_ok() {
                 row.settings = package.settings;
                 row.shortcuts = package.shortcuts;
@@ -419,6 +439,52 @@ pub(crate) fn installed(data: &Path) -> BTreeMap<String, InstalledPackage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn installed_plugin_ignores_invalid_icons() {
+        let data = tempfile::tempdir().unwrap();
+        let id = "media@wisp";
+        let plugins = create_plugins_dir(data.path()).unwrap();
+        let folder = plugins.join(id);
+        fs::create_dir(&folder).unwrap();
+        let manifest = "id = 'media@wisp'\napi = '0.1'\nextension = 'tray-flyout'\npresentation = 'list'\n";
+        let png = include_bytes!("../../tests/fixtures/plugins/media-icon.png");
+        fs::write(folder.join("icon.png"), png).unwrap();
+        let read_icon = |declaration| {
+            fs::write(folder.join("plugin.toml"), format!("{manifest}{declaration}")).unwrap();
+            let mut packages = installed(data.path());
+            let package = packages.remove(id).unwrap();
+            assert_eq!(package.status, None, "{declaration}");
+            package.icon
+        };
+        let valid = read_icon("icon = 'icon.png'").unwrap();
+        assert_eq!((valid.width, valid.height), (48, 48));
+
+        fs::write(plugins.join("icon.png"), png).unwrap();
+        fs::create_dir(folder.join("nested")).unwrap();
+        fs::write(folder.join("nested/icon.png"), png).unwrap();
+        fs::write(folder.join("icon.jpg"), png).unwrap();
+        fs::write(folder.join("fake.png"), b"GIF89a").unwrap();
+        fs::write(folder.join("truncated.png"), &png[..24]).unwrap();
+        let mut large = png.to_vec();
+        large.resize(icon::MAX_BYTES + 1, 0);
+        fs::write(folder.join("large.png"), large).unwrap();
+        for declaration in [
+            "",
+            "icon = 1",
+            "icon = '../icon.png'",
+            "icon = 'nested/icon.png'",
+            "icon = 'C:\\icon.png'",
+            "icon = 'icon.png:stream'",
+            "icon = 'icon.jpg'",
+            "icon = 'missing.png'",
+            "icon = 'fake.png'",
+            "icon = 'truncated.png'",
+            "icon = 'large.png'",
+        ] {
+            assert!(read_icon(declaration).is_none(), "{declaration}");
+        }
+    }
 
     fn contribution_from_text(text: &str, id: Id) -> Result<Contribution, String> {
         parse(text, id)?.contribution

@@ -53,6 +53,7 @@ Wisp is opinionated: the dock and the launcher are one window, the keyboard come
 - Light or dark theme, acrylic, mica or solid backdrop, your own colors, icon size and transparency.
 - Settings has search: press <kbd>/</kbd> to find a setting and change it in place.
 - Install Wisp for your account, or use it without installing.
+- Browse and manage plugins in Settings. Plugin authors can [supply a Settings icon](docs/plugin-icons.md).
 
 ## Install
 

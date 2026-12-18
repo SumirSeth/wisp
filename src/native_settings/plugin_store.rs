@@ -1,11 +1,15 @@
 //! Store work runs off the Settings thread and wakes the window on completion.
 use super::*;
-use crate::plugins::store::{self, Channel, Listing};
+use crate::{
+    indexer::IconPixels,
+    plugins::store::{self, Channel, IconSource, Listing},
+};
+use controls::PluginImage;
 use std::{
     collections::{BTreeSet, VecDeque},
     path::Path,
     result::Result,
-    sync::{Mutex, mpsc},
+    sync::{Arc, Mutex, mpsc},
     time::{Duration, Instant},
 };
 
@@ -24,6 +28,7 @@ pub(super) struct Offer<'a> {
     pub channel: Channel,
     pub compatible: bool,
     pub homepage: Option<&'a str>,
+    pub icon: Option<&'a IconSource>,
 }
 
 impl<'a> From<&'a Listing> for Offer<'a> {
@@ -37,6 +42,7 @@ impl<'a> From<&'a Listing> for Offer<'a> {
             channel: listing.channel,
             compatible: listing.compatible(),
             homepage: listing.homepage.as_deref(),
+            icon: listing.icon.as_ref(),
         }
     }
 }
@@ -77,12 +83,21 @@ impl Index {
             Self::Fixture(_) => None,
         }
     }
+
+    fn offer(&self, id: PluginId) -> Option<Offer<'_>> {
+        match self {
+            Self::Live(listings) => listings.iter().find(|row| row.id == id).map(Offer::from),
+            #[cfg(any(debug_assertions, test))]
+            Self::Fixture(listings) => listings.iter().find(|row| row.id == id).copied(),
+        }
+    }
 }
 
 type EditPackage = fn(PluginId, Option<Listing>, &Path) -> Result<(), String>;
 
 pub(super) struct Backend {
     pub fetch: fn() -> Result<Index, String>,
+    pub icon: fn(&IconSource, &Path) -> Option<IconPixels>,
     pub install: EditPackage,
     pub update: EditPackage,
     pub outdated: fn(PluginId, Option<&Listing>, &Path) -> Result<bool, String>,
@@ -93,6 +108,7 @@ impl Default for Backend {
     fn default() -> Self {
         Self {
             fetch: || store::fetch().map(Index::Live),
+            icon: store::fetch_icon,
             install: |_, listing, data| store::install(&listing.ok_or("Plugin listing unavailable.")?, data),
             update: |_, listing, data| store::update(&listing.ok_or("Plugin listing unavailable.")?, data),
             outdated: |_, listing, data| listing.map_or(Ok(false), |listing| store::outdated(listing, data)),
@@ -125,6 +141,7 @@ pub(super) struct Confirmation {
 
 enum Event {
     Fetched(u64, Result<Index, String>),
+    IconFetched(IconSource, Option<IconPixels>),
     Scanned(BTreeMap<String, InstalledPackage>),
     UpdatesChecked(u64, BTreeMap<PluginId, String>),
     Edited {
@@ -145,6 +162,9 @@ pub(super) struct PluginStore {
     pub errors: BTreeMap<PluginId, String>,
     pub updates: BTreeMap<PluginId, String>,
     pub checking_updates: bool,
+    pub icons: BTreeMap<[u8; 32], Arc<IconPixels>>,
+    failed_icons: BTreeSet<IconSource>,
+    fetching_icon: bool,
     update_generation: u64,
     update_queue: VecDeque<PluginId>,
     approved_updates: BTreeSet<PluginId>,
@@ -166,6 +186,9 @@ impl PluginStore {
             errors: BTreeMap::new(),
             updates: BTreeMap::new(),
             checking_updates: false,
+            icons: BTreeMap::new(),
+            failed_icons: BTreeSet::new(),
+            fetching_icon: false,
             update_generation: 0,
             update_queue: VecDeque::new(),
             approved_updates: BTreeSet::new(),
@@ -202,6 +225,32 @@ impl PluginStore {
 }
 
 impl Settings {
+    pub(super) fn fetch_visible_plugin_icon(&mut self) {
+        let state = &self.plugin_store;
+        if state.fetching_icon {
+            return;
+        }
+        let source = self.controls.iter().find_map(|row| {
+            let Some(PluginImage::Store(source)) = row.plugin_tile.as_ref().and_then(|tile| tile.image.as_ref()) else {
+                return None;
+            };
+            (row.rect.bottom > self.scroll + controls::HEADER
+                && row.rect.top < self.scroll + self.height
+                && !state.icons.contains_key(&source.sha256)
+                && !state.failed_icons.contains(source))
+            .then(|| source.clone())
+        });
+        let Some(source) = source else { return };
+        let data = self.plugins_data().to_owned();
+        let state = &mut self.plugin_store;
+        let fetch = state.backend.icon;
+        state.fetching_icon = true;
+        state.work(self.hwnd, move || {
+            let pixels = std::panic::catch_unwind(|| fetch(&source, &data)).ok().flatten();
+            Event::IconFetched(source, pixels)
+        });
+    }
+
     pub(super) fn ensure_plugin_store(&mut self) {
         if self.welcome.is_some() || (self.page != PLUGINS && self.filter.text().trim().is_empty()) {
             return;
@@ -234,6 +283,8 @@ impl Settings {
         let generation = state.fetch_generation;
         let fetch = state.backend.fetch;
         state.browse = Browse::Loading;
+        state.icons.clear();
+        state.failed_icons.clear();
         state.updates.clear();
         state.update_generation += 1;
         state.checking_updates = false;
@@ -276,6 +327,7 @@ impl Settings {
 
     pub(super) fn plugin_store_done(&mut self) -> bool {
         let mut changed = false;
+        let mut icon_changed = false;
         while let Ok(event) = self.plugin_store.rx.try_recv() {
             match event {
                 Event::Fetched(generation, result) => {
@@ -287,6 +339,16 @@ impl Settings {
                         Err(_) => Browse::Failed,
                     };
                     self.check_plugin_updates();
+                }
+                Event::IconFetched(source, pixels) => {
+                    self.plugin_store.fetching_icon = false;
+                    if let Some(pixels) = pixels {
+                        self.plugin_store.icons.insert(source.sha256, Arc::new(pixels));
+                    } else {
+                        self.plugin_store.failed_icons.insert(source);
+                    }
+                    icon_changed = true;
+                    continue;
                 }
                 Event::Scanned(packages) => {
                     self.plugin_store.scanning = false;
@@ -354,7 +416,7 @@ impl Settings {
             self.pressed = None;
             self.rebuild();
         }
-        changed
+        changed || icon_changed
     }
 
     pub(super) fn plugin_store_action(&mut self, control: &str) -> bool {
@@ -442,11 +504,7 @@ impl Settings {
     }
 
     pub(super) fn plugin_offer(&self, id: PluginId) -> Option<Offer<'_>> {
-        self.plugin_store
-            .ready()?
-            .search(id.as_str())
-            .into_iter()
-            .find(|row| row.id == id)
+        self.plugin_store.ready()?.offer(id)
     }
 
     fn ask_plugin(&mut self, id: PluginId, action: Action, in_browse: bool) {
@@ -594,6 +652,24 @@ impl Settings {
 fn preview_backend() -> Backend {
     #[cfg(debug_assertions)]
     match std::env::var("WISP_PLUGIN_STORE_FIXTURE").as_deref() {
+        Ok("icons") => {
+            const PNG: &[u8] = include_bytes!("../../tests/fixtures/plugins/media-icon.png");
+            static SOURCE: std::sync::LazyLock<IconSource> = std::sync::LazyLock::new(|| IconSource {
+                url: "https://example.invalid/media.png".into(),
+                sha256: crate::download::sha256(PNG),
+            });
+            return Backend {
+                fetch: || {
+                    let mut index = fixture_index()?;
+                    if let Index::Fixture(offers) = &mut index {
+                        offers[0].icon = Some(&SOURCE);
+                    }
+                    Ok(index)
+                },
+                icon: |source, data| store::fetch_icon_with(source, data, |_, _| Ok(PNG.to_vec())),
+                ..Default::default()
+            };
+        }
         Ok("updates") => {
             return Backend {
                 fetch: fixture_index,
@@ -638,6 +714,7 @@ pub(super) fn fixture_index() -> Result<Index, String> {
         channel,
         compatible,
         homepage,
+        icon: None,
     };
     Ok(Index::Fixture(vec![
         offer(

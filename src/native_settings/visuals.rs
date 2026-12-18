@@ -1,7 +1,12 @@
 //! The Settings window's Direct2D surfaces and typography.
 use super::*;
+use crate::indexer::IconPixels;
 use crate::theme::Palette;
-use controls::{HEADER, INSET, SIDEBAR, rect};
+use controls::{HEADER, INSET, PLUGIN_ICON_SIZE, PluginImage, PluginTile, SIDEBAR, rect};
+use std::{
+    cell::RefCell,
+    sync::{Arc, Weak},
+};
 use windows::{
     Win32::Graphics::{Direct2D::*, DirectWrite::*, Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM},
     core::Interface,
@@ -16,6 +21,7 @@ pub(super) struct Scene<'a> {
     pub welcome: Option<usize>,
     pub footer: &'a str,
     pub rows: &'a [Control],
+    pub plugin_icons: &'a BTreeMap<[u8; 32], Arc<IconPixels>>,
     pub scroll: f32,
     pub extent: f32,
     pub editor: &'a Editor,
@@ -41,7 +47,11 @@ struct Target {
     metal: ID2D1LinearGradientBrush,
     ink: ID2D1SolidColorBrush,
     match_ink: ID2D1SolidColorBrush,
+    plugin_bitmaps: RefCell<BTreeMap<usize, PluginBitmap>>,
 }
+
+// A weak reference keeps the allocation address reserved while its bitmap is cached.
+type PluginBitmap = (Weak<IconPixels>, ID2D1Bitmap);
 
 struct Formats {
     body: IDWriteTextFormat,
@@ -49,6 +59,7 @@ struct Formats {
     hint: IDWriteTextFormat,
     prompt: IDWriteTextFormat,
     center: IDWriteTextFormat,
+    plugin_letter: IDWriteTextFormat,
     icon: IDWriteTextFormat,
     number: IDWriteTextFormat,
     title: IDWriteTextFormat,
@@ -69,6 +80,8 @@ impl Formats {
             prompt.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP)?;
             let center = text(12.5, DWRITE_FONT_WEIGHT_MEDIUM)?;
             center.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
+            let plugin_letter = text(13., DWRITE_FONT_WEIGHT_SEMI_BOLD)?;
+            plugin_letter.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
             let icon = crate::render::text_format(dw, fonts.icons, 14., DWRITE_FONT_WEIGHT_NORMAL)?;
             icon.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
             let number = text(12.5, DWRITE_FONT_WEIGHT_NORMAL)?;
@@ -80,6 +93,7 @@ impl Formats {
                 hint,
                 prompt,
                 center,
+                plugin_letter,
                 icon,
                 number,
                 title: display(58.)?,
@@ -142,6 +156,7 @@ impl Target {
                 metal: rt.CreateLinearGradientBrush(&D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES::default(), None, &metal)?,
                 ink: rt.CreateSolidColorBrush(&color(0, 1.), None)?,
                 match_ink: rt.CreateSolidColorBrush(&color(0, 1.), None)?,
+                plugin_bitmaps: RefCell::default(),
             })
         }
     }
@@ -202,9 +217,10 @@ impl Resources {
         let body = &self.formats.as_ref().unwrap().body;
         for c in official {
             let r = c.rect;
-            let available = (r.right - c.trailing - 12. - r.left - 17.).max(1.);
+            let left = c.label_left(r);
+            let available = (r.right - c.trailing - 12. - left - 17.).max(1.);
             let width = text_width(dw, body, &c.label, available, 20.)?;
-            let x = r.left + width.min(available) + 6.;
+            let x = left + width.min(available) + 6.;
             let y = controls::label_top(c, r) + 4.5;
             c.badge_rect = Some(rect(x, y, x + 11., y + 11.));
         }
@@ -581,6 +597,14 @@ impl Canvas<'_> {
                 } else {
                     scene.editor
                 };
+                if let Some(tile) = &c.plugin_tile {
+                    let pixels = match &tile.image {
+                        Some(PluginImage::Installed(pixels)) => Some(pixels),
+                        Some(PluginImage::Store(source)) => scene.plugin_icons.get(&source.sha256),
+                        None => None,
+                    };
+                    self.plugin_icon(c, r, tile, pixels);
+                }
                 self.row(c, r, badge, focus.then_some(editor), active)?;
                 if let Some(badge) = badge {
                     self.official_badge(badge);
@@ -595,6 +619,35 @@ impl Canvas<'_> {
             in_channel_row = channel;
         }
         Ok(())
+    }
+
+    fn plugin_icon(&self, c: &Control, row: D2D_RECT_F, tile: &PluginTile, pixels: Option<&Arc<IconPixels>>) {
+        let (mut dpi_x, mut dpi_y) = (96., 96.);
+        let rt = &self.target.rt;
+        unsafe { rt.GetDpi(&mut dpi_x, &mut dpi_y) };
+        let snap = |dip: f32, dpi: f32| (dip * dpi / 96.).round() * 96. / dpi;
+        let x = snap(row.left, dpi_x);
+        let two_lines = !c.hint.is_empty() || matches!(c.kind, Kind::PluginListing { .. });
+        let y = snap(controls::label_top(c, row) + if two_lines { 8. } else { -2. }, dpi_y);
+        let r = rect(x, y, x + PLUGIN_ICON_SIZE, y + PLUGIN_ICON_SIZE);
+        if let Some(pixels) = pixels {
+            let key = Arc::as_ptr(pixels) as usize;
+            let mut bitmaps = self.target.plugin_bitmaps.borrow_mut();
+            if !bitmaps.contains_key(&key) {
+                if bitmaps.len() >= 128 {
+                    bitmaps.clear();
+                }
+                if let Some(bitmap) = crate::render::bitmap_from_pixels(rt, pixels) {
+                    bitmaps.insert(key, (Arc::downgrade(pixels), bitmap));
+                }
+            }
+            if let Some((_, bitmap)) = bitmaps.get(&key) {
+                unsafe { rt.DrawBitmap(bitmap, Some(&r), 1., D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None) };
+                return;
+            }
+        }
+        self.fill(r, 6., &color(tile.color, 1.));
+        self.text(&tile.letter, r, &self.fm.plugin_letter, &color(0xFFFFFF, 1.));
     }
 
     fn official_badge(&self, badge: D2D_RECT_F) {
@@ -632,6 +685,7 @@ impl Canvas<'_> {
         let mid = (r.top + r.bottom) / 2.;
         let mut content_left = r.right + 12. - c.trailing;
         let mut label_top = controls::label_top(c, r);
+        let label_left = c.label_left(r);
         let name_right = |right: f32| official.map_or(right, |b| right.min(b.left - 5.));
 
         match &c.kind {
@@ -647,19 +701,19 @@ impl Canvas<'_> {
                 let top = label_top;
                 self.row_text(
                     &c.label,
-                    rect(r.left, top, name_right(label_right), top + 20.),
+                    rect(label_left, top, name_right(label_right), top + 20.),
                     &self.fm.body,
                     fg,
                 );
                 self.row_text(
                     &c.hint,
-                    rect(r.left, top + 20., label_right, top + 40.),
+                    rect(label_left, top + 20., label_right, top + 40.),
                     &self.fm.small,
                     &p.subtext,
                 );
                 let mut y = top + 44.;
                 if *unofficial {
-                    let tag = rect(r.left, y, r.left + 64., y + 19.);
+                    let tag = rect(label_left, y, label_left + 64., y + 19.);
                     self.fill(tag, 5., &p.divider);
                     self.text("Unofficial", tag, &self.fm.center, &p.subtext);
                     self.row_text(
@@ -673,7 +727,7 @@ impl Canvas<'_> {
                 if !status.is_empty() {
                     self.row_text(
                         status,
-                        rect(r.left, y, label_right, r.bottom - 4.),
+                        rect(label_left, y, label_right, r.bottom - 4.),
                         &self.fm.hint,
                         &p.subtext,
                     );
@@ -806,12 +860,12 @@ impl Canvas<'_> {
         let label_right = content_left - 12.;
         self.row_text(
             &c.label,
-            rect(r.left, label_top, name_right(label_right), label_top + 20.),
+            rect(label_left, label_top, name_right(label_right), label_top + 20.),
             &self.fm.body,
             fg,
         );
         if !c.hint.is_empty() {
-            let hint = rect(r.left, label_top + 20., label_right, r.bottom - 2.);
+            let hint = rect(label_left, label_top + 20., label_right, r.bottom - 2.);
             self.row_text(&c.hint, hint, &self.fm.hint, &p.subtext);
         }
         Ok(())

@@ -1023,6 +1023,7 @@ dependencies = [
  "tempfile",
  "toml",
  "toml_edit",
+ "unicode-segmentation",
  "windows",
  "windows-collections",
  "windows-core",

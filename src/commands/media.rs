@@ -4,15 +4,15 @@
 use std::sync::{Arc, Mutex};
 
 use windows::Graphics::Imaging::{
-    BitmapAlphaMode, BitmapBounds, BitmapDecoder, BitmapInterpolationMode, BitmapPixelFormat, BitmapTransform,
-    ColorManagementMode, ExifOrientationMode,
+    BitmapAlphaMode, BitmapBounds, BitmapInterpolationMode, BitmapPixelFormat, BitmapTransform, ColorManagementMode,
+    ExifOrientationMode,
 };
 use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSession as Session, GlobalSystemMediaTransportControlsSessionManager as Manager,
     GlobalSystemMediaTransportControlsSessionMediaProperties as Properties,
     GlobalSystemMediaTransportControlsSessionPlaybackStatus as Status,
 };
-use windows::Storage::Streams::{Buffer, DataReader, DataWriter, InMemoryRandomAccessStream, InputStreamOptions};
+use windows::Storage::Streams::{Buffer, DataReader, InputStreamOptions};
 
 use crate::indexer::IconPixels;
 
@@ -172,13 +172,7 @@ fn hash(bytes: &[u8]) -> u64 {
 /// which browsers send while the art loads and when a site has none: its
 /// corners are see-through, and art is opaque.
 fn decode(bytes: &[u8]) -> windows::core::Result<Option<IconPixels>> {
-    let stream = InMemoryRandomAccessStream::new()?;
-    let writer = DataWriter::CreateDataWriter(&stream)?;
-    writer.WriteBytes(bytes)?;
-    writer.StoreAsync()?.join()?;
-    writer.DetachStream()?;
-    stream.Seek(0)?;
-    let decoder = BitmapDecoder::CreateAsync(&stream)?.join()?;
+    let decoder = crate::image_decode::decoder(bytes, None)?;
     let (width, height) = (decoder.OrientedPixelWidth()?, decoder.OrientedPixelHeight()?);
     if width == 0 || height == 0 {
         return Err(windows::core::Error::empty());

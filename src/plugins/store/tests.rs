@@ -39,6 +39,49 @@ fn ids(listings: &[Listing]) -> Vec<&str> {
 }
 
 #[test]
+fn index_accepts_optional_icons_and_keeps_listings_with_bad_icons() {
+    let with_icon = |id, url, hash| format!("{}\n[plugin.icon]\nurl = '{url}'\nsha256 = '{hash}'\n", entry(id));
+    let listings = parse(&format!(
+        "{}{}{}{}",
+        entry(ID),
+        with_icon("valid@wisp", "https://example.invalid/icon.png", HASH),
+        with_icon("http@wisp", "http://example.invalid/icon.png", HASH),
+        with_icon("bad-hash@wisp", "https://example.invalid/icon.png", "abc"),
+    ));
+    assert_eq!(ids(&listings), [ID, "valid@wisp", "http@wisp", "bad-hash@wisp"]);
+    assert_eq!(listings[0].icon, None);
+    let icon = listings[1].icon.as_ref().unwrap();
+    assert_eq!(icon.url, "https://example.invalid/icon.png");
+    assert_eq!(icon.sha256, parse_hash(HASH).unwrap());
+    assert_eq!(listings[1].files.len(), 1);
+    assert!(listings[2..].iter().all(|listing| listing.icon.is_none()));
+}
+
+#[test]
+fn store_icons_require_a_valid_digest_and_reuse_cached_content() {
+    let data = tempfile::tempdir().unwrap();
+    let png = include_bytes!("../../../tests/fixtures/plugins/media-icon.png");
+    let mut source = IconSource {
+        url: format!("{SOURCE}/icon.png"),
+        sha256: download::sha256(png),
+    };
+    assert!(fetch_icon_with(&source, data.path(), |_, _| Ok(b"wrong bytes".to_vec())).is_none());
+    let icon = fetch_icon_with(&source, data.path(), |url, max| {
+        assert_eq!(url, source.url);
+        assert_eq!(max, 64 * 1024);
+        Ok(png.to_vec())
+    })
+    .unwrap();
+    source.url = format!("{SOURCE}/mirror.png");
+    let cached = fetch_icon_with(&source, data.path(), |_, _| panic!("same SHA-256 should hit the cache")).unwrap();
+    assert_eq!(icon.bgra, cached.bgra);
+
+    let bad_image = b"matching digest but invalid PNG";
+    source.sha256 = download::sha256(bad_image);
+    assert!(fetch_icon_with(&source, data.path(), |_, _| Ok(bad_image.to_vec())).is_none());
+}
+
+#[test]
 fn index_parses_fields_and_derives_the_official_channel() {
     let official = entry(ID).replace(&format!("{SOURCE}/"), OFFICIAL_RELEASES);
     let other_author = official.replace("media@wisp", "media@other");

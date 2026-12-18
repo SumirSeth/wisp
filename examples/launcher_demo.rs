@@ -11,6 +11,8 @@ mod commands;
 mod config;
 #[path = "../src/config_write.rs"]
 mod config_write;
+#[path = "../src/image_decode.rs"]
+mod image_decode;
 #[path = "../src/native_settings.rs"]
 mod native_settings;
 #[path = "../src/settings_config.rs"]

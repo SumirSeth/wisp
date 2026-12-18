@@ -20,6 +20,7 @@ mod editor;
 mod files;
 mod history;
 mod hotkey;
+mod image_decode;
 mod indexer;
 mod install;
 mod launch;

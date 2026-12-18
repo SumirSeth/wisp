@@ -4,12 +4,12 @@
 //! Every function that touches the network or disk blocks, so callers run it
 //! on a worker thread.
 
-use std::path::Path;
+use std::{fs, io::Write, path::Path};
 
 use serde::Deserialize;
 use windows::Win32::Globalization::{CSTR_EQUAL, CompareStringOrdinal};
 
-use super::{Id, manifest};
+use super::{Id, icon, manifest};
 use crate::download;
 
 mod package;
@@ -48,6 +48,7 @@ pub(crate) struct Listing {
     /// API differs from `wisp_plugin_api::API` cannot be installed.
     pub api: String,
     pub homepage: Option<String>,
+    pub icon: Option<IconSource>,
     files: Vec<File>,
 }
 
@@ -64,6 +65,45 @@ struct File {
     name: String,
     url: String,
     sha256: [u8; 32],
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct IconSource {
+    pub url: String,
+    pub sha256: [u8; 32],
+}
+
+pub(crate) fn fetch_icon(source: &IconSource, data: &Path) -> Option<crate::indexer::IconPixels> {
+    fetch_icon_with(source, data, download::get)
+}
+
+pub(crate) fn fetch_icon_with(
+    source: &IconSource,
+    data: &Path,
+    get: impl FnOnce(&str, usize) -> Result<Vec<u8>, String>,
+) -> Option<crate::indexer::IconPixels> {
+    // One file per hash prefix bounds the cache to 256 PNGs (16 MiB).
+    // A matching full digest is required on both cache hits and downloads.
+    let dir = data.join("plugin-store-cache").join("icons");
+    let path = dir.join(format!("{:02x}.png", source.sha256[0]));
+    let decode = |bytes: &[u8]| {
+        (bytes.len() <= icon::MAX_BYTES && download::sha256(bytes) == source.sha256)
+            .then(|| icon::decode(bytes))
+            .flatten()
+    };
+    if let Some(pixels) = icon::read(&path).ok().and_then(|bytes| decode(&bytes)) {
+        return Some(pixels);
+    }
+    let bytes = get(&source.url, icon::MAX_BYTES).ok()?;
+    let pixels = decode(&bytes)?;
+    // A cache write can fail without preventing these pixels from being shown.
+    if fs::create_dir_all(&dir).is_ok()
+        && let Ok(mut entry) = tempfile::NamedTempFile::new_in(&dir)
+        && entry.write_all(&bytes).is_ok()
+    {
+        let _ = entry.persist(path);
+    }
+    Some(pixels)
 }
 
 /// Reads the index. Listings that fail validation are left out rather than
@@ -88,6 +128,7 @@ struct IndexListing {
     version: String,
     api: String,
     homepage: Option<String>,
+    icon: Option<toml::Value>,
     file: Vec<IndexFile>,
 }
 
@@ -96,6 +137,21 @@ struct IndexFile {
     name: String,
     url: String,
     sha256: String,
+}
+
+#[derive(Deserialize)]
+struct IndexIcon {
+    url: String,
+    sha256: String,
+}
+
+impl IndexIcon {
+    fn validate(self) -> Option<IconSource> {
+        download::is_https_url(&self.url).then_some(IconSource {
+            url: self.url,
+            sha256: parse_hash(&self.sha256)?,
+        })
+    }
 }
 
 fn parse_index(bytes: &[u8]) -> Result<Vec<Listing>, String> {
@@ -163,6 +219,7 @@ impl IndexListing {
             channel,
             api: self.api,
             homepage: self.homepage,
+            icon: self.icon.and_then(|icon| icon.try_into::<IndexIcon>().ok()?.validate()),
             files,
         })
     }

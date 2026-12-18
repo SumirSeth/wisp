@@ -1,10 +1,54 @@
 //! Retained controls and layout in DIPs. Drawing and hit testing share these rectangles.
-use std::{ops::Deref, rc::Rc};
+use std::{ops::Deref, rc::Rc, sync::Arc};
+use unicode_segmentation::UnicodeSegmentation;
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
+
+use crate::{
+    indexer::IconPixels,
+    plugins::{icon::DISPLAY_SIZE, store::IconSource},
+};
 
 pub const STORE_SEARCH: &str = "store-search";
 pub const GEAR: &str = "\u{e713}";
 pub const TRASH: &str = "\u{e74d}";
+pub const PLUGIN_ICON_SIZE: f32 = DISPLAY_SIZE as f32;
+const PLUGIN_ICON_GAP: f32 = 12.;
+
+#[derive(Clone)]
+pub(super) enum PluginImage {
+    Installed(Arc<IconPixels>),
+    Store(IconSource),
+}
+
+#[derive(Clone)]
+pub(super) struct PluginTile {
+    pub letter: String,
+    pub color: u32,
+    pub image: Option<PluginImage>,
+}
+
+impl PluginTile {
+    fn new(id: &str, name: &str, image: Option<PluginImage>) -> Self {
+        const PALETTE: [u32; 8] = [
+            0x315D91, 0x356557, 0x67468A, 0x8B4559, 0x855238, 0x316379, 0x494F94, 0x63602E,
+        ];
+        let hash = id.bytes().fold(0x811c_9dc5_u32, |hash, byte| {
+            (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193)
+        });
+        let letter = name
+            .trim_start()
+            .graphemes(true)
+            .next()
+            .or_else(|| id.graphemes(true).next())
+            .unwrap_or_default()
+            .to_uppercase();
+        Self {
+            letter,
+            color: PALETTE[hash as usize % PALETTE.len()],
+            image,
+        }
+    }
+}
 
 #[derive(Clone)]
 pub enum Kind {
@@ -63,6 +107,7 @@ pub struct ControlData {
     pub indent: f32,
     pub unit: String,
     pub selected: bool,
+    pub(super) plugin_tile: Option<PluginTile>,
 }
 impl Deref for Control {
     type Target = ControlData;
@@ -85,6 +130,7 @@ impl Control {
                 indent: 0.,
                 unit: String::new(),
                 selected: false,
+                plugin_tile: None,
             }),
             enabled,
             rect: D2D_RECT_F::default(),
@@ -132,6 +178,21 @@ impl Control {
     pub fn with_official(mut self, official: bool) -> Self {
         Rc::make_mut(&mut self.data).official = official;
         self
+    }
+
+    pub(super) fn with_plugin_tile(mut self, id: &str, image: Option<PluginImage>) -> Self {
+        let tile = PluginTile::new(id, &self.label, image);
+        Rc::make_mut(&mut self.data).plugin_tile = Some(tile);
+        self
+    }
+
+    pub(super) fn label_left(&self, r: D2D_RECT_F) -> f32 {
+        r.left
+            + if self.plugin_tile.is_some() {
+                PLUGIN_ICON_SIZE + PLUGIN_ICON_GAP
+            } else {
+                0.
+            }
     }
 
     pub fn tooltip(&self) -> Option<(&'static str, D2D_RECT_F)> {
@@ -414,6 +475,24 @@ pub fn next_focus(controls: &[Control], current: Option<usize>, backwards: bool)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plugin_tile_uses_the_first_grapheme_and_a_stable_id_color() {
+        let accented = PluginTile::new("media@wisp", "  e\u{301}cran", None);
+        assert_eq!(accented.letter, "E\u{301}");
+        let renamed = PluginTile::new("media@wisp", "👩‍💻 Tools", None);
+        assert_eq!(renamed.letter, "👩‍💻");
+        let unnamed = PluginTile::new("media@wisp", "  ", None);
+        assert_eq!(unnamed.letter, "M");
+        assert_eq!(accented.color, 0x67468A);
+        assert_eq!(renamed.color, accented.color);
+        assert_eq!(unnamed.color, accented.color);
+        assert_ne!(
+            PluginTile::new("color-picker@wisp", "Media", None).color,
+            accented.color
+        );
+    }
+
     #[test]
     fn layout_and_focus_skip_labels_and_disabled_controls_and_wrap() {
         let mut c = vec![

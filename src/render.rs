@@ -1899,6 +1899,16 @@ unsafe fn bitmap(
     if let Some(bitmap) = cache.get(key) {
         return Some(bitmap.clone());
     }
+    let bitmap = bitmap_from_pixels(rt, px)?;
+    // A long search session can see thousands of distinct file icons.
+    if cache.len() >= 2048 {
+        cache.clear();
+    }
+    cache.insert(key.to_string(), bitmap.clone());
+    Some(bitmap)
+}
+
+pub(crate) fn bitmap_from_pixels(rt: &ID2D1RenderTarget, px: &IconPixels) -> Option<ID2D1Bitmap> {
     // CreateBitmap reads `width * height` BGRA pixels from `bgra`, however
     // many are there.
     if px.bgra.len() < px.width as usize * px.height as usize * 4 {
@@ -1912,7 +1922,7 @@ unsafe fn bitmap(
         dpiX: 96.0,
         dpiY: 96.0,
     };
-    let bitmap = unsafe {
+    unsafe {
         rt.CreateBitmap(
             D2D_SIZE_U {
                 width: px.width,
@@ -1922,12 +1932,6 @@ unsafe fn bitmap(
             px.width * 4,
             &props,
         )
-        .ok()?
-    };
-    // A long search session can see thousands of distinct file icons.
-    if cache.len() >= 2048 {
-        cache.clear();
+        .ok()
     }
-    cache.insert(key.to_string(), bitmap.clone());
-    Some(bitmap)
 }

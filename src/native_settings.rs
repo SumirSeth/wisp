@@ -1353,6 +1353,7 @@ impl Settings {
             self.height = height;
             self.rebuild();
         }
+        self.fetch_visible_plugin_icon();
         let mut renderer_state = std::mem::take(&mut self.visuals);
         // The renderer owns BeginDraw/EndDraw and recreates a lost target.
         // Drawing needs the rest of Settings as read-only state.
@@ -1379,6 +1380,7 @@ impl Settings {
             welcome: self.welcome,
             footer: &footer,
             rows: &self.controls,
+            plugin_icons: &self.plugin_store.icons,
             scroll: self.scroll,
             extent: self.extent,
             editor: &self.editor,
@@ -2247,6 +2249,7 @@ mod tests {
             channel,
             compatible: true,
             homepage: None,
+            icon: None,
         };
         // Cross the channels and ID suffixes so each source is tested independently.
         s.plugin_store.browse = Browse::Ready(Index::Fixture(vec![
@@ -2340,6 +2343,15 @@ mod tests {
             Kind::PluginListing { status, .. } if status == "Needs a different Wisp version"));
         assert!(!s.controls.iter().any(|c| c.id == "store-install:workspace@wisp"));
         assert!(plugin_control(&s, "store-homepage:media@wisp").focusable());
+        assert!(plugin_control(&s, "installed-homepage:media@wisp").focusable());
+        assert_eq!(
+            plugin_control(&s, "plugin:media@wisp")
+                .plugin_tile
+                .as_ref()
+                .unwrap()
+                .letter,
+            "M"
+        );
 
         s.filter.set_text("Media");
         s.filter_changed();

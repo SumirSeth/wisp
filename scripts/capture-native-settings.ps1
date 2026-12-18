@@ -1,4 +1,4 @@
-param([Parameter(Mandatory=$true)][string]$Exe,[Parameter(Mandatory=$true)][string]$Name,[switch]$Native,[int]$Wheel=0,[ValidateSet("general","dock","launcher","appearance","search","plugins","about")][string]$Page="general",[switch]$Welcome,[switch]$Advanced,[switch]$Picker,[ValidateSet("none","latest","available","error")][string]$UpdateState="none",[int]$Tab=0,[ValidateSet(0,96,144)][int]$Dpi=0,[ValidateSet("none","browse","search","store-search","store-empty","official-tooltip","remove-tooltip","remove-confirm","unofficial-confirm","installing","load-failure","hover-open-plugins","hover-install","hover-website","hover-remove","updates","updating")][string]$PluginStoreState="none",[ValidateSet("none","gear","expanded","changed","kinds")][string]$PluginSettingsState="none")
+param([Parameter(Mandatory=$true)][string]$Exe,[Parameter(Mandatory=$true)][string]$Name,[switch]$Native,[int]$Wheel=0,[ValidateSet("general","dock","launcher","appearance","search","plugins","about")][string]$Page="general",[switch]$Welcome,[switch]$Advanced,[switch]$Picker,[ValidateSet("none","latest","available","error")][string]$UpdateState="none",[int]$Tab=0,[ValidateSet(0,96,120,144,192)][int]$Dpi=0,[ValidateSet("none","browse","icons","search","store-search","store-empty","official-tooltip","remove-tooltip","remove-confirm","unofficial-confirm","installing","load-failure","hover-open-plugins","hover-install","hover-website","hover-remove","updates","updating")][string]$PluginStoreState="none",[ValidateSet("none","gear","expanded","changed","kinds")][string]$PluginSettingsState="none")
 $ErrorActionPreference='Stop'
 if($PluginStoreState -ne 'none' -and (!$Native -or $Page -ne 'plugins' -or $Welcome)) {
  throw 'Plugin store captures require -Native -Page plugins.'
@@ -66,10 +66,10 @@ foreach($theme in 'dark','light') {
  $start.UseShellExecute=$false
  $start.RedirectStandardError=$true
  $start.EnvironmentVariables['APPDATA']=$root
+ if($Native) {$start.EnvironmentVariables['LOCALAPPDATA']=$root}
  if($PluginStoreState -ne 'none') {
-  $start.EnvironmentVariables['LOCALAPPDATA']=$root
   $showUpdates=$PluginStoreState -in 'updates','updating'
-  $start.EnvironmentVariables['WISP_PLUGIN_STORE_FIXTURE']=if($showUpdates) {'updates'} elseif($PluginStoreState -eq 'load-failure') {'failed'} else {'ready'}
+  $start.EnvironmentVariables['WISP_PLUGIN_STORE_FIXTURE']=if($showUpdates) {'updates'} elseif($PluginStoreState -eq 'load-failure') {'failed'} elseif($PluginStoreState -eq 'icons') {'icons'} else {'ready'}
   $package=Join-Path $data 'plugins/media@wisp'
   New-Item -ItemType Directory -Force $package | Out-Null
   [IO.File]::WriteAllText((Join-Path $package 'plugin.toml'), @'
@@ -80,6 +80,20 @@ description = 'What is playing in the dock.'
 extension = 'tray-flyout'
 presentation = 'list'
 '@)
+  if($PluginStoreState -eq 'icons') {
+   [IO.File]::AppendAllText((Join-Path $package 'plugin.toml'),"`nicon = 'icon.png'`n")
+   Copy-Item -LiteralPath (Join-Path $PSScriptRoot '../tests/fixtures/plugins/media-icon.png') -Destination (Join-Path $package 'icon.png')
+   $fallback=Join-Path $data 'plugins/color-picker@wisp'
+   New-Item -ItemType Directory -Force $fallback | Out-Null
+   [IO.File]::WriteAllText((Join-Path $fallback 'plugin.toml'), @'
+id = 'color-picker@wisp'
+api = '0.1'
+name = 'Color Picker'
+description = 'Pick a color from the dock.'
+extension = 'dock-apps'
+presentation = 'labelled'
+'@)
+  }
   if($showUpdates) {
    $settingsFixture=Get-Content -LiteralPath (Join-Path $PSScriptRoot '../tests/fixtures/plugins/tray-list@wisp/plugin.toml') -Raw
    $setting=$settingsFixture.Substring($settingsFixture.IndexOf('[[setting]]'))
@@ -88,7 +102,6 @@ presentation = 'list'
   }
  }
  if($PluginSettingsState -ne 'none') {
-  $start.EnvironmentVariables['LOCALAPPDATA']=$root
   $start.EnvironmentVariables['WISP_PLUGIN_STORE_FIXTURE']='ready'
   foreach($id in 'labelled-icons@wisp','tray-list@wisp') {
    $package=Join-Path $data "plugins/$id"
@@ -165,7 +178,7 @@ default = 'Alt+Space'
   }
  }
  $start.EnvironmentVariables['WISP_RELEASE_URL']='file:///nonexistent-native-settings-fixture.json'
- $start.Arguments=if($Native) {"--settings-native-preview --config `"$config`" --page $Page"} else {"--page $Page"}
+ $start.Arguments=if($Native) {"--settings --config `"$config`" --page $Page"} else {"--page $Page"}
  if($Native -and $Dpi) {$start.Arguments += " --dpi $Dpi"}
  if($Welcome) {$start.Arguments += " --welcome"}
  if($UpdateState -ne 'none') {
@@ -200,14 +213,14 @@ default = 'Alt+Space'
    [void][SettingsWindowCapture]::SetWindowPos($script:settingsCaptureHandle,[IntPtr]::Zero,0,0,($bounds.Right-$bounds.Left),[int]($height * $scale),0x16)
    $steps=switch($PluginStoreState) {
     'search' {1}
-    'store-search' {11}
-    'store-empty' {11}
+    'store-search' {12}
+    'store-empty' {12}
     'official-tooltip' {8}
-    'remove-tooltip' {9}
-    'remove-confirm' {9}
-    'installing' {15}
+    'remove-tooltip' {10}
+    'remove-confirm' {10}
+    'installing' {16}
     'updating' {8}
-    'unofficial-confirm' {18}
+    'unofficial-confirm' {19}
     default {0}
    }
    for($k=0;$k -lt $steps;$k++) {[void][SettingsWindowCapture]::PostMessageW($script:settingsCaptureHandle,0x0100,[IntPtr]9,[IntPtr]::Zero)}

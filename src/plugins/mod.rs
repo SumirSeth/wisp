@@ -1,4 +1,5 @@
 mod framing;
+pub(crate) mod icon;
 mod manifest;
 pub(crate) mod secret;
 pub(crate) mod settings;
