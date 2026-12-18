@@ -17,6 +17,112 @@ use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 pub(crate) use wisp_plugin_api::PluginId as Id;
 pub(crate) use wisp_plugin_api::lifecycle::Revision;
+
+const KEY_LEN: usize = "plugin:".len() + wisp_plugin_api::MAX_ID + 1 + wisp_plugin_api::MAX_SECTION_ID;
+
+/// The saved dock order key, kept inline for hit testing and dragging.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct SectionKey {
+    bytes: [u8; KEY_LEN],
+    len: u8,
+}
+
+impl SectionKey {
+    pub(crate) fn new(plugin: Id, section: &str) -> Option<Self> {
+        if !wisp_plugin_api::valid_section_id(section) {
+            return None;
+        }
+        let mut bytes = [0; KEY_LEN];
+        bytes[..7].copy_from_slice(b"plugin:");
+        let split = 7 + plugin.as_str().len();
+        bytes[7..split].copy_from_slice(plugin.as_str().as_bytes());
+        bytes[split] = b'/';
+        let len = split + 1 + section.len();
+        bytes[split + 1..len].copy_from_slice(section.as_bytes());
+        Some(Self { bytes, len: len as u8 })
+    }
+
+    pub(crate) fn parse(key: &str) -> Option<Self> {
+        let (plugin, section) = key.strip_prefix("plugin:")?.split_once('/')?;
+        Self::new(Id::parse(plugin)?, section)
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.bytes[..usize::from(self.len)]).expect("ASCII dock section key")
+    }
+
+    pub(crate) fn plugin(self) -> Id {
+        let (plugin, _) = self.as_str()[7..].split_once('/').expect("dock section key");
+        Id::parse(plugin).expect("valid plugin ID")
+    }
+}
+
+impl std::fmt::Debug for SectionKey {
+    fn fmt(&self, output: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.as_str().fmt(output)
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct Bitmap {
+    pub side: u32,
+    /// Alpha samples for a mask, premultiplied BGRA for a colour icon.
+    pub pixels: Box<[u8]>,
+    pub mask: bool,
+}
+
+impl Bitmap {
+    pub(crate) fn bgra(&self, tint: [u8; 3]) -> std::borrow::Cow<'_, [u8]> {
+        if self.mask {
+            std::borrow::Cow::Owned(
+                self.pixels
+                    .iter()
+                    .flat_map(|&alpha| {
+                        let [r, g, b] = tint.map(|channel| ((u16::from(channel) * u16::from(alpha) + 127) / 255) as u8);
+                        [b, g, r, alpha]
+                    })
+                    .collect(),
+            )
+        } else {
+            std::borrow::Cow::Borrowed(&self.pixels)
+        }
+    }
+
+    fn decode(image: &wisp_plugin_api::IconImage) -> Self {
+        let mask = image.format() == wisp_plugin_api::IconFormat::Mask;
+        let mut pixels: Box<[u8]> = Box::from(image.pixels());
+        if !mask {
+            for pixel in pixels.as_chunks_mut::<4>().0 {
+                pixel.swap(0, 2);
+            }
+        }
+        Self {
+            side: image.side() as u32,
+            pixels,
+            mask,
+        }
+    }
+}
+
+#[derive(Default)]
+struct Changes {
+    views: BTreeMap<wisp_plugin_api::Section, (Revision, Option<Box<DockView>>)>,
+    attention: BTreeMap<wisp_plugin_api::Section, bool>,
+    icons: BTreeMap<u16, std::sync::Arc<Bitmap>>,
+    keys: Option<Box<[SectionKey]>>,
+    clear: bool,
+}
+
+impl Changes {
+    fn pending(&self) -> bool {
+        self.clear
+            || !self.views.is_empty()
+            || !self.attention.is_empty()
+            || !self.icons.is_empty()
+            || self.keys.is_some()
+    }
+}
+
 use wisp_plugin_api::{Action, DockView};
 
 pub(crate) fn enabled_ids(config: &BTreeMap<String, bool>) -> impl Iterator<Item = Id> {
@@ -152,13 +258,13 @@ pub(crate) fn resolve(
 /// A dock section's parts: its card, if it has one, then its buttons.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Slots {
-    pub id: Id,
+    pub id: SectionKey,
     pub parts: u8,
     pub card: bool,
 }
 
 impl Slots {
-    fn of(id: Id, body: &DockView) -> Self {
+    fn of(id: SectionKey, body: &DockView) -> Self {
         Self {
             id,
             parts: body.parts() as u8,
@@ -185,8 +291,7 @@ struct Mailbox {
 
 #[derive(Default)]
 struct Pending {
-    update: Option<Update>,
-    attention: Option<bool>,
+    changes: Changes,
     posted: bool,
     closed: bool,
     finished: bool,
@@ -206,7 +311,7 @@ impl Mailbox {
     fn retarget(&self, hwnd: HWND) {
         let mut state = self.state.lock().unwrap();
         self.hwnd.store(hwnd.0 as isize, Ordering::Relaxed);
-        state.posted = (state.update.is_some() || state.attention.is_some() || state.finished) && self.notify();
+        state.posted = (state.changes.pending() || state.finished) && self.notify();
     }
 
     fn notify(&self) -> bool {
@@ -246,41 +351,79 @@ impl Mailbox {
     }
 
     fn update(&self, value: Update, notify: impl FnOnce() -> bool) {
+        self.change(
+            |state| match value {
+                Update::View(revision, body) => {
+                    state.ready = true;
+                    state.failure = None;
+                    if body.is_none() {
+                        state.changes.attention.insert(revision.section, false);
+                    }
+                    state
+                        .changes
+                        .views
+                        .insert(revision.section, (revision, body.map(Box::new)));
+                }
+                Update::Clear => {
+                    // The next connection can publish before the dock drains this.
+                    state.changes.clear = true;
+                    state.changes.views.clear();
+                    state.changes.attention.clear();
+                    state.changes.icons.clear();
+                }
+            },
+            notify,
+        );
+    }
+
+    fn change(&self, apply: impl FnOnce(&mut Pending), notify: impl FnOnce() -> bool) {
         let mut state = self.state.lock().unwrap();
         if !state.closed {
-            if matches!(value, Update::View(..)) {
-                state.ready = true;
-                state.failure = None;
-            }
-            if matches!(value, Update::Clear | Update::View(_, None)) {
-                state.attention = Some(false);
-            }
-            state.update = Some(value);
+            apply(&mut state);
             if !state.posted {
                 state.posted = notify();
             }
         }
     }
 
-    fn attention(&self, active: bool) {
-        let mut state = self.state.lock().unwrap();
-        if !state.closed {
-            state.attention = Some(active);
-            if !state.posted {
-                state.posted = self.notify();
-            }
-        }
+    fn attention(&self, section: wisp_plugin_api::Section, active: bool) {
+        self.change(
+            |state| {
+                state.changes.attention.insert(section, active);
+            },
+            || self.notify(),
+        );
     }
 
-    fn take_updates(&self) -> (Option<Update>, Option<bool>) {
+    fn icon(&self, id: u16, image: &wisp_plugin_api::IconImage) {
+        let bitmap = std::sync::Arc::new(Bitmap::decode(image));
+        self.change(
+            |state| {
+                state.changes.icons.insert(id, bitmap);
+            },
+            || self.notify(),
+        );
+    }
+
+    fn sections(&self, keys: Box<[SectionKey]>) {
+        self.change(|state| state.changes.keys = Some(keys), || self.notify());
+    }
+
+    fn take_updates(&self) -> Changes {
         let mut state = self.state.lock().unwrap();
         state.posted = false;
-        (state.update.take(), state.attention.take())
+        std::mem::take(&mut state.changes)
     }
 
     #[cfg(test)]
     fn take(&self) -> Option<Update> {
-        self.take_updates().0
+        let changes = self.take_updates();
+        changes
+            .views
+            .into_values()
+            .next()
+            .map(|(revision, body)| Update::View(revision, body.map(|body| *body)))
+            .or(changes.clear.then_some(Update::Clear))
     }
 
     fn starting(&self) {
@@ -314,7 +457,9 @@ pub(crate) struct Host {
     waiting: BTreeMap<Id, PathBuf>,
     sections: Vec<Slots>,
     /// A fixed view for screenshots, shown without a companion.
-    still: Option<(Id, View)>,
+    still: BTreeMap<SectionKey, View>,
+    still_icons: BTreeMap<(Id, u16), std::sync::Arc<Bitmap>>,
+    environment: Option<wisp_plugin_api::Environment>,
     failed_starts: BTreeSet<Id>,
     settings: settings::ConfigValues,
 }
@@ -327,14 +472,18 @@ impl Host {
         settings: settings::ConfigValues,
         data: impl FnOnce() -> PathBuf,
     ) -> bool {
+        let environment = self.environment.clone();
         let changed = self.configure_with(
             config,
             disabled,
-            |root, id| Worker::start(hwnd, root, id, settings.get(id.as_str()).cloned()),
+            |root, id| Worker::start(hwnd, root, id, settings.get(id.as_str()).cloned(), environment.clone()),
             data,
         );
         for (id, worker) in &self.workers {
             worker.update_settings(settings.get(id.as_str()));
+            if let Some(environment) = &self.environment {
+                worker.update_environment(environment);
+            }
         }
         self.settings = settings;
         changed
@@ -366,9 +515,8 @@ impl Host {
             }
         }
         let len = self.sections.len();
-        let still = self.still.as_ref().map(|(id, _)| *id);
         self.sections
-            .retain(|slots| self.workers.contains_key(&slots.id) || still == Some(slots.id));
+            .retain(|slots| self.workers.contains_key(&slots.id.plugin()) || self.still.contains_key(&slots.id));
         let root = std::cell::OnceCell::new();
         let mut data = Some(data);
         for id in wanted {
@@ -390,6 +538,19 @@ impl Host {
         len != self.sections.len()
     }
 
+    pub(crate) fn has_workers(&self) -> bool {
+        !self.workers.is_empty()
+    }
+
+    pub(crate) fn environment(&mut self, environment: wisp_plugin_api::Environment) {
+        if self.environment.as_ref() != Some(&environment) {
+            for worker in self.workers.values() {
+                worker.update_environment(&environment);
+            }
+            self.environment = Some(environment);
+        }
+    }
+
     pub(crate) fn retarget(&self, hwnd: HWND) {
         for worker in self.workers.values().chain(self.closing.values()) {
             worker.mailbox.retarget(hwnd);
@@ -402,7 +563,16 @@ impl Host {
             if self.closing.contains_key(id) {
                 return true;
             }
-            if let Some(worker) = Worker::start(hwnd, root, *id, self.settings.get(id.as_str()).cloned()) {
+            if let Some(worker) = Worker::start(
+                hwnd,
+                root,
+                *id,
+                self.settings.get(id.as_str()).cloned(),
+                self.environment.clone(),
+            ) {
+                if let Some(environment) = &self.environment {
+                    worker.update_environment(environment);
+                }
                 self.workers.insert(*id, worker);
             } else {
                 self.failed_starts.insert(*id);
@@ -412,34 +582,52 @@ impl Host {
         let mut changed = false;
         let mut layout = false;
         for (id, worker) in &mut self.workers {
-            let (update, attention) = worker.mailbox.take_updates();
-            if let Some(update) = update {
-                let value = match update {
-                    Update::View(revision, Some(body)) => Some(View { revision, body }),
-                    Update::View(_, None) | Update::Clear => None,
+            let changes = worker.mailbox.take_updates();
+            if changes.clear {
+                changed |= !worker.views.is_empty() || !worker.attention.is_empty() || !worker.icons.is_empty();
+                worker.views.clear();
+                worker.attention.clear();
+                worker.icons.clear();
+            }
+            if let Some(keys) = changes.keys {
+                worker.keys = keys;
+            }
+            changed |= !changes.icons.is_empty();
+            worker.icons.extend(changes.icons);
+            for (section, (revision, body)) in changes.views {
+                let Some(&key) = worker.keys.get(section.index()) else {
+                    continue;
                 };
-                changed |= value.as_ref().map(|view| &view.body) != worker.view.as_ref().map(|view| &view.body);
-                worker.view = value;
-            }
-            if let Some(attention) = attention {
-                changed |= worker.attention != attention;
-                worker.attention = attention;
-            }
-            let slots = worker.view.as_ref().map(|view| Slots::of(*id, &view.body));
-            match (self.sections.iter().position(|section| section.id == *id), slots) {
-                (Some(index), None) => {
-                    self.sections.remove(index);
-                    layout = true;
+                if let Some(body) = body {
+                    changed |= worker.views.get(&key).is_none_or(|old| old.body != *body);
+                    worker.views.insert(key, View { revision, body: *body });
+                } else {
+                    changed |= worker.views.remove(&key).is_some();
                 }
-                (Some(index), Some(slots)) => {
-                    layout |= self.sections[index] != slots;
-                    self.sections[index] = slots;
+            }
+            for (section, active) in changes.attention {
+                if let Some(&key) = worker.keys.get(section.index()) {
+                    changed |= if active {
+                        worker.attention.insert(key)
+                    } else {
+                        worker.attention.remove(&key)
+                    };
                 }
-                (None, Some(slots)) => {
+            }
+            let before = self.sections.len();
+            self.sections
+                .retain(|slots| slots.id.plugin() != *id || worker.views.contains_key(&slots.id));
+            layout |= self.sections.len() != before;
+            for &key in worker.keys.iter() {
+                let Some(view) = worker.views.get(&key) else { continue };
+                let slots = Slots::of(key, &view.body);
+                if let Some(existing) = self.sections.iter_mut().find(|existing| existing.id == key) {
+                    layout |= *existing != slots;
+                    *existing = slots;
+                } else {
                     self.sections.push(slots);
                     layout = true;
                 }
-                (None, None) => {}
             }
         }
         (changed, layout)
@@ -461,47 +649,64 @@ impl Host {
         &self.sections
     }
 
-    pub(crate) fn view(&self, id: Id) -> Option<&View> {
-        match self.workers.get(&id) {
-            Some(worker) => worker.view.as_ref(),
-            None => self.still.as_ref().filter(|(key, _)| *key == id).map(|(_, view)| view),
-        }
+    pub(crate) fn view(&self, id: SectionKey) -> Option<&View> {
+        self.workers
+            .get(&id.plugin())
+            .and_then(|worker| worker.views.get(&id))
+            .or_else(|| self.still.get(&id))
     }
 
-    /// Shows `body` for `id` without starting a companion. Screenshot runs only.
-    pub(crate) fn show_still(&mut self, id: Id, body: DockView) -> bool {
+    pub(crate) fn icon(&self, plugin: Id, id: u16) -> Option<&std::sync::Arc<Bitmap>> {
+        self.workers
+            .get(&plugin)
+            .and_then(|worker| worker.icons.get(&id))
+            .or_else(|| self.still_icons.get(&(plugin, id)))
+    }
+
+    /// Shows a view without starting a companion. Screenshot runs only.
+    pub(crate) fn show_still(&mut self, id: SectionKey, body: DockView) -> bool {
         let slots = Slots::of(id, &body);
         let revision = Revision {
             generation: 0,
+            section: wisp_plugin_api::Section::FIRST,
             number: wisp_plugin_api::Number::MIN,
         };
-        self.still = Some((id, View { revision, body }));
-        let fresh = !self.sections.iter().any(|section| section.id == id);
-        if fresh {
+        self.still.insert(id, View { revision, body });
+        if let Some(existing) = self.sections.iter_mut().find(|section| section.id == id) {
+            *existing = slots;
+            false
+        } else {
             self.sections.push(slots);
+            true
         }
-        fresh
     }
 
-    pub(crate) fn attention(&self, id: Id) -> bool {
-        self.workers.get(&id).is_some_and(|worker| worker.attention)
+    pub(crate) fn still_icon(&mut self, plugin: Id, id: u16, image: &wisp_plugin_api::IconImage) {
+        self.still_icons
+            .insert((plugin, id), std::sync::Arc::new(Bitmap::decode(image)));
+    }
+
+    pub(crate) fn attention(&self, id: SectionKey) -> bool {
+        self.workers
+            .get(&id.plugin())
+            .is_some_and(|worker| worker.attention.contains(&id))
     }
 
     pub(crate) fn has_attention(&self) -> bool {
-        self.workers.values().any(|worker| worker.attention)
+        self.workers.values().any(|worker| !worker.attention.is_empty())
     }
 
-    pub(crate) fn acknowledge(&mut self, id: Id) -> bool {
+    pub(crate) fn acknowledge(&mut self, id: SectionKey) -> bool {
         self.workers
-            .get_mut(&id)
-            .is_some_and(|worker| std::mem::take(&mut worker.attention))
+            .get_mut(&id.plugin())
+            .is_some_and(|worker| worker.attention.remove(&id))
     }
 
-    pub(crate) fn scroll(&self, id: Id, part: u8, notches: Option<NonZeroI16>) -> bool {
-        let Some(worker) = self.workers.get(&id) else {
+    pub(crate) fn scroll(&self, id: SectionKey, part: u8, notches: Option<NonZeroI16>) -> bool {
+        let Some(worker) = self.workers.get(&id.plugin()) else {
             return false;
         };
-        let Some(view) = &worker.view else {
+        let Some(view) = worker.views.get(&id) else {
             return false;
         };
         let Some(action) = view.body.scroll_at(usize::from(part)) else {
@@ -513,12 +718,13 @@ impl Host {
         true
     }
 
-    pub(crate) fn menu(&self, id: Id, revision: Revision, action: Action) -> bool {
-        let Some(worker) = self.workers.get(&id) else {
+    pub(crate) fn menu(&self, id: SectionKey, revision: Revision, action: Action) -> bool {
+        let Some(worker) = self.workers.get(&id.plugin()) else {
             return false;
         };
-        if !worker.view.as_ref().is_some_and(|view| {
-            view.revision.generation == revision.generation && view.body.menu.iter().any(|item| item.action == action)
+        if !worker.views.get(&id).is_some_and(|view| {
+            view.revision.generation == revision.generation
+                && view.body.menu.iter().any(|item| item.action() == Some(action))
         }) {
             return false;
         }
@@ -531,13 +737,13 @@ impl Host {
         }
     }
 
-    pub(crate) fn activate(&self, id: Id, revision: Revision, action: Action) -> bool {
-        let Some(worker) = self.workers.get(&id) else {
+    pub(crate) fn activate(&self, id: SectionKey, revision: Revision, action: Action) -> bool {
+        let Some(worker) = self.workers.get(&id.plugin()) else {
             return false;
         };
         if !worker
-            .view
-            .as_ref()
+            .views
+            .get(&id)
             .is_some_and(|view| view.revision == revision && view.body.has_action(action))
         {
             return false;
@@ -612,6 +818,7 @@ mod tests {
         assert_eq!(mailbox.failure(), Some(Status::CouldNotStart));
         let revision = Revision {
             generation: 1,
+            section: wisp_plugin_api::Section::FIRST,
             number: wisp_plugin_api::Number::new(1).unwrap(),
         };
         mailbox.publish(Update::View(revision, None));
@@ -733,20 +940,59 @@ mod tests {
             Update::View(
                 Revision {
                     generation: 1,
+                    section: wisp_plugin_api::Section::FIRST,
                     number: wisp_plugin_api::Number::new(number).unwrap(),
                 },
                 Some(body),
             )
         };
         mailbox.publish(view(1));
-        mailbox.attention(true);
+        mailbox.attention(wisp_plugin_api::Section::FIRST, true);
         mailbox.publish(view(2));
-        let (update, attention) = mailbox.take_updates();
-        assert!(matches!(update, Some(Update::View(revision, Some(_))) if revision.number.get() == 2));
-        assert_eq!(attention, Some(true));
+        let changes = mailbox.take_updates();
+        assert!(
+            matches!(changes.views.get(&wisp_plugin_api::Section::FIRST), Some((revision, Some(_))) if revision.number.get() == 2)
+        );
+        assert_eq!(changes.attention.get(&wisp_plugin_api::Section::FIRST), Some(&true));
         mailbox.publish(Update::Clear);
         mailbox.publish(view(3));
-        assert_eq!(mailbox.take_updates().1, Some(false));
+        let changes = mailbox.take_updates();
+        assert!(changes.clear);
+        assert!(changes.attention.is_empty());
+    }
+
+    #[test]
+    fn mailbox_coalesces_each_section_and_drops_icons_on_restart() {
+        use wisp_plugin_api::{IconFormat, IconImage, Number, Section};
+        let mailbox = Mailbox::new(HWND::default());
+        let other = Section::new(1).unwrap();
+        let view = |section, number| {
+            Update::View(
+                Revision {
+                    generation: 1,
+                    section,
+                    number: Number::new(number).unwrap(),
+                },
+                None,
+            )
+        };
+        mailbox.publish(view(Section::FIRST, 1));
+        mailbox.publish(view(other, 1));
+        mailbox.publish(view(Section::FIRST, 2));
+        mailbox.attention(other, true);
+        let changes = mailbox.take_updates();
+        assert_eq!(changes.views.len(), 2);
+        assert_eq!(changes.views[&Section::FIRST].0.number.get(), 2);
+        assert_eq!(changes.views[&other].0.number.get(), 1);
+        assert!(changes.attention[&other]);
+
+        mailbox.icon(19, &IconImage::new(1, IconFormat::Rgba, &[250, 10, 20, 255]).unwrap());
+        let bitmap = mailbox.take_updates().icons.remove(&19).unwrap();
+        assert_eq!(&*bitmap.pixels, &[20, 10, 250, 255]);
+        mailbox.icon(20, &IconImage::new(1, IconFormat::Mask, &[128]).unwrap());
+        mailbox.publish(Update::Clear);
+        let changes = mailbox.take_updates();
+        assert!(changes.clear && changes.icons.is_empty());
     }
 
     #[test]
@@ -756,6 +1002,7 @@ mod tests {
             Update::View(
                 Revision {
                     generation: 1,
+                    section: wisp_plugin_api::Section::FIRST,
                     number: wisp_plugin_api::Number::new(number).unwrap(),
                 },
                 None,

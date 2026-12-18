@@ -22,6 +22,15 @@ struct Manifest {
     max_width: Option<u16>,
     #[serde(default, rename = "setting")]
     settings: Vec<Declaration>,
+    #[serde(default, rename = "section")]
+    sections: Vec<SectionDeclaration>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct SectionDeclaration {
+    pub(super) id: String,
+    pub(super) name: String,
 }
 
 #[derive(serde::Deserialize)]
@@ -47,6 +56,7 @@ pub(super) struct Package {
     description: Option<String>,
     pub(super) contribution: Result<Contribution, String>,
     compatible: bool,
+    sections: Vec<SectionDeclaration>,
 }
 
 fn parse(text: &str, expected: Id) -> Result<Package, String> {
@@ -68,8 +78,10 @@ fn parse(text: &str, expected: Id) -> Result<Package, String> {
     let description = manifest.description.take();
     let settings = settings::validate(std::mem::take(&mut manifest.settings))?;
     let compatible = manifest.api == wisp_plugin_api::API;
+    let mut sections = std::mem::take(&mut manifest.sections);
     let contribution = if compatible {
-        parse_contribution(manifest)
+        validate_sections(&mut sections, &manifest, name.as_deref().unwrap_or(expected.as_str()))
+            .and_then(|()| parse_contribution(manifest))
     } else {
         Err("unsupported plugin API version".into())
     };
@@ -79,7 +91,38 @@ fn parse(text: &str, expected: Id) -> Result<Package, String> {
         description,
         contribution,
         compatible,
+        sections,
     })
+}
+
+fn validate_sections(sections: &mut Vec<SectionDeclaration>, manifest: &Manifest, name: &str) -> Result<(), String> {
+    if !matches!(manifest.extension, Extension::DockSection) {
+        return if sections.is_empty() {
+            Ok(())
+        } else {
+            Err("only executable plugins can declare dock sections".into())
+        };
+    }
+    if sections.is_empty() {
+        sections.push(SectionDeclaration {
+            id: "main".into(),
+            name: name.into(),
+        });
+        return Ok(());
+    }
+    if sections.len() > wisp_plugin_api::MAX_SECTIONS {
+        return Err("too many dock sections".into());
+    }
+    let mut ids = std::collections::BTreeSet::new();
+    for section in sections {
+        if !wisp_plugin_api::valid_section_id(&section.id) || !ids.insert(&section.id) {
+            return Err("invalid or duplicate dock section ID".into());
+        }
+        if section.name.trim().is_empty() || !valid_display_text(&section.name, 40) {
+            return Err("dock section names must be single-line text of at most 40 bytes".into());
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn valid_display_text(value: &str, max: usize) -> bool {
@@ -178,10 +221,12 @@ pub(super) fn package(data: &Path, id: Id) -> Result<Package, String> {
     read(data, id).map(|(_, package)| package)
 }
 
-pub(super) fn executable(plugins: &Path, id: Id) -> Result<(PathBuf, Vec<Setting>), String> {
+pub(super) fn executable(plugins: &Path, id: Id) -> Result<(PathBuf, Vec<Setting>, Vec<SectionDeclaration>), String> {
     let (folder, package) = read_from_plugins_dir(plugins, id)?;
     match package.contribution? {
-        Contribution::DockSection { executable } => Ok((child(&folder, &executable, false)?, package.settings)),
+        Contribution::DockSection { executable } => {
+            Ok((child(&folder, &executable, false)?, package.settings, package.sections))
+        }
         _ => Err("plugin has no executable".into()),
     }
 }
@@ -294,6 +339,38 @@ type = "text"
 default = ""
 max-length = 32
 "#;
+
+    #[test]
+    fn validates_section_names_and_preserves_manifest_order() {
+        let id = Id::parse("stats@wisp").unwrap();
+        let base = "id = 'stats@wisp'\napi = '0.1'\nextension = 'dock-section'\nexecutable = 'stats.exe'";
+        let cpu = "\n[[section]]\nid = 'cpu'\nname = 'CPU'";
+        let memory = "\n[[section]]\nid = 'ram'\nname = 'Memory'";
+        let package = parse(&format!("{base}{memory}{cpu}"), id).unwrap();
+        assert!(package.contribution.is_ok());
+        assert_eq!(
+            package
+                .sections
+                .iter()
+                .map(|section| section.id.as_str())
+                .collect::<Vec<_>>(),
+            ["ram", "cpu"]
+        );
+        assert_eq!(package.sections[1].name, "CPU");
+        for invalid in [
+            format!("{base}{cpu}{cpu}"),
+            format!("{base}{}", cpu.replace("cpu", "Cpu")),
+            format!("{base}{}", cpu.replace("CPU", " ")),
+            format!(
+                "{base}{}",
+                (0..=wisp_plugin_api::MAX_SECTIONS)
+                    .map(|n| cpu.replace("cpu", &format!("cpu-{n}")))
+                    .collect::<String>()
+            ),
+        ] {
+            assert!(parse(&invalid, id).unwrap().contribution.is_err());
+        }
+    }
 
     #[test]
     fn validates_every_setting_type_and_uses_defaults_for_bad_config() {

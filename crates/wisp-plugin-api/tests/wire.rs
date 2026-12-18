@@ -1,4 +1,4 @@
-use core::num::NonZeroI16;
+use core::num::{NonZeroI16, NonZeroU16};
 use proptest::prelude::*;
 use wisp_plugin_api::*;
 
@@ -31,35 +31,60 @@ fn card() -> impl Strategy<Value = Card> {
         proptest::option::of(text()),
         proptest::option::of(text()),
         proptest::option::of(art()),
-        proptest::option::of(Just(CardGlyph::Timer)),
+        proptest::option::of(icon()),
         proptest::option::of(action()),
         proptest::option::of(any::<u16>()),
     )
-        .prop_map(|(title, subtitle, app, art, glyph, action, scroll)| Card {
+        .prop_map(|(title, subtitle, app, art, icon, action, scroll)| Card {
             title,
             subtitle,
             app,
             art,
-            glyph,
+            icon,
             action,
             scroll,
         })
 }
 
-fn view() -> impl Strategy<Value = DockView> {
-    let icon = prop_oneof![
+fn icon() -> impl Strategy<Value = Icon> {
+    prop_oneof![
         Just(Icon::Music),
         Just(Icon::Play),
         Just(Icon::Pause),
         Just(Icon::Previous),
         Just(Icon::Next),
         Just(Icon::Timer),
+        any::<u16>().prop_map(Icon::Custom),
+        any::<u16>().prop_map(Icon::CustomAccent),
         text().prop_map(Icon::Label),
         text().prop_map(Icon::App)
-    ];
-    let button = (icon, proptest::option::of(action()), proptest::option::of(any::<u16>()))
+    ]
+}
+
+fn view() -> impl Strategy<Value = DockView> {
+    let button = (
+        icon(),
+        proptest::option::of(action()),
+        proptest::option::of(any::<u16>()),
+    )
         .prop_map(|(icon, action, scroll)| Button { icon, action, scroll });
-    let item = (text(), action()).prop_map(|(label, action)| MenuItem { label, action });
+    let item = prop_oneof![
+        Just(MenuItem::Separator),
+        (
+            text(),
+            proptest::option::of(icon()),
+            action(),
+            any::<bool>(),
+            any::<bool>()
+        )
+            .prop_map(|(label, icon, action, checked, disabled)| MenuItem::Item {
+                label,
+                icon,
+                action,
+                checked,
+                disabled
+            }),
+    ];
     (
         text(),
         proptest::option::of(card()),
@@ -97,30 +122,85 @@ fn settings() -> impl Strategy<Value = Settings> {
     })
 }
 
+fn section() -> impl Strategy<Value = Section> {
+    (0..MAX_SECTIONS as u8).prop_map(|index| Section::new(index).unwrap())
+}
+
+fn icon_image() -> impl Strategy<Value = IconImage> {
+    (1..=MAX_ICON_SIDE, any::<bool>()).prop_flat_map(|(side, color)| {
+        proptest::collection::vec(any::<[u8; 4]>(), side * side).prop_map(move |pixels| {
+            if color {
+                let bytes: Vec<_> = pixels
+                    .into_iter()
+                    .flat_map(|[r, g, b, a]| [r.min(a), g.min(a), b.min(a), a])
+                    .collect();
+                IconImage::new(side, IconFormat::Rgba, &bytes).unwrap()
+            } else {
+                let bytes: Vec<_> = pixels.into_iter().map(|pixel| pixel[3]).collect();
+                IconImage::new(side, IconFormat::Mask, &bytes).unwrap()
+            }
+        })
+    })
+}
+
 fn route() -> impl Strategy<Value = Route> {
     prop_oneof![
         settings().prop_map(Route::Settings),
+        (any::<u16>(), icon_image()).prop_map(|(id, image)| Route::RegisterIcon { id, image }),
+        (
+            any::<bool>(),
+            any::<[u8; 3]>(),
+            0..3_usize,
+            1..=u16::MAX,
+            text(),
+            any::<bool>()
+        )
+            .prop_map(
+                |(dark, accent, edge, dpi, language, reduced_motion)| Route::Environment(Environment {
+                    dark,
+                    accent,
+                    edge: [Edge::Bottom, Edge::Left, Edge::Right][edge],
+                    dpi: NonZeroU16::new(dpi).unwrap(),
+                    language,
+                    reduced_motion,
+                })
+            ),
         (number(), "[a-z][a-z0-9]{0,12}@[a-z][a-z0-9]{0,12}").prop_map(|(id, plugin)| Route::Initialize {
             id,
             plugin: PluginId::parse(&plugin).unwrap()
         }),
         number().prop_map(|id| Route::Initialized { id }),
-        (number(), proptest::option::of(view())).prop_map(|(revision, view)| Route::DockView { revision, view }),
-        (number(), number(), any::<u16>()).prop_map(|(id, revision, action)| Route::Activate { id, revision, action }),
-        (number(), any::<bool>()).prop_map(|(id, accepted)| Route::Activated { id, accepted }),
+        (section(), number(), proptest::option::of(view())).prop_map(|(section, revision, view)| Route::DockView {
+            section,
+            revision,
+            view
+        }),
+        (section(), number(), number(), any::<u16>()).prop_map(|(section, id, revision, action)| Route::Activate {
+            section,
+            id,
+            revision,
+            action
+        }),
+        (section(), number(), any::<bool>()).prop_map(|(section, id, accepted)| Route::Activated {
+            section,
+            id,
+            accepted
+        }),
         (
+            section(),
             number(),
             number(),
             any::<u16>(),
             any::<i16>().prop_filter_map("nonzero notches", NonZeroI16::new)
         )
-            .prop_map(|(id, revision, action, notches)| Route::Scroll {
+            .prop_map(|(section, id, revision, action, notches)| Route::Scroll {
+                section,
                 id,
                 revision,
                 action,
                 notches
             }),
-        any::<bool>().prop_map(|active| Route::Attention { active }),
+        (section(), any::<bool>()).prop_map(|(section, active)| Route::Attention { section, active }),
     ]
 }
 
@@ -161,9 +241,12 @@ fn exact_frame_limit_includes_a_full_dock_view() {
             .unwrap();
     }
     for _ in 0..MAX_MENU {
-        menu.push(MenuItem {
+        menu.push(MenuItem::Item {
             label: Text::new(&"b".repeat(MAX_LABEL)).unwrap(),
+            icon: Some(Icon::App(Text::new(&"i".repeat(MAX_APP_ID)).unwrap())),
             action: Action::Plugin(u16::MAX),
+            checked: true,
+            disabled: true,
         })
         .unwrap();
     }
@@ -174,11 +257,12 @@ fn exact_frame_limit_includes_a_full_dock_view() {
         subtitle: Some(title()),
         app: Some(Text::new(&"e".repeat(MAX_APP_ID)).unwrap()),
         art: Some(Art::new(MAX_ART_SIDE, &[7; MAX_ART_SIDE * MAX_ART_SIDE * 3]).unwrap()),
-        glyph: Some(CardGlyph::Timer),
+        icon: Some(Icon::App(Text::new(&"i".repeat(MAX_APP_ID)).unwrap())),
         action: Some(Action::Plugin(u16::MAX)),
         scroll: Some(u16::MAX),
     });
     let message = Message::V01(Route::DockView {
+        section: Section::FIRST,
         revision: Number::MAX,
         view: Some(view),
     });
@@ -217,11 +301,7 @@ fn wire_cost() {
         ("Next track", Action::Plugin(4)),
         ("Open Now", Action::OpenNow),
     ] {
-        menu.push(MenuItem {
-            label: Text::new(label).unwrap(),
-            action,
-        })
-        .unwrap();
+        menu.push(MenuItem::new(Text::new(label).unwrap(), action)).unwrap();
     }
     let view = DockView::new(
         Text::new("Everything in Its Right Place - Radiohead").unwrap(),
@@ -230,6 +310,7 @@ fn wire_cost() {
     )
     .unwrap();
     let message = Message::V01(Route::DockView {
+        section: Section::FIRST,
         revision: Number::MIN,
         view: Some(view),
     });
@@ -252,8 +333,8 @@ fn wire_cost() {
 #[test]
 fn the_default_menu_item_opens_now() {
     let item = MenuItem::default();
-    assert_eq!(item.label.as_str(), "Open Now");
-    assert_eq!(item.action, Action::OpenNow);
+    assert!(matches!(&item, MenuItem::Item { label, .. } if label.as_str() == "Open Now"));
+    assert_eq!(item.action(), Some(Action::OpenNow));
 }
 
 #[test]
@@ -273,7 +354,7 @@ fn card_parts_come_before_the_buttons() {
         subtitle: None,
         app: None,
         art: None,
-        glyph: None,
+        icon: None,
         action: Some(Action::OpenNow),
         scroll: Some(8),
     });
@@ -314,12 +395,13 @@ fn settings_route_is_bounded_and_leaves_existing_tags_unchanged() {
     frame.copy_within(first_key..first_key + MAX_SETTING_KEY, first_key + entry);
     assert_eq!(decode(&frame[..len]), Err(Error::Text));
 
-    let old = Message::V01(Route::Activated {
+    let reply = Message::V01(Route::Activated {
+        section: Section::FIRST,
         id: Number::MIN,
         accepted: true,
     });
-    let len = encode(&old, &mut frame).unwrap();
-    assert_eq!(&frame[..len], &[11, 0, 0, 0, 1, 5, 1, 0, 0, 0, 0, 0, 0, 0, 1]);
+    let len = encode(&reply, &mut frame).unwrap();
+    assert_eq!(&frame[..len], &[12, 0, 0, 0, 1, 5, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1]);
 }
 
 #[test]
@@ -357,13 +439,14 @@ fn scroll_and_attention_have_bounded_routes() {
     let mut frame = [0; HEADER + MAX_FRAME];
     for steps in [i16::MIN, -1, 1, i16::MAX] {
         let message = Message::V01(Route::Scroll {
+            section: Section::FIRST,
             id: Number::MIN,
             revision: Number::MAX,
             action: 0x1234,
             notches: NonZeroI16::new(steps).unwrap(),
         });
         let len = encode(&message, &mut frame).unwrap();
-        assert_eq!(len, 26);
+        assert_eq!(len, 27);
         assert_eq!(frame[HEADER..HEADER + 2], [1, 7]);
         assert_eq!(frame[len - 2..len], steps.to_le_bytes());
         assert_eq!(decode(&frame[..len]), Ok(message));
@@ -374,9 +457,12 @@ fn scroll_and_attention_have_bounded_routes() {
         assert_eq!(decode(&frame[..len]), Err(Error::Number));
     }
     for active in [true, false] {
-        let message = Message::V01(Route::Attention { active });
+        let message = Message::V01(Route::Attention {
+            section: Section::FIRST,
+            active,
+        });
         let len = encode(&message, &mut frame).unwrap();
-        assert_eq!(&frame[..len], &[3, 0, 0, 0, 1, 8, u8::from(active)]);
+        assert_eq!(&frame[..len], &[4, 0, 0, 0, 1, 8, 0, u8::from(active)]);
         assert_eq!(decode(&frame[..len]), Ok(message));
         frame[HEADER] = 2;
         assert_eq!(decode(&frame[..len]), Err(Error::Version));
@@ -397,7 +483,10 @@ fn scroll_uses_the_pending_request_and_attention_is_independent() {
     };
     let reply = plugin.reply(1, id, true).unwrap();
     assert!(matches!(host.received(7, 2, reply), Ok(HostEvent::Initialized)));
-    let attention = Message::V01(Route::Attention { active: true });
+    let attention = Message::V01(Route::Attention {
+        section: Section::FIRST,
+        active: true,
+    });
     assert!(matches!(host.received(7, 2, attention.clone()), Err(Error::State)));
     let HostEvent::View(revision, _) = host.received(7, 3, plugin.view(None).unwrap()).unwrap() else {
         panic!("expected view");
@@ -405,6 +494,7 @@ fn scroll_uses_the_pending_request_and_attention_is_independent() {
     let notches = NonZeroI16::new(-5).unwrap();
     let scroll = host.scroll(revision, 9, notches, 4, 10).unwrap().unwrap();
     let PluginEvent::Scroll {
+        section: Section::FIRST,
         id,
         action: 9,
         notches: actual,
@@ -416,14 +506,66 @@ fn scroll_uses_the_pending_request_and_attention_is_independent() {
     assert_eq!(actual, notches);
     assert!(host.activate(revision, 1, 5, 10).unwrap().is_none());
     assert!(matches!(host.received(6, 5, attention.clone()), Err(Error::Stale)));
-    assert!(matches!(host.received(7, 5, attention), Ok(HostEvent::Attention(true))));
+    assert!(matches!(
+        host.received(7, 5, attention),
+        Ok(HostEvent::Attention(Section::FIRST, true))
+    ));
     assert!(matches!(
         host.received(7, 6, plugin.reply(6, id, true).unwrap()),
         Ok(HostEvent::Replied(Disposition::Replied(actual))) if actual == id
     ));
     assert!(matches!(
         host.received(7, 7, plugin.attention(false).unwrap()),
-        Ok(HostEvent::Attention(false))
+        Ok(HostEvent::Attention(Section::FIRST, false))
     ));
     assert!(host.close(7).is_none());
+}
+
+#[test]
+fn icons_and_environment_have_bounded_fields() {
+    let mut frame = [0; HEADER + MAX_FRAME];
+    let rgba = [107; MAX_ICON_SIDE * MAX_ICON_SIDE * 4];
+    let image = IconImage::new(MAX_ICON_SIDE, IconFormat::Rgba, &rgba).unwrap();
+    let message = Message::V01(Route::RegisterIcon { id: u16::MAX, image });
+    let len = encode(&message, &mut frame).unwrap();
+    assert_eq!(len, HEADER + 6 + rgba.len());
+    assert_eq!(decode(&frame[..len]), Ok(message));
+    frame[HEADER + 6] += 1;
+    assert_eq!(decode(&frame[..len]), Err(Error::Number));
+    frame[HEADER + 5] += 1;
+    assert_eq!(decode(&frame[..len]), Err(Error::Count));
+
+    let message = Message::V01(Route::Environment(Environment {
+        dark: false,
+        accent: [19, 63, 89],
+        edge: Edge::Right,
+        dpi: NonZeroU16::new(144).unwrap(),
+        language: Text::new("sr-Latn-RS").unwrap(),
+        reduced_motion: true,
+    }));
+    let len = encode(&message, &mut frame).unwrap();
+    assert_eq!(decode(&frame[..len]), Ok(message));
+    frame[HEADER + 6] = 3;
+    assert_eq!(decode(&frame[..len]), Err(Error::Tag));
+}
+
+#[test]
+fn checked_and_disabled_menu_items_have_independent_activation() {
+    let mut buttons = Buttons::default();
+    buttons.push(Button::default()).unwrap();
+    let mut menu = Menu::default();
+    menu.push(MenuItem::Separator).unwrap();
+    for (action, disabled) in [(Action::Plugin(1), true), (Action::Plugin(2), false)] {
+        menu.push(MenuItem::Item {
+            label: Text::new("Repeat").unwrap(),
+            icon: Some(Icon::CustomAccent(1)),
+            action,
+            checked: true,
+            disabled,
+        })
+        .unwrap();
+    }
+    let view = DockView::new(Text::new("Playback").unwrap(), buttons, menu).unwrap();
+    assert!(!view.has_action(Action::Plugin(1)));
+    assert!(view.has_action(Action::Plugin(2)));
 }

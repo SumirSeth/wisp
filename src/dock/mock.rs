@@ -98,7 +98,7 @@ pub fn tray() -> Vec<Icon> {
 }
 
 /// A playing track in the media plugin's section, as `media@wisp` draws it.
-pub fn media() -> Option<(crate::plugins::Id, wisp_plugin_api::DockView)> {
+pub fn media() -> Option<(crate::plugins::SectionKey, wisp_plugin_api::DockView)> {
     use wisp_plugin_api::{Action, Art, Button, Buttons, Card, DockView, Icon, Menu, MenuItem, Text};
     let mut buttons = Buttons::default();
     for (icon, action) in [(Icon::Previous, 3), (Icon::Pause, 2), (Icon::Next, 4)] {
@@ -128,9 +128,82 @@ pub fn media() -> Option<(crate::plugins::Id, wisp_plugin_api::DockView)> {
         subtitle: Some(Text::new("M83").ok()?),
         app: Some(Text::new(PINNED[1].0).ok()?),
         art: Some(Art::new(SIDE, &rgb).ok()?),
-        glyph: None,
+        icon: None,
         action: Some(Action::OpenNow),
         scroll: None,
     });
-    Some((crate::plugins::Id::parse("media@wisp")?, view))
+    Some((crate::plugins::SectionKey::parse("plugin:media@wisp/main")?, view))
+}
+
+/// A second section of the same companion, with a registered icon and menu states.
+pub fn media_status() -> Option<(
+    crate::plugins::SectionKey,
+    wisp_plugin_api::DockView,
+    [wisp_plugin_api::IconImage; 2],
+)> {
+    use wisp_plugin_api::{Action, Button, Buttons, Card, DockView, Icon, IconFormat, IconImage, Menu, MenuItem, Text};
+    let mut buttons = Buttons::default();
+    buttons
+        .push(Button {
+            icon: Icon::CustomAccent(1),
+            action: Some(Action::Plugin(1)),
+            scroll: None,
+        })
+        .ok()?;
+    let mut menu = Menu::default();
+    menu.push(MenuItem::Item {
+        label: Text::new("Repeat").ok()?,
+        icon: Some(Icon::Custom(1)),
+        action: Action::Plugin(1),
+        checked: true,
+        disabled: false,
+    })
+    .ok()?;
+    menu.push(MenuItem::Separator).ok()?;
+    menu.push(MenuItem::Item {
+        label: Text::new("Shuffle").ok()?,
+        icon: None,
+        action: Action::Plugin(2),
+        checked: false,
+        disabled: true,
+    })
+    .ok()?;
+    let mut mask = [0; 24 * 24];
+    for y in 4..20 {
+        for x in 3..21 {
+            let height = [5, 11, 8, 15, 9, 5][(x - 3) / 3];
+            if x % 3 != 2 && (y as i32 - 12).abs() * 2 < height {
+                mask[y * 24 + x] = 255;
+            }
+        }
+    }
+    let mut color = [0; 24 * 24 * 4];
+    for (index, pixel) in color.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        let (x, y) = ((index % 24) as i32 - 12, (index / 24) as i32 - 12);
+        if x * x + y * y < 110 {
+            *pixel = if (x.abs() + y.abs()) < 7 {
+                [249, 236, 178, 255]
+            } else {
+                [153, 79, 238, 255]
+            };
+        }
+    }
+    let mut view = DockView::new(Text::new("Playback controls").ok()?, buttons, menu).ok()?;
+    view.card = Some(Card {
+        title: Text::new("Playback").ok()?,
+        subtitle: Some(Text::new("Repeat on").ok()?),
+        app: None,
+        art: None,
+        icon: Some(Icon::Custom(2)),
+        action: None,
+        scroll: None,
+    });
+    Some((
+        crate::plugins::SectionKey::parse("plugin:media@wisp/status")?,
+        view,
+        [
+            IconImage::new(24, IconFormat::Mask, &mask).ok()?,
+            IconImage::new(24, IconFormat::Rgba, &color).ok()?,
+        ],
+    ))
 }

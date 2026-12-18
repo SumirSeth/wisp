@@ -15,8 +15,14 @@ pub const MAX_SETTING_KEY: usize = 32;
 pub const MAX_SETTING_TEXT: usize = 256;
 
 pub const MAX_ID: usize = 48;
-pub const MAX_BUTTONS: usize = 3;
-pub const MAX_MENU: usize = 6;
+pub const MAX_BUTTONS: usize = 6;
+pub const MAX_SECTIONS: usize = 8;
+pub const MAX_SECTION_ID: usize = 24;
+pub const MAX_ICONS: usize = 32;
+pub const MAX_ICON_SIDE: usize = 48;
+pub const MAX_LANGUAGE: usize = 85;
+const ICON_BYTES: usize = MAX_ICON_SIDE * MAX_ICON_SIDE * 4;
+pub const MAX_MENU: usize = 16;
 pub const MAX_TOOLTIP: usize = 384;
 pub const MAX_LABEL: usize = 80;
 pub const MAX_APP_ID: usize = 256;
@@ -214,6 +220,124 @@ impl fmt::Debug for PluginId {
     }
 }
 
+/// A zero-based index in the manifest's section list.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Section(u8);
+
+impl Section {
+    pub const FIRST: Self = Self(0);
+
+    pub const fn new(index: u8) -> Option<Self> {
+        if (index as usize) < MAX_SECTIONS {
+            Some(Self(index))
+        } else {
+            None
+        }
+    }
+
+    pub const fn index(self) -> usize {
+        self.0 as usize
+    }
+}
+
+pub fn valid_section_id(id: &str) -> bool {
+    id.len() <= MAX_SECTION_ID
+        && id.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
+        && id.as_bytes().last().is_some_and(u8::is_ascii_alphanumeric)
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Edge {
+    Bottom,
+    Left,
+    Right,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Environment {
+    pub dark: bool,
+    pub accent: [u8; 3],
+    pub edge: Edge,
+    /// Effective display DPI. A value of 96 means 100% scale.
+    pub dpi: core::num::NonZeroU16,
+    pub language: Text<MAX_LANGUAGE>,
+    pub reduced_motion: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IconFormat {
+    Mask,
+    Rgba,
+}
+
+impl IconFormat {
+    const fn channels(self) -> usize {
+        match self {
+            Self::Mask => 1,
+            Self::Rgba => 4,
+        }
+    }
+
+    fn valid_pixels(self, pixels: &[u8]) -> bool {
+        self == Self::Mask
+            || pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|[r, g, b, a]| r <= a && g <= a && b <= a)
+    }
+}
+
+/// A square alpha mask or premultiplied RGBA image, top row first.
+#[derive(Clone, PartialEq, Eq)]
+pub struct IconImage {
+    side: u8,
+    format: IconFormat,
+    pixels: [u8; ICON_BYTES],
+}
+
+impl IconImage {
+    pub fn new(side: usize, format: IconFormat, pixels: &[u8]) -> Result<Self, Error> {
+        if !(1..=MAX_ICON_SIDE).contains(&side) {
+            return Err(Error::Count);
+        }
+        if pixels.len() != side * side * format.channels() {
+            return Err(Error::Length);
+        }
+        if !format.valid_pixels(pixels) {
+            return Err(Error::Number);
+        }
+        let mut image = Self {
+            side: side as u8,
+            format,
+            pixels: [0; ICON_BYTES],
+        };
+        image.pixels[..pixels.len()].copy_from_slice(pixels);
+        Ok(image)
+    }
+
+    pub const fn side(&self) -> usize {
+        self.side as usize
+    }
+
+    pub const fn format(&self) -> IconFormat {
+        self.format
+    }
+
+    pub fn pixels(&self) -> &[u8] {
+        &self.pixels[..self.side() * self.side() * self.format.channels()]
+    }
+}
+
+impl fmt::Debug for IconImage {
+    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(output, "IconImage({0}x{0}, {1:?})", self.side, self.format)
+    }
+}
+
 pub type Number = NonZeroU64;
 pub type Buttons = List<Button, MAX_BUTTONS>;
 pub type Menu = List<MenuItem, MAX_MENU>;
@@ -236,6 +360,10 @@ pub enum Icon {
     Previous,
     Next,
     Timer,
+    /// Registered icon, using the host's icon colour for a mask.
+    Custom(u16),
+    /// Registered icon, using the host's accent colour for a mask.
+    CustomAccent(u16),
     /// Short text that fits in a button.
     Label(Text<8>),
 }
@@ -278,12 +406,6 @@ impl fmt::Debug for Art {
     }
 }
 
-/// A built-in fallback glyph for a card.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CardGlyph {
-    Timer,
-}
-
 /// What a section is showing, such as the playing track: a title, an optional
 /// second line and an image. Without an image, the app's icon stands in.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -292,7 +414,7 @@ pub struct Card {
     pub subtitle: Option<Text<MAX_TITLE>>,
     pub app: Option<Text<MAX_APP_ID>>,
     pub art: Option<Art>,
-    pub glyph: Option<CardGlyph>,
+    pub icon: Option<Icon>,
     pub action: Option<Action>,
     pub scroll: Option<u16>,
 }
@@ -305,29 +427,44 @@ pub struct Button {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct MenuItem {
-    pub label: Text<MAX_LABEL>,
-    pub action: Action,
+#[allow(clippy::large_enum_variant)] // Menu rows use bounded inline storage.
+pub enum MenuItem {
+    Separator,
+    Item {
+        label: Text<MAX_LABEL>,
+        icon: Option<Icon>,
+        action: Action,
+        checked: bool,
+        disabled: bool,
+    },
 }
 
-/// The menu item that opens Now. Built without validation, since the text is fixed.
-fn open_now() -> Text<MAX_LABEL> {
-    const OPEN_NOW: &[u8] = b"Open Now";
-    const _: () = assert!(OPEN_NOW.len() <= MAX_LABEL);
-    let mut bytes = [0; MAX_LABEL];
-    bytes[..OPEN_NOW.len()].copy_from_slice(OPEN_NOW);
-    Text {
-        bytes,
-        len: OPEN_NOW.len(),
+impl MenuItem {
+    pub fn new(label: Text<MAX_LABEL>, action: Action) -> Self {
+        Self::Item {
+            label,
+            icon: None,
+            action,
+            checked: false,
+            disabled: false,
+        }
+    }
+
+    pub fn action(&self) -> Option<Action> {
+        match self {
+            Self::Item {
+                action,
+                disabled: false,
+                ..
+            } => Some(*action),
+            _ => None,
+        }
     }
 }
 
 impl Default for MenuItem {
     fn default() -> Self {
-        Self {
-            label: open_now(),
-            action: Action::OpenNow,
-        }
+        Self::new(Text::new("Open Now").expect("valid label"), Action::OpenNow)
     }
 }
 
@@ -383,7 +520,7 @@ impl DockView {
     pub fn has_action(&self, action: Action) -> bool {
         self.card.as_ref().is_some_and(|card| card.action == Some(action))
             || self.buttons.iter().any(|button| button.action == Some(action))
-            || self.menu.iter().any(|item| item.action == action)
+            || self.menu.iter().any(|item| item.action() == Some(action))
     }
 }
 
@@ -396,6 +533,11 @@ pub enum Message {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[allow(clippy::large_enum_variant)] // Inline view storage keeps the wire path allocation free.
 pub enum Route {
+    Environment(Environment),
+    RegisterIcon {
+        id: u16,
+        image: IconImage,
+    },
     Settings(Settings),
     Initialize {
         id: Number,
@@ -405,21 +547,25 @@ pub enum Route {
         id: Number,
     },
     DockView {
+        section: Section,
         revision: Number,
         view: Option<DockView>,
     },
     Activate {
+        section: Section,
         id: Number,
         revision: Number,
         action: u16,
     },
     Activated {
+        section: Section,
         id: Number,
         accepted: bool,
     },
     /// Wheel input over a part. Replied to with Activated. Keep action IDs
     /// stable across view revisions so queued wheel input keeps its meaning.
     Scroll {
+        section: Section,
         id: Number,
         revision: Number,
         action: u16,
@@ -427,6 +573,7 @@ pub enum Route {
     },
     /// Reveal the dock and highlight this section, or clear the highlight.
     Attention {
+        section: Section,
         active: bool,
     },
 }

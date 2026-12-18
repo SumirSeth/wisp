@@ -1079,6 +1079,7 @@ impl Launcher {
             // Before `configure`, which would otherwise show a dock that stays visible.
             dock.set_locked(self.dock_locked);
             dock.set_apps(&self.apps, &self.icons);
+            dock.apply_theme(self.dark, self.config.backdrop, self.config.dock_tint());
             dock.configure(&dock::DockConfig::from(&self.config));
             // Notification icons need a home while the taskbar is hidden.
             dock.set_tray(self.taskbar.as_ref().is_some_and(TaskbarWorker::is_active));

@@ -1,12 +1,15 @@
 use core::num::NonZeroI16;
 
-use crate::{DockView, Error, Message, Number, PluginId, Route, Settings};
+use crate::{
+    DockView, Environment, Error, IconImage, MAX_SECTIONS, Message, Number, PluginId, Route, Section, Settings,
+};
 
 pub type Tick = u64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Revision {
     pub generation: u64,
+    pub section: Section,
     pub number: Number,
 }
 
@@ -19,6 +22,7 @@ pub enum Disposition {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct Request {
+    section: Section,
     id: Number,
     until: Tick,
 }
@@ -30,7 +34,7 @@ enum HostPhase {
     Starting(Tick),
     Handshake(Request),
     FirstView(Tick),
-    Ready { revision: Number, pending: Option<Request> },
+    Ready { pending: Option<Request> },
     Closed,
 }
 
@@ -39,6 +43,7 @@ pub struct Host {
     generation: u64,
     next: Number,
     phase: HostPhase,
+    revisions: [Option<Number>; MAX_SECTIONS],
 }
 
 #[allow(clippy::large_enum_variant)] // The embedded wire view stays on the stack.
@@ -46,7 +51,8 @@ pub enum HostEvent {
     Initialized,
     View(Revision, Option<DockView>),
     Replied(Disposition),
-    Attention(bool),
+    Attention(Section, bool),
+    RegisterIcon(u16, IconImage),
 }
 
 impl Host {
@@ -55,6 +61,7 @@ impl Host {
             generation,
             next: Number::new(2).unwrap(),
             phase: HostPhase::Starting(until),
+            revisions: [None; MAX_SECTIONS],
         }
     }
 
@@ -77,6 +84,7 @@ impl Host {
             return Err(Error::Deadline);
         }
         self.phase = HostPhase::Handshake(Request {
+            section: Section::FIRST,
             id: INITIALIZE_ID,
             until,
         });
@@ -99,49 +107,45 @@ impl Host {
                 self.phase = HostPhase::FirstView(request.until);
                 Ok(HostEvent::Initialized)
             }
-            (HostPhase::FirstView(_), Route::DockView { revision, view }) => {
-                self.phase = HostPhase::Ready {
+            (
+                HostPhase::FirstView(_) | HostPhase::Ready { .. },
+                Route::DockView {
+                    section,
                     revision,
-                    pending: None,
-                };
+                    view,
+                },
+            ) => {
+                let current = &mut self.revisions[section.index()];
+                if current.is_some_and(|current| revision <= current) {
+                    return Err(Error::State);
+                }
+                *current = Some(revision);
+                if matches!(self.phase, HostPhase::FirstView(_)) {
+                    self.phase = HostPhase::Ready { pending: None };
+                }
                 Ok(HostEvent::View(
                     Revision {
                         generation,
+                        section,
                         number: revision,
                     },
                     view,
                 ))
             }
-            (
-                HostPhase::Ready {
-                    revision: current,
-                    pending,
-                },
-                Route::DockView { revision, view },
-            ) if revision > current => {
-                self.phase = HostPhase::Ready { revision, pending };
-                Ok(HostEvent::View(
-                    Revision {
-                        generation,
-                        number: revision,
-                    },
-                    view,
-                ))
-            }
-            (
-                HostPhase::Ready {
-                    revision,
-                    pending: Some(request),
-                },
-                Route::Activated { id, .. },
-            ) if request.id == id => {
-                self.phase = HostPhase::Ready {
-                    revision,
-                    pending: None,
-                };
+            (HostPhase::Ready { pending: Some(request) }, Route::Activated { section, id, .. })
+                if request.id == id && request.section == section =>
+            {
+                self.phase = HostPhase::Ready { pending: None };
                 Ok(HostEvent::Replied(Disposition::Replied(id)))
             }
-            (HostPhase::Ready { .. }, Route::Attention { active }) => Ok(HostEvent::Attention(active)),
+            (HostPhase::Ready { .. }, Route::Attention { section, active })
+                if self.revisions[section.index()].is_some() =>
+            {
+                Ok(HostEvent::Attention(section, active))
+            }
+            (HostPhase::FirstView(_) | HostPhase::Ready { .. }, Route::RegisterIcon { id, image }) => {
+                Ok(HostEvent::RegisterIcon(id, image))
+            }
             _ => Err(Error::State),
         }
     }
@@ -153,9 +157,14 @@ impl Host {
         now: Tick,
         until: Tick,
     ) -> Result<Option<Message>, Error> {
-        Ok(self
-            .request(observed, now, until)?
-            .map(|(id, revision)| Message::V01(Route::Activate { id, revision, action })))
+        Ok(self.request(observed, now, until)?.map(|(id, revision)| {
+            Message::V01(Route::Activate {
+                section: observed.section,
+                id,
+                revision,
+                action,
+            })
+        }))
     }
 
     pub fn scroll(
@@ -168,6 +177,7 @@ impl Host {
     ) -> Result<Option<Message>, Error> {
         Ok(self.request(observed, now, until)?.map(|(id, revision)| {
             Message::V01(Route::Scroll {
+                section: observed.section,
                 id,
                 revision,
                 action,
@@ -177,18 +187,9 @@ impl Host {
     }
 
     fn request(&mut self, observed: Revision, now: Tick, until: Tick) -> Result<Option<(Number, Number)>, Error> {
-        let HostPhase::Ready {
-            revision,
-            pending: None,
-        } = self.phase
-        else {
-            return Ok(None);
-        };
-        if observed
-            != (Revision {
-                generation: self.generation,
-                number: revision,
-            })
+        if !matches!(self.phase, HostPhase::Ready { pending: None })
+            || observed.generation != self.generation
+            || self.revisions[observed.section.index()] != Some(observed.number)
         {
             return Ok(None);
         }
@@ -198,10 +199,13 @@ impl Host {
         let id = self.next;
         self.next = id.checked_add(1).ok_or(Error::Number)?;
         self.phase = HostPhase::Ready {
-            revision,
-            pending: Some(Request { id, until }),
+            pending: Some(Request {
+                section: observed.section,
+                id,
+                until,
+            }),
         };
-        Ok(Some((id, revision)))
+        Ok(Some((id, observed.number)))
     }
 
     /// Close is idempotent. A pending request leaves the machine exactly once.
@@ -226,29 +230,29 @@ impl Host {
 enum PluginPhase {
     Handshake(Tick),
     Initializing(Request),
-    Ready {
-        last: Number,
-        revision: Option<Number>,
-        pending: Option<Request>,
-    },
+    Ready { last: Number, pending: Option<Request> },
     Closed,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Plugin {
     phase: PluginPhase,
+    revisions: [Option<Number>; MAX_SECTIONS],
 }
 
 #[allow(clippy::large_enum_variant)] // Keeps the protocol usable without an allocator.
 pub enum PluginEvent {
     Initialize(Number),
     Settings(Settings),
+    Environment(Environment),
     Activate {
+        section: Section,
         id: Number,
         action: u16,
         current: bool,
     },
     Scroll {
+        section: Section,
         id: Number,
         action: u16,
         notches: NonZeroI16,
@@ -260,6 +264,7 @@ impl Plugin {
     pub fn connected(until: Tick) -> Self {
         Self {
             phase: PluginPhase::Handshake(until),
+            revisions: [None; MAX_SECTIONS],
         }
     }
 
@@ -267,14 +272,24 @@ impl Plugin {
         let Message::V01(route) = message;
         let (route, notches) = match route {
             Route::Scroll {
+                section,
                 id,
                 revision,
                 action,
                 notches,
-            } => (Route::Activate { id, revision, action }, Some(notches)),
+            } => (
+                Route::Activate {
+                    section,
+                    id,
+                    revision,
+                    action,
+                },
+                Some(notches),
+            ),
             route => (route, None),
         };
         match (self.phase, route) {
+            (PluginPhase::Ready { .. }, Route::Environment(environment)) => Ok(PluginEvent::Environment(environment)),
             (PluginPhase::Ready { .. }, Route::Settings(settings)) => Ok(PluginEvent::Settings(settings)),
             (PluginPhase::Handshake(deadline), Route::Initialize { id, plugin }) => {
                 if now >= deadline {
@@ -283,38 +298,44 @@ impl Plugin {
                 if id != INITIALIZE_ID || plugin.as_str() != expected {
                     return Err(Error::State);
                 }
-                self.phase = PluginPhase::Initializing(Request { id, until: deadline });
+                self.phase = PluginPhase::Initializing(Request {
+                    section: Section::FIRST,
+                    id,
+                    until: deadline,
+                });
                 Ok(PluginEvent::Initialize(id))
             }
             (
-                PluginPhase::Ready {
-                    last,
-                    revision: Some(revision),
-                    pending: None,
-                },
+                PluginPhase::Ready { last, pending: None },
                 Route::Activate {
+                    section,
                     id,
                     revision: target,
                     action,
                 },
-            ) if id > last => {
+            ) if id > last && self.revisions[section.index()].is_some() => {
                 if now >= until {
                     return Err(Error::Deadline);
                 }
                 self.phase = PluginPhase::Ready {
                     last: id,
-                    revision: Some(revision),
-                    pending: Some(Request { id, until }),
+                    pending: Some(Request { section, id, until }),
                 };
-                let current = target == revision;
+                let current = self.revisions[section.index()] == Some(target);
                 match notches {
                     Some(notches) => Ok(PluginEvent::Scroll {
+                        section,
                         id,
                         action,
                         notches,
                         current,
                     }),
-                    None => Ok(PluginEvent::Activate { id, action, current }),
+                    None => Ok(PluginEvent::Activate {
+                        section,
+                        id,
+                        action,
+                        current,
+                    }),
                 }
             }
             _ => Err(Error::State),
@@ -327,23 +348,21 @@ impl Plugin {
                 request,
                 PluginPhase::Ready {
                     last: id,
-                    revision: None,
                     pending: None,
                 },
                 Route::Initialized { id },
             ),
             PluginPhase::Ready {
                 last,
-                revision,
                 pending: Some(request),
             } => (
                 request,
-                PluginPhase::Ready {
-                    last,
-                    revision,
-                    pending: None,
+                PluginPhase::Ready { last, pending: None },
+                Route::Activated {
+                    section: request.section,
+                    id,
+                    accepted,
                 },
-                Route::Activated { id, accepted },
             ),
             _ => return Err(Error::State),
         };
@@ -358,31 +377,42 @@ impl Plugin {
     }
 
     pub fn view(&mut self, view: Option<DockView>) -> Result<Message, Error> {
-        let PluginPhase::Ready {
-            last,
-            revision,
-            pending,
-        } = self.phase
-        else {
+        self.section_view(Section::FIRST, view)
+    }
+
+    pub fn section_view(&mut self, section: Section, view: Option<DockView>) -> Result<Message, Error> {
+        if !matches!(self.phase, PluginPhase::Ready { .. }) {
             return Err(Error::State);
-        };
-        let revision = match revision {
+        }
+        let current = &mut self.revisions[section.index()];
+        let revision = match *current {
             Some(previous) => previous.checked_add(1).ok_or(Error::Number)?,
             None => Number::MIN,
         };
-        self.phase = PluginPhase::Ready {
-            last,
-            revision: Some(revision),
-            pending,
-        };
-        Ok(Message::V01(Route::DockView { revision, view }))
+        *current = Some(revision);
+        Ok(Message::V01(Route::DockView {
+            section,
+            revision,
+            view,
+        }))
     }
 
     pub fn attention(&self, active: bool) -> Result<Message, Error> {
-        if !matches!(self.phase, PluginPhase::Ready { revision: Some(_), .. }) {
+        self.section_attention(Section::FIRST, active)
+    }
+
+    pub fn section_attention(&self, section: Section, active: bool) -> Result<Message, Error> {
+        if !matches!(self.phase, PluginPhase::Ready { .. }) || self.revisions[section.index()].is_none() {
             return Err(Error::State);
         }
-        Ok(Message::V01(Route::Attention { active }))
+        Ok(Message::V01(Route::Attention { section, active }))
+    }
+
+    pub fn register_icon(&self, id: u16, image: IconImage) -> Result<Message, Error> {
+        if !matches!(self.phase, PluginPhase::Ready { .. }) {
+            return Err(Error::State);
+        }
+        Ok(Message::V01(Route::RegisterIcon { id, image }))
     }
 
     pub fn close(&mut self, now: Tick) -> Option<Disposition> {

@@ -22,7 +22,7 @@ pub struct Shown {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tip {
     Status(super::logic::Part),
-    Plugin(crate::plugins::Id, u8),
+    Plugin(crate::plugins::SectionKey, u8),
     Chevron,
     /// An icon in the dock, by its inline position.
     Inline(usize),
@@ -155,7 +155,7 @@ fn native_size(icon: HICON) -> Option<i32> {
 /// Resizes premultiplied BGRA pixels with a separable triangle filter. The
 /// filter widens when shrinking, so every source pixel contributes instead
 /// of the result sampling a few and turning jagged.
-fn resample(source: &IconPixels, size: u32) -> IconPixels {
+pub(super) fn resample(source: &IconPixels, size: u32) -> IconPixels {
     let (sw, sh) = (source.width as usize, source.height as usize);
     let side = size.max(1) as usize;
     let mut wide = vec![0f32; side * sh * 4];
