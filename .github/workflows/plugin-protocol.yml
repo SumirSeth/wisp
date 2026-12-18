@@ -2,7 +2,7 @@ name: Plugin protocol
 
 on:
   push:
-    branches: [main, feat/plugins, feat/plugins-clock, feat/plugins-stack, feat/focus-plugin, feat/plugin-foundation, feat/plugins-now, feat/plugins-launcher, feat/plugins-icons]
+    branches: [main, feat/plugins, feat/plugins-clock, feat/plugins-stack, feat/focus-plugin, feat/plugin-foundation, feat/plugins-now, feat/plugins-launcher, feat/plugins-icons, feat/plugins-hover2]
   pull_request:
   workflow_dispatch:
 
@@ -38,6 +38,8 @@ jobs:
           - register_icon_round_trip
           - view_header_round_trip
           - hover_row_round_trip
+          - hover_line_round_trip
+          - hover_timeline_round_trip
           - badge_round_trip
           - section_revisions_are_independent
           - companion_rejects_duplicate_and_expired_requests

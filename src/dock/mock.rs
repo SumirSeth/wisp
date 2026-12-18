@@ -165,7 +165,7 @@ pub fn launcher() -> Vec<crate::search::ResultItem> {
 /// A playing track in the media plugin's section, as `media@wisp` draws it.
 pub fn media() -> Option<(crate::plugins::SectionKey, wisp_plugin_api::DockView)> {
     use wisp_plugin_api::{
-        Action, Art, Badge, Button, Buttons, Card, DockView, HoverCard, HoverIcon, HoverRow, Icon, Menu, MenuItem, Text,
+        Action, Art, Badge, Button, Buttons, Card, DockView, HoverCard, HoverRow, Icon, Menu, MenuItem, Text,
     };
     let mut buttons = Buttons::default();
     for (icon, action) in [(Icon::Previous, 3), (Icon::Pause, 2), (Icon::Next, 4)] {
@@ -200,29 +200,22 @@ pub fn media() -> Option<(crate::plugins::SectionKey, wisp_plugin_api::DockView)
         action: Some(Action::OpenNow),
         scroll: None,
     });
-    let mut hover = HoverCard::new(Text::new("Now playing").ok()?);
+    let mut hover = HoverCard::new(Text::new("Midnight City (Extended Club Mix) \u{2014} M83").ok()?);
     hover
-        .push(HoverRow::Text {
-            label: Text::new("Artist").ok()?,
-            value: Text::new("M83").ok()?,
+        .push(HoverRow::Line {
+            text: Text::new("M83").ok()?,
         })
         .ok()?;
     hover
-        .push(HoverRow::Text {
-            label: Text::new("Album").ok()?,
-            value: Text::new("Hurry Up, We're Dreaming").ok()?,
+        .push(HoverRow::Line {
+            text: Text::new("Hurry Up, We're Dreaming").ok()?,
         })
         .ok()?;
     hover
-        .push(HoverRow::IconText {
-            icon: HoverIcon::Timer,
-            text: Text::new("3:42 left").ok()?,
-        })
-        .ok()?;
-    hover
-        .push(HoverRow::Progress {
-            label: Text::new("Track").ok()?,
-            fraction: 420,
+        .push(HoverRow::Timeline {
+            position_ms: 83_400,
+            duration_ms: 225_000,
+            playing: true,
         })
         .ok()?;
     view.hover = Some(hover);

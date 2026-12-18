@@ -4,11 +4,18 @@
 use super::*;
 
 impl State {
+    /// Whether a plugin section's card part has a hover card to show.
+    fn plugin_card(&self, id: crate::plugins::SectionKey) -> bool {
+        self.plugins
+            .view(id)
+            .is_some_and(|view| view.body.card.is_some() && view.body.hover.is_some())
+    }
+
     /// The part the current card belongs to, if the tip has one.
     pub(super) fn card_part(&self) -> Option<logic::Part> {
         match self.tip_target {
             Some(tray::Tip::Clock) => Some(logic::Part::Clock),
-            Some(tray::Tip::Plugin(id, index)) => Some(logic::Part::Plugin(id, index)),
+            Some(tray::Tip::Plugin(id, 0)) if self.plugin_card(id) => Some(logic::Part::Plugin(id, 0)),
             _ => None,
         }
     }
@@ -21,13 +28,28 @@ impl State {
         let Some(anchor) = self.part_rect(part) else {
             return;
         };
+        let now = Instant::now();
         let card = match self.tip_target {
             Some(tray::Tip::Clock) => Card::Clock(calendar::card(&self.clock_zones)),
             Some(tray::Tip::Plugin(id, _)) => {
-                let Some(hover) = self.plugins.view(id).and_then(|view| view.body.hover.clone()) else {
+                let Some(view) = self.plugins.view(id) else {
                     return;
                 };
-                let Ok(layout) = self.tip_renderer.layout_hover(id, &hover) else {
+                let (Some(dock_card), Some(hover)) = (view.body.card.as_ref(), view.body.hover.as_ref()) else {
+                    return;
+                };
+                let shown = match &self.card {
+                    Some(Card::Hover(old)) => old.continues(id, hover.title.as_str()).unwrap_or(now),
+                    _ => now,
+                };
+                let Ok(layout) = self.tip_renderer.layout_hover(
+                    id,
+                    view.revision,
+                    view.updated,
+                    shown,
+                    dock_card.art.is_some(),
+                    hover,
+                ) else {
                     return;
                 };
                 Card::Hover(layout)
@@ -54,10 +76,60 @@ impl State {
         if self.card.is_none()
             && let Some(cursor) = cursor_pos()
         {
-            self.card_aim.record(cursor, Instant::now(), scale);
+            self.card_aim.record(cursor, now, scale);
         }
         self.card = Some(card);
         show_popup(self.tip, x, y, width, height);
+        self.refresh_card_anim();
+    }
+
+    /// Starts, restarts or stops the card's animation timer for its current
+    /// state, redrawing the card once when it does.
+    pub(super) fn refresh_card_anim(&mut self) {
+        let now = Instant::now();
+        let Some(Card::Hover(card)) = self.card.as_ref() else {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), CARD_ANIM_TIMER);
+            }
+            return;
+        };
+        let animating = !self.held && card.animating(self.animations_enabled, now);
+        unsafe {
+            if animating {
+                let ms = if self.animations_enabled {
+                    CARD_ANIM_MS
+                } else {
+                    CARD_ANIM_REDUCED_MS
+                };
+                SetTimer(Some(self.hwnd), CARD_ANIM_TIMER, ms, None);
+            } else {
+                let _ = KillTimer(Some(self.hwnd), CARD_ANIM_TIMER);
+            }
+            let _ = InvalidateRect(Some(self.tip), None, false);
+        }
+    }
+
+    /// Advances a visible card's animations. Only the card repaints, and only
+    /// when the marquee or timeline actually moves.
+    pub(super) fn step_card_anim(&mut self) {
+        let now = Instant::now();
+        let Some(Card::Hover(card)) = self.card.as_ref().filter(|_| !self.held) else {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), CARD_ANIM_TIMER);
+            }
+            return;
+        };
+        let enabled = self.animations_enabled;
+        let animating = card.animating(enabled, now);
+        let redraw = card.should_redraw(enabled, now);
+        unsafe {
+            if redraw || !animating {
+                let _ = InvalidateRect(Some(self.tip), None, false);
+            }
+            if !animating {
+                let _ = KillTimer(Some(self.hwnd), CARD_ANIM_TIMER);
+            }
+        }
     }
 
     pub(super) fn over_card(&self, cursor: POINT) -> bool {
@@ -111,6 +183,7 @@ impl State {
         self.card_aim.clear();
         self.desktop_pill = None;
         unsafe {
+            let _ = KillTimer(Some(self.hwnd), CARD_ANIM_TIMER);
             let _ = KillTimer(Some(self.hwnd), CARD_HIDE_TIMER);
             let _ = KillTimer(Some(self.hwnd), DESKTOP_TIMER);
             let _ = KillTimer(Some(self.hwnd), TIP_TIMER);
@@ -132,16 +205,15 @@ impl State {
         unsafe {
             let _ = KillTimer(Some(self.hwnd), TIP_TIMER);
         }
-        if self.tip_target == Some(tray::Tip::Clock)
-            || self.tip_target.is_some_and(|tip| match tip {
-                tray::Tip::Plugin(id, _) => self.plugins.view(id).is_some_and(|view| view.body.hover.is_some()),
-                _ => false,
-            })
-        {
+        if self.card_part().is_some() {
             self.show_card();
             return;
         }
         self.card = None;
+        self.card_hover = None;
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), CARD_ANIM_TIMER);
+        }
         let (text, anchor) = match self.tip_target {
             Some(tray::Tip::Status(part)) => (
                 self.status.tooltip_for(&self.radios, &self.status_items(part)),

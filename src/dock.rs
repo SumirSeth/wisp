@@ -135,8 +135,13 @@ const WINDOWS_TIMER: usize = 107;
 const WINDOWS_HIDE_TIMER: usize = 108;
 const WINDOWS_HIDE_MS: u32 = 220;
 const CARD_HIDE_TIMER: usize = 114;
+/// Advances a hover card's marquee and live timeline while it shows.
+const CARD_ANIM_TIMER: usize = 115;
+const CARD_ANIM_MS: u32 = 50;
+/// A playing timeline still updates under reduced motion, once a second.
+const CARD_ANIM_REDUCED_MS: u32 = 1000;
 /// The last timer ID handled by the dock's wndproc.
-const LAST_TIMER: usize = CARD_HIDE_TIMER;
+const LAST_TIMER: usize = CARD_ANIM_TIMER;
 const REFRESH_TIMER: usize = 101;
 /// WM_REFRESH's wParam when only other apps' windows changed.
 const REFRESH_WINDOWS: usize = 1;
@@ -2421,33 +2426,37 @@ impl State {
     /// animation under way ends where it was heading.
     fn sync_animations(&mut self) {
         let enabled = crate::theme::animations_enabled();
-        if std::mem::replace(&mut self.animations_enabled, enabled) == enabled || enabled {
+        let previous = std::mem::replace(&mut self.animations_enabled, enabled);
+        if previous == enabled {
             return;
         }
-        self.stop_hover_tick();
-        self.attention_pulse = false;
-        self.app_motion.clear();
-        self.app_exits.clear();
-        self.tray_motion.clear();
-        self.tray_exits.clear();
-        self.flyout_settle = None;
-        if self.flyout_open {
-            self.layout_flyout();
+        if !enabled {
+            self.stop_hover_tick();
+            self.attention_pulse = false;
+            self.app_motion.clear();
+            self.app_exits.clear();
+            self.tray_motion.clear();
+            self.tray_exits.clear();
+            self.flyout_settle = None;
+            if self.flyout_open {
+                self.layout_flyout();
+            }
+            if self.thumbnails.animating_out() {
+                self.hide_windows();
+            } else if !self.thumbnails.is_empty() {
+                self.thumbnails.snap_shown(self.windows, self.dpi);
+            }
+            self.animate_hover();
+            if self.visible && !self.suspended {
+                // With animations off, this moves the dock there at once.
+                self.start_slide(if self.revealed { 0.0 } else { 1.0 });
+            } else {
+                // The window is hidden, or the open launcher's: `show` and
+                // `resume` place it.
+                self.stop_slide();
+            }
         }
-        if self.thumbnails.animating_out() {
-            self.hide_windows();
-        } else if !self.thumbnails.is_empty() {
-            self.thumbnails.snap_shown(self.windows, self.dpi);
-        }
-        self.animate_hover();
-        if self.visible && !self.suspended {
-            // With animations off, this moves the dock there at once.
-            self.start_slide(if self.revealed { 0.0 } else { 1.0 });
-        } else {
-            // The window is hidden, or the open launcher's: `show` and
-            // `resume` place it.
-            self.stop_slide();
-        }
+        self.refresh_card_anim();
     }
 
     fn refresh(&mut self) {
@@ -4955,6 +4964,10 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
                     }
                     return LRESULT(0);
                 }
+                WM_TIMER if wp.0 == CARD_ANIM_TIMER => {
+                    s.step_card_anim();
+                    return LRESULT(0);
+                }
                 WM_TIMER if wp.0 == DESKTOP_TIMER => {
                     let _ = KillTimer(Some(hwnd), DESKTOP_TIMER);
                     if s.desktop_pill.take().is_some() {
@@ -5483,6 +5496,16 @@ unsafe fn popup_wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
                 let _ = BeginPaint(hwnd, &mut paint);
                 let geometry = s.flyout_geometry();
                 let now = s.motion_sample;
+                let paint_now = Instant::now();
+                let animations_enabled = s.animations_enabled;
+                let held = s.held;
+                let capture_card_ms = if held {
+                    crate::util::perf::hook("WISP_CAPTURE_CARD_MS")
+                        .and_then(|value| value.parse().ok())
+                        .unwrap_or(3200)
+                } else {
+                    0
+                };
                 let State {
                     tray,
                     hidden,
@@ -5513,7 +5536,14 @@ unsafe fn popup_wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
                 } else if let Some(card) = card.as_ref().filter(|_| tip) {
                     match card {
                         Card::Clock(card) => tip_renderer.draw_card(hwnd, *dpi, palette, card, *card_hover),
-                        Card::Hover(card) => tip_renderer.draw_hover(hwnd, *dpi, palette, card, plugins),
+                        Card::Hover(card) => {
+                            let card_now = if held {
+                                card.shown() + Duration::from_millis(capture_card_ms)
+                            } else {
+                                paint_now
+                            };
+                            tip_renderer.draw_hover(hwnd, *dpi, palette, card, plugins, card_now, animations_enabled)
+                        }
                     }
                 } else if tip {
                     tip_renderer.draw_tip(hwnd, *dpi, palette, tip_text)

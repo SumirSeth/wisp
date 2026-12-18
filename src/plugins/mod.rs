@@ -396,6 +396,8 @@ impl Slots {
 pub(crate) struct View {
     pub revision: Revision,
     pub body: DockView,
+    /// When this view arrived, for advancing a hover card's timeline.
+    pub updated: std::time::Instant,
 }
 
 // --- Now tiles ---
@@ -849,8 +851,21 @@ impl Host {
                     continue;
                 };
                 if let Some(body) = body {
-                    changed |= worker.views.get(&key).is_none_or(|old| old.body != *body);
-                    worker.views.insert(key, View { revision, body: *body });
+                    let previous = worker.views.get(&key);
+                    changed |= previous.is_none_or(|old| old.body != *body);
+                    // A live timeline keeps counting from the first time the
+                    // same view arrived, so a redundant update never rewinds it.
+                    let updated = previous
+                        .filter(|old| old.body == *body)
+                        .map_or_else(std::time::Instant::now, |old| old.updated);
+                    worker.views.insert(
+                        key,
+                        View {
+                            revision,
+                            body: *body,
+                            updated,
+                        },
+                    );
                 } else {
                     changed |= worker.views.remove(&key).is_some();
                 }
@@ -1076,7 +1091,14 @@ impl Host {
             section: wisp_plugin_api::Section::FIRST,
             number: wisp_plugin_api::Number::MIN,
         };
-        self.still.insert(id, View { revision, body });
+        self.still.insert(
+            id,
+            View {
+                revision,
+                body,
+                updated: std::time::Instant::now(),
+            },
+        );
         if let Some(existing) = self.sections.iter_mut().find(|section| section.id == id) {
             *existing = slots;
             false
