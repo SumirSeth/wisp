@@ -9,6 +9,7 @@ mod wire;
 pub use wire::{HEADER, MAX_FRAME, decode, encode, payload_len};
 
 pub const API: &str = "0.1";
+
 pub const MAX_SETTINGS: usize = 12;
 pub const MAX_SETTING_KEY: usize = 32;
 pub const MAX_SETTING_TEXT: usize = 256;
@@ -234,6 +235,9 @@ pub enum Icon {
     App(Text<MAX_APP_ID>),
     Previous,
     Next,
+    Timer,
+    /// Short text that fits in a button.
+    Label(Text<8>),
 }
 
 /// A square, opaque image: rows of RGB bytes, top row first.
@@ -274,6 +278,12 @@ impl fmt::Debug for Art {
     }
 }
 
+/// A built-in fallback glyph for a card.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CardGlyph {
+    Timer,
+}
+
 /// What a section is showing, such as the playing track: a title, an optional
 /// second line and an image. Without an image, the app's icon stands in.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -282,13 +292,16 @@ pub struct Card {
     pub subtitle: Option<Text<MAX_TITLE>>,
     pub app: Option<Text<MAX_APP_ID>>,
     pub art: Option<Art>,
+    pub glyph: Option<CardGlyph>,
     pub action: Option<Action>,
+    pub scroll: Option<u16>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Button {
     pub icon: Icon,
     pub action: Option<Action>,
+    pub scroll: Option<u16>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -358,6 +371,15 @@ impl DockView {
         }
     }
 
+    /// The wheel action of the part at the same index used by clicks.
+    pub fn scroll_at(&self, index: usize) -> Option<u16> {
+        match (&self.card, index) {
+            (Some(card), 0) => card.scroll,
+            (Some(_), index) => self.buttons.get(index - 1)?.scroll,
+            (None, index) => self.buttons.get(index)?.scroll,
+        }
+    }
+
     pub fn has_action(&self, action: Action) -> bool {
         self.card.as_ref().is_some_and(|card| card.action == Some(action))
             || self.buttons.iter().any(|button| button.action == Some(action))
@@ -365,8 +387,7 @@ impl DockView {
     }
 }
 
-/// A version-specific, closed set of messages. New wire versions get separate
-/// variants and decode tables so their payloads cannot cross version boundaries.
+/// A version-specific, closed set of messages.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Message {
     V01(Route),
@@ -376,11 +397,38 @@ pub enum Message {
 #[allow(clippy::large_enum_variant)] // Inline view storage keeps the wire path allocation free.
 pub enum Route {
     Settings(Settings),
-    Initialize { id: Number, plugin: PluginId },
-    Initialized { id: Number },
-    DockView { revision: Number, view: Option<DockView> },
-    Activate { id: Number, revision: Number, action: u16 },
-    Activated { id: Number, accepted: bool },
+    Initialize {
+        id: Number,
+        plugin: PluginId,
+    },
+    Initialized {
+        id: Number,
+    },
+    DockView {
+        revision: Number,
+        view: Option<DockView>,
+    },
+    Activate {
+        id: Number,
+        revision: Number,
+        action: u16,
+    },
+    Activated {
+        id: Number,
+        accepted: bool,
+    },
+    /// Wheel input over a part. Replied to with Activated. Keep action IDs
+    /// stable across view revisions so queued wheel input keeps its meaning.
+    Scroll {
+        id: Number,
+        revision: Number,
+        action: u16,
+        notches: core::num::NonZeroI16,
+    },
+    /// Reveal the dock and highlight this section, or clear the highlight.
+    Attention {
+        active: bool,
+    },
 }
 
 #[cfg(kani)]

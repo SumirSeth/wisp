@@ -21,7 +21,7 @@
 
 Wisp replaces the Windows taskbar with a dock. Press <kbd>Alt</kbd>+<kbd>Space</kbd> and the dock grows into a launcher: type to open an app, a file, a window, a setting or a web search, with bangs such as `!yt cats`.
 
-Wisp is opinionated: the dock and the launcher are one window, the keyboard comes first, and a feature ships only if Wisp stays fast. The 3.5 MB holds a dock, a launcher, the Now panel, file search, a calculator, 10,875 bangs, a focus timer and file previews. Wisp is written in Rust and needs no .NET, Visual C++ runtime, web view or PowerToys.
+Wisp is opinionated: the dock and the launcher are one window, the keyboard comes first, and a feature ships only if Wisp stays fast. The 3.5 MB holds a dock, a launcher, the Now panel, file search, a calculator, 10,875 bangs and file previews. Wisp is written in Rust and needs no .NET, Visual C++ runtime, web view or PowerToys.
 
 ## Features
 
@@ -31,7 +31,7 @@ Wisp is opinionated: the dock and the launcher are one window, the keyboard come
 - Hides until the pointer reaches its edge, hides only when a window overlaps it, or stays visible and keeps maximized windows clear of it. It sits on the bottom, left or right edge.
 - Drag apps and whole sections, such as the tray, the status icons and the clock, into any order.
 - Shows sound, battery, Wi-Fi and Bluetooth in one group, or as separate icons.
-- Scroll over the clock to set a focus timer, over sound to change the volume, or anywhere else to switch virtual desktops.
+- Scroll over sound to change the volume or elsewhere on the dock to switch virtual desktops.
 - Hover the clock to see this month's calendar and the time in other cities.
 - Highlights apps that need attention and background UAC prompts, and slides a hidden dock into view.
 
@@ -152,8 +152,7 @@ The dock appears when the pointer touches its screen edge, and hides when you mo
 | Scroll over sound | Change the volume by 2% a notch |
 | Right-click a status icon | Open its Windows settings page |
 | Click the clock | Open notifications and the calendar |
-| Scroll over the clock | Set a focus timer, 5 minutes a notch, up to 3 hours |
-| Hover the clock | See this month's calendar, the cities in `clock_zones`, and when the timer ends |
+| Hover the clock | See this month's calendar and the cities in `clock_zones` |
 | Scroll anywhere else | Switch virtual desktops |
 | <kbd>Shift</kbd>+scroll | Scroll through the apps |
 

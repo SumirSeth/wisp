@@ -8,8 +8,10 @@ mod transport;
 use framing::{read_message, write_message};
 pub(crate) use manifest::{InstalledPackage, create_plugins_dir, installed};
 use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroI16;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicIsize, Ordering};
 use supervisor::Worker;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
@@ -177,13 +179,14 @@ enum Update {
 }
 
 struct Mailbox {
-    hwnd: isize,
+    hwnd: AtomicIsize,
     state: Mutex<Pending>,
 }
 
 #[derive(Default)]
 struct Pending {
     update: Option<Update>,
+    attention: Option<bool>,
     posted: bool,
     closed: bool,
     finished: bool,
@@ -193,13 +196,27 @@ struct Pending {
 }
 
 impl Mailbox {
+    fn new(hwnd: HWND) -> Self {
+        Self {
+            hwnd: AtomicIsize::new(hwnd.0 as isize),
+            state: Mutex::default(),
+        }
+    }
+
+    fn retarget(&self, hwnd: HWND) {
+        let mut state = self.state.lock().unwrap();
+        self.hwnd.store(hwnd.0 as isize, Ordering::Relaxed);
+        state.posted = (state.update.is_some() || state.attention.is_some() || state.finished) && self.notify();
+    }
+
     fn notify(&self) -> bool {
-        if self.hwnd == 0 {
+        let hwnd = self.hwnd.load(Ordering::Relaxed);
+        if hwnd == 0 {
             return false;
         }
         unsafe {
             PostMessageW(
-                Some(HWND(self.hwnd as *mut _)),
+                Some(HWND(hwnd as *mut _)),
                 crate::messages::WM_PLUGINS_CHANGED,
                 WPARAM(0),
                 LPARAM(0),
@@ -235,6 +252,9 @@ impl Mailbox {
                 state.ready = true;
                 state.failure = None;
             }
+            if matches!(value, Update::Clear | Update::View(_, None)) {
+                state.attention = Some(false);
+            }
             state.update = Some(value);
             if !state.posted {
                 state.posted = notify();
@@ -242,10 +262,25 @@ impl Mailbox {
         }
     }
 
-    fn take(&self) -> Option<Update> {
+    fn attention(&self, active: bool) {
+        let mut state = self.state.lock().unwrap();
+        if !state.closed {
+            state.attention = Some(active);
+            if !state.posted {
+                state.posted = self.notify();
+            }
+        }
+    }
+
+    fn take_updates(&self) -> (Option<Update>, Option<bool>) {
         let mut state = self.state.lock().unwrap();
         state.posted = false;
-        state.update.take()
+        (state.update.take(), state.attention.take())
+    }
+
+    #[cfg(test)]
+    fn take(&self) -> Option<Update> {
+        self.take_updates().0
     }
 
     fn starting(&self) {
@@ -355,6 +390,12 @@ impl Host {
         len != self.sections.len()
     }
 
+    pub(crate) fn retarget(&self, hwnd: HWND) {
+        for worker in self.workers.values().chain(self.closing.values()) {
+            worker.mailbox.retarget(hwnd);
+        }
+    }
+
     pub(crate) fn take_updates(&mut self, hwnd: HWND) -> (bool, bool) {
         self.closing.retain(|_, worker| !worker.finished());
         self.waiting.retain(|id, root| {
@@ -371,13 +412,18 @@ impl Host {
         let mut changed = false;
         let mut layout = false;
         for (id, worker) in &mut self.workers {
-            if let Some(update) = worker.mailbox.take() {
+            let (update, attention) = worker.mailbox.take_updates();
+            if let Some(update) = update {
                 let value = match update {
                     Update::View(revision, Some(body)) => Some(View { revision, body }),
                     Update::View(_, None) | Update::Clear => None,
                 };
                 changed |= value.as_ref().map(|view| &view.body) != worker.view.as_ref().map(|view| &view.body);
                 worker.view = value;
+            }
+            if let Some(attention) = attention {
+                changed |= worker.attention != attention;
+                worker.attention = attention;
             }
             let slots = worker.view.as_ref().map(|view| Slots::of(*id, &view.body));
             match (self.sections.iter().position(|section| section.id == *id), slots) {
@@ -435,6 +481,54 @@ impl Host {
             self.sections.push(slots);
         }
         fresh
+    }
+
+    pub(crate) fn attention(&self, id: Id) -> bool {
+        self.workers.get(&id).is_some_and(|worker| worker.attention)
+    }
+
+    pub(crate) fn has_attention(&self) -> bool {
+        self.workers.values().any(|worker| worker.attention)
+    }
+
+    pub(crate) fn acknowledge(&mut self, id: Id) -> bool {
+        self.workers
+            .get_mut(&id)
+            .is_some_and(|worker| std::mem::take(&mut worker.attention))
+    }
+
+    pub(crate) fn scroll(&self, id: Id, part: u8, notches: Option<NonZeroI16>) -> bool {
+        let Some(worker) = self.workers.get(&id) else {
+            return false;
+        };
+        let Some(view) = &worker.view else {
+            return false;
+        };
+        let Some(action) = view.body.scroll_at(usize::from(part)) else {
+            return false;
+        };
+        if let Some(notches) = notches {
+            worker.scroll(view.revision, part, action, notches);
+        }
+        true
+    }
+
+    pub(crate) fn menu(&self, id: Id, revision: Revision, action: Action) -> bool {
+        let Some(worker) = self.workers.get(&id) else {
+            return false;
+        };
+        if !worker.view.as_ref().is_some_and(|view| {
+            view.revision.generation == revision.generation && view.body.menu.iter().any(|item| item.action == action)
+        }) {
+            return false;
+        }
+        match action {
+            Action::OpenNow => true,
+            Action::Plugin(action) => {
+                worker.menu(revision, action);
+                false
+            }
+        }
     }
 
     pub(crate) fn activate(&self, id: Id, revision: Revision, action: Action) -> bool {
@@ -511,10 +605,7 @@ mod tests {
     #[test]
     fn reports_worker_failures_until_the_next_view() {
         use std::io::ErrorKind;
-        let mailbox = Mailbox {
-            hwnd: 0,
-            state: Mutex::default(),
-        };
+        let mailbox = Mailbox::new(HWND::default());
         mailbox.fail(ErrorKind::TimedOut);
         assert_eq!(mailbox.failure().unwrap().message(), "Couldn't start");
         mailbox.starting();
@@ -628,11 +719,39 @@ mod tests {
     }
 
     #[test]
-    fn mailbox_coalesces_and_posts_again_only_after_drain() {
-        let mailbox = Mailbox {
-            hwnd: 0,
-            state: Mutex::default(),
+    fn mailbox_keeps_attention_across_view_updates_and_clears_it_on_disconnect() {
+        let mailbox = Mailbox::new(HWND::default());
+        let view = |number| {
+            let mut buttons = wisp_plugin_api::Buttons::default();
+            buttons.push(wisp_plugin_api::Button::default()).unwrap();
+            let body = DockView::new(
+                wisp_plugin_api::Text::new("A view").unwrap(),
+                buttons,
+                wisp_plugin_api::Menu::default(),
+            )
+            .unwrap();
+            Update::View(
+                Revision {
+                    generation: 1,
+                    number: wisp_plugin_api::Number::new(number).unwrap(),
+                },
+                Some(body),
+            )
         };
+        mailbox.publish(view(1));
+        mailbox.attention(true);
+        mailbox.publish(view(2));
+        let (update, attention) = mailbox.take_updates();
+        assert!(matches!(update, Some(Update::View(revision, Some(_))) if revision.number.get() == 2));
+        assert_eq!(attention, Some(true));
+        mailbox.publish(Update::Clear);
+        mailbox.publish(view(3));
+        assert_eq!(mailbox.take_updates().1, Some(false));
+    }
+
+    #[test]
+    fn mailbox_coalesces_and_posts_again_only_after_drain() {
+        let mailbox = Mailbox::new(HWND::default());
         let view = |number| {
             Update::View(
                 Revision {

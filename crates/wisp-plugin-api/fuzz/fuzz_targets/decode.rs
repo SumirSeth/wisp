@@ -13,6 +13,16 @@ fuzz_target!(|input: &[u8]| {
         let len = HEADER + input.len();
         frame[HEADER..len].copy_from_slice(input);
         check(&frame[..len]);
+        frame[HEADER] = 1;
+        check(&frame[..len]);
+        // Reach the new fixed-width payloads with arbitrary field values.
+        let route = match input.len() {
+            22 => 7,
+            3 => 8,
+            _ => return,
+        };
+        frame[HEADER + 1] = route;
+        check(&frame[..len]);
     }
 });
 

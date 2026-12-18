@@ -1,3 +1,4 @@
+use core::num::NonZeroI16;
 use proptest::prelude::*;
 use wisp_plugin_api::*;
 
@@ -30,14 +31,18 @@ fn card() -> impl Strategy<Value = Card> {
         proptest::option::of(text()),
         proptest::option::of(text()),
         proptest::option::of(art()),
+        proptest::option::of(Just(CardGlyph::Timer)),
         proptest::option::of(action()),
+        proptest::option::of(any::<u16>()),
     )
-        .prop_map(|(title, subtitle, app, art, action)| Card {
+        .prop_map(|(title, subtitle, app, art, glyph, action, scroll)| Card {
             title,
             subtitle,
             app,
             art,
+            glyph,
             action,
+            scroll,
         })
 }
 
@@ -48,9 +53,12 @@ fn view() -> impl Strategy<Value = DockView> {
         Just(Icon::Pause),
         Just(Icon::Previous),
         Just(Icon::Next),
+        Just(Icon::Timer),
+        text().prop_map(Icon::Label),
         text().prop_map(Icon::App)
     ];
-    let button = (icon, proptest::option::of(action())).prop_map(|(icon, action)| Button { icon, action });
+    let button = (icon, proptest::option::of(action()), proptest::option::of(any::<u16>()))
+        .prop_map(|(icon, action, scroll)| Button { icon, action, scroll });
     let item = (text(), action()).prop_map(|(label, action)| MenuItem { label, action });
     (
         text(),
@@ -100,6 +108,19 @@ fn route() -> impl Strategy<Value = Route> {
         (number(), proptest::option::of(view())).prop_map(|(revision, view)| Route::DockView { revision, view }),
         (number(), number(), any::<u16>()).prop_map(|(id, revision, action)| Route::Activate { id, revision, action }),
         (number(), any::<bool>()).prop_map(|(id, accepted)| Route::Activated { id, accepted }),
+        (
+            number(),
+            number(),
+            any::<u16>(),
+            any::<i16>().prop_filter_map("nonzero notches", NonZeroI16::new)
+        )
+            .prop_map(|(id, revision, action, notches)| Route::Scroll {
+                id,
+                revision,
+                action,
+                notches
+            }),
+        any::<bool>().prop_map(|active| Route::Attention { active }),
     ]
 }
 
@@ -135,6 +156,7 @@ fn exact_frame_limit_includes_a_full_dock_view() {
             .push(Button {
                 icon: Icon::App(Text::new(&"a".repeat(MAX_APP_ID)).unwrap()),
                 action: Some(Action::Plugin(u16::MAX)),
+                scroll: Some(u16::MAX),
             })
             .unwrap();
     }
@@ -152,7 +174,9 @@ fn exact_frame_limit_includes_a_full_dock_view() {
         subtitle: Some(title()),
         app: Some(Text::new(&"e".repeat(MAX_APP_ID)).unwrap()),
         art: Some(Art::new(MAX_ART_SIDE, &[7; MAX_ART_SIDE * MAX_ART_SIDE * 3]).unwrap()),
+        glyph: Some(CardGlyph::Timer),
         action: Some(Action::Plugin(u16::MAX)),
+        scroll: Some(u16::MAX),
     });
     let message = Message::V01(Route::DockView {
         revision: Number::MAX,
@@ -177,12 +201,14 @@ fn wire_cost() {
         .push(Button {
             icon: Icon::App(Text::new("Spotify.exe").unwrap()),
             action: Some(Action::OpenNow),
+            scroll: None,
         })
         .unwrap();
     buttons
         .push(Button {
             icon: Icon::Pause,
             action: Some(Action::Plugin(2)),
+            scroll: Some(7),
         })
         .unwrap();
     let mut menu = Menu::default();
@@ -237,6 +263,7 @@ fn card_parts_come_before_the_buttons() {
         .push(Button {
             icon: Icon::Pause,
             action: Some(Action::Plugin(2)),
+            scroll: Some(7),
         })
         .unwrap();
     let mut view = DockView::new(Text::new("Track").unwrap(), buttons, Menu::default()).unwrap();
@@ -246,12 +273,17 @@ fn card_parts_come_before_the_buttons() {
         subtitle: None,
         app: None,
         art: None,
+        glyph: None,
         action: Some(Action::OpenNow),
+        scroll: Some(8),
     });
     assert_eq!(view.parts(), 2);
     assert_eq!(view.action_at(0), Some(Action::OpenNow));
     assert_eq!(view.action_at(1), Some(Action::Plugin(2)));
     assert_eq!(view.action_at(2), None);
+    assert_eq!(view.scroll_at(0), Some(8));
+    assert_eq!(view.scroll_at(1), Some(7));
+    assert_eq!(view.scroll_at(2), None);
     assert!(Art::new(MAX_ART_SIDE + 1, &[]).is_err());
     assert!(Art::new(2, &[0; 11]).is_err());
 }
@@ -318,4 +350,80 @@ fn companion_accepts_settings_after_initialize_without_changing_its_state() {
         matches!(plugin.received(3, 10, "test@wisp", message), Ok(PluginEvent::Settings(actual)) if actual == settings)
     );
     assert!(plugin.view(None).is_ok());
+}
+
+#[test]
+fn scroll_and_attention_have_bounded_routes() {
+    let mut frame = [0; HEADER + MAX_FRAME];
+    for steps in [i16::MIN, -1, 1, i16::MAX] {
+        let message = Message::V01(Route::Scroll {
+            id: Number::MIN,
+            revision: Number::MAX,
+            action: 0x1234,
+            notches: NonZeroI16::new(steps).unwrap(),
+        });
+        let len = encode(&message, &mut frame).unwrap();
+        assert_eq!(len, 26);
+        assert_eq!(frame[HEADER..HEADER + 2], [1, 7]);
+        assert_eq!(frame[len - 2..len], steps.to_le_bytes());
+        assert_eq!(decode(&frame[..len]), Ok(message));
+        frame[HEADER] = 2;
+        assert_eq!(decode(&frame[..len]), Err(Error::Version));
+        frame[HEADER] = 1;
+        frame[len - 2..len].fill(0);
+        assert_eq!(decode(&frame[..len]), Err(Error::Number));
+    }
+    for active in [true, false] {
+        let message = Message::V01(Route::Attention { active });
+        let len = encode(&message, &mut frame).unwrap();
+        assert_eq!(&frame[..len], &[3, 0, 0, 0, 1, 8, u8::from(active)]);
+        assert_eq!(decode(&frame[..len]), Ok(message));
+        frame[HEADER] = 2;
+        assert_eq!(decode(&frame[..len]), Err(Error::Version));
+        frame[HEADER] = 1;
+        frame[len - 1] = 2;
+        assert_eq!(decode(&frame[..len]), Err(Error::Tag));
+    }
+}
+
+#[test]
+fn scroll_uses_the_pending_request_and_attention_is_independent() {
+    use wisp_plugin_api::lifecycle::{Disposition, Host, HostEvent, Plugin, PluginEvent};
+    let mut host = Host::starting(7, 10);
+    let mut plugin = Plugin::connected(10);
+    let init = host.connected(0, PluginId::parse("test@wisp").unwrap()).unwrap();
+    let PluginEvent::Initialize(id) = plugin.received(1, 10, "test@wisp", init).unwrap() else {
+        panic!("expected initialize");
+    };
+    let reply = plugin.reply(1, id, true).unwrap();
+    assert!(matches!(host.received(7, 2, reply), Ok(HostEvent::Initialized)));
+    let attention = Message::V01(Route::Attention { active: true });
+    assert!(matches!(host.received(7, 2, attention.clone()), Err(Error::State)));
+    let HostEvent::View(revision, _) = host.received(7, 3, plugin.view(None).unwrap()).unwrap() else {
+        panic!("expected view");
+    };
+    let notches = NonZeroI16::new(-5).unwrap();
+    let scroll = host.scroll(revision, 9, notches, 4, 10).unwrap().unwrap();
+    let PluginEvent::Scroll {
+        id,
+        action: 9,
+        notches: actual,
+        current: true,
+    } = plugin.received(5, 10, "test@wisp", scroll).unwrap()
+    else {
+        panic!("expected scroll");
+    };
+    assert_eq!(actual, notches);
+    assert!(host.activate(revision, 1, 5, 10).unwrap().is_none());
+    assert!(matches!(host.received(6, 5, attention.clone()), Err(Error::Stale)));
+    assert!(matches!(host.received(7, 5, attention), Ok(HostEvent::Attention(true))));
+    assert!(matches!(
+        host.received(7, 6, plugin.reply(6, id, true).unwrap()),
+        Ok(HostEvent::Replied(Disposition::Replied(actual))) if actual == id
+    ));
+    assert!(matches!(
+        host.received(7, 7, plugin.attention(false).unwrap()),
+        Ok(HostEvent::Attention(false))
+    ));
+    assert!(host.close(7).is_none());
 }

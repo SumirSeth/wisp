@@ -4,6 +4,35 @@
 use super::*;
 
 impl State {
+    /// The clock's card shows this month and the time in the configured cities.
+    pub(super) fn show_card(&mut self) {
+        let Some(anchor) = self.part_rect(logic::Part::Clock) else {
+            return;
+        };
+        let card = calendar::card(&self.clock_zones);
+        let scale = self.scale();
+        let (width, height) = render::Renderer::measure_card(&card);
+        let (width, height) = ((width * scale).ceil() as i32, (height * scale).ceil() as i32);
+        let info = self.window_monitor_info().unwrap_or_default();
+        let gap = (6.0 * scale).round() as i32;
+        let (x, y) = if self.edge.vertical() {
+            self.popup_origin(anchor, width, height, gap, info.rcWork)
+        } else {
+            let bounds = info.rcMonitor;
+            let x = ((anchor.left + anchor.right - width) / 2)
+                .min(bounds.right - gap - width)
+                .max(bounds.left + gap);
+            (x, anchor.top - gap - height)
+        };
+        if self.card.is_none()
+            && let Some(cursor) = cursor_pos()
+        {
+            self.card_aim.record(cursor, Instant::now(), scale);
+        }
+        self.card = Some(card);
+        show_popup(self.tip, x, y, width, height);
+    }
+
     pub(super) fn over_card(&self, cursor: POINT) -> bool {
         let mut rect = RECT::default();
         self.card.is_some()

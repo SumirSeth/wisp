@@ -1,3 +1,5 @@
+use core::num::NonZeroI16;
+
 use crate::{DockView, Error, Message, Number, PluginId, Route, Settings};
 
 pub type Tick = u64;
@@ -44,6 +46,7 @@ pub enum HostEvent {
     Initialized,
     View(Revision, Option<DockView>),
     Replied(Disposition),
+    Attention(bool),
 }
 
 impl Host {
@@ -138,6 +141,7 @@ impl Host {
                 };
                 Ok(HostEvent::Replied(Disposition::Replied(id)))
             }
+            (HostPhase::Ready { .. }, Route::Attention { active }) => Ok(HostEvent::Attention(active)),
             _ => Err(Error::State),
         }
     }
@@ -149,6 +153,30 @@ impl Host {
         now: Tick,
         until: Tick,
     ) -> Result<Option<Message>, Error> {
+        Ok(self
+            .request(observed, now, until)?
+            .map(|(id, revision)| Message::V01(Route::Activate { id, revision, action })))
+    }
+
+    pub fn scroll(
+        &mut self,
+        observed: Revision,
+        action: u16,
+        notches: NonZeroI16,
+        now: Tick,
+        until: Tick,
+    ) -> Result<Option<Message>, Error> {
+        Ok(self.request(observed, now, until)?.map(|(id, revision)| {
+            Message::V01(Route::Scroll {
+                id,
+                revision,
+                action,
+                notches,
+            })
+        }))
+    }
+
+    fn request(&mut self, observed: Revision, now: Tick, until: Tick) -> Result<Option<(Number, Number)>, Error> {
         let HostPhase::Ready {
             revision,
             pending: None,
@@ -173,7 +201,7 @@ impl Host {
             revision,
             pending: Some(Request { id, until }),
         };
-        Ok(Some(Message::V01(Route::Activate { id, revision, action })))
+        Ok(Some((id, revision)))
     }
 
     /// Close is idempotent. A pending request leaves the machine exactly once.
@@ -215,7 +243,17 @@ pub struct Plugin {
 pub enum PluginEvent {
     Initialize(Number),
     Settings(Settings),
-    Activate { id: Number, action: u16, current: bool },
+    Activate {
+        id: Number,
+        action: u16,
+        current: bool,
+    },
+    Scroll {
+        id: Number,
+        action: u16,
+        notches: NonZeroI16,
+        current: bool,
+    },
 }
 
 impl Plugin {
@@ -227,6 +265,15 @@ impl Plugin {
 
     pub fn received(&mut self, now: Tick, until: Tick, expected: &str, message: Message) -> Result<PluginEvent, Error> {
         let Message::V01(route) = message;
+        let (route, notches) = match route {
+            Route::Scroll {
+                id,
+                revision,
+                action,
+                notches,
+            } => (Route::Activate { id, revision, action }, Some(notches)),
+            route => (route, None),
+        };
         match (self.phase, route) {
             (PluginPhase::Ready { .. }, Route::Settings(settings)) => Ok(PluginEvent::Settings(settings)),
             (PluginPhase::Handshake(deadline), Route::Initialize { id, plugin }) => {
@@ -259,11 +306,16 @@ impl Plugin {
                     revision: Some(revision),
                     pending: Some(Request { id, until }),
                 };
-                Ok(PluginEvent::Activate {
-                    id,
-                    action,
-                    current: target == revision,
-                })
+                let current = target == revision;
+                match notches {
+                    Some(notches) => Ok(PluginEvent::Scroll {
+                        id,
+                        action,
+                        notches,
+                        current,
+                    }),
+                    None => Ok(PluginEvent::Activate { id, action, current }),
+                }
             }
             _ => Err(Error::State),
         }
@@ -324,6 +376,13 @@ impl Plugin {
             pending,
         };
         Ok(Message::V01(Route::DockView { revision, view }))
+    }
+
+    pub fn attention(&self, active: bool) -> Result<Message, Error> {
+        if !matches!(self.phase, PluginPhase::Ready { revision: Some(_), .. }) {
+            return Err(Error::State);
+        }
+        Ok(Message::V01(Route::Attention { active }))
     }
 
     pub fn close(&mut self, now: Tick) -> Option<Disposition> {

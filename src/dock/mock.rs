@@ -106,6 +106,7 @@ pub fn media() -> Option<(crate::plugins::Id, wisp_plugin_api::DockView)> {
             .push(Button {
                 icon,
                 action: Some(Action::Plugin(action)),
+                scroll: None,
             })
             .ok()?;
     }
@@ -127,7 +128,9 @@ pub fn media() -> Option<(crate::plugins::Id, wisp_plugin_api::DockView)> {
         subtitle: Some(Text::new("M83").ok()?),
         app: Some(Text::new(PINNED[1].0).ok()?),
         art: Some(Art::new(SIDE, &rgb).ok()?),
+        glyph: None,
         action: Some(Action::OpenNow),
+        scroll: None,
     });
     Some((crate::plugins::Id::parse("media@wisp")?, view))
 }

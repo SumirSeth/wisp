@@ -121,7 +121,7 @@ presentation = 'list'
    for($k=0;$k -lt $steps;$k++) {[void][SettingsWindowCapture]::PostMessageW($script:settingsCaptureHandle,0x0100,[IntPtr]9,[IntPtr]::Zero)}
    $query=switch($PluginStoreState) {
     'search' {'Media'}
-    'store-search' {'focus'}
+    'store-search' {'color picker'}
     'store-empty' {'calendar'}
    }
    if($query) {

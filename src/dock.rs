@@ -18,8 +18,6 @@ mod flyout_menu;
 #[path = "dock/flyout_presenter.rs"]
 mod flyout_presenter;
 pub(crate) use flyout_presenter::Presenter as TrayFlyoutPresenter;
-#[path = "dock/focus.rs"]
-mod focus;
 #[path = "dock/fullscreen.rs"]
 mod fullscreen;
 #[path = "dock/jump_lists.rs"]
@@ -61,7 +59,6 @@ mod tray;
 mod window_list;
 
 use flyout_menu::{ProcessIdentity, forward_flyout_menu_event, poll_flyout_clicks};
-use focus::FocusTimer;
 use fullscreen::{
     edge_blocked_by_fullscreen, fullscreen_foreground, is_fullscreen_on_monitor, is_shell_surface,
     sample_fullscreen_foreground, track_foreground, untrack_foreground,
@@ -137,11 +134,6 @@ const TIP_MAX: f32 = 320.0;
 const WINDOWS_TIMER: usize = 107;
 const WINDOWS_HIDE_TIMER: usize = 108;
 const WINDOWS_HIDE_MS: u32 = 220;
-/// Ticks each second while a focus timer runs, and clears the lit clock a
-/// moment after one ends.
-const FOCUS_TIMER: usize = 112;
-const FOCUS_DONE_TIMER: usize = 113;
-const FOCUS_DONE_MS: u32 = 6000;
 const CARD_HIDE_TIMER: usize = 114;
 /// The last timer ID handled by the dock's wndproc.
 const LAST_TIMER: usize = CARD_HIDE_TIMER;
@@ -704,11 +696,7 @@ struct State {
     card_hover: Option<usize>,
     /// Cities the clock's card shows the time in.
     clock_zones: Vec<String>,
-    focus: Option<FocusTimer>,
-    /// The last focus timer ended a moment ago.
-    focus_done: bool,
-    /// Wheel travel on the clock short of a whole notch.
-    focus_wheel: i32,
+    plugin_wheel: Option<(logic::Part, i32)>,
     /// The window list above the hovered app icon: which slot it belongs to,
     /// its rows and their windows, and the row under the pointer.
     windows: HWND,
@@ -789,8 +777,10 @@ impl StateCell {
         self.run(None, move |s| {
             match &after {
                 Some(AfterMenu::TogglePin(id)) => s.toggle_pin(id),
-                Some(AfterMenu::Plugin(id, revision, action)) => s.activate_plugin(*id, *revision, *action),
-                None => {}
+                Some(AfterMenu::Plugin(id, revision, action)) if s.plugins.menu(*id, *revision, *action) => unsafe {
+                    let _ = PostMessageW(Some(s.owner), WM_SHOW_NOW, WPARAM(0), LPARAM(0));
+                },
+                _ => {}
             }
             if refresh {
                 // The menu's choice may have closed, started or ended apps.
@@ -1139,9 +1129,7 @@ impl Dock {
             card_aim: logic::PointerTrail::default(),
             card_hover: None,
             clock_zones: Vec::new(),
-            focus: None,
-            focus_done: false,
-            focus_wheel: 0,
+            plugin_wheel: None,
             windows: HWND::default(),
             windows_renderer: render::Renderer::new()?,
             name_hook: HWINEVENTHOOK::default(),
@@ -1300,12 +1288,6 @@ impl Dock {
                 return Err(Error::from_thread());
             }
             dock.hooks.push(hook);
-        }
-        {
-            // The dock before this one may have left a focus timer running.
-            let mut s = dock.state.borrow_mut();
-            s.focus = FocusTimer::resume();
-            s.arm_focus();
         }
         dock.apply_theme(true, Backdrop::Acrylic, None);
         dock.refresh();
@@ -1555,6 +1537,21 @@ impl Dock {
         let apps = apps.to_vec();
         let icons = icons.clone();
         self.update(Some("set_apps"), move |s| s.apply_apps(&apps, &icons));
+    }
+
+    pub fn take_plugins(&mut self) -> crate::plugins::Host {
+        let mut state = self.state.borrow_mut();
+        let plugins = std::mem::take(&mut state.plugins);
+        plugins.retarget(HWND::default());
+        plugins
+    }
+
+    pub fn restore_plugins(&mut self, plugins: crate::plugins::Host) {
+        plugins.retarget(self.hwnd);
+        self.update(Some("restore_plugins"), |s| {
+            s.plugins = plugins;
+            s.layout_stale = true;
+        });
     }
 
     pub fn configure(&mut self, config: &DockConfig) {
@@ -1818,7 +1815,7 @@ impl Dock {
             s.animate_hover();
             s.hover_part = match hover_part {
                 Some("volume" | "battery" | "status") => Some(logic::Part::Status),
-                Some("clock" | "clock-timer" | "clock-done") => Some(logic::Part::Clock),
+                Some("clock") => Some(logic::Part::Clock),
                 Some("chevron") => Some(logic::Part::Chevron),
                 // "media0" and "media1" hover the still media view's buttons.
                 Some(part) if part.starts_with("media") => part
@@ -1839,17 +1836,6 @@ impl Dock {
             // Captures fill the clock card without a config of their own.
             if let Some(zones) = crate::util::perf::hook("WISP_CAPTURE_ZONES") {
                 s.clock_zones = zones.split(',').map(str::to_owned).collect();
-            }
-            match hover_part {
-                // A 30 minute timer, a little under six minutes in.
-                Some("clock-timer") => {
-                    s.set_focus(24 * 60 + 12);
-                    if let Some(focus) = &mut s.focus {
-                        focus.total = Duration::from_secs(30 * 60);
-                    }
-                }
-                Some("clock-done") => s.focus_done = true,
-                _ => {}
             }
             s.reveal();
             s.stop_slide();
@@ -1955,9 +1941,6 @@ impl Drop for Dock {
             s.listen(false);
             s.presenter = None;
             s.hide_windows();
-            if let Some(timer) = s.focus.take() {
-                timer.carry();
-            }
         }
         unsafe {
             if self.shell_hook {
@@ -1968,7 +1951,7 @@ impl Drop for Dock {
             }
             untrack_foreground();
             // A shared dock's window is the launcher's and outlives it, so
-            // every timer must stop here, a running focus timer included.
+            // every dock timer must stop here.
             for timer in REFRESH_TIMER..=LAST_TIMER {
                 let _ = KillTimer(Some(self.hwnd), timer);
             }
@@ -2218,18 +2201,6 @@ impl State {
 
     fn paint(&mut self, rt: Option<&windows::Win32::Graphics::Direct2D::ID2D1HwndRenderTarget>) -> Result<()> {
         let _span = crate::util::perf::Span::new("dock_paint");
-        let focus = match &self.focus {
-            Some(focus) => Some(render::Focus {
-                left: calendar::Countdown(focus.left_secs()),
-                fraction: focus.left().as_secs_f32() / focus.total.as_secs_f32().max(1.0),
-                done: false,
-            }),
-            None => self.focus_done.then_some(render::Focus {
-                left: calendar::Countdown(0),
-                fraction: 0.0,
-                done: true,
-            }),
-        };
         let hwnd = self.hwnd;
         let now = self.motion_sample;
         let metrics = self.row_metrics();
@@ -2294,7 +2265,6 @@ impl State {
             tray_exits,
             inline,
             flyout_open: *flyout_open,
-            focus,
         };
         match rt {
             Some(rt) => renderer.draw_on(rt, frame),
@@ -3886,6 +3856,7 @@ impl State {
                 return;
             }
             logic::Part::Plugin(id, index) => {
+                self.acknowledge_plugin(id);
                 if let Some(view) = self.plugins.view(id)
                     && let Some(action) = view.body.action_at(usize::from(index))
                 {
@@ -3914,12 +3885,40 @@ impl State {
         }
     }
 
+    fn acknowledge_plugin(&mut self, id: crate::plugins::Id) {
+        if self.plugins.acknowledge(id) {
+            unsafe {
+                let _ = InvalidateRect(Some(self.hwnd), None, false);
+            }
+        }
+    }
+
+    fn wheel_plugin(&mut self, target: Option<logic::Part>, delta: i16) -> bool {
+        let previous = self.plugin_wheel.take();
+        let Some(part @ logic::Part::Plugin(id, index)) = target else {
+            return false;
+        };
+        let rest = previous.filter(|(last, _)| *last == part).map_or(0, |(_, rest)| rest);
+        let travel = rest + i32::from(delta);
+        let notch = WHEEL_DELTA as i32;
+        let steps = std::num::NonZeroI16::new((travel / notch) as i16);
+        let scrolling = self.plugins.scroll(id, index, steps);
+        if scrolling || self.plugins.attention(id) {
+            self.acknowledge_plugin(id);
+        }
+        if scrolling {
+            self.plugin_wheel = Some((part, travel % notch));
+        }
+        scrolling
+    }
+
     fn sync_plugins(&mut self) {
         let (changed, layout) = self.plugins.take_updates(self.hwnd);
-        if !changed {
+        if !changed && !layout {
             return;
         }
         if layout {
+            self.plugin_wheel = None;
             self.finish_press(false);
             self.hide_tip();
             self.hide_windows();
@@ -3936,6 +3935,15 @@ impl State {
             && unsafe { IsWindowVisible(self.tip) }.as_bool()
         {
             self.show_tip();
+        }
+        if self.plugins.has_attention() && self.visible && !self.suspended && !self.revealed && !self.locked {
+            let cursor = (self.autohide && self.fixed.is_none()).then(|| cursor_pos().unwrap_or_default());
+            if !self.attention_blocked_by_fullscreen(cursor) {
+                self.listen(false);
+                self.reveal_at = cursor;
+                self.reveal();
+                self.start_poll(POLL_MS);
+            }
         }
         unsafe {
             let _ = InvalidateRect(Some(self.hwnd), None, false);
@@ -4683,16 +4691,6 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
                     s.update_status();
                     return LRESULT(0);
                 }
-                WM_TIMER if wp.0 == FOCUS_TIMER => {
-                    s.focus_tick();
-                    return LRESULT(0);
-                }
-                WM_TIMER if wp.0 == FOCUS_DONE_TIMER => {
-                    s.focus_done = false;
-                    let _ = KillTimer(Some(hwnd), FOCUS_DONE_TIMER);
-                    let _ = InvalidateRect(Some(hwnd), None, false);
-                    return LRESULT(0);
-                }
                 WM_TIMER if wp.0 == CLOCK_TIMER => {
                     s.update_status();
                     arm_clock(hwnd);
@@ -4969,11 +4967,13 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
                             None
                         }
                         ContextHit::Part(logic::Part::Clock) => None,
-                        ContextHit::Part(logic::Part::Plugin(id, _)) => s
-                            .plugins
-                            .view(id)
-                            .filter(|view| !view.body.menu.is_empty())
-                            .map(|view| Outside::PluginMenu(id, view.revision, view.body.menu.to_vec())),
+                        ContextHit::Part(logic::Part::Plugin(id, _)) => {
+                            s.acknowledge_plugin(id);
+                            s.plugins
+                                .view(id)
+                                .filter(|view| !view.body.menu.is_empty())
+                                .map(|view| Outside::PluginMenu(id, view.revision, view.body.menu.to_vec()))
+                        }
                     };
                     s.finish_attention_scroll();
                     let target = s.hwnd;
@@ -4990,11 +4990,11 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
                     let mut point = lparam_point(lp);
                     let _ = ScreenToClient(hwnd, &mut point);
                     let client = point_lparam(point);
-                    if s.hit_part(client) == Some(logic::Part::Clock) {
-                        s.wheel_focus(delta.into());
+                    let part = s.hit_part(client);
+                    if s.wheel_plugin(part, delta) {
                         return LRESULT(0);
                     }
-                    if logic::wheel_changes_volume(s.hit_part(client), s.status_placement) {
+                    if logic::wheel_changes_volume(part, s.status_placement) {
                         s.wheel_volume(delta.into());
                         return LRESULT(0);
                     }

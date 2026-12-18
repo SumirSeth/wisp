@@ -267,7 +267,7 @@ impl Model for Scenario {
                     let event = plugin.received(state.now, state.now + 2, ID, packet.wire()).unwrap();
                     state.reply = Some(match event {
                         PluginEvent::Initialize(id) | PluginEvent::Activate { id, .. } => id,
-                        PluginEvent::Settings(_) => return None,
+                        PluginEvent::Settings(_) | PluginEvent::Scroll { .. } => return None,
                     });
                 }
             }
@@ -294,6 +294,7 @@ impl Model for Scenario {
                         HostEvent::View(revision, _) => state.seen = Some(revision),
                         HostEvent::Replied(outcome) => state.terminal(from, outcome),
                         HostEvent::Initialized => {}
+                        HostEvent::Attention(_) => return None,
                     }
                 }
             }

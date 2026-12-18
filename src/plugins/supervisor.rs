@@ -3,8 +3,9 @@ use super::{
     settings::{self, Setting, Values},
     transport::{Process, Stop},
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io;
+use std::num::NonZeroI16;
 use std::path::{Path, PathBuf};
 use std::sync::{
     Arc, Condvar, Mutex,
@@ -31,13 +32,30 @@ enum Event {
     Stop,
     SettingsChanged,
     Activate(Revision, u16),
+    Interact(Revision, Interaction),
     Received(u64, Message),
     Disconnected(u64),
+}
+
+#[derive(Clone, Copy)]
+enum Interaction {
+    Menu(u16),
+    Scroll { part: u8, action: u16, notches: NonZeroI16 },
+}
+
+impl Interaction {
+    fn available(self, view: &api::DockView) -> bool {
+        match self {
+            Self::Menu(action) => view.menu.iter().any(|item| item.action == api::Action::Plugin(action)),
+            Self::Scroll { part, action, .. } => view.scroll_at(usize::from(part)) == Some(action),
+        }
+    }
 }
 
 pub(super) struct Worker {
     pub mailbox: Arc<Mailbox>,
     pub view: Option<View>,
+    pub attention: bool,
     control: Arc<Control>,
     thread: Option<JoinHandle<()>>,
 }
@@ -145,10 +163,7 @@ impl Worker {
     }
 
     fn start_with(hwnd: HWND, data: &Path, id: Id, settings: Option<Values>, retry: Duration) -> Option<Self> {
-        let mailbox = Arc::new(Mailbox {
-            hwnd: hwnd.0 as isize,
-            state: Mutex::default(),
-        });
+        let mailbox = Arc::new(Mailbox::new(hwnd));
         let stopping = Stop::new().ok()?;
         let (events, receiver) = mpsc::sync_channel(QUEUE);
         let control = Arc::new(Control {
@@ -187,6 +202,7 @@ impl Worker {
         Some(Self {
             mailbox,
             view: None,
+            attention: false,
             control,
             thread: Some(thread),
         })
@@ -203,6 +219,20 @@ impl Worker {
 
     pub fn activate(&self, revision: Revision, action: u16) {
         let _ = self.control.events.try_send(Event::Activate(revision, action));
+    }
+
+    pub fn menu(&self, revision: Revision, action: u16) {
+        let _ = self
+            .control
+            .events
+            .try_send(Event::Interact(revision, Interaction::Menu(action)));
+    }
+
+    pub fn scroll(&self, revision: Revision, part: u8, action: u16, notches: NonZeroI16) {
+        let _ = self
+            .control
+            .events
+            .try_send(Event::Interact(revision, Interaction::Scroll { part, action, notches }));
     }
 
     pub fn finished(&self) -> bool {
@@ -352,13 +382,14 @@ impl Connection<'_> {
         let result = (|| {
             let init = host.connected(tick(), id).map_err(io::Error::other)?;
             super::write_message(&init, &mut output)?;
-            let mut latest = None;
+            let mut latest: Option<(Revision, api::DockView)> = None;
+            let mut interactions: VecDeque<(Revision, Interaction)> = VecDeque::new();
             let mut initialized = false;
             let mut checked = None;
             let mut sent = None;
             // Allow bursts of 16 views and refill at 32 per second.
             let mut budget = 16.0_f32;
-            let mut last_view = Instant::now();
+            let mut last_update = Instant::now();
             loop {
                 if !self.connected.load(Ordering::Acquire) {
                     return Err(io::ErrorKind::BrokenPipe.into());
@@ -378,29 +409,62 @@ impl Connection<'_> {
                         sent = message;
                     }
                 }
+                // Serialized like clicks, but keep rapid wheel input and a menu
+                // selection while a previous request is awaiting its reply.
+                if host.deadline().is_none() {
+                    while let Some((observed, interaction)) = interactions.pop_front() {
+                        let Some((revision, body)) = &latest else {
+                            break;
+                        };
+                        if observed.generation != revision.generation || !interaction.available(body) {
+                            continue;
+                        }
+                        let now = tick();
+                        let until = now.saturating_add(REQUEST.as_millis() as u64);
+                        let message = match interaction {
+                            Interaction::Menu(action) => host.activate(*revision, action, now, until),
+                            Interaction::Scroll { action, notches, .. } => {
+                                host.scroll(*revision, action, notches, now, until)
+                            }
+                        };
+                        if let Some(message) = message.map_err(io::Error::other)? {
+                            super::write_message(&message, &mut output)?;
+                            break;
+                        }
+                    }
+                }
                 let deadline = host.deadline().map(|until| started + Duration::from_millis(until));
                 match receive(self.input, || self.control.stopping.is_set(), deadline)? {
                     Event::Disconnected(epoch) if epoch == self.epoch => return Err(io::ErrorKind::BrokenPipe.into()),
                     Event::Received(epoch, message) if epoch == self.epoch => {
-                        match host.received(epoch, tick(), message).map_err(io::Error::other)? {
+                        let event = host.received(epoch, tick(), message).map_err(io::Error::other)?;
+                        if matches!(event, HostEvent::View(..) | HostEvent::Attention(_)) {
+                            let now = Instant::now();
+                            budget = (budget + now.duration_since(last_update).as_secs_f32() * 32.0).min(16.0) - 1.0;
+                            last_update = now;
+                            if budget < 0.0 {
+                                return Err(io::Error::new(io::ErrorKind::InvalidData, "too many plugin updates"));
+                            }
+                        }
+                        match event {
                             HostEvent::View(revision, view) => {
-                                let now = Instant::now();
-                                budget = (budget + now.duration_since(last_view).as_secs_f32() * 32.0).min(16.0) - 1.0;
-                                last_view = now;
-                                if budget < 0.0 {
-                                    return Err(io::Error::new(io::ErrorKind::InvalidData, "too many plugin views"));
-                                }
-                                latest.clone_from(&view);
+                                latest = view.as_ref().map(|body| (revision, body.clone()));
                                 self.mailbox.publish(Update::View(revision, view));
                             }
+                            HostEvent::Attention(active) => self.mailbox.attention(active && latest.is_some()),
                             HostEvent::Initialized => initialized = true,
                             HostEvent::Replied(_) => {}
+                        }
+                    }
+                    Event::Interact(revision, interaction) => {
+                        if interactions.len() < QUEUE {
+                            interactions.push_back((revision, interaction));
                         }
                     }
                     Event::Activate(revision, action)
                         if latest
                             .as_ref()
-                            .is_some_and(|view| view.has_action(api::Action::Plugin(action))) =>
+                            .is_some_and(|(_, view)| view.has_action(api::Action::Plugin(action))) =>
                     {
                         let now = tick();
                         let until = now.saturating_add(REQUEST.as_millis() as u64);
@@ -452,10 +516,7 @@ default = true
                 settings: Mutex::new(Some(Values::from([("show".into(), settings::Value::Number(1))]))),
             };
             let connected = AtomicBool::new(true);
-            let mailbox = Mailbox {
-                hwnd: 0,
-                state: Mutex::default(),
-            };
+            let mailbox = Mailbox::new(HWND::default());
             let connection = Connection {
                 mailbox: &mailbox,
                 input: &input,
@@ -535,10 +596,7 @@ default = true
             settings: Mutex::default(),
         };
         let connected = AtomicBool::new(true);
-        let mailbox = Mailbox {
-            hwnd: 0,
-            state: Mutex::default(),
-        };
+        let mailbox = Mailbox::new(HWND::default());
         let connection = Connection {
             mailbox: &mailbox,
             input: &input,

@@ -12,14 +12,14 @@ pub const MAX_FRAME: usize = 2
     + MAX_TOOLTIP
     + CARD
     + 1
-    + MAX_BUTTONS * (1 + 2 + MAX_APP_ID + 3)
+    + MAX_BUTTONS * (1 + 2 + MAX_APP_ID + 3 + 3)
     + 1
     + MAX_MENU * (2 + MAX_LABEL + 3);
 
 const _: () = assert!(2 + 1 + MAX_SETTINGS * (2 + MAX_SETTING_KEY + 1 + 2 + MAX_SETTING_TEXT) <= MAX_FRAME);
 
-/// A card's tag, title, subtitle, app, image and action.
-const CARD: usize = 1 + (2 + MAX_TITLE) + (1 + 2 + MAX_TITLE) + (1 + 2 + MAX_APP_ID) + (1 + 1 + ART_BYTES) + 3;
+/// A card's tag, title, subtitle, app, image, glyph, click action and scroll action.
+const CARD: usize = 1 + (2 + MAX_TITLE) + (1 + 2 + MAX_TITLE) + (1 + 2 + MAX_APP_ID) + (1 + 1 + ART_BYTES) + 1 + 3 + 3;
 
 pub fn payload_len(header: [u8; HEADER]) -> Result<usize, Error> {
     let value = u32::from_le_bytes(header);
@@ -84,6 +84,15 @@ pub fn decode(frame: &[u8]) -> Result<Message, Error> {
             }
             Route::Settings(settings)
         }
+        7 => Route::Scroll {
+            id: input.number()?,
+            revision: input.number()?,
+            action: input.short()?,
+            notches: core::num::NonZeroI16::new(i16::from_le_bytes(input.fixed()?)).ok_or(Error::Number)?,
+        },
+        8 => Route::Attention {
+            active: input.boolean()?,
+        },
         _ => return Err(Error::Tag),
     };
     if !input.0.is_empty() {
@@ -150,6 +159,22 @@ pub fn encode(message: &Message, frame: &mut [u8]) -> Result<usize, Error> {
             output.number(*id)?;
             output.byte(u8::from(*accepted))?;
         }
+        Route::Scroll {
+            id,
+            revision,
+            action,
+            notches,
+        } => {
+            output.byte(7)?;
+            output.number(*id)?;
+            output.number(*revision)?;
+            output.put(&action.to_le_bytes())?;
+            output.put(&notches.get().to_le_bytes())?;
+        }
+        Route::Attention { active } => {
+            output.byte(8)?;
+            output.byte(u8::from(*active))?;
+        }
     }
     header.copy_from_slice(&(output.written as u32).to_le_bytes());
     Ok(HEADER + output.written)
@@ -212,6 +237,14 @@ impl<'a> Input<'a> {
         }
     }
 
+    fn scroll(&mut self) -> Result<Option<u16>, Error> {
+        if self.boolean()? {
+            Ok(Some(self.short()?))
+        } else {
+            Ok(None)
+        }
+    }
+
     fn card(&mut self) -> Result<Card, Error> {
         let title = self.text()?;
         let subtitle = if self.boolean()? { Some(self.text()?) } else { None };
@@ -230,7 +263,13 @@ impl<'a> Input<'a> {
             subtitle,
             app,
             art,
+            glyph: match self.byte()? {
+                0 => None,
+                1 => Some(CardGlyph::Timer),
+                _ => return Err(Error::Tag),
+            },
             action: self.action()?,
+            scroll: self.scroll()?,
         })
     }
 
@@ -250,11 +289,14 @@ impl<'a> Input<'a> {
                 3 => Icon::App(self.text()?),
                 4 => Icon::Previous,
                 5 => Icon::Next,
+                6 => Icon::Timer,
+                7 => Icon::Label(self.text()?),
                 _ => return Err(Error::Tag),
             };
             buttons.push(Button {
                 icon,
                 action: self.action()?,
+                scroll: self.scroll()?,
             })?;
         }
         let count = usize::from(self.byte()?);
@@ -319,6 +361,14 @@ impl Output<'_> {
         value.map_or(Ok(()), |value| self.text(value))
     }
 
+    fn scroll(&mut self, scroll: Option<u16>) -> Result<(), Error> {
+        self.byte(u8::from(scroll.is_some()))?;
+        if let Some(action) = scroll {
+            self.put(&action.to_le_bytes())?;
+        }
+        Ok(())
+    }
+
     fn card(&mut self, card: &Card) -> Result<(), Error> {
         self.text(card.title.as_str())?;
         self.optional(card.subtitle.as_ref().map(Text::as_str))?;
@@ -328,7 +378,12 @@ impl Output<'_> {
             self.byte(art.side() as u8)?;
             self.put(art.rgb())?;
         }
-        self.action(card.action)
+        self.byte(match card.glyph {
+            None => 0,
+            Some(CardGlyph::Timer) => 1,
+        })?;
+        self.action(card.action)?;
+        self.scroll(card.scroll)
     }
 
     fn view(&mut self, view: &DockView) -> Result<(), Error> {
@@ -349,8 +404,14 @@ impl Output<'_> {
                 }
                 Icon::Previous => self.byte(4)?,
                 Icon::Next => self.byte(5)?,
+                Icon::Timer => self.byte(6)?,
+                Icon::Label(label) => {
+                    self.byte(7)?;
+                    self.text(label.as_str())?;
+                }
             }
             self.action(button.action)?;
+            self.scroll(button.scroll)?;
         }
         self.byte(view.menu.len() as u8)?;
         for item in &*view.menu {
