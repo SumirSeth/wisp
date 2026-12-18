@@ -2355,8 +2355,7 @@ impl Launcher {
             .iter()
             .filter_map(|provider| {
                 let keyword = provider.keyword.as_ref()?;
-                let rest = strip_keyword(&query, keyword)?;
-                Some((provider.id, plugin_text(rest.trim_start())?))
+                Some((provider.id, plugin_text(keyword_query(&query, keyword)?)?))
             })
             .collect();
         for (plugin, text) in keyword_asks {
@@ -5196,6 +5195,15 @@ fn merge_plugin_rows(results: &mut Vec<ResultItem>, early: Vec<ResultItem>, late
 }
 
 /// The query after `keyword `, matched without case.
+/// What a keyword plugin is asked: the text after its keyword, or the keyword
+/// itself when nothing follows, so it can offer defaults.
+fn keyword_query<'a>(query: &'a str, keyword: &'a str) -> Option<&'a str> {
+    if query.trim().eq_ignore_ascii_case(keyword) {
+        return Some(keyword);
+    }
+    strip_keyword(query, keyword).map(str::trim_start)
+}
+
 fn strip_keyword<'a>(query: &'a str, keyword: &str) -> Option<&'a str> {
     let head = query.get(..keyword.len())?;
     (head.eq_ignore_ascii_case(keyword) && query.as_bytes().get(keyword.len()) == Some(&b' '))
@@ -5253,8 +5261,8 @@ fn group_by_section(results: &mut [ResultItem]) {
 mod tests {
     use super::{
         Duration, FileQuery, Instant, SLIDE_TIME, Slide, Wheel, bang_beats_window_prefix, duplicates_app, fit_rows,
-        group_by_section, merge_plugin_rows, mouse_moved, outside_updates, plugin_early, plugin_text, result_selection,
-        same_result, side_launcher_rect, strip_keyword,
+        group_by_section, keyword_query, merge_plugin_rows, mouse_moved, outside_updates, plugin_early, plugin_text,
+        result_selection, same_result, side_launcher_rect, strip_keyword,
     };
     use crate::dock::logic::Edge;
     use crate::render::layout;
@@ -5529,6 +5537,10 @@ mod tests {
         assert_eq!(strip_keyword("cb", "cb"), None);
         assert_eq!(strip_keyword("cbb notes", "cb"), None);
         assert_eq!(strip_keyword("notes cb", "cb"), None);
+        assert_eq!(keyword_query("cb", "cb"), Some("cb"));
+        assert_eq!(keyword_query(" CB ", "cb"), Some("cb"));
+        assert_eq!(keyword_query("cb  notes", "cb"), Some("notes"));
+        assert_eq!(keyword_query("cbb", "cb"), None);
         let long = "\u{e9}".repeat(200);
         let text = plugin_text(&long).unwrap();
         assert!(text.as_str().len() <= 256);

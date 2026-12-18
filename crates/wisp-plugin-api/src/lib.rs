@@ -804,6 +804,8 @@ pub enum Route {
 
     // Launcher routes. Kept together and appended so the existing tags stay put.
     /// Ask a plugin for launcher results. `id` rises with each keystroke.
+    /// For a keyword plugin, `text` follows the keyword; the keyword alone is
+    /// sent as itself.
     Query {
         id: Number,
         text: Text<MAX_QUERY>,
