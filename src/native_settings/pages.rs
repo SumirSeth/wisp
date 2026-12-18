@@ -686,10 +686,10 @@ impl Settings {
             } else {
                 ""
             };
-            let trailing = if matches!(&setting.kind, SettingKind::Path { .. }) {
-                126.
-            } else {
-                0.
+            let trailing = match &setting.kind {
+                SettingKind::Path { .. } => 126.,
+                SettingKind::Secret if matches!(value, Value::Text(text) if !text.is_empty()) => 126.,
+                _ => 0.,
             };
             rows.push(
                 Control::new(

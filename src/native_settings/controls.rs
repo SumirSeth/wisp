@@ -211,6 +211,7 @@ pub fn layout(controls: &mut [Control], width: f32, welcome: bool) -> f32 {
             c.rect = if matches!(c.id.as_str(), "record" | "record_dock")
                 || c.id.starts_with("plugin-shortcut-record:")
                 || c.id.starts_with("plugin-path:")
+                || c.id.starts_with("plugin-secret-clear:")
             {
                 right_field(&previous, 120., 28.)
             } else {
@@ -346,6 +347,7 @@ pub fn inline(id: &str) -> bool {
     matches!(id, "record" | "record_dock" | "add-folder")
         || id.starts_with("plugin-shortcut-record:")
         || id.starts_with("plugin-path:")
+        || id.starts_with("plugin-secret-clear:")
 }
 
 pub fn is_channel(id: &str) -> bool {
