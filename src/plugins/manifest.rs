@@ -18,6 +18,7 @@ struct Manifest {
     api: String,
     name: Option<String>,
     description: Option<String>,
+    version: Option<String>,
     extension: Extension,
     executable: Option<String>,
     icon: Option<toml::Value>,
@@ -80,6 +81,7 @@ pub(super) struct Package {
     pub(super) shortcuts: Vec<Shortcut>,
     name: Option<String>,
     description: Option<String>,
+    version: Option<String>,
     icon: Option<String>,
     pub(super) contribution: Result<Contribution, String>,
     pub(super) launcher: Option<LauncherPlugin>,
@@ -105,6 +107,10 @@ pub(super) fn parse(text: &str, expected: Id) -> Result<Package, String> {
     }
     let name = manifest.name.take().filter(|name| !name.trim().is_empty());
     let description = manifest.description.take();
+    let version = manifest.version.take();
+    if let Some(version) = &version {
+        validate_version(version)?;
+    }
     let icon = manifest.icon.take().and_then(|value| {
         let name = value.as_str()?;
         let (stem, extension) = name.rsplit_once('.')?;
@@ -133,6 +139,7 @@ pub(super) fn parse(text: &str, expected: Id) -> Result<Package, String> {
         shortcuts,
         name,
         description,
+        version,
         icon,
         contribution,
         launcher: parsed_launcher,
@@ -313,18 +320,54 @@ fn read_from_plugins_dir(plugins: &Path, id: Id) -> Result<(PathBuf, Package), S
 }
 
 fn read_manifest(path: &Path, id: Id) -> Result<Package, String> {
+    let file = File::open(path).map_err(|error| error.to_string())?;
+    parse(&read_manifest_text(file)?, id)
+}
+
+fn read_manifest_text(file: impl Read) -> Result<String, String> {
     let mut text = String::new();
-    File::open(path)
-        .and_then(|file| file.take(MAX_MANIFEST + 1).read_to_string(&mut text))
+    file.take(MAX_MANIFEST + 1)
+        .read_to_string(&mut text)
         .map_err(|error| error.to_string())?;
     if text.len() as u64 > MAX_MANIFEST {
         return Err("plugin manifest is too large".into());
     }
-    parse(&text, id)
+    Ok(text)
 }
 
-pub(super) fn validate_for_install(path: &Path, id: Id) -> Result<(), String> {
-    read_manifest(path, id)?.contribution.map(|_| ())
+pub(super) fn version_number(text: &str) -> Option<[u64; 3]> {
+    // Three u64 components occupy at most 62 bytes including separators.
+    if text.len() > 62 {
+        return None;
+    }
+    let mut number = [0; 3];
+    for (index, part) in text.split('.').enumerate() {
+        if !part.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        *number.get_mut(index)? = part.parse().ok()?;
+    }
+    Some(number)
+}
+
+fn validate_version(text: &str) -> Result<[u64; 3], String> {
+    version_number(text).ok_or_else(|| "plugin version must contain one to three dot-separated unsigned numbers".into())
+}
+
+pub(super) fn read_version(file: impl Read) -> Result<Option<[u64; 3]>, String> {
+    #[derive(serde::Deserialize)]
+    struct VersionField {
+        version: Option<String>,
+    }
+    let declaration: VersionField =
+        toml::from_str(&read_manifest_text(file)?).map_err(|error| error.message().to_owned())?;
+    declaration.version.as_deref().map(validate_version).transpose()
+}
+
+pub(super) fn validate_for_install(path: &Path, id: Id) -> Result<Option<[u64; 3]>, String> {
+    let package = read_manifest(path, id)?;
+    package.contribution?;
+    Ok(package.version.as_deref().and_then(version_number))
 }
 
 pub(super) fn package(data: &Path, id: Id) -> Result<Package, String> {
@@ -371,6 +414,7 @@ pub(crate) struct InstalledPackage {
     pub shortcuts: Vec<Shortcut>,
     pub name: String,
     pub description: String,
+    pub version: Option<String>,
     pub icon: Option<Arc<crate::indexer::IconPixels>>,
     pub status: Option<Status>,
 }
@@ -403,12 +447,14 @@ pub(crate) fn installed(data: &Path) -> BTreeMap<String, InstalledPackage> {
             shortcuts: Vec::new(),
             name: id.clone(),
             description: String::new(),
+            version: None,
             icon: None,
             status: Some(Status::InvalidPackage),
         };
         if let Ok(package) = package {
             row.name = package.name.unwrap_or_else(|| id.clone());
             row.description = package.description.unwrap_or_default();
+            row.version = package.version;
             row.icon = package
                 .icon
                 .and_then(|name| child(&folder, &name, false).ok())
@@ -439,6 +485,32 @@ pub(crate) fn installed(data: &Path) -> BTreeMap<String, InstalledPackage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn manifest_versions_are_optional_and_compare_as_numbers() {
+        let id = Id::parse("media@wisp").unwrap();
+        let base = "id = 'media@wisp'\napi = '0.1'\nextension = 'tray-flyout'\npresentation = 'list'\n";
+        assert!(parse(base, id).unwrap().version.is_none());
+        for version in ["0", "0.2", "0.2.0", "10.2.100"] {
+            let package = parse(&format!("{base}version = '{version}'"), id).unwrap();
+            assert_eq!(package.version.as_deref(), Some(version));
+        }
+        for invalid in [
+            "''",
+            "'1..2'",
+            "'1.2.3.4'",
+            "'+1'",
+            "'v1.0'",
+            "'1-beta'",
+            "'1+build'",
+            "'18446744073709551616'",
+            "1",
+        ] {
+            assert!(parse(&format!("{base}version = {invalid}"), id).is_err(), "{invalid}");
+        }
+        assert!(version_number("1.10") > version_number("1.9.9"));
+        assert_eq!(version_number("1.2"), version_number("1.2.0"));
+    }
 
     #[test]
     fn installed_plugin_ignores_invalid_icons() {

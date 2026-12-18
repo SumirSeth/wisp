@@ -2344,6 +2344,7 @@ mod tests {
         assert!(!s.controls.iter().any(|c| c.id == "store-install:workspace@wisp"));
         assert!(plugin_control(&s, "store-homepage:media@wisp").focusable());
         assert!(plugin_control(&s, "installed-homepage:media@wisp").focusable());
+        assert_eq!(plugin_control(&s, "plugin:media@wisp").label, "Media · 0.1.1");
         assert_eq!(
             plugin_control(&s, "plugin:media@wisp")
                 .plugin_tile
@@ -2390,6 +2391,25 @@ mod tests {
             plugin_control(&s, "plugin:color-picker@wisp")
                 .hint
                 .contains("Package is in use.")
+        );
+    }
+
+    #[test]
+    fn plugin_rows_show_installed_versions_when_available() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = PluginId::parse("media@wisp").unwrap();
+        test_package(dir.path(), id, "Media", "Dock controls.").unwrap();
+        let manifest = dir.path().join("plugins/media@wisp/plugin.toml");
+        let text = std::fs::read_to_string(&manifest).unwrap();
+        std::fs::write(&manifest, format!("{text}\nversion = '0.2.0'\n")).unwrap();
+        let mut s = plugin_fixture(dir.path().join("config.toml"));
+        s.show_page(PLUGINS);
+        wait_for_plugins(&mut s);
+        assert_eq!(plugin_control(&s, "plugin:media@wisp").label, "Media · 0.2.0");
+        assert_eq!(plugin_control(&s, "store-listing:media@wisp").label, "Media · 0.2.0");
+        assert_eq!(
+            plugin_control(&s, "store-listing:color-picker@wisp").label,
+            "Color Picker · 0.1.1"
         );
     }
 

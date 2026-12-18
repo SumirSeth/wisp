@@ -43,6 +43,9 @@ pub(super) fn outdated(listing: &Listing, data: &Path) -> io::Result<bool> {
     let Some(_package_guard) = existing(open_plugins_root(&package, FILE_SHARE_READ.0))? else {
         return Ok(false);
     };
+    if let Some(installed) = version_in(&package)? {
+        return Ok(manifest::version_number(&listing.version).is_some_and(|version| version > installed));
+    }
 
     let mut matched = 0u32;
     for entry in fs::read_dir(&package)? {
@@ -75,6 +78,27 @@ pub(super) fn outdated(listing: &Listing, data: &Path) -> io::Result<bool> {
     Ok(matched.count_ones() as usize != listing.files.len())
 }
 
+fn version_in(package: &Path) -> io::Result<Option<[u64; 3]>> {
+    let Some(file) = existing(open_without_following(
+        &package.join("plugin.toml"),
+        FILE_GENERIC_READ.0,
+        FILE_SHARE_READ.0,
+    ))?
+    else {
+        return Ok(None);
+    };
+    if file.metadata()?.file_attributes() & (FILE_ATTRIBUTE_DIRECTORY.0 | FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
+        return Err(io::Error::other("The plugin manifest must be a regular file."));
+    }
+    manifest::read_version(file).map_err(io::Error::other)
+}
+
+fn newer_version(listing: &Listing, installed: [u64; 3]) -> io::Result<[u64; 3]> {
+    manifest::version_number(&listing.version)
+        .filter(|&version| version > installed)
+        .ok_or_else(|| io::Error::other("The store does not offer a newer version of this plugin."))
+}
+
 fn existing<T>(result: io::Result<T>) -> io::Result<Option<T>> {
     match result {
         Ok(value) => Ok(Some(value)),
@@ -101,7 +125,7 @@ pub(super) fn install_with(
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.to_string()),
     }
-    let stage = stage_package(listing, &root, fetch_bytes)?;
+    let (stage, _) = stage_package(listing, &root, fetch_bytes)?;
     // Without MOVEFILE_REPLACE_EXISTING, another install can safely win this race.
     move_package(stage.path(), &destination).map_err(|error| error.to_string())?;
     let _ = stage.keep();
@@ -112,7 +136,7 @@ fn stage_package(
     listing: &Listing,
     root: &Path,
     mut fetch_bytes: impl FnMut(&str, usize) -> Result<Vec<u8>, String>,
-) -> Result<tempfile::TempDir, String> {
+) -> Result<(tempfile::TempDir, Option<[u64; 3]>), String> {
     let stage = tempfile::Builder::new()
         .prefix(".install-")
         .tempdir_in(root)
@@ -133,9 +157,8 @@ fn stage_package(
             .and_then(|mut handle| handle.write_all(&bytes))
             .map_err(|error| format!("Could not write {}: {error}", file.name))?;
     }
-    manifest::validate_for_install(&stage.path().join("plugin.toml"), listing.id)?;
-
-    Ok(stage)
+    let version = manifest::validate_for_install(&stage.path().join("plugin.toml"), listing.id)?;
+    Ok((stage, version))
 }
 
 pub(super) fn update_with(
@@ -150,7 +173,16 @@ pub(super) fn update_with(
     let _root_guard =
         open_plugins_root(&root, FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0).map_err(|error| error.to_string())?;
     let destination = root.join(listing.id.as_str());
-    let stage = stage_package(listing, &root, fetch_bytes)?;
+    let offered = {
+        let _package_guard = open_plugins_root(&destination, FILE_SHARE_READ.0).map_err(|error| error.to_string())?;
+        version_in(&destination)
+            .and_then(|installed| installed.map(|installed| newer_version(listing, installed)).transpose())
+            .map_err(|error| error.to_string())?
+    };
+    let (stage, staged_version) = stage_package(listing, &root, fetch_bytes)?;
+    if let Some(offered) = offered {
+        check_staged_version(staged_version, offered).map_err(|error| error.to_string())?;
+    }
     supervisor::remove_with_worker_stopped(&destination, || {
         // Keep the recovery copy under a unique sibling so neither the host
         // nor a concurrent install can mistake it for an installed package.
@@ -161,7 +193,7 @@ pub(super) fn update_with(
         let previous = backup.path().to_owned();
         backup.close().map_err(|error| error.to_string())?;
         move_previous(&root, listing.id, &destination, &previous).map_err(|error| error.to_string())?;
-        promote_package(stage.path(), &destination, &previous)?;
+        promote_package(listing, stage.path(), staged_version, &destination, &previous)?;
         let _ = stage.keep();
         Ok(())
     })
@@ -176,10 +208,29 @@ fn move_previous(root: &Path, id: Id, destination: &Path, previous: &Path) -> io
     })
 }
 
-fn promote_package(stage: &Path, destination: &Path, previous: &Path) -> Result<(), String> {
+fn check_staged_version(staged_version: Option<[u64; 3]>, offered: [u64; 3]) -> io::Result<()> {
+    if staged_version != Some(offered) {
+        return Err(io::Error::other(
+            "The downloaded plugin version does not match the store listing.",
+        ));
+    }
+    Ok(())
+}
+
+fn promote_package(
+    listing: &Listing,
+    stage: &Path,
+    staged_version: Option<[u64; 3]>,
+    destination: &Path,
+    previous: &Path,
+) -> Result<(), String> {
     // Open the old tree for deletion before committing to the swap. A locked
     // entry leaves the recovery copy intact, so we can restore it.
     let promote = || {
+        // Check the displaced package itself in case it changed while the download was running.
+        if let Some(installed) = version_in(previous)? {
+            check_staged_version(staged_version, newer_version(listing, installed)?)?;
+        }
         let entries = retry_sharing(|| {
             let mut entries = Vec::new();
             entries_for_removal(previous, &mut entries)?;

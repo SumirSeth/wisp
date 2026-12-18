@@ -186,6 +186,15 @@ impl Control {
         self
     }
 
+    pub(super) fn with_plugin_version(mut self, version: Option<&str>) -> Self {
+        if let Some(version) = version.filter(|version| !version.trim().is_empty()) {
+            let label = &mut Rc::make_mut(&mut self.data).label;
+            label.push_str(" · ");
+            label.push_str(version);
+        }
+        self
+    }
+
     pub(super) fn label_left(&self, r: D2D_RECT_F) -> f32 {
         r.left
             + if self.plugin_tile.is_some() {

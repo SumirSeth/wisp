@@ -819,11 +819,15 @@ impl Settings {
                 // Match against the regular row even while its actions and text change.
                 let toggle_id = format!("plugin:{}", row.id);
                 let package = installed.get(row.id);
+                let offer = id.and_then(|id| self.plugin_offer(id));
+                let version =
+                    package.and_then(|package| package.version.as_deref().or(offer.map(|offer| offer.version)));
                 let image = package
                     .and_then(|package| package.icon.clone())
                     .map(controls::PluginImage::Installed);
                 let toggle = Control::new(&toggle_id, row.name, &hint, Kind::Toggle(row.enabled), true)
-                    .with_plugin_tile(row.id, image.clone());
+                    .with_plugin_tile(row.id, image.clone())
+                    .with_plugin_version(version);
                 let settings = package.map_or(&[][..], |package| package.settings.as_slice());
                 let shortcuts = package.map_or(&[][..], |package| package.shortcuts.as_slice());
                 let setting_matches = !query.is_empty()
@@ -850,7 +854,8 @@ impl Settings {
                     rows.push(
                         Control::new(&toggle_id, row.name, progress, Kind::Heading, true)
                             .with_official(row.id.ends_with("@wisp"))
-                            .with_plugin_tile(row.id, image),
+                            .with_plugin_tile(row.id, image)
+                            .with_plugin_version(version),
                     );
                     continue;
                 }
@@ -864,7 +869,7 @@ impl Settings {
                             plugin_prompt(rows, id, &format!("Remove {}?", row.name), "Remove", true);
                             continue;
                         }
-                        Action::Update if let Some(offer) = self.plugin_offer(id) => {
+                        Action::Update if let Some(offer) = offer => {
                             plugin_prompt(
                                 rows,
                                 id,
@@ -889,14 +894,15 @@ impl Settings {
                 }
                 let gear = (!settings.is_empty() || !shortcuts.is_empty()) && !setting_matches;
                 let expanded = self.expanded_plugin_settings.contains(&id);
-                let website = self.plugin_offer(id).is_some_and(|offer| offer.homepage.is_some());
+                let website = offer.is_some_and(|offer| offer.homepage.is_some());
                 let mut offset = if gear { 118. } else { 82. };
                 let trailing = offset + 10. + if update.is_some() { 72. } else { 0. } + if website { 36. } else { 0. };
                 rows.push(
                     Control::new(&toggle_id, row.name, &hint, Kind::Toggle(row.enabled), true)
                         .reserve_trailing(trailing)
                         .with_official(row.id.ends_with("@wisp"))
-                        .with_plugin_tile(row.id, image),
+                        .with_plugin_tile(row.id, image)
+                        .with_plugin_version(version),
                 );
                 if update.is_some() {
                     rows.push(plugin_button("store-update", id, "Update", 64., offset, !busy));
@@ -1031,10 +1037,14 @@ impl Settings {
                         );
                         continue;
                     }
-                    let installed = self
+                    let package = self
                         .installed_plugins
                         .as_ref()
-                        .is_some_and(|packages| packages.contains_key(id.as_str()));
+                        .and_then(|packages| packages.get(id.as_str()));
+                    let installed = package.is_some();
+                    let displayed_version = package
+                        .and_then(|package| package.version.as_deref())
+                        .unwrap_or(row.version);
                     let editing = self.plugin_store.editing.filter(|(active, _)| *active == id);
                     let badge = match editing {
                         Some((_, Action::Install)) => "Installing…",
@@ -1076,7 +1086,8 @@ impl Settings {
                         )
                         .reserve_trailing(buttons + badge_width)
                         .with_official(row.channel == crate::plugins::store::Channel::Official)
-                        .with_plugin_tile(id.as_str(), row.icon.cloned().map(controls::PluginImage::Store)),
+                        .with_plugin_tile(id.as_str(), row.icon.cloned().map(controls::PluginImage::Store))
+                        .with_plugin_version(Some(displayed_version)),
                     );
                     if website {
                         rows.push(plugin_button(

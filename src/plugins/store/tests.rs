@@ -402,6 +402,71 @@ fn outdated_compares_the_file_set_and_hashes_case_insensitively() {
     assert!(!outdated(&listing, data.path()).unwrap());
 }
 
+fn manifest_at(version: &str) -> Vec<u8> {
+    format!("{}version = '{version}'\n", std::str::from_utf8(MANIFEST).unwrap()).into_bytes()
+}
+
+#[test]
+fn outdated_prefers_manifest_version_when_present() {
+    let data = tempfile::tempdir().unwrap();
+    let mut listing = install_listing(MANIFEST);
+    listing.version = "0.1.0".into();
+    install_fake(&listing, data.path(), MANIFEST, ASSET).unwrap();
+    let installed = data.path().join("plugins").join(ID);
+    let manifest = installed.join("plugin.toml");
+    fs::write(installed.join("asset.dat"), b"local build").unwrap();
+    assert!(outdated(&listing, data.path()).unwrap());
+    for (version, expected) in [("0.2.0", false), ("0.1", false), ("0.0.9", true)] {
+        fs::write(&manifest, manifest_at(version)).unwrap();
+        assert_eq!(outdated(&listing, data.path()).unwrap(), expected, "{version}");
+    }
+    listing.version = "unparseable".into();
+    assert!(!outdated(&listing, data.path()).unwrap());
+}
+
+#[test]
+fn update_checks_the_advertised_and_downloaded_versions() {
+    let data = tempfile::tempdir().unwrap();
+    let local = manifest_at("0.2.0");
+    let installed = data.path().join("plugins").join(ID).join("plugin.toml");
+    install_fake(&install_listing(&local), data.path(), &local, ASSET).unwrap();
+
+    let older = manifest_at("0.1.0");
+    let mut listing = install_listing(&older);
+    listing.version = "0.1.0".into();
+    assert!(package::update_with(&listing, data.path(), |_, _| panic!("tried to download a downgrade")).is_err());
+
+    listing.version = "0.3.0".into();
+    let error = package::update_with(&listing, data.path(), |url, _| {
+        Ok(if url.ends_with("plugin.toml") { &older } else { ASSET }.to_vec())
+    })
+    .unwrap_err();
+    assert!(error.contains("does not match"));
+    assert_eq!(fs::read(&installed).unwrap(), local);
+
+    let current = manifest_at("0.3.0");
+    listing.files[0].sha256 = download::sha256(&current);
+    let concurrent = manifest_at("0.4.0");
+    let error = package::update_with(&listing, data.path(), |url, _| {
+        if url.ends_with("plugin.toml") {
+            fs::write(&installed, &concurrent).unwrap();
+            Ok(current.clone())
+        } else {
+            Ok(ASSET.to_vec())
+        }
+    })
+    .unwrap_err();
+    assert!(error.contains("does not offer a newer version"));
+    assert_eq!(fs::read(&installed).unwrap(), concurrent);
+
+    fs::write(&installed, local).unwrap();
+    package::update_with(&listing, data.path(), |url, _| {
+        Ok(if url.ends_with("plugin.toml") { &current } else { ASSET }.to_vec())
+    })
+    .unwrap();
+    assert_eq!(fs::read(&installed).unwrap(), current);
+}
+
 #[test]
 fn update_keeps_config_and_replaces_the_complete_package_after_verification() {
     let data = tempfile::tempdir().unwrap();

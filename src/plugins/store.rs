@@ -179,7 +179,12 @@ fn parse_index(bytes: &[u8]) -> Result<Vec<Listing>, String> {
 impl IndexListing {
     fn validate(self) -> Option<Listing> {
         let id = Id::parse(&self.id)?;
-        for (value, limit) in [(&self.name, 40), (&self.description, 120), (&self.author, 40)] {
+        for (value, limit) in [
+            (&self.name, 40),
+            (&self.description, 120),
+            (&self.author, 40),
+            (&self.version, 62),
+        ] {
             if !manifest::valid_display_text(value, limit) {
                 return None;
             }

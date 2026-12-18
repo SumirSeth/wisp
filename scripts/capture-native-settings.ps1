@@ -81,7 +81,7 @@ extension = 'tray-flyout'
 presentation = 'list'
 '@)
   if($PluginStoreState -eq 'icons') {
-   [IO.File]::AppendAllText((Join-Path $package 'plugin.toml'),"`nicon = 'icon.png'`n")
+   [IO.File]::AppendAllText((Join-Path $package 'plugin.toml'),"`nicon = 'icon.png'`nversion = '0.2.0'`n")
    Copy-Item -LiteralPath (Join-Path $PSScriptRoot '../tests/fixtures/plugins/media-icon.png') -Destination (Join-Path $package 'icon.png')
    $fallback=Join-Path $data 'plugins/color-picker@wisp'
    New-Item -ItemType Directory -Force $fallback | Out-Null
