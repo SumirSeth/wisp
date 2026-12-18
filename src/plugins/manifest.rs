@@ -227,18 +227,22 @@ pub(super) fn package(data: &Path, id: Id) -> Result<Package, String> {
     read(data, id).map(|(_, package)| package)
 }
 
-pub(super) fn executable(
-    plugins: &Path,
-    id: Id,
-) -> Result<(PathBuf, Vec<Setting>, Vec<Shortcut>, Vec<SectionDeclaration>), String> {
+pub(super) struct Executable {
+    pub path: PathBuf,
+    pub settings: Vec<Setting>,
+    pub shortcuts: Vec<Shortcut>,
+    pub sections: Vec<SectionDeclaration>,
+}
+
+pub(super) fn executable(plugins: &Path, id: Id) -> Result<Executable, String> {
     let (folder, package) = read_from_plugins_dir(plugins, id)?;
     match package.contribution? {
-        Contribution::DockSection { executable } => Ok((
-            child(&folder, &executable, false)?,
-            package.settings,
-            package.shortcuts,
-            package.sections,
-        )),
+        Contribution::DockSection { executable } => Ok(Executable {
+            path: child(&folder, &executable, false)?,
+            settings: package.settings,
+            shortcuts: package.shortcuts,
+            sections: package.sections,
+        }),
         _ => Err("plugin has no executable".into()),
     }
 }

@@ -204,20 +204,21 @@ impl Worker {
                         let root = manifest::plugins_dir(&data)?;
                         registration = Registration::new(root.join(id.as_str()), &control);
                         if registration.is_some() {
-                            let (exe, settings, shortcuts, sections) = manifest::executable(&root, id)?;
-                            let keys: Box<[_]> = sections
+                            let executable = manifest::executable(&root, id)?;
+                            let keys: Box<[_]> = executable
+                                .sections
                                 .iter()
                                 .map(|section| SectionKey::new(id, &section.id).expect("validated section ID"))
                                 .collect();
                             let section_count = keys.len();
                             mailbox.sections(keys);
                             supervise(
-                                &exe,
+                                &executable.path,
                                 id,
                                 &mailbox,
                                 &control,
                                 &receiver,
-                                (&settings, section_count, shortcuts.len()),
+                                (&executable.settings, section_count, executable.shortcuts.len()),
                                 retry,
                             );
                         }
