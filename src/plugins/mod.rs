@@ -578,7 +578,7 @@ mod tests {
         );
         write(
             "other@wisp",
-            "id = 'other@wisp'\napi = '0.2'\nextension = 'tray-flyout'\npresentation = 'list'\nname = 'Other'",
+            "id = 'other@wisp'\napi = '0.3'\nextension = 'tray-flyout'\npresentation = 'list'\nname = 'Other'",
         );
         write("broken@wisp", "invalid");
         write("invalid-folder", "invalid");
@@ -718,6 +718,37 @@ mod tests {
         ));
         assert!(host.workers.is_empty());
         assert!(host.sections().is_empty());
+    }
+
+    #[test]
+    fn mailbox_keeps_attention_across_view_updates_and_clears_it_on_disconnect() {
+        let mailbox = Mailbox::new(HWND::default());
+        let view = |number| {
+            let mut buttons = wisp_plugin_api::Buttons::default();
+            buttons.push(wisp_plugin_api::Button::default()).unwrap();
+            let body = DockView::new(
+                wisp_plugin_api::Text::new("A view").unwrap(),
+                buttons,
+                wisp_plugin_api::Menu::default(),
+            )
+            .unwrap();
+            Update::View(
+                Revision {
+                    generation: 1,
+                    number: wisp_plugin_api::Number::new(number).unwrap(),
+                },
+                Some(body),
+            )
+        };
+        mailbox.publish(view(1));
+        mailbox.attention(true);
+        mailbox.publish(view(2));
+        let (update, attention) = mailbox.take_updates();
+        assert!(matches!(update, Some(Update::View(revision, Some(_))) if revision.number.get() == 2));
+        assert_eq!(attention, Some(true));
+        mailbox.publish(Update::Clear);
+        mailbox.publish(view(3));
+        assert_eq!(mailbox.take_updates().1, Some(false));
     }
 
     #[test]

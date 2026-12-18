@@ -467,15 +467,22 @@ default = true
     fn validates_package_identity_api_extension_and_entry_point() {
         let id = Id::parse("media@wisp").unwrap();
         let valid = "id = 'media@wisp'\napi = '0.1'\nextension = 'dock-section'\nexecutable = 'wisp-media.exe'";
-        assert_eq!(
-            contribution_from_text(valid, id),
-            Ok(Contribution::DockSection {
-                executable: "wisp-media.exe".into()
-            })
-        );
+        for (api, version) in [
+            ("0.1", wisp_plugin_api::Version::V01),
+            ("0.2", wisp_plugin_api::Version::V02),
+        ] {
+            let package = parse(&valid.replace("0.1", api), id).unwrap();
+            assert_eq!(package.version, Some(version));
+            assert_eq!(
+                package.contribution,
+                Ok(Contribution::DockSection {
+                    executable: "wisp-media.exe".into()
+                })
+            );
+        }
         for (from, to) in [
             ("media@wisp", "media@other"),
-            ("0.1", "0.2"),
+            ("0.1", "0.3"),
             ("dock-section", "dock-apps"),
             ("dock-section", "tray-flyout"),
             ("wisp-media.exe", "sub/wisp-media.exe"),
