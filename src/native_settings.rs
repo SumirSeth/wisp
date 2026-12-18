@@ -545,7 +545,9 @@ impl Settings {
                                 .is_some_and(|next| controls::inline(&next.id) && next.matches(query));
                         parent_matches
                     };
-                    if matches {
+                    // Update status shows on two pages; list it once.
+                    let repeated = || rows.iter().any(|shown| shown.id == row.id);
+                    if matches && !repeated() {
                         if !found {
                             rows.push(header.clone());
                             found = true;
@@ -1519,10 +1521,11 @@ mod tests {
         s.page = 3;
         s.rebuild();
         assert!(s.controls.iter().any(|c| c.id == "version"));
+        assert!(s.controls.iter().any(|c| c.id == "update-action"));
         assert!(
             !s.controls
                 .iter()
-                .any(|c| c.id == "update-action" || c.id == "open-config")
+                .any(|c| c.id == "check_for_updates" || c.id == "open-config")
         );
         assert_eq!(before, std::fs::read_to_string(&s.store.path).unwrap());
         s.welcome = Some(0);
@@ -1815,6 +1818,10 @@ mod tests {
         assert!(s.controls.iter().any(|c| c.id == "file_search"));
         assert!(s.controls.iter().any(|c| c.id == "add-folder"));
         assert!(!s.controls.iter().any(|c| c.id == "max_results"));
+        // Update status lives on two pages but shows once in results.
+        s.filter.set_text("update");
+        s.text_changed();
+        assert_eq!(s.controls.iter().filter(|c| c.id == "update-action").count(), 1);
         s.filter.set_text("SHORTCUT");
         s.text_changed();
         assert!(s.controls.iter().any(|c| c.id == "record"));
@@ -1826,7 +1833,11 @@ mod tests {
     fn maintenance_actions_have_one_home_and_dock_controls_follow_the_dock_switch() {
         let dir = tempfile::tempdir().unwrap();
         let mut s = fixture(dir.path().join("config.toml"));
-        for id in ["open-config", "update-action", "check_for_updates"] {
+        for (id, homes) in [
+            ("open-config", &[GENERAL][..]),
+            ("check_for_updates", &[GENERAL]),
+            ("update-action", &[GENERAL, ABOUT]),
+        ] {
             assert_eq!(
                 s.catalog
                     .iter()
@@ -1834,7 +1845,7 @@ mod tests {
                     .filter(|(_, rows)| rows.iter().any(|c| c.id == id))
                     .map(|(i, _)| PAGES[i].0)
                     .collect::<Vec<_>>(),
-                [GENERAL],
+                homes,
             );
         }
         s.page = DOCK;
