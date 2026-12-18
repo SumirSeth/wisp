@@ -409,6 +409,9 @@ impl DockView {
 
 /// A version-specific, closed set of messages. New wire versions get separate
 /// variants and decode tables so their payloads cannot cross version boundaries.
+// Use explicit discriminants for the nested versioned enums. Kani can then
+// track their active variants without reasoning about payload niches.
+#[repr(u8)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Message {
     V01(Route),
@@ -417,6 +420,7 @@ pub enum Message {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[allow(clippy::large_enum_variant)] // Shared payloads still use bounded inline storage.
+#[repr(u8)]
 pub enum Route02 {
     Common(Route),
     /// Scroll over a part with a plugin action. Replied to with Activated.
