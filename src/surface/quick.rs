@@ -258,9 +258,8 @@ pub fn layout(widgets: &[Widget], width: f32) -> Vec<Rect> {
                     col_width(width),
                     ROW,
                 ),
-                // As wide as volume, so both sliders and their percents line up;
-                // its card still spans the row.
-                Some(Slot::Brightness) => (0.0, row(3.0 + plugin_rows), width - 178.0, ROW),
+                // Nothing sits beside brightness, so its slider spans the row.
+                Some(Slot::Brightness) => (0.0, row(3.0 + plugin_rows), width, ROW),
                 Some(Slot::Volume) => (0.0, row(3.0 + below + plugin_rows), width - 178.0, ROW),
                 Some(Slot::Output) => (width - 178.0, row(3.0 + below + plugin_rows), 178.0, ROW),
                 Some(Slot::Footer(c)) => (
@@ -375,8 +374,8 @@ mod tests {
         let with = widgets(&state);
         let rects = layout(&with, width);
         let brightness = rects[index(&with, Slot::Brightness)];
-        assert_eq!((brightness.y, brightness.w), (volume_y, width - 178.0));
-        assert_eq!(brightness.w, rects[index(&with, Slot::Volume)].w);
+        assert_eq!((brightness.y, brightness.w), (volume_y, width));
+        assert_eq!(rects[index(&with, Slot::Volume)].w, width - 178.0);
         assert_eq!(rects[index(&with, Slot::Volume)].y, volume_y + ROW + 10.0);
         for (i, a) in rects.iter().enumerate() {
             for b in &rects[i + 1..] {

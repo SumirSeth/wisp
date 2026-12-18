@@ -92,7 +92,7 @@ pub(super) unsafe fn draw(
         let segment = matches!(slot, Slot::RadioList(_) | Slot::Output);
         let shared = match slot {
             Slot::Radio(_) => rect(l, top, right + 36.0, bottom),
-            Slot::Volume | Slot::Brightness => rect(l, top, right + 178.0, bottom),
+            Slot::Volume => rect(l, top, right + 178.0, bottom),
             _ => tile,
         };
         if !header && !segment {
