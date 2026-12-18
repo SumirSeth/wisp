@@ -13,6 +13,17 @@ use wisp_plugin_api::{
 };
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Debug builds keep a copy of each route on the stack while decoding,
+    // which outgrows the 1 MB main thread.
+    std::thread::Builder::new()
+        .stack_size(8 << 20)
+        .spawn(|| run().map_err(|error| error.to_string()))?
+        .join()
+        .map_err(|_| "companion thread panicked")??;
+    Ok(())
+}
+
+fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args_os().skip(1);
     let (Some(flag), Some(name), None) = (args.next(), args.next(), args.next()) else {
         return Err("test fixture expects --pipe".into());
