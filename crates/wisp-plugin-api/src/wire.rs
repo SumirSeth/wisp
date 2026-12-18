@@ -783,7 +783,7 @@ mod proofs {
     }
 
     #[kani::proof]
-    #[kani::unwind(8)]
+    #[kani::unwind(10)]
     fn hover_card_round_trip() {
         let fraction: u16 = kani::any();
         kani::assume(fraction <= PROGRESS_STEPS);
