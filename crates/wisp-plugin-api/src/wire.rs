@@ -821,18 +821,16 @@ mod proofs {
     #[kani::proof]
     #[kani::unwind(6)]
     fn launcher_open_result_round_trip() {
-        let id: u64 = kani::any();
-        kani::assume(id != 0);
+        let raw: u64 = kani::any();
+        kani::assume(raw != 0);
+        let id = Number::new(raw).unwrap();
         let action: u16 = kani::any();
-        let message = Message::V01(Route::OpenResult {
-            id: Number::new(id).unwrap(),
-            action,
-        });
+        let message = Message::V01(Route::OpenResult { id, action });
         let mut bytes = [0; 16];
         let len = encode(&message, &mut bytes).ok().unwrap();
         assert!(len == bytes.len());
         assert!(&bytes[..6] == [12, 0, 0, 0, 1, 13]);
-        assert!(&bytes[6..14] == id.get().to_le_bytes());
+        assert!(&bytes[6..14] == raw.to_le_bytes());
         assert!(&bytes[14..] == action.to_le_bytes());
         let Message::V01(Route::OpenResult {
             id: got,
