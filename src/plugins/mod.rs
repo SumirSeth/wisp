@@ -20,7 +20,7 @@ use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 pub(crate) use wisp_plugin_api::PluginId as Id;
 pub(crate) use wisp_plugin_api::lifecycle::{Revision, TileRevision};
-use wisp_plugin_api::{MAX_NOTICE, MAX_TITLE, Tile, TileIndex};
+use wisp_plugin_api::{ClockFace, ClockInput, MAX_NOTICE, MAX_TITLE, Tile, TileIndex};
 
 const KEY_LEN: usize = "plugin:".len() + wisp_plugin_api::MAX_ID + 1 + wisp_plugin_api::MAX_SECTION_ID;
 
@@ -139,7 +139,8 @@ struct Changes {
     views: BTreeMap<wisp_plugin_api::Section, (Revision, Option<Box<DockView>>)>,
     attention: BTreeMap<wisp_plugin_api::Section, bool>,
     icons: BTreeMap<u16, std::sync::Arc<Bitmap>>,
-    keys: Option<Box<[SectionKey]>>,
+    keys: Option<(Box<[SectionKey]>, bool)>,
+    clock: Option<(u64, Option<ClockFace>)>,
     launcher: Option<LauncherUpdate>,
     clear: bool,
     // --- Now tiles and notifications ---
@@ -154,6 +155,7 @@ impl Changes {
             || !self.attention.is_empty()
             || !self.icons.is_empty()
             || self.keys.is_some()
+            || self.clock.is_some()
             || !self.tiles.is_empty()
             || !self.notices.is_empty()
             || self.launcher.is_some()
@@ -506,6 +508,7 @@ impl Mailbox {
                     // The next connection can publish before the dock drains this.
                     state.changes.clear = true;
                     state.changes.views.clear();
+                    state.changes.clock = None;
                     state.changes.attention.clear();
                     state.changes.icons.clear();
                     state.changes.tiles.clear();
@@ -568,8 +571,19 @@ impl Mailbox {
         );
     }
 
-    fn sections(&self, keys: Box<[SectionKey]>) {
-        self.change(|state| state.changes.keys = Some(keys), || self.notify());
+    fn sections(&self, keys: Box<[SectionKey]>, clock: bool) {
+        self.change(|state| state.changes.keys = Some((keys, clock)), || self.notify());
+    }
+
+    fn clock(&self, generation: u64, face: Option<ClockFace>) {
+        self.change(
+            |state| {
+                state.ready = true;
+                state.failure = None;
+                state.changes.clock = Some((generation, face));
+            },
+            || self.notify(),
+        );
     }
 
     // --- Now tiles and notifications ---
@@ -659,6 +673,7 @@ pub(crate) struct Host {
     sections: Vec<Slots>,
     /// A fixed view for screenshots, shown without a companion.
     still: BTreeMap<SectionKey, View>,
+    pub(crate) still_clock: Option<ClockFace>,
     still_icons: BTreeMap<(Id, u16), std::sync::Arc<Bitmap>>,
     environment: Option<wisp_plugin_api::Environment>,
     failed_starts: BTreeSet<Id>,
@@ -669,6 +684,16 @@ pub(crate) struct Host {
     still_tiles: Vec<TileEntry>,
     /// The latest launcher rows from each plugin, waiting for the launcher.
     launcher: BTreeMap<Id, LauncherUpdate>,
+}
+
+/// Workers arrive in plugin ID order. A pending manifest can still take precedence.
+fn clock_owner(plugins: impl IntoIterator<Item = (Id, Option<bool>)>) -> Option<Id> {
+    for (id, clock) in plugins {
+        if clock? {
+            return Some(id);
+        }
+    }
+    None
 }
 
 impl Host {
@@ -703,6 +728,7 @@ impl Host {
         mut start: impl FnMut(&Path, Id) -> Option<Worker>,
         data: impl FnOnce() -> std::path::PathBuf,
     ) -> bool {
+        let old_face = self.clock_face().cloned();
         let mut ids = enabled_ids(config).peekable();
         let wanted: Vec<_> = if ids.peek().is_none() || off() {
             Vec::new()
@@ -742,7 +768,7 @@ impl Host {
                 }
             }
         }
-        len != self.sections.len()
+        len != self.sections.len() || old_face.as_ref() != self.clock_face()
     }
 
     pub(crate) fn has_workers(&self) -> bool {
@@ -765,6 +791,7 @@ impl Host {
     }
 
     pub(crate) fn take_updates(&mut self, hwnd: HWND) -> (bool, bool) {
+        let old_face = self.clock_face().cloned();
         self.closing.retain(|_, worker| !worker.finished());
         self.waiting.retain(|id, root| {
             if self.closing.contains_key(id) {
@@ -803,12 +830,17 @@ impl Host {
                     || !worker.icons.is_empty()
                     || !worker.tiles.is_empty();
                 worker.views.clear();
+                worker.clock = None;
                 worker.attention.clear();
                 worker.icons.clear();
                 worker.tiles.clear();
             }
-            if let Some(keys) = changes.keys {
+            if let Some((keys, clock)) = changes.keys {
                 worker.keys = keys;
+                worker.clock_declared = Some(clock);
+            }
+            if let Some(clock) = changes.clock {
+                worker.clock = Some(clock);
             }
             changed |= !changes.icons.is_empty();
             worker.icons.extend(changes.icons);
@@ -884,7 +916,34 @@ impl Host {
                 None => self.launcher.remove(&id),
             };
         }
-        (changed, layout)
+        (changed || old_face.as_ref() != self.clock_face(), layout)
+    }
+
+    fn clock_worker(&self) -> Option<(Id, &Worker)> {
+        let id = clock_owner(self.workers.iter().map(|(&id, worker)| (id, worker.clock_declared)))?;
+        Some((id, &self.workers[&id]))
+    }
+
+    pub(crate) fn clock_face(&self) -> Option<&ClockFace> {
+        self.still_clock
+            .as_ref()
+            .or_else(|| self.clock_worker()?.1.clock.as_ref()?.1.as_ref())
+    }
+
+    pub(crate) fn clock_target(&self) -> Option<(Id, u64)> {
+        let (id, worker) = self.clock_worker()?;
+        Some((id, worker.clock.as_ref()?.0))
+    }
+
+    pub(crate) fn clock_activate(&self, input: ClockInput) -> bool {
+        let Some((_, worker)) = self.clock_worker() else {
+            return false;
+        };
+        let Some((generation, _)) = worker.clock else {
+            return false;
+        };
+        worker.clock_activate(generation, input);
+        true
     }
 
     // --- Now tiles and notifications ---
@@ -1039,7 +1098,8 @@ impl Host {
     }
 
     pub(crate) fn has_attention(&self) -> bool {
-        self.workers.values().any(|worker| !worker.attention.is_empty())
+        self.clock_face().is_some_and(|face| face.attention)
+            || self.workers.values().any(|worker| !worker.attention.is_empty())
     }
 
     pub(crate) fn acknowledge(&mut self, id: SectionKey) -> bool {
@@ -1401,6 +1461,39 @@ mod tests {
         assert!(!limit.allow(start + std::time::Duration::from_secs(9)));
         assert!(limit.allow(start + std::time::Duration::from_secs(10)));
         assert!(!limit.allow(start + std::time::Duration::from_secs(10)));
+    }
+
+    #[test]
+    fn clock_owner_uses_the_first_declared_id() {
+        let a = Id::parse("a@wisp").unwrap();
+        let b = Id::parse("b@wisp").unwrap();
+        assert_eq!(clock_owner([(a, Some(true)), (b, Some(true))]), Some(a));
+        assert_eq!(clock_owner([(a, Some(false)), (b, Some(true))]), Some(b));
+        assert_eq!(clock_owner([(a, None), (b, Some(true))]), None);
+        assert_eq!(clock_owner([(a, Some(false))]), None);
+    }
+
+    #[test]
+    fn clock_mailbox_keeps_the_latest_face_and_resets_at_disconnect() {
+        let mailbox = Mailbox::new(HWND::default());
+        let face = ClockFace {
+            attention: true,
+            ..ClockFace::default()
+        };
+        mailbox.clock(1, Some(face.clone()));
+        mailbox.clock(1, None);
+        assert_eq!(mailbox.take_updates().clock, Some((1, None)));
+
+        mailbox.clock(1, Some(face.clone()));
+        mailbox.publish(Update::Clear);
+        let changes = mailbox.take_updates();
+        assert!(changes.clear && changes.clock.is_none());
+
+        mailbox.publish(Update::Clear);
+        mailbox.clock(2, Some(face.clone()));
+        let changes = mailbox.take_updates();
+        assert!(changes.clear);
+        assert_eq!(changes.clock, Some((2, Some(face))));
     }
 
     #[test]

@@ -335,6 +335,35 @@ fn route() -> impl Strategy<Value = Route> {
         (number(), text::<MAX_QUERY>()).prop_map(|(id, text)| Route::Query { id, text }),
         (number(), any::<bool>(), launcher_items()).prop_map(|(id, done, items)| Route::Results { id, done, items }),
         (number(), any::<u16>()).prop_map(|(id, action)| Route::OpenResult { id, action }),
+        (
+            number(),
+            proptest::option::of(
+                (
+                    proptest::option::of(text()),
+                    proptest::option::of(text()),
+                    proptest::option::of(0..=PROGRESS_STEPS),
+                    any::<bool>(),
+                )
+                    .prop_map(|(text, caption, progress, attention)| ClockFace {
+                        text,
+                        caption,
+                        progress,
+                        attention
+                    })
+            )
+        )
+            .prop_map(|(revision, face)| Route::ClockView { revision, face }),
+        (
+            number(),
+            prop_oneof![
+                Just(ClockInput::Click),
+                any::<i16>()
+                    .prop_filter_map("nonzero notches", NonZeroI16::new)
+                    .prop_map(ClockInput::Scroll),
+            ]
+        )
+            .prop_map(|(id, input)| Route::ClockActivate { id, input }),
+        (number(), any::<bool>()).prop_map(|(id, accepted)| Route::ClockActivated { id, accepted }),
     ]
 }
 
@@ -469,10 +498,46 @@ fn every_route_fits_on_a_one_megabyte_stack() {
             update_routes(&mut host, &mut plugin, id);
             tile_routes(&mut host, &mut plugin, id);
             launcher_routes(&mut host, &mut plugin, id);
+            clock_routes(&mut host, &mut plugin, id);
         })
         .unwrap()
         .join()
         .unwrap();
+
+    fn clock_routes(host: &mut Host, plugin: &mut Plugin, plugin_id: PluginId) {
+        assert!(host.clock_activate(ClockInput::Click, 0, UNTIL).unwrap().is_none());
+        let face = ClockFace {
+            text: Some(Text::new(&"8".repeat(MAX_CLOCK_TEXT)).unwrap()),
+            caption: Some(Text::new(&"x".repeat(MAX_CLOCK_CAPTION)).unwrap()),
+            progress: Some(PROGRESS_STEPS),
+            attention: true,
+        };
+        let view = plugin.clock_view(Some(face.clone())).unwrap();
+        assert!(matches!(receive_host(host, &view), HostEvent::Clock(Some(got)) if got == face));
+        assert!(matches!(
+            host.received(GENERATION, 0, round_trip(&view)),
+            Err(Error::State)
+        ));
+        let clear = plugin.clock_view(None).unwrap();
+        assert!(matches!(receive_host(host, &clear), HostEvent::Clock(None)));
+
+        for input in [ClockInput::Click, ClockInput::Scroll(NonZeroI16::MIN)] {
+            let activate = host.clock_activate(input, 0, UNTIL).unwrap().unwrap();
+            let PluginEvent::ClockActivate { id, input: got } = receive_plugin(plugin, plugin_id, &activate) else {
+                panic!("expected clock activation");
+            };
+            assert_eq!(got, input);
+            assert!(host.clock_activate(input, 0, UNTIL).unwrap().is_none());
+            assert!(matches!(
+                host.received(GENERATION, 0, Message::V01(Route::ShortcutDone { id })),
+                Err(Error::State)
+            ));
+            let reply = plugin.reply(0, id, true).unwrap();
+            assert!(
+                matches!(receive_host(host, &reply), HostEvent::Replied(lifecycle::Disposition::Replied(got)) if got == id)
+            );
+        }
+    }
 
     fn dock_routes(host: &mut Host, plugin: &mut Plugin, id: PluginId, revision: Revision) {
         let activate = host.activate(revision, u16::MAX, 0, UNTIL).unwrap().unwrap();
@@ -925,7 +990,7 @@ fn richer_setting_kinds_and_shortcuts_have_bounded_routes() {
         assert_eq!(decode(&frame[..len]), Ok(message));
         frame[HEADER + 2..HEADER + 10].fill(0);
         assert_eq!(decode(&frame[..len]), Err(Error::Number));
-        frame[HEADER + 1] = 20;
+        frame[HEADER + 1] = u8::MAX;
         assert_eq!(decode(&frame[..len]), Err(Error::Tag));
     }
 }
@@ -1256,4 +1321,47 @@ fn checked_and_disabled_menu_items_have_independent_activation() {
     let view = DockView::new(Text::new("Playback").unwrap(), buttons, menu).unwrap();
     assert!(!view.has_action(Action::Plugin(1)));
     assert!(view.has_action(Action::Plugin(2)));
+}
+
+#[test]
+fn clock_wire_validates_progress_and_notches() {
+    let mut frame = [0; 32];
+    let view = |progress| {
+        Message::V01(Route::ClockView {
+            revision: Number::MIN,
+            face: Some(ClockFace {
+                progress: Some(progress),
+                ..ClockFace::default()
+            }),
+        })
+    };
+    assert_eq!(encode(&view(PROGRESS_STEPS + 1), &mut frame), Err(Error::Number));
+    let len = encode(&view(PROGRESS_STEPS), &mut frame).unwrap();
+    assert_eq!(frame[HEADER + 1], 20);
+    frame[len - 3..len - 1].copy_from_slice(&(PROGRESS_STEPS + 1).to_le_bytes());
+    assert_eq!(decode(&frame[..len]), Err(Error::Number));
+
+    let len = encode(
+        &Message::V01(Route::ClockActivate {
+            id: Number::MIN,
+            input: ClockInput::Scroll(NonZeroI16::MIN),
+        }),
+        &mut frame,
+    )
+    .unwrap();
+    assert_eq!(frame[HEADER + 1], 21);
+    frame[len - 2..len].fill(0);
+    assert_eq!(decode(&frame[..len]), Err(Error::Number));
+
+    let len = encode(
+        &Message::V01(Route::ClockActivated {
+            id: Number::MIN,
+            accepted: true,
+        }),
+        &mut frame,
+    )
+    .unwrap();
+    assert_eq!(frame[HEADER + 1], 22);
+    frame[len - 1] = 2;
+    assert_eq!(decode(&frame[..len]), Err(Error::Tag));
 }

@@ -97,6 +97,25 @@ pub fn tray() -> Vec<Icon> {
         .collect()
 }
 
+/// The Focus Timer's clock in the running and finished capture states.
+pub fn clock_face(state: Option<&str>) -> Option<wisp_plugin_api::ClockFace> {
+    use wisp_plugin_api::{ClockFace, Text};
+
+    match state? {
+        "clock-running" => Some(ClockFace {
+            text: Text::new("4:58").ok(),
+            progress: Some(640),
+            ..ClockFace::default()
+        }),
+        "clock-done" => Some(ClockFace {
+            caption: Text::new("Time's up").ok(),
+            attention: true,
+            ..ClockFace::default()
+        }),
+        _ => None,
+    }
+}
+
 /// A plugin Now tile, as a running companion would show it.
 pub fn now_tile() -> Option<crate::plugins::TileEntry> {
     use wisp_plugin_api::{Icon, Text, Tile, TileIndex, TileState};

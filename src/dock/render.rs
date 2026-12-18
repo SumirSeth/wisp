@@ -2557,17 +2557,45 @@ fn draw_status(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
                     }
                 }
                 Part::Clock => {
-                    brush.SetColor(&p.text);
+                    let face = frame.plugins.clock_face();
+                    if face.is_some_and(|face| face.attention) {
+                        tile(target, frame, left, right, &attention_tile_color(p, 1.0, 1.0));
+                    }
+                    let clock_text = face.and_then(|face| face.text.as_ref());
+                    let time = clock_text.map_or(status.time.as_str(), wisp_plugin_api::Text::as_str);
+                    brush.SetColor(if clock_text.is_some() { &p.accent } else { &p.text });
                     if frame.edge.vertical()
                         && let Some(side_time) = formats.side_time.get()
                     {
                         // The side dock keeps only the time, centered in its thin band.
                         let area = rect(left, 14.0 * frame.layout_scale, right, 42.0 * frame.layout_scale);
-                        text(rt, brush, side_time, &status.time, area);
+                        text(rt, brush, side_time, time, area);
                     } else {
-                        text(rt, brush, &formats.time, &status.time, upper);
-                        brush.SetColor(&p.subtext);
-                        text(rt, brush, &formats.value, &status.date, lower);
+                        text(rt, brush, &formats.time, time, upper);
+                        if let Some(progress) = face.and_then(|face| face.progress) {
+                            // A line under the countdown that shrinks to nothing.
+                            let scale = frame.layout_scale;
+                            let middle = (left + right) / 2.0;
+                            let half = 23.0 * scale;
+                            let thick = frame.snap(2.0 * scale).max(frame.hairline());
+                            let top = frame.snap((lower.top + lower.bottom) / 2.0 - thick / 2.0);
+                            let track = rect(frame.snap(middle - half), top, frame.snap(middle + half), top + thick);
+                            brush.SetColor(&D2D1_COLOR_F { a: 0.16, ..p.text });
+                            rt.FillRoundedRectangle(&rounded(track, thick / 2.0), brush);
+                            let fraction = f32::from(progress) / f32::from(wisp_plugin_api::PROGRESS_STEPS);
+                            let end = track.left + (track.right - track.left) * fraction;
+                            brush.SetColor(&p.accent);
+                            rt.FillRoundedRectangle(
+                                &rounded(rect(track.left, track.top, end, track.bottom), thick / 2.0),
+                                brush,
+                            );
+                        } else {
+                            brush.SetColor(&p.subtext);
+                            let caption = face
+                                .and_then(|face| face.caption.as_ref())
+                                .map_or(status.date.as_str(), wisp_plugin_api::Text::as_str);
+                            text(rt, brush, &formats.value, caption, lower);
+                        }
                     }
                 }
                 Part::Chevron | Part::Tray(_) | Part::Plugin(..) => {}

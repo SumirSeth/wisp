@@ -1,8 +1,8 @@
 use core::num::NonZeroI16;
 
 use crate::{
-    DockView, Environment, Error, IconImage, MAX_NOTICE, MAX_QUERY, MAX_SECTIONS, MAX_TILES, MAX_TITLE, Message,
-    Number, PluginId, Route, Section, Settings, Text, Tile, TileIndex,
+    ClockFace, ClockInput, DockView, Environment, Error, IconImage, MAX_NOTICE, MAX_QUERY, MAX_SECTIONS, MAX_TILES,
+    MAX_TITLE, Message, Number, PluginId, Route, Section, Settings, Text, Tile, TileIndex,
 };
 
 pub type Tick = u64;
@@ -28,6 +28,7 @@ pub struct TileRevision {
 enum Target {
     Section(Section),
     Tile(TileIndex),
+    Clock,
 }
 
 // --- end Now tiles and notifications ---
@@ -64,6 +65,7 @@ pub struct Host {
     phase: HostPhase,
     revisions: [Option<Number>; MAX_SECTIONS],
     tiles: [Option<Number>; MAX_TILES],
+    clock: Option<Number>,
     /// The newest launcher query, whose results and actions are accepted.
     launcher: Option<Number>,
 }
@@ -71,6 +73,7 @@ pub struct Host {
 #[allow(clippy::large_enum_variant)] // The embedded wire view stays on the stack.
 pub enum HostEvent {
     Initialized,
+    Clock(Option<ClockFace>),
     View(Revision, Option<DockView>),
     Replied(Disposition),
     Attention(Section, bool),
@@ -92,6 +95,7 @@ impl Host {
             phase: HostPhase::Starting(until),
             revisions: [None; MAX_SECTIONS],
             tiles: [None; MAX_TILES],
+            clock: None,
             launcher: None,
         }
     }
@@ -226,7 +230,30 @@ impl Host {
             Route::TileActivated { tile, id, .. } => {
                 HostEvent::Replied(self.finish_request(id, Some(Target::Tile(tile)))?)
             }
-            Route::ShortcutDone { id } => HostEvent::Replied(self.finish_request(id, None)?),
+            Route::ClockView { revision, face } if initialized => {
+                if self.clock.is_some_and(|current| revision <= current) {
+                    return Err(Error::State);
+                }
+                self.clock = Some(revision);
+                if matches!(self.phase, HostPhase::FirstView(_)) {
+                    self.phase = HostPhase::Ready { pending: None };
+                }
+                HostEvent::Clock(face)
+            }
+            Route::ClockActivated { id, .. } => HostEvent::Replied(self.finish_request(id, Some(Target::Clock))?),
+            Route::ShortcutDone { id }
+                if !matches!(
+                    self.phase,
+                    HostPhase::Ready {
+                        pending: Some(Request {
+                            target: Target::Clock,
+                            ..
+                        }),
+                    }
+                ) =>
+            {
+                HostEvent::Replied(self.finish_request(id, None)?)
+            }
             // --- end Now tiles and notifications ---
             Route::Attention { section, active }
                 if matches!(self.phase, HostPhase::Ready { .. }) && self.revisions[section.index()].is_some() =>
@@ -334,19 +361,17 @@ impl Host {
         if !matches!(self.phase, HostPhase::Ready { pending: None }) {
             return Ok(None);
         }
-        if now >= until {
-            return Err(Error::Deadline);
-        }
-        let id = self.next;
-        self.next = id.checked_add(1).ok_or(Error::Number)?;
-        self.phase = HostPhase::Ready {
-            pending: Some(Request {
-                target: Target::Section(Section::FIRST),
-                id,
-                until,
-            }),
-        };
+        let id = self.start_request(Target::Section(Section::FIRST), now, until)?;
         Ok(Some(Message::V01(Route::Shortcut { id, shortcut })))
+    }
+
+    /// Sends input once a companion has announced its clock, including a cleared face.
+    pub fn clock_activate(&mut self, input: ClockInput, now: Tick, until: Tick) -> Result<Option<Message>, Error> {
+        if self.clock.is_none() || !matches!(self.phase, HostPhase::Ready { pending: None }) {
+            return Ok(None);
+        }
+        let id = self.start_request(Target::Clock, now, until)?;
+        Ok(Some(Message::V01(Route::ClockActivate { id, input })))
     }
 
     fn request(
@@ -360,6 +385,7 @@ impl Host {
         let current = match target {
             Target::Section(section) => self.revisions[section.index()],
             Target::Tile(tile) => self.tiles[tile.index()],
+            Target::Clock => self.clock,
         };
         if !matches!(self.phase, HostPhase::Ready { pending: None })
             || generation != self.generation
@@ -367,6 +393,11 @@ impl Host {
         {
             return Ok(None);
         }
+        let id = self.start_request(target, now, until)?;
+        Ok(Some((id, number)))
+    }
+
+    fn start_request(&mut self, target: Target, now: Tick, until: Tick) -> Result<Number, Error> {
         if now >= until {
             return Err(Error::Deadline);
         }
@@ -375,7 +406,7 @@ impl Host {
         self.phase = HostPhase::Ready {
             pending: Some(Request { target, id, until }),
         };
-        Ok(Some((id, number)))
+        Ok(id)
     }
 
     /// Close is idempotent. A pending request leaves the machine exactly once.
@@ -409,6 +440,7 @@ pub struct Plugin {
     phase: PluginPhase,
     revisions: [Option<Number>; MAX_SECTIONS],
     tiles: [Option<Number>; MAX_TILES],
+    clock: Option<Number>,
     /// The newest launcher query, kept apart from dock request IDs.
     launcher_last: Option<Number>,
 }
@@ -416,6 +448,10 @@ pub struct Plugin {
 #[allow(clippy::large_enum_variant)] // Keeps the protocol usable without an allocator.
 pub enum PluginEvent {
     Initialize(Number),
+    ClockActivate {
+        id: Number,
+        input: ClockInput,
+    },
     Settings(Settings),
     Environment(Environment),
     Activate {
@@ -461,6 +497,7 @@ impl Plugin {
             phase: PluginPhase::Handshake(until),
             revisions: [None; MAX_SECTIONS],
             tiles: [None; MAX_TILES],
+            clock: None,
             launcher_last: None,
         }
     }
@@ -539,6 +576,18 @@ impl Plugin {
                     current,
                 }
             }
+            Route::ClockActivate { id, input } if self.clock.is_some() && self.accepts_request(id) => {
+                self.begin_request(
+                    now,
+                    id,
+                    Request {
+                        target: Target::Clock,
+                        id,
+                        until,
+                    },
+                )?;
+                PluginEvent::ClockActivate { id, input }
+            }
             Route::Shortcut { id, shortcut } if self.accepts_request(id) => {
                 self.begin_request(
                     now,
@@ -584,6 +633,7 @@ impl Plugin {
         let current = match target {
             Target::Section(section) => self.revisions[section.index()],
             Target::Tile(tile) => self.tiles[tile.index()],
+            Target::Clock => self.clock,
         };
         if current.is_none() || !self.accepts_request(id) {
             return Err(Error::State);
@@ -615,7 +665,7 @@ impl Plugin {
         if now >= request.until {
             return Err(Error::Deadline);
         }
-        if request.id != id {
+        if request.id != id || request.target == Target::Clock {
             return Err(Error::State);
         }
         self.phase = PluginPhase::Ready { last, pending: None };
@@ -641,6 +691,7 @@ impl Plugin {
                 match request.target {
                     Target::Section(section) => Route::Activated { section, id, accepted },
                     Target::Tile(tile) => Route::TileActivated { tile, id, accepted },
+                    Target::Clock => Route::ClockActivated { id, accepted },
                 },
             ),
             _ => return Err(Error::State),
@@ -653,6 +704,25 @@ impl Plugin {
         }
         self.phase = next;
         Ok(Message::V01(message))
+    }
+
+    pub fn clock_view(&mut self, face: Option<ClockFace>) -> Result<Message, Error> {
+        if !matches!(self.phase, PluginPhase::Ready { .. }) {
+            return Err(Error::State);
+        }
+        if face
+            .as_ref()
+            .and_then(|face| face.progress)
+            .is_some_and(|value| value > crate::PROGRESS_STEPS)
+        {
+            return Err(Error::Number);
+        }
+        let revision = match self.clock {
+            Some(previous) => previous.checked_add(1).ok_or(Error::Number)?,
+            None => Number::MIN,
+        };
+        self.clock = Some(revision);
+        Ok(Message::V01(Route::ClockView { revision, face }))
     }
 
     pub fn view(&mut self, view: Option<DockView>) -> Result<Message, Error> {

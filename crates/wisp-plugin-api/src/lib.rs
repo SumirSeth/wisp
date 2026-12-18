@@ -714,6 +714,26 @@ impl Tile {
 
 // --- end Now tiles and notifications ---
 
+pub const MAX_CLOCK_TEXT: usize = 8;
+pub const MAX_CLOCK_CAPTION: usize = 16;
+
+/// The clock's two lines. Omitted text uses the clock's normal time and date.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ClockFace {
+    pub text: Option<Text<MAX_CLOCK_TEXT>>,
+    pub caption: Option<Text<MAX_CLOCK_CAPTION>>,
+    /// Replaces the date or caption with a line filled to this many of PROGRESS_STEPS.
+    pub progress: Option<u16>,
+    pub attention: bool,
+}
+
+/// Clock controls stay the same as the displayed face changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ClockInput {
+    Click,
+    Scroll(core::num::NonZeroI16),
+}
+
 /// A version-specific, closed set of messages.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Message {
@@ -820,6 +840,20 @@ pub enum Route {
     OpenResult {
         id: Number,
         action: u16,
+    },
+    /// Replaces the built-in clock face. None restores it without disabling input.
+    ClockView {
+        revision: Number,
+        face: Option<ClockFace>,
+    },
+    /// A click or wheel input on the built-in clock. Replied to with ClockActivated.
+    ClockActivate {
+        id: Number,
+        input: ClockInput,
+    },
+    ClockActivated {
+        id: Number,
+        accepted: bool,
     },
 }
 

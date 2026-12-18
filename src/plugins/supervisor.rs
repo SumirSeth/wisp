@@ -40,6 +40,7 @@ enum Event {
     Activate(Revision, u16),
     Interact(Revision, Interaction),
     Shortcut(u8),
+    Clock(u64, api::ClockInput),
     Received(u64, Message),
     Disconnected(u64),
     // --- Now tiles ---
@@ -73,6 +74,8 @@ pub(super) struct Worker {
     pub attention: BTreeSet<SectionKey>,
     pub icons: BTreeMap<u16, Arc<Bitmap>>,
     pub keys: Box<[SectionKey]>,
+    pub clock_declared: Option<bool>,
+    pub clock: Option<(u64, Option<api::ClockFace>)>,
     // --- Now tiles ---
     pub tiles: BTreeMap<api::TileIndex, TileView>,
     control: Arc<Control>,
@@ -232,24 +235,15 @@ impl Worker {
                                 .iter()
                                 .map(|section| SectionKey::new(id, &section.id).expect("validated section ID"))
                                 .collect();
-                            let section_count = keys.len();
-                            let tile_count = package.tiles.len();
-                            mailbox.sections(keys);
+                            mailbox.sections(keys, package.clock);
                             mailbox.set_name(&package.name);
-                            supervise(
-                                &package.path,
-                                id,
-                                &mailbox,
-                                &control,
-                                &receiver,
-                                (&package.settings, section_count, package.shortcuts.len(), tile_count),
-                                retry,
-                            );
+                            supervise(&package.path, id, &mailbox, &control, &receiver, &package, retry);
                         }
                         Ok::<(), String>(())
                     };
                     if let Err(error) = run() {
                         mailbox.fail(io::ErrorKind::InvalidData);
+                        mailbox.sections(Box::default(), false);
                         eprintln!("Plugin {}: {error}", id.as_str());
                     }
                     // A package edit can request a restart as soon as the
@@ -265,10 +259,16 @@ impl Worker {
             attention: BTreeSet::new(),
             icons: BTreeMap::new(),
             keys: Box::default(),
+            clock_declared: None,
+            clock: None,
             tiles: BTreeMap::new(),
             control,
             thread: Some(thread),
         })
+    }
+
+    pub fn clock_activate(&self, generation: u64, input: api::ClockInput) {
+        let _ = self.control.events.try_send(Event::Clock(generation, input));
     }
 
     pub fn update_settings(&self, settings: Option<&Values>) {
@@ -372,7 +372,7 @@ fn supervise(
     mailbox: &Mailbox,
     control: &Control,
     input: &Receiver<Event>,
-    context: (&[Setting], usize, usize, usize),
+    package: &manifest::Executable,
     retry: Duration,
 ) {
     let mut delay = retry;
@@ -385,7 +385,7 @@ fn supervise(
         }
         let started = Instant::now();
         mailbox.starting();
-        if let Err(error) = run(exe, id, mailbox, control, input, context, epoch)
+        if let Err(error) = run(exe, id, mailbox, control, input, package, epoch)
             && !control.stopping.is_set()
         {
             mailbox.fail(error.kind());
@@ -413,7 +413,7 @@ fn run(
     mailbox: &Mailbox,
     control: &Control,
     input: &Receiver<Event>,
-    context: (&[Setting], usize, usize, usize),
+    package: &manifest::Executable,
     epoch: u64,
 ) -> io::Result<()> {
     let started = Instant::now();
@@ -443,10 +443,11 @@ fn run(
         mailbox,
         input,
         control,
-        settings: context.0,
-        section_count: context.1,
-        shortcut_count: context.2,
-        tile_count: context.3,
+        settings: &package.settings,
+        section_count: package.sections.len(),
+        shortcut_count: package.shortcuts.len(),
+        tile_count: package.tiles.len(),
+        clock_declared: package.clock,
         connected: &connected,
         epoch,
     };
@@ -465,6 +466,7 @@ struct Connection<'a> {
     section_count: usize,
     shortcut_count: usize,
     tile_count: usize,
+    clock_declared: bool,
     connected: &'a AtomicBool,
     epoch: u64,
 }
@@ -479,6 +481,7 @@ impl Connection<'_> {
             let mut latest: BTreeMap<api::Section, (Revision, api::DockView)> = BTreeMap::new();
             let mut icons = BTreeSet::new();
             let mut interactions: VecDeque<(Revision, Interaction)> = VecDeque::new();
+            let mut clock_inputs = VecDeque::new();
             let mut initialized = false;
             let mut environment_sent = None;
             let mut checked = None;
@@ -543,6 +546,15 @@ impl Connection<'_> {
                         }
                     }
                 }
+                if host.deadline().is_none()
+                    && let Some(input) = clock_inputs.pop_front()
+                {
+                    let now = tick();
+                    let until = now.saturating_add(REQUEST.as_millis() as u64);
+                    if let Some(message) = host.clock_activate(input, now, until).map_err(io::Error::other)? {
+                        super::write_message(&message, &mut output)?;
+                    }
+                }
                 let deadline = host.deadline().map(|until| started + Duration::from_millis(until));
                 match receive(self.input, || self.control.stopping.is_set(), deadline)? {
                     Event::Disconnected(epoch) if epoch == self.epoch => return Err(io::ErrorKind::BrokenPipe.into()),
@@ -570,7 +582,7 @@ impl Connection<'_> {
                         let event = host.received(epoch, tick(), message).map_err(io::Error::other)?;
                         if matches!(
                             event,
-                            HostEvent::View(..) | HostEvent::Attention(..) | HostEvent::Tile(..)
+                            HostEvent::View(..) | HostEvent::Attention(..) | HostEvent::Tile(..) | HostEvent::Clock(..)
                         ) {
                             let now = Instant::now();
                             budget = (budget + now.duration_since(last_update).as_secs_f32() * 32.0).min(16.0) - 1.0;
@@ -603,6 +615,12 @@ impl Connection<'_> {
                                 }
                                 self.mailbox.icon(id, &image);
                             }
+                            HostEvent::Clock(face) => {
+                                if !self.clock_declared {
+                                    return Err(io::Error::new(io::ErrorKind::InvalidData, "undeclared clock"));
+                                }
+                                self.mailbox.clock(self.epoch, face);
+                            }
                             HostEvent::Initialized => initialized = true,
                             HostEvent::Replied(_) => {}
                             // --- Now tiles and notifications ---
@@ -613,6 +631,11 @@ impl Connection<'_> {
                                 self.mailbox.tile(revision, view);
                             }
                             HostEvent::Notify { title, body, action } => self.mailbox.notice(title, body, action),
+                        }
+                    }
+                    Event::Clock(epoch, input) if self.clock_declared && epoch == self.epoch => {
+                        if clock_inputs.len() < QUEUE {
+                            clock_inputs.push_back(input);
                         }
                     }
                     Event::Interact(revision, interaction) => {
@@ -729,6 +752,7 @@ default = true
                 section_count: 1,
                 shortcut_count: 1,
                 tile_count: 1,
+                clock_declared: false,
                 connected: &connected,
                 epoch: 1,
             };
@@ -838,6 +862,7 @@ default = true
             section_count: 2,
             shortcut_count: 0,
             tile_count: 2,
+            clock_declared: false,
             connected: &connected,
             epoch: 1,
         };
@@ -907,6 +932,7 @@ default = true
             section_count: 1,
             shortcut_count: 0,
             tile_count: 1,
+            clock_declared: false,
             connected: &connected,
             epoch: 1,
         };

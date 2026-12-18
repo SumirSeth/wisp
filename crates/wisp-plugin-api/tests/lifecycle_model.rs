@@ -5,7 +5,7 @@
 use stateright::{Checker, Model, Property};
 use std::collections::VecDeque;
 use wisp_plugin_api::{
-    Message, Number, PluginId, Route,
+    ClockInput, Message, Number, PluginId, Route,
     lifecycle::{Disposition, Host, HostEvent, Plugin, PluginEvent, Revision},
 };
 
@@ -19,6 +19,9 @@ enum Packet {
     View(Number),
     Call(Number, Number),
     Ack(Number),
+    ClockView(Number),
+    ClockCall(Number, ClockInput),
+    ClockAck(Number),
 }
 
 impl Packet {
@@ -40,6 +43,9 @@ impl Packet {
                 revision,
                 action: 1,
             },
+            Self::ClockView(revision) => Route::ClockView { revision, face: None },
+            Self::ClockCall(id, input) => Route::ClockActivate { id, input },
+            Self::ClockAck(id) => Route::ClockActivated { id, accepted: true },
             Self::Ack(id) => Route::Activated {
                 section: wisp_plugin_api::Section::FIRST,
                 id,
@@ -69,6 +75,9 @@ impl Packet {
                 id,
                 accepted: true,
             } => Self::Ack(id),
+            Route::ClockView { revision, face: None } => Self::ClockView(revision),
+            Route::ClockActivate { id, input } => Self::ClockCall(id, input),
+            Route::ClockActivated { id, accepted: true } => Self::ClockAck(id),
             _ => panic!("unexpected fixture route"),
         }
     }
@@ -91,6 +100,12 @@ enum Child {
     Crashed,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Seen {
+    Section(Revision),
+    Clock,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 struct State {
     generation: u64,
@@ -106,7 +121,7 @@ struct State {
     to_plugin: VecDeque<Envelope>,
     reply: Option<Number>,
     may_publish: bool,
-    seen: Option<Revision>,
+    seen: Option<Seen>,
     requests: [Request; 2],
     invalid_application: bool,
     duplicate_terminal: bool,
@@ -166,12 +181,17 @@ enum Step {
 }
 
 #[derive(Clone, Copy)]
-enum Scenario {
+enum ScenarioKind {
     Faults,
     Healthy,
     Closing,
     HungStartup,
     HungRequest,
+}
+
+struct Scenario {
+    kind: ScenarioKind,
+    clock: Option<ClockInput>,
 }
 
 impl Model for Scenario {
@@ -180,16 +200,16 @@ impl Model for Scenario {
 
     fn init_states(&self) -> Vec<State> {
         let mut state = State::default();
-        if !matches!(self, Self::Faults) {
+        if !matches!(self.kind, ScenarioKind::Faults) {
             state.enable();
         }
-        match self {
-            Self::Closing => state.close(),
-            Self::HungStartup => {
+        match self.kind {
+            ScenarioKind::Closing => state.close(),
+            ScenarioKind::HungStartup => {
                 state = self.next_state(&state, Step::Connect).unwrap();
                 state = self.next_state(&state, Step::Hang).unwrap();
             }
-            Self::HungRequest => {
+            ScenarioKind::HungRequest => {
                 for step in [
                     Step::Connect,
                     Step::DeliverToPlugin,
@@ -209,11 +229,11 @@ impl Model for Scenario {
     }
 
     fn actions(&self, state: &State, actions: &mut Vec<Step>) {
-        if state.enabled && matches!(self, Self::HungStartup | Self::HungRequest) {
+        if state.enabled && matches!(self.kind, ScenarioKind::HungStartup | ScenarioKind::HungRequest) {
             actions.push(Step::Deadline);
             return;
         }
-        if matches!(self, Self::Faults) && state.resources == 0 && state.generation < LIMIT as u64 {
+        if matches!(self.kind, ScenarioKind::Faults) && state.resources == 0 && state.generation < LIMIT as u64 {
             actions.push(Step::Enable);
         }
         if let Some(&(generation, _)) = state.to_plugin.front()
@@ -249,7 +269,7 @@ impl Model for Scenario {
         {
             actions.push(Step::Click);
         }
-        if matches!(self, Self::Faults) {
+        if matches!(self.kind, ScenarioKind::Faults) {
             if state.child == Some(Child::Running) {
                 actions.push(Step::Crash);
                 actions.push(Step::Hang);
@@ -284,7 +304,9 @@ impl Model for Scenario {
                     let plugin = state.plugin.as_mut().unwrap();
                     let event = plugin.received(state.now, state.now + 2, ID, packet.wire()).unwrap();
                     state.reply = Some(match event {
-                        PluginEvent::Initialize(id) | PluginEvent::Activate { id, .. } => id,
+                        PluginEvent::Initialize(id)
+                        | PluginEvent::Activate { id, .. }
+                        | PluginEvent::ClockActivate { id, .. } => id,
                         PluginEvent::Settings(_)
                         | PluginEvent::Environment(_)
                         | PluginEvent::Scroll { .. }
@@ -304,7 +326,13 @@ impl Model for Scenario {
                 state.may_publish |= id == Number::MIN;
             }
             Step::Publish => {
-                let route = state.plugin.as_mut().unwrap().view(None).unwrap();
+                let plugin = state.plugin.as_mut().unwrap();
+                let route = if self.clock.is_some() {
+                    plugin.clock_view(None)
+                } else {
+                    plugin.view(None)
+                }
+                .unwrap();
                 state.to_host.push_back((generation, Packet::from_wire(route)));
                 state.may_publish = false;
             }
@@ -317,7 +345,8 @@ impl Model for Scenario {
                 {
                     state.invalid_application |= !state.enabled || from != generation;
                     match event {
-                        HostEvent::View(revision, _) => state.seen = Some(revision),
+                        HostEvent::View(revision, _) => state.seen = Some(Seen::Section(revision)),
+                        HostEvent::Clock(_) => state.seen = Some(Seen::Clock),
                         HostEvent::Replied(outcome) => state.terminal(from, outcome),
                         HostEvent::Initialized => {}
                         HostEvent::Attention(..)
@@ -328,16 +357,17 @@ impl Model for Scenario {
                 }
             }
             Step::Click => {
-                let revision = state.seen.unwrap();
-                let route = state
-                    .host
-                    .as_mut()
-                    .unwrap()
-                    .activate(revision, 1, state.now, state.now + 2)
-                    .unwrap()
-                    .unwrap();
+                let host = state.host.as_mut().unwrap();
+                let route = match state.seen.unwrap() {
+                    Seen::Clock => host.clock_activate(self.clock.unwrap(), state.now, state.now + 2),
+                    Seen::Section(revision) => host.activate(revision, 1, state.now, state.now + 2),
+                }
+                .unwrap()
+                .unwrap();
                 let packet = Packet::from_wire(route);
-                let Packet::Call(id, _) = packet else { unreachable!() };
+                let (Packet::Call(id, _) | Packet::ClockCall(id, _)) = packet else {
+                    unreachable!()
+                };
                 state.requests[generation as usize - 1] = Request::Pending(id);
                 state.to_plugin.push_back((generation, packet));
             }
@@ -366,8 +396,8 @@ impl Model for Scenario {
     }
 
     fn properties(&self) -> Vec<Property<Self>> {
-        match self {
-            Self::Faults => vec![
+        match self.kind {
+            ScenarioKind::Faults => vec![
                 Property::always("an old or disabled generation never applies", |_, s: &State| {
                     !s.invalid_application
                 }),
@@ -406,17 +436,17 @@ impl Model for Scenario {
                         .any(|v| matches!(v, Request::Done(Disposition::Canceled(_))))
                 }),
             ],
-            Self::Healthy => vec![Property::eventually("healthy boot reaches ready", |_, s: &State| {
+            ScenarioKind::Healthy => vec![Property::eventually("healthy boot reaches ready", |_, s: &State| {
                 s.seen.is_some()
             })],
-            Self::HungStartup => vec![Property::eventually("hung startup reaches cleanup", |_, s: &State| {
+            ScenarioKind::HungStartup => vec![Property::eventually("hung startup reaches cleanup", |_, s: &State| {
                 s.resources == 0
             })],
-            Self::HungRequest => vec![Property::eventually(
+            ScenarioKind::HungRequest => vec![Property::eventually(
                 "hung action times out and reaches cleanup",
                 |_, s: &State| s.resources == 0 && matches!(s.requests[0], Request::Done(Disposition::TimedOut(_))),
             )],
-            Self::Closing => vec![Property::eventually("closing reaches cleanup", |_, s: &State| {
+            ScenarioKind::Closing => vec![Property::eventually("closing reaches cleanup", |_, s: &State| {
                 s.resources == 0
             })],
         }
@@ -425,18 +455,24 @@ impl Model for Scenario {
 
 #[test]
 fn model_checks_interleavings_and_progress() {
-    for scenario in [
-        Scenario::Faults,
-        Scenario::Healthy,
-        Scenario::Closing,
-        Scenario::HungStartup,
-        Scenario::HungRequest,
+    for kind in [
+        ScenarioKind::Faults,
+        ScenarioKind::Healthy,
+        ScenarioKind::Closing,
+        ScenarioKind::HungStartup,
+        ScenarioKind::HungRequest,
     ] {
-        let checker = scenario.checker().spawn_bfs().join();
-        checker.assert_properties();
-        eprintln!(
-            "Plugin lifecycle model explored {} unique states",
-            checker.unique_state_count()
-        );
+        for clock in [
+            None,
+            Some(ClockInput::Click),
+            Some(ClockInput::Scroll(core::num::NonZeroI16::MIN)),
+        ] {
+            let checker = Scenario { kind, clock }.checker().spawn_bfs().join();
+            checker.assert_properties();
+            eprintln!(
+                "Plugin lifecycle model explored {} unique states",
+                checker.unique_state_count()
+            );
+        }
     }
 }

@@ -700,6 +700,7 @@ struct State {
     /// Cities the clock's card shows the time in.
     clock_zones: Vec<String>,
     plugin_wheel: Option<(logic::Part, i32)>,
+    clock_wheel: Option<((crate::plugins::Id, u64), i32)>,
     /// The window list above the hovered app icon: which slot it belongs to,
     /// its rows and their windows, and the row under the pointer.
     windows: HWND,
@@ -1150,6 +1151,7 @@ impl Dock {
             card_hover: None,
             clock_zones: Vec::new(),
             plugin_wheel: None,
+            clock_wheel: None,
             windows: HWND::default(),
             windows_renderer: render::Renderer::new()?,
             name_hook: HWINEVENTHOOK::default(),
@@ -1947,6 +1949,9 @@ impl Dock {
                     .map(logic::Part::Tray),
                 _ => None,
             };
+            if mock::on() {
+                s.plugins.still_clock = mock::clock_face(hover_part);
+            }
             // "flyout" opens the flyout, "flyout2" also hovers its third icon.
             s.held_flyout = hover_part
                 .and_then(|part| part.strip_prefix("flyout"))
@@ -3980,6 +3985,7 @@ impl State {
                 }
                 return;
             }
+            logic::Part::Clock if self.plugins.clock_activate(wisp_plugin_api::ClockInput::Click) => return,
             // The clock opens Notifications on every edge, just like the taskbar.
             logic::Part::Clock => "ms-actioncenter:",
         };
@@ -4007,6 +4013,23 @@ impl State {
                 let _ = InvalidateRect(Some(self.hwnd), None, false);
             }
         }
+    }
+
+    fn wheel_clock(&mut self, delta: i16) -> bool {
+        let previous = self.clock_wheel.take();
+        let Some(target) = self.plugins.clock_target() else {
+            return false;
+        };
+        let rest = previous
+            .filter(|(owner, _)| *owner == target)
+            .map_or(0, |(_, rest)| rest);
+        let travel = rest + i32::from(delta);
+        let notch = WHEEL_DELTA as i32;
+        if let Some(steps) = std::num::NonZeroI16::new((travel / notch) as i16) {
+            self.plugins.clock_activate(wisp_plugin_api::ClockInput::Scroll(steps));
+        }
+        self.clock_wheel = Some((target, travel % notch));
+        true
     }
 
     fn wheel_plugin(&mut self, target: Option<logic::Part>, delta: i16) -> bool {
@@ -5182,6 +5205,9 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
                     let _ = ScreenToClient(hwnd, &mut point);
                     let client = point_lparam(point);
                     let part = s.hit_part(client);
+                    if part == Some(logic::Part::Clock) && s.wheel_clock(delta) {
+                        return LRESULT(0);
+                    }
                     if s.wheel_plugin(part, delta) {
                         return LRESULT(0);
                     }

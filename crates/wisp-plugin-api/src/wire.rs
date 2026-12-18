@@ -81,6 +81,9 @@ pub fn decode(frame: &[u8]) -> Result<Message, Error> {
         17 => input.decode_query(route),
         18 => input.decode_results(route),
         19 => input.decode_open_result(route),
+        20 => input.decode_clock_view(route),
+        21 => input.decode_clock_activate(route),
+        22 => input.decode_clock_activated(route),
         _ => return Err(Error::Tag),
     }?;
     if !input.0.is_empty() {
@@ -218,6 +221,24 @@ pub fn encode(message: &Message, frame: &mut [u8]) -> Result<usize, Error> {
             output.byte(19)?;
             output.number(*id)?;
             output.put(&action.to_le_bytes())?;
+        }
+        Route::ClockView { revision, face } => {
+            output.byte(20)?;
+            output.number(*revision)?;
+            output.byte(u8::from(face.is_some()))?;
+            if let Some(face) = face {
+                output.clock_face(face)?;
+            }
+        }
+        Route::ClockActivate { id, input } => {
+            output.byte(21)?;
+            output.number(*id)?;
+            output.clock_input(*input)?;
+        }
+        Route::ClockActivated { id, accepted } => {
+            output.byte(22)?;
+            output.number(*id)?;
+            output.byte(u8::from(*accepted))?;
         }
     }
     header.copy_from_slice(&(output.written as u32).to_le_bytes());
@@ -427,6 +448,62 @@ impl<'a> Input<'a> {
             action: self.short()?,
         };
         Ok(())
+    }
+
+    #[inline(never)]
+    fn decode_clock_view(&mut self, route: &mut Route) -> Result<(), Error> {
+        *route = Route::ClockView {
+            revision: self.number()?,
+            face: if self.boolean()? {
+                Some(self.clock_face()?)
+            } else {
+                None
+            },
+        };
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn decode_clock_activate(&mut self, route: &mut Route) -> Result<(), Error> {
+        *route = Route::ClockActivate {
+            id: self.number()?,
+            input: self.clock_input()?,
+        };
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn decode_clock_activated(&mut self, route: &mut Route) -> Result<(), Error> {
+        *route = Route::ClockActivated {
+            id: self.number()?,
+            accepted: self.boolean()?,
+        };
+        Ok(())
+    }
+
+    fn clock_face(&mut self) -> Result<ClockFace, Error> {
+        let text = if self.boolean()? { Some(self.text()?) } else { None };
+        let caption = if self.boolean()? { Some(self.text()?) } else { None };
+        let progress = self.optional_short()?;
+        if progress.is_some_and(|value| value > PROGRESS_STEPS) {
+            return Err(Error::Number);
+        }
+        Ok(ClockFace {
+            text,
+            caption,
+            progress,
+            attention: self.boolean()?,
+        })
+    }
+
+    fn clock_input(&mut self) -> Result<ClockInput, Error> {
+        match self.byte()? {
+            0 => Ok(ClockInput::Click),
+            1 => Ok(ClockInput::Scroll(
+                core::num::NonZeroI16::new(i16::from_le_bytes(self.fixed()?)).ok_or(Error::Number)?,
+            )),
+            _ => Err(Error::Tag),
+        }
     }
 
     fn take(&mut self, count: usize) -> Result<&'a [u8], Error> {
@@ -988,6 +1065,26 @@ impl Output<'_> {
         self.byte(u8::from(environment.reduced_motion))
     }
 
+    fn clock_face(&mut self, face: &ClockFace) -> Result<(), Error> {
+        if face.progress.is_some_and(|value| value > PROGRESS_STEPS) {
+            return Err(Error::Number);
+        }
+        self.optional(face.text.as_ref().map(Text::as_str))?;
+        self.optional(face.caption.as_ref().map(Text::as_str))?;
+        self.optional_short(face.progress)?;
+        self.byte(u8::from(face.attention))
+    }
+
+    fn clock_input(&mut self, input: ClockInput) -> Result<(), Error> {
+        match input {
+            ClockInput::Click => self.byte(0),
+            ClockInput::Scroll(notches) => {
+                self.byte(1)?;
+                self.put(&notches.get().to_le_bytes())
+            }
+        }
+    }
+
     fn optional_short(&mut self, value: Option<u16>) -> Result<(), Error> {
         self.byte(u8::from(value.is_some()))?;
         if let Some(value) = value {
@@ -1137,6 +1234,49 @@ mod proofs {
         assert!(decoded.pixels == pixels && input.0.is_empty());
         let premultiplied = format == IconFormat::Mask || pixel[..3].iter().all(|channel| *channel <= pixel[3]);
         assert!(format.valid_pixels(pixels) == premultiplied);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(20)]
+    fn clock_face_round_trip() {
+        let text = kani::any::<bool>().then(|| Text::new("12:34:56").unwrap());
+        let caption = kani::any::<bool>().then(|| Text::new("Long clock label").unwrap());
+        let progress = kani::any::<bool>().then(kani::any::<u16>);
+        let face = ClockFace {
+            text,
+            caption,
+            progress,
+            attention: kani::any(),
+        };
+        let mut bytes = [0; 2 + 2 + MAX_CLOCK_TEXT + 2 + MAX_CLOCK_CAPTION + 3 + 1];
+        let mut output = Output {
+            bytes: &mut bytes,
+            written: 0,
+        };
+        if progress.is_some_and(|value| value > PROGRESS_STEPS) {
+            assert!(output.clock_face(&face) == Err(Error::Number));
+            return;
+        }
+        output.clock_face(&face).unwrap();
+        let written = output.written;
+        let mut input = Input(&bytes[..written]);
+        assert!(input.clock_face().unwrap() == face);
+        assert!(input.0.is_empty());
+    }
+
+    #[kani::proof]
+    fn clock_input_round_trip() {
+        let input = core::num::NonZeroI16::new(kani::any()).map_or(ClockInput::Click, ClockInput::Scroll);
+        let mut bytes = [0; 3];
+        let mut output = Output {
+            bytes: &mut bytes,
+            written: 0,
+        };
+        output.clock_input(input).unwrap();
+        let written = output.written;
+        let mut encoded = Input(&bytes[..written]);
+        assert!(encoded.clock_input().unwrap() == input);
+        assert!(encoded.0.is_empty());
     }
 
     /// Compares rows by their text, so Kani doesn't unwind a byte compare over

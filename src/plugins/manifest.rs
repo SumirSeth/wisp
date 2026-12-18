@@ -33,7 +33,12 @@ struct Manifest {
     #[serde(default, rename = "tile")]
     tiles: Vec<TileDeclaration>,
     launcher: Option<LauncherDeclaration>,
+    clock: Option<ClockDeclaration>,
 }
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ClockDeclaration {}
 
 /// The optional `[launcher]` table: what a plugin offers to the launcher.
 #[derive(Debug, serde::Deserialize)]
@@ -85,6 +90,7 @@ pub(super) struct Package {
     icon: Option<String>,
     pub(super) contribution: Result<Contribution, String>,
     pub(super) launcher: Option<LauncherPlugin>,
+    clock: bool,
     compatible: bool,
     sections: Vec<SectionDeclaration>,
     tiles: Vec<TileDeclaration>,
@@ -123,11 +129,15 @@ pub(super) fn parse(text: &str, expected: Id) -> Result<Package, String> {
     let mut tiles = std::mem::take(&mut manifest.tiles);
     let launcher = std::mem::take(&mut manifest.launcher);
     let mut parsed_launcher = None;
+    let clock = manifest.clock.is_some();
     let contribution = if compatible {
         validate_sections(&mut sections, &manifest, name.as_deref().unwrap_or(expected.as_str()))
             .and_then(|()| validate_tiles(&mut tiles, &manifest))
             .and_then(|()| parse_contribution(manifest))
             .and_then(|contribution| {
+                if clock && !matches!(contribution, Contribution::DockSection { .. }) {
+                    return Err("only executable plugins can declare a clock".into());
+                }
                 parsed_launcher = launcher_of(launcher, &contribution, expected)?;
                 Ok(contribution)
             })
@@ -143,6 +153,7 @@ pub(super) fn parse(text: &str, expected: Id) -> Result<Package, String> {
         icon,
         contribution,
         launcher: parsed_launcher,
+        clock,
         compatible,
         sections,
         tiles,
@@ -381,6 +392,7 @@ pub(super) struct Executable {
     pub shortcuts: Vec<Shortcut>,
     pub sections: Vec<SectionDeclaration>,
     pub tiles: Vec<TileDeclaration>,
+    pub clock: bool,
 }
 
 pub(super) fn executable(plugins: &Path, id: Id) -> Result<Executable, String> {
@@ -396,6 +408,7 @@ pub(super) fn executable(plugins: &Path, id: Id) -> Result<Executable, String> {
         shortcuts: package.shortcuts,
         sections: package.sections,
         tiles: package.tiles,
+        clock: package.clock,
     })
 }
 
@@ -624,6 +637,22 @@ max-length = 32
         ] {
             assert!(parse(&invalid, id).unwrap().contribution.is_err());
         }
+    }
+
+    #[test]
+    fn only_executable_plugins_can_declare_the_clock() {
+        let id = Id::parse("stats@wisp").unwrap();
+        let base = "id = 'stats@wisp'\napi = '0.1'\n";
+        let executable = format!("{base}extension = 'dock-section'\nexecutable = 'stats.exe'\n");
+        let package = parse(&format!("{executable}[clock]"), id).unwrap();
+        assert!(package.clock && package.contribution.is_ok());
+        assert!(!parse(&executable, id).unwrap().clock);
+        assert!(parse(&format!("{executable}[clock]\nunknown = true"), id).is_err());
+
+        let declarative = format!("{base}extension = 'tray-flyout'\npresentation = 'list'\n[clock]");
+        assert!(parse(&declarative, id).unwrap().contribution.is_err());
+        let missing_executable = format!("{base}extension = 'dock-section'\n[clock]");
+        assert!(parse(&missing_executable, id).unwrap().contribution.is_err());
     }
 
     #[test]

@@ -7,8 +7,8 @@ use std::fs::OpenOptions;
 use std::io;
 use std::os::windows::fs::OpenOptionsExt;
 use wisp_plugin_api::{
-    Action, Button, Buttons, DockView, LauncherItem, LauncherItems, Menu, Message, Route, Text, Tile, TileIndex,
-    TileState,
+    Action, Button, Buttons, ClockFace, ClockInput, DockView, LauncherItem, LauncherItems, Menu, Message, Route, Text,
+    Tile, TileIndex, TileState,
     lifecycle::{Plugin, PluginEvent},
 };
 
@@ -47,6 +47,12 @@ fn start(protocol: &mut Plugin, pipe: &mut std::fs::File) -> Result<(), Box<dyn 
     })?;
     let view = DockView::new(Text::new("Fixture playing")?, buttons, Menu::default())?;
     framing::write_message(&protocol.view(Some(view))?, &mut *pipe)?;
+    if std::env::current_exe()?
+        .file_stem()
+        .is_some_and(|name| name == "clock-companion")
+    {
+        framing::write_message(&protocol.clock_view(None)?, &mut *pipe)?;
+    }
     write_tile(protocol, false, pipe)?;
     // Four at once: the host's burst is three, so the fourth is dropped.
     for title in ["Fixture 1", "Fixture 2", "Fixture 3", "Fixture 4"] {
@@ -91,6 +97,19 @@ fn serve(protocol: &mut Plugin, pipe: &mut std::fs::File) -> Result<(), Box<dyn 
                 id, action, current, ..
             } => {
                 tile_reply(protocol, &mut on, id, current, action, pipe)?;
+                continue;
+            }
+            PluginEvent::ClockActivate { id, input } => {
+                let face = match input {
+                    ClockInput::Click => None,
+                    ClockInput::Scroll(_) => Some(ClockFace {
+                        text: Some(Text::new("4:58")?),
+                        progress: Some(640),
+                        ..ClockFace::default()
+                    }),
+                };
+                framing::write_message(&protocol.reply(0, id, true)?, &mut *pipe)?;
+                framing::write_message(&protocol.clock_view(face)?, &mut *pipe)?;
                 continue;
             }
             PluginEvent::Environment(_) => continue,

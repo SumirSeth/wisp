@@ -226,6 +226,55 @@ fn windows_tile_toggles_and_notifications_are_rate_limited() {
 
 #[test]
 #[ignore = "requires an isolated APPDATA and the built plugin_test_companion example"]
+fn windows_clock_accepts_input_and_clears_on_crash() {
+    let (root, id) = package("fixture@wisp", "WISP_PLUGIN_TEST_FIXTURE");
+    let folder = root.path().join("plugins").join(id.as_str());
+    std::fs::rename(folder.join("companion.exe"), folder.join("clock-companion.exe")).unwrap();
+    let manifest = folder.join("plugin.toml");
+    let text = std::fs::read_to_string(&manifest)
+        .unwrap()
+        .replace("companion.exe", "clock-companion.exe");
+    std::fs::write(&manifest, format!("{text}\n[clock]\n")).unwrap();
+
+    let config = BTreeMap::from([(id.as_str().to_owned(), true)]);
+    let mut host = Host::default();
+    host.configure(HWND::default(), &config, Default::default(), || {
+        root.path().to_path_buf()
+    });
+    let timeout = STARTUP + Duration::from_secs(5);
+    let target = wait_for("clock ready with no face", timeout, || {
+        host.take_updates(HWND::default());
+        host.clock_target()
+    });
+    assert!(host.clock_face().is_none());
+    let scroll = api::ClockInput::Scroll(NonZeroI16::MIN);
+    assert!(host.clock_activate(scroll));
+    wait_for("scroll sets the face", timeout, || {
+        host.take_updates(HWND::default());
+        host.clock_face()
+            .is_some_and(|face| face.progress == Some(640))
+            .then_some(())
+    });
+    assert!(host.clock_activate(api::ClockInput::Click));
+    wait_for("click clears the face and leaves input active", timeout, || {
+        host.take_updates(HWND::default());
+        (host.clock_target() == Some(target) && host.clock_face().is_none()).then_some(())
+    });
+    assert!(host.clock_activate(scroll));
+    wait_for("second scroll sets the face", timeout, || {
+        host.take_updates(HWND::default());
+        host.clock_face().is_some().then_some(())
+    });
+    host.query(id, api::Number::MIN, api::Text::new("crash").unwrap());
+    wait_for("crash clears the face without a clear message", timeout, || {
+        host.take_updates(HWND::default());
+        (host.clock_target() != Some(target) && host.clock_face().is_none()).then_some(())
+    });
+    stop(host.workers.remove(&id).unwrap());
+}
+
+#[test]
+#[ignore = "requires an isolated APPDATA and the built plugin_test_companion example"]
 fn windows_stopping_a_plugin_removes_its_tiles() {
     let (root, id) = package("fixture@wisp", "WISP_PLUGIN_TEST_FIXTURE");
     let config = BTreeMap::from([(id.as_str().to_owned(), true)]);
