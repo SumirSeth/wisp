@@ -3442,18 +3442,23 @@ impl Launcher {
         let Some(index) = self.surface.as_ref().map(|open| open.index) else {
             return;
         };
-        let now = self.surfaces.specs.get(index).is_some_and(|spec| spec.title == "Now");
+        let has_quick = self
+            .surfaces
+            .specs
+            .get(index)
+            .is_some_and(|spec| spec.parts.iter().any(|part| matches!(part, surface::Part::Quick)));
         let sound = self.surfaces.specs.get(index).is_some_and(|spec| spec.title == "Sound");
         let query = self.editor.text().to_string();
-        let widgets = if now {
-            self.now_widgets(&query)
-        } else if self.radios.wifi.is_some() {
+        let mut widgets = if self.radios.wifi.is_some() {
             self.radios.widgets(&query)
         } else if let Some(spec) = self.surfaces.specs.get(index) {
             surface::resolve(spec, &self.command_state, &query)
         } else {
             return;
         };
+        if has_quick && self.radios.wifi.is_none() {
+            self.append_plugin_tiles(&mut widgets, &query);
+        }
         let Some(open) = &mut self.surface else {
             return;
         };
@@ -3594,14 +3599,22 @@ impl Launcher {
     /// running plugin shows.
     fn now_widgets(&mut self, filter: &str) -> Vec<Widget> {
         let mut widgets = surface::quick::widgets(&self.command_state);
+        self.append_plugin_tiles(&mut widgets, filter);
+        widgets
+    }
+
+    /// Adds a widget per Now tile a running plugin shows, keeping those that
+    /// match the surface filter.
+    fn append_plugin_tiles(&mut self, widgets: &mut Vec<Widget>, filter: &str) {
         let tiles = self.dock.as_ref().map(Dock::plugin_tiles).unwrap_or_default();
+        let filter = filter.trim().to_lowercase();
         for (slot, entry) in tiles.iter().enumerate() {
             let Ok(slot) = u8::try_from(slot) else { break };
-            widgets.push(self.plugin_tile_widget(entry, slot));
+            let widget = self.plugin_tile_widget(entry, slot);
+            if widget.matches(&filter) {
+                widgets.push(widget);
+            }
         }
-        let filter = filter.trim().to_lowercase();
-        widgets.retain(|widget| widget.matches(&filter));
-        widgets
     }
 
     fn plugin_tile_widget(&mut self, entry: &crate::plugins::TileEntry, slot: u8) -> Widget {
@@ -3661,7 +3674,15 @@ impl Launcher {
                     self.palette.icon
                 };
                 let tint = [color.r, color.g, color.b].map(|channel| (channel * 255.0).round() as u8);
-                let key = format!("plugin:{}:{}:{:x}", plugin.as_str(), id, bitmap.digest());
+                let key = format!(
+                    "plugin:{}:{}:{:x}:{:02x}{:02x}{:02x}",
+                    plugin.as_str(),
+                    id,
+                    bitmap.digest(),
+                    tint[0],
+                    tint[1],
+                    tint[2]
+                );
                 if !self.icons.contains_key(&key) {
                     self.icons
                         .insert(key.clone(), std::sync::Arc::new(bitmap.icon_pixels(tint)));
