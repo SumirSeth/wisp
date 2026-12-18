@@ -1014,9 +1014,24 @@ impl Settings {
             "github.com/SumirSeth/wisp",
             Kind::Button("Open".into()),
         );
+        // Also under General, beside the automatic check.
+        self.update_status_rows(rows);
     }
 
     fn update_rows(&self, rows: &mut Vec<Control>) {
+        self.update_status_rows(rows);
+        if !self.preview && crate::install::standalone::can_install() {
+            rows.push(Control::new(
+                "install",
+                "Install Wisp",
+                "Adds Wisp to the Start menu and Settings → Apps.",
+                Kind::Button("Install".into()),
+                true,
+            ));
+        }
+    }
+
+    fn update_status_rows(&self, rows: &mut Vec<Control>) {
         let mut add = |id, label, hint: &str, kind| rows.push(Control::new(id, label, hint, kind, true));
         let (status, label) = match &self.updates {
             Updates::Idle => ("".into(), "Check for updates"),
@@ -1050,14 +1065,6 @@ impl Settings {
         add("update-action", "Update status", &status, Kind::Button(label.into()));
         if matches!(self.updates, Updates::Available(_)) {
             add("release-notes", "", "", Kind::Link("What's new".into()));
-        }
-        if !self.preview && crate::install::standalone::can_install() {
-            add(
-                "install",
-                "Install Wisp",
-                "Adds Wisp to the Start menu and Settings → Apps.",
-                Kind::Button("Install".into()),
-            );
         }
     }
     pub(super) fn shown_color(&self) -> &str {
