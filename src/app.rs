@@ -41,7 +41,7 @@ use crate::{hotkey, launch, system, tray, util};
 
 use crate::messages::{
     WM_APP_COMMANDS, WM_APP_FILES, WM_APP_FRAME, WM_APP_INDEX, WM_APP_NOW_LEVEL, WM_APP_PREVIEW, WM_APP_QUIT,
-    WM_APP_RELOAD, WM_APP_SHOW, WM_DOCK_NUMBER, WM_DOCK_SPACE_PLACED,
+    WM_APP_RELOAD, WM_APP_SHOW, WM_DOCK_NUMBER, WM_DOCK_SPACE_PLACED, WM_PLUGIN_RESULTS,
 };
 
 /// Drives the scripted capture of the dock and the launcher.
@@ -393,6 +393,11 @@ pub fn run() -> Result<()> {
             file_search: FileSearch::spawn(hwnd, WM_APP_FILES, files_tx, icon_size),
             file_events: files_rx,
             last_scan: Instant::now(),
+            launcher_plugins: Vec::new(),
+            plugin_query: None,
+            plugin_rows: Vec::new(),
+            plugin_global: None,
+            plugin_next_id: 0,
             commands,
             command_events,
             command_state: commands::State::default(),
@@ -566,6 +571,16 @@ struct Launcher {
     file_search: FileSearch,
     file_events: Receiver<FileResults>,
     last_scan: Instant,
+
+    /// Plugins that can answer launcher queries, from enabled manifests.
+    launcher_plugins: Vec<crate::plugins::LauncherPlugin>,
+    /// The launcher query sent to plugins, if any.
+    plugin_query: Option<PluginQuery>,
+    /// Plugin rows for that query, in arrival order.
+    plugin_rows: Vec<PluginRow>,
+    /// The query ID waiting for the global-plugin stability timer.
+    plugin_global: Option<wisp_plugin_api::Number>,
+    plugin_next_id: u64,
 
     commands: Commands,
     command_events: Receiver<commands::Event>,
@@ -756,6 +771,36 @@ impl FileQuery {
     fn accepts(&self, id: u64) -> bool {
         self.id == id
     }
+}
+
+/// Results join the list within this long after the keystroke; later ones go
+/// to the bottom so they never move the selected row.
+const PLUGIN_EARLY: Duration = Duration::from_millis(100);
+/// Global plugins are asked once typing pauses for this long.
+const PLUGIN_STABLE_MS: u32 = 30;
+const PLUGIN_QUERY_TIMER: usize = 8;
+
+/// The launcher query plugins are answering.
+struct PluginQuery {
+    id: wisp_plugin_api::Number,
+    /// The full query text, before any keyword.
+    text: String,
+    started: Instant,
+    /// Plugins already asked for this query.
+    asked: std::collections::BTreeSet<crate::plugins::Id>,
+    /// Plugins that said they have no more results.
+    done: std::collections::BTreeSet<crate::plugins::Id>,
+}
+
+/// One plugin row and whether it made the early deadline.
+struct PluginRow {
+    item: ResultItem,
+    early: bool,
+}
+
+/// Whether a row that arrived at `now` joins the list above the late rows.
+fn plugin_early(started: Instant, now: Instant) -> bool {
+    now.duration_since(started) <= PLUGIN_EARLY
 }
 
 struct ResultPress {
@@ -1054,6 +1099,8 @@ impl Launcher {
         }
         if !self.config.dock {
             self.drop_dock();
+            self.launcher_plugins.clear();
+            self.clear_plugin_query();
             self.sync_reserve();
             return;
         }
@@ -1084,6 +1131,16 @@ impl Launcher {
             // Notification icons need a home while the taskbar is hidden.
             dock.set_tray(self.taskbar.as_ref().is_some_and(TaskbarWorker::is_active));
             if self.visible { dock.hide() } else { dock.show() }
+        }
+        let launcher_plugins = self
+            .dock
+            .as_ref()
+            .map(|dock| dock.launcher_plugins().to_vec())
+            .unwrap_or_default();
+        if self.launcher_plugins != launcher_plugins {
+            self.launcher_plugins = launcher_plugins;
+            // A new provider list needs a fresh query, even for the same text.
+            self.clear_plugin_query();
         }
         self.sync_reserve();
         if needs_minimize_hook && self.minimize_hook.is_none() {
@@ -1487,6 +1544,7 @@ impl Launcher {
         }
         let opacity = self.morph_opacity();
         self.trim_file_icons();
+        self.clear_plugin_query();
         self.visible = false;
         // Ready by the next open.
         preview::look_for_previewer();
@@ -2069,6 +2127,14 @@ impl Launcher {
             Some(_) => {}
         }
 
+        self.update_plugin_query();
+        if crate::dock::mock::on() && !self.editor.text().trim().is_empty() {
+            self.plugin_rows = crate::dock::mock::launcher()
+                .into_iter()
+                .map(|item| PluginRow { item, early: true })
+                .collect();
+        }
+
         self.finish_results_update(anchor.as_ref(), height_before);
     }
 
@@ -2098,19 +2164,38 @@ impl Launcher {
         self.invalidate();
     }
 
-    /// Rebuilds `results` from `base_results` and `file_results`.
+    /// Rebuilds `results` from `base_results`, `file_results` and plugin rows.
     fn merge_results(&mut self) {
         let _span = util::perf::Span::new("merge_results");
-        let base = &self.base_results;
-        let web = base.iter().position(|r| r.kind == Kind::Web).unwrap_or(base.len());
-        let (before, after) = base.split_at(web);
-        self.results.clear();
-        let files = self.file_results.iter().filter(|file| !duplicates_app(file, base));
-        self.results.extend(before.iter().cloned());
-        self.results.extend(files.cloned());
-        self.results.extend(after.iter().cloned());
-        if self.scope.is_none() {
-            group_by_section(&mut self.results);
+        {
+            let base = &self.base_results;
+            let web = base.iter().position(|r| r.kind == Kind::Web).unwrap_or(base.len());
+            let (before, after) = base.split_at(web);
+            self.results.clear();
+            let files = self.file_results.iter().filter(|file| !duplicates_app(file, base));
+            self.results.extend(before.iter().cloned());
+            self.results.extend(files.cloned());
+            self.results.extend(after.iter().cloned());
+            if self.scope.is_none() {
+                group_by_section(&mut self.results);
+            }
+        }
+        if !self.plugin_rows.is_empty() {
+            // Plugin rows stay out of the grouping: an early row joins the
+            // built-in matches and a late one stays at the bottom.
+            let early: Vec<_> = self
+                .plugin_rows
+                .iter()
+                .filter(|row| row.early)
+                .map(|row| row.item.clone())
+                .collect();
+            let late: Vec<_> = self
+                .plugin_rows
+                .iter()
+                .filter(|row| !row.early)
+                .map(|row| row.item.clone())
+                .collect();
+            merge_plugin_rows(&mut self.results, early, late);
         }
         capture::limit_rows(&mut self.results);
     }
@@ -2153,6 +2238,214 @@ impl Launcher {
         let anchor = self.selection_anchor();
         self.file_results = hits.into_iter().map(search::file_result).collect();
         self.finish_results_update(anchor.as_ref(), height_before);
+    }
+
+    /// Starts or supersedes the plugin launcher query when the text or the
+    /// available plugins change. With no launcher plugin this does nothing.
+    fn update_plugin_query(&mut self) {
+        if self.launcher_plugins.is_empty() {
+            if self.plugin_query.is_some() {
+                self.clear_plugin_query();
+            }
+            return;
+        }
+        let query = self.editor.text().to_owned();
+        if self.plugin_query.as_ref().is_some_and(|current| current.text == query) {
+            return;
+        }
+        self.plugin_next_id = self.plugin_next_id.wrapping_add(1).max(1);
+        let Some(id) = wisp_plugin_api::Number::new(self.plugin_next_id) else {
+            return;
+        };
+        self.plugin_query = Some(PluginQuery {
+            id,
+            text: query.clone(),
+            started: Instant::now(),
+            asked: std::collections::BTreeSet::new(),
+            done: std::collections::BTreeSet::new(),
+        });
+        self.plugin_rows.clear();
+        self.plugin_global = None;
+        let keyword_asks: Vec<_> = self
+            .launcher_plugins
+            .iter()
+            .filter_map(|provider| {
+                let keyword = provider.keyword.as_ref()?;
+                let rest = strip_keyword(&query, keyword)?;
+                Some((provider.id, plugin_text(rest.trim_start())?))
+            })
+            .collect();
+        for (plugin, text) in keyword_asks {
+            self.ask_plugin(plugin, id, text);
+        }
+        let asks_global = !query.trim().is_empty() && self.launcher_plugins.iter().any(|provider| provider.global);
+        unsafe {
+            if asks_global {
+                self.plugin_global = Some(id);
+                SetTimer(Some(self.hwnd), PLUGIN_QUERY_TIMER, PLUGIN_STABLE_MS, None);
+            } else {
+                let _ = KillTimer(Some(self.hwnd), PLUGIN_QUERY_TIMER);
+            }
+        }
+    }
+
+    /// The query stopped changing: ask the global plugins.
+    fn plugin_query_stable(&mut self) {
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), PLUGIN_QUERY_TIMER);
+        }
+        let Some(id) = self.plugin_global.take() else {
+            return;
+        };
+        let Some(query) = self.plugin_query.as_ref().filter(|query| query.id == id) else {
+            return;
+        };
+        let Some(text) = plugin_text(&query.text) else {
+            return;
+        };
+        let globals: Vec<_> = self
+            .launcher_plugins
+            .iter()
+            .filter(|provider| provider.global)
+            .map(|provider| provider.id)
+            .collect();
+        for plugin in globals {
+            self.ask_plugin(plugin, id, text.clone());
+        }
+    }
+
+    fn ask_plugin(
+        &mut self,
+        plugin: crate::plugins::Id,
+        id: wisp_plugin_api::Number,
+        text: wisp_plugin_api::Text<{ wisp_plugin_api::MAX_QUERY }>,
+    ) {
+        let newly_asked = self
+            .plugin_query
+            .as_mut()
+            .is_some_and(|query| query.asked.insert(plugin));
+        if newly_asked && let Some(dock) = &mut self.dock {
+            dock.query_launcher(plugin, id, text);
+        }
+    }
+
+    fn clear_plugin_query(&mut self) {
+        self.plugin_query = None;
+        self.plugin_rows.clear();
+        self.plugin_global = None;
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), PLUGIN_QUERY_TIMER);
+        }
+    }
+
+    /// Takes rows the plugin host has for the current query. Older IDs drop.
+    fn drain_plugin_launcher(&mut self) {
+        let updates = self.dock.as_mut().map(Dock::take_launcher_results).unwrap_or_default();
+        if updates.is_empty() {
+            return;
+        }
+        let Some(query) = &self.plugin_query else {
+            return;
+        };
+        let id = query.id;
+        let early = plugin_early(query.started, Instant::now());
+        let mut changed = false;
+        for (plugin, update) in updates {
+            // Rows from an older keystroke are stale.
+            if update.id != id {
+                continue;
+            }
+            if self
+                .plugin_query
+                .as_ref()
+                .is_some_and(|query| query.done.contains(&plugin))
+            {
+                continue;
+            }
+            for item in update.items {
+                let item = self.plugin_result(plugin, id, item);
+                self.plugin_rows.push(PluginRow { item, early });
+            }
+            if update.done
+                && let Some(query) = &mut self.plugin_query
+            {
+                query.done.insert(plugin);
+            }
+            changed = true;
+        }
+        if changed {
+            let height_before = self.window_h();
+            let anchor = self.selection_anchor();
+            self.finish_results_update(anchor.as_ref(), height_before);
+        }
+    }
+
+    fn plugin_result(
+        &mut self,
+        plugin: crate::plugins::Id,
+        query: wisp_plugin_api::Number,
+        item: wisp_plugin_api::LauncherItem,
+    ) -> ResultItem {
+        let name = self
+            .launcher_plugins
+            .iter()
+            .find(|provider| provider.id == plugin)
+            .map(|provider| provider.name.clone())
+            .unwrap_or_else(|| plugin.as_str().to_string());
+        let subtitle = match &item.subtitle {
+            Some(subtitle) => format!("{name} \u{00B7} {}", subtitle.as_str()),
+            None => name,
+        };
+        let action = Action::Plugin {
+            plugin,
+            query,
+            action: item.action,
+        };
+        let mut result = ResultItem::new(Kind::Plugin, item.title.as_str(), subtitle, action);
+        if let Some(icon) = &item.icon {
+            (result.icon, result.glyph) = self.plugin_icon(plugin, icon);
+        }
+        result
+    }
+
+    /// A row's icon key and fallback glyph. Registered icons are decoded once.
+    fn plugin_icon(
+        &mut self,
+        plugin: crate::plugins::Id,
+        icon: &wisp_plugin_api::Icon,
+    ) -> (Option<String>, Option<&'static str>) {
+        use wisp_plugin_api::Icon;
+        match icon {
+            Icon::App(app) => (Some(app.as_str().to_owned()), None),
+            Icon::Custom(id) | Icon::CustomAccent(id) => (
+                self.registered_plugin_icon(plugin, *id, matches!(icon, Icon::CustomAccent(_))),
+                None,
+            ),
+            Icon::Music => (None, Some("\u{E8D6}")),
+            Icon::Play => (None, Some(crate::commands::glyph::PLAY)),
+            Icon::Pause => (None, Some(crate::commands::glyph::PAUSE)),
+            Icon::Previous => (None, Some(crate::commands::glyph::PREVIOUS)),
+            Icon::Next => (None, Some(crate::commands::glyph::NEXT)),
+            Icon::Timer => (None, Some(crate::commands::glyph::CLOCK)),
+            Icon::Label(_) => (None, Some("\u{E8BD}")),
+        }
+    }
+
+    fn registered_plugin_icon(&mut self, plugin: crate::plugins::Id, id: u16, accent: bool) -> Option<String> {
+        let key = format!("plugin:{}:{id}", plugin.as_str());
+        if self.icons.contains_key(&key) {
+            return Some(key);
+        }
+        let bitmap = self.dock.as_ref()?.plugin_icon(plugin, id)?;
+        let color = if accent { self.palette.accent } else { self.palette.icon };
+        let tint = [color.r, color.g, color.b].map(|channel| (channel * 255.0).round() as u8);
+        let pixels = crate::indexer::IconPixels {
+            width: bitmap.side,
+            height: bitmap.side,
+            bgra: bitmap.bgra(tint).into_owned(),
+        };
+        self.icons.insert(key.clone(), Arc::new(pixels));
+        Some(key)
     }
 
     fn move_selection(&mut self, delta: isize, wrap: bool) {
@@ -2277,6 +2570,13 @@ impl Launcher {
             }
             Action::Surface(index) => {
                 self.open_surface(*index);
+                return;
+            }
+            Action::Plugin { plugin, query, action } => {
+                if let Some(dock) = &mut self.dock {
+                    dock.open_launcher_result(*plugin, *query, *action);
+                }
+                self.hide_after_launch();
                 return;
             }
         };
@@ -4102,6 +4402,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     | WM_APP_RELOAD
                     | WM_APP_INDEX
                     | WM_APP_FILES
+                    | WM_PLUGIN_RESULTS
                     | WM_APP_COMMANDS
                     | WM_APP_NOW_LEVEL
                     | WM_APP_PREVIEW
@@ -4315,6 +4616,10 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
         }
         WM_APP_INDEX => with_launcher_or_requeue(hwnd, msg, wparam, lparam, Launcher::drain_index_events),
         WM_APP_FILES => with_launcher_or_requeue(hwnd, msg, wparam, lparam, Launcher::drain_file_results),
+        WM_PLUGIN_RESULTS => with_launcher_or_requeue(hwnd, msg, wparam, lparam, Launcher::drain_plugin_launcher),
+        WM_TIMER if wparam.0 == PLUGIN_QUERY_TIMER => {
+            with_launcher(Launcher::plugin_query_stable);
+        }
         WM_APP_COMMANDS => with_launcher_or_requeue(hwnd, msg, wparam, lparam, Launcher::drain_command_events),
         WM_APP_NOW_LEVEL => {
             with_launcher(|l| match wparam.0 {
@@ -4652,6 +4957,36 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
+/// Puts early plugin rows after the built-in matches, before the web search,
+/// and late ones at the bottom.
+fn merge_plugin_rows(results: &mut Vec<ResultItem>, early: Vec<ResultItem>, late: Vec<ResultItem>) {
+    let web = results
+        .iter()
+        .position(|result| result.kind == Kind::Web)
+        .unwrap_or(results.len());
+    results.splice(web..web, early);
+    results.extend(late);
+}
+
+/// The query after `keyword `, matched without case.
+fn strip_keyword<'a>(query: &'a str, keyword: &str) -> Option<&'a str> {
+    let head = query.get(..keyword.len())?;
+    (head.eq_ignore_ascii_case(keyword) && query.as_bytes().get(keyword.len()) == Some(&b' '))
+        .then(|| &query[keyword.len() + 1..])
+}
+
+/// A bounded query for the wire, cut on a character boundary.
+fn plugin_text(text: &str) -> Option<wisp_plugin_api::Text<{ wisp_plugin_api::MAX_QUERY }>> {
+    if text.is_empty() {
+        return None;
+    }
+    let mut end = text.len().min(wisp_plugin_api::MAX_QUERY);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    wisp_plugin_api::Text::new(&text[..end]).ok()
+}
+
 fn duplicates_app(file: &ResultItem, base: &[ResultItem]) -> bool {
     file.path().is_some_and(|path| {
         base.iter().any(|app| {
@@ -4679,7 +5014,7 @@ fn result_selection(results: &[ResultItem], anchor: Option<&ResultItem>, old: us
 /// Groups results by section, keeping their order within each section. The
 /// sections follow their best matches, so the best result stays first.
 fn group_by_section(results: &mut [ResultItem]) {
-    let mut first = [usize::MAX; 8];
+    let mut first = [usize::MAX; 9];
     for (index, result) in results.iter().enumerate() {
         let section = &mut first[result.kind.section() as usize];
         *section = (*section).min(index);
@@ -4690,8 +5025,9 @@ fn group_by_section(results: &mut [ResultItem]) {
 #[cfg(test)]
 mod tests {
     use super::{
-        FileQuery, Instant, SLIDE_TIME, Slide, Wheel, bang_beats_window_prefix, duplicates_app, fit_rows,
-        group_by_section, mouse_moved, outside_updates, result_selection, same_result, side_launcher_rect,
+        Duration, FileQuery, Instant, SLIDE_TIME, Slide, Wheel, bang_beats_window_prefix, duplicates_app, fit_rows,
+        group_by_section, merge_plugin_rows, mouse_moved, outside_updates, plugin_early, plugin_text, result_selection,
+        same_result, side_launcher_rect, strip_keyword,
     };
     use crate::dock::logic::Edge;
     use crate::render::layout;
@@ -4924,5 +5260,52 @@ mod tests {
     fn fit_rows_always_keeps_one_row() {
         assert_eq!(fit_rows(0.0), 1);
         assert!(fit_rows(1000.0) > fit_rows(500.0));
+    }
+
+    fn row(kind: Kind, title: &str) -> ResultItem {
+        ResultItem::new(kind, title, "", Action::None)
+    }
+
+    #[test]
+    fn plugin_rows_join_early_and_stay_late() {
+        let app = row(Kind::App, "Notepad");
+        let web = row(Kind::Web, "Search");
+        let early = row(Kind::Plugin, "Early");
+        let late = row(Kind::Plugin, "Late");
+        let mut results = vec![app, web];
+        merge_plugin_rows(&mut results, vec![early], vec![late]);
+        let titles: Vec<_> = results.iter().map(|result| result.title.as_str()).collect();
+        assert_eq!(titles, ["Notepad", "Early", "Search", "Late"]);
+    }
+
+    #[test]
+    fn plugin_rows_past_the_deadline_are_late() {
+        let started = Instant::now();
+        assert!(plugin_early(started, started + Duration::from_millis(100)));
+        assert!(!plugin_early(started, started + Duration::from_millis(101)));
+    }
+
+    #[test]
+    fn late_plugin_results_keep_the_selected_row() {
+        let first = row(Kind::App, "Notepad");
+        let selected = row(Kind::Web, "Search");
+        let mut results = vec![first, selected.clone()];
+        let anchor = results.get(1).cloned();
+        merge_plugin_rows(&mut results, Vec::new(), vec![row(Kind::Plugin, "Late")]);
+        assert_eq!(result_selection(&results, anchor.as_ref(), 1), 1);
+        assert_eq!(results[1].title, selected.title);
+    }
+
+    #[test]
+    fn plugin_keywords_need_a_whole_word_and_queries_stay_bounded() {
+        assert_eq!(strip_keyword("CB notes", "cb"), Some("notes"));
+        assert_eq!(strip_keyword("cb", "cb"), None);
+        assert_eq!(strip_keyword("cbb notes", "cb"), None);
+        assert_eq!(strip_keyword("notes cb", "cb"), None);
+        let long = "\u{e9}".repeat(200);
+        let text = plugin_text(&long).unwrap();
+        assert!(text.as_str().len() <= 256);
+        assert!(text.as_str().chars().all(|c| c == '\u{e9}'));
+        assert!(plugin_text("").is_none());
     }
 }

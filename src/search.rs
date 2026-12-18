@@ -31,6 +31,8 @@ pub enum Kind {
     Bang,
     /// A built-in command, such as Wi-Fi.
     Command,
+    /// A row from a launcher plugin.
+    Plugin,
 }
 
 impl Kind {
@@ -45,6 +47,7 @@ impl Kind {
             Kind::Url => 5,
             Kind::Shell => 6,
             Kind::Web | Kind::Bang => 7,
+            Kind::Plugin => 8,
         }
     }
 
@@ -57,7 +60,8 @@ impl Kind {
             4 => "Calculator",
             5 => "Links",
             6 => "Run",
-            _ => "Web",
+            7 => "Web",
+            _ => "Plugins",
         }
     }
 
@@ -69,6 +73,7 @@ impl Kind {
             Kind::Shell => "Run",
             Kind::Web | Kind::Bang => "Search",
             Kind::Command => "Run",
+            Kind::Plugin => "Open",
         }
     }
 }
@@ -99,6 +104,12 @@ pub enum Action {
     Command(Command),
     /// Opens the surface at this index in the surface library.
     Surface(usize),
+    /// A launcher result from a plugin, opened with the query that listed it.
+    Plugin {
+        plugin: crate::plugins::Id,
+        query: wisp_plugin_api::Number,
+        action: u16,
+    },
     /// A row that only shows information, such as "Looking for networks…".
     None,
 }

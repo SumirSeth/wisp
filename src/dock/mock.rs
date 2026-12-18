@@ -97,6 +97,38 @@ pub fn tray() -> Vec<Icon> {
         .collect()
 }
 
+/// Launcher rows as keyword plugins would send them, for captures only.
+pub fn launcher() -> Vec<crate::search::ResultItem> {
+    use crate::search::{Action, Kind, ResultItem};
+    let Some(plugin) = crate::plugins::Id::parse("focus-timer@wisp") else {
+        return Vec::new();
+    };
+    let query = wisp_plugin_api::Number::MIN;
+    [
+        (
+            "Focus Timer",
+            "Focus Timer \u{00B7} Start a 25 minute timer",
+            "\u{E823}",
+            1,
+        ),
+        (
+            "Focus Break",
+            "Focus Timer \u{00B7} Start a 5 minute break",
+            "\u{E823}",
+            2,
+        ),
+        ("Quarterly report", "Clipboard \u{00B7} Copied text", "\u{E8C8}", 3),
+        ("wisp.example", "Clipboard \u{00B7} Copied link", "\u{E71B}", 4),
+    ]
+    .into_iter()
+    .map(|(title, subtitle, glyph, action)| {
+        let mut item = ResultItem::new(Kind::Plugin, title, subtitle, Action::Plugin { plugin, query, action });
+        item.glyph = Some(glyph);
+        item
+    })
+    .collect()
+}
+
 /// A playing track in the media plugin's section, as `media@wisp` draws it.
 pub fn media() -> Option<(crate::plugins::SectionKey, wisp_plugin_api::DockView)> {
     use wisp_plugin_api::{Action, Art, Button, Buttons, Card, DockView, Icon, Menu, MenuItem, Text};
