@@ -6,8 +6,8 @@
 
 use std::cell::Cell;
 
-use windows::Win32::Foundation::HWND;
-use windows::Win32::UI::WindowsAndMessaging::{DestroyWindow, IsWindowVisible, KillTimer, SetTimer};
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::UI::WindowsAndMessaging::{DestroyWindow, IsWindowVisible, KillTimer, PostMessageW, SetTimer};
 
 use super::{Launcher, with_launcher};
 use crate::util;
@@ -178,9 +178,8 @@ fn scenario_end() {
             l.morphed
         );
         if scenario == "now" {
-            l.load_surfaces();
-            if let Some(index) = l.surface_named("Now") {
-                l.open_surface(index);
+            unsafe {
+                let _ = PostMessageW(Some(l.hwnd), crate::messages::WM_SHOW_NOW, WPARAM(0), LPARAM(0));
             }
         } else if scenario == "slide" {
             if let Some(dock) = &mut l.dock {
