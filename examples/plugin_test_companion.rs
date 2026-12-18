@@ -62,34 +62,49 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => break,
             Err(error) => return Err(error.into()),
         };
-        match protocol.received(0, 100, "fixture@wisp", command)? {
+        let (id, action, current) = match protocol.received(0, 100, "fixture@wisp", command)? {
             PluginEvent::Activate {
                 id, action, current, ..
-            } => {
-                if current && action == 1 {
-                    // Exit mid-request to test crash recovery.
-                    std::process::exit(3);
-                }
-                if current && action == 2 {
-                    // Stay alive and withhold a result to exercise the host deadline.
-                    loop {
-                        std::thread::park();
-                    }
-                }
-                framing::write_message(&protocol.reply(0, id, current)?, &mut pipe)?;
-            }
+            } => (id, action, current),
             PluginEvent::TileActivate {
                 id, action, current, ..
             } => {
-                if current && action == 5 {
-                    on = !on;
-                }
-                framing::write_message(&protocol.reply(0, id, current)?, &mut pipe)?;
-                framing::write_message(&protocol.tile_view(TileIndex::FIRST, Some(tile(on)?))?, &mut pipe)?;
+                tile_reply(&mut protocol, &mut on, id, current, action, &mut pipe)?;
+                continue;
             }
             PluginEvent::Environment(_) => continue,
             _ => return Err("expected activate".into()),
+        };
+        if current && action == 1 {
+            // Exit mid-request to test crash recovery.
+            std::process::exit(3);
         }
+        if current && action == 2 {
+            // Stay alive and withhold a result to exercise the host deadline.
+            loop {
+                std::thread::park();
+            }
+        }
+        framing::write_message(&protocol.reply(0, id, current)?, &mut pipe)?;
     }
+    Ok(())
+}
+
+fn tile_reply(
+    protocol: &mut Plugin,
+    on: &mut bool,
+    id: wisp_plugin_api::Number,
+    current: bool,
+    action: u16,
+    pipe: &mut std::fs::File,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if current && action == 5 {
+        *on = !*on;
+    }
+    framing::write_message(&protocol.reply(0, id, current)?, &mut *pipe)?;
+    let mut tile = Tile::new(Text::new("Fixture tile")?);
+    tile.state = if *on { TileState::On } else { TileState::Off };
+    tile.action = Some(5);
+    framing::write_message(&protocol.tile_view(TileIndex::FIRST, Some(tile))?, &mut *pipe)?;
     Ok(())
 }
