@@ -100,7 +100,7 @@ pub fn tray() -> Vec<Icon> {
 /// A playing track in the media plugin's section, as `media@wisp` draws it.
 pub fn media() -> Option<(crate::plugins::SectionKey, wisp_plugin_api::DockView)> {
     use wisp_plugin_api::{
-        Action, Art, Badge, Button, Buttons, Card, DockView, HoverCard, HoverRow, Icon, Menu, MenuItem, Text,
+        Action, Art, Badge, Button, Buttons, Card, DockView, HoverCard, HoverIcon, HoverRow, Icon, Menu, MenuItem, Text,
     };
     let mut buttons = Buttons::default();
     for (icon, action) in [(Icon::Previous, 3), (Icon::Pause, 2), (Icon::Next, 4)] {
@@ -146,6 +146,12 @@ pub fn media() -> Option<(crate::plugins::SectionKey, wisp_plugin_api::DockView)
         .push(HoverRow::Text {
             label: Text::new("Album").ok()?,
             value: Text::new("Hurry Up, We're Dreaming").ok()?,
+        })
+        .ok()?;
+    hover
+        .push(HoverRow::IconText {
+            icon: HoverIcon::Timer,
+            text: Text::new("3:42 left").ok()?,
         })
         .ok()?;
     hover

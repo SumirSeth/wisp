@@ -74,6 +74,8 @@ struct Formats {
     status_icon: IDWriteTextFormat,
     glyph: IDWriteTextFormat,
     badge: IDWriteTextFormat,
+    /// A badge's count, in the text font so digits draw.
+    badge_text: IDWriteTextFormat,
     /// Tooltips: left-aligned and wrapping.
     tip: IDWriteTextFormat,
     /// One line of the window list, clipped at the card's edge.
@@ -338,6 +340,7 @@ fn create_formats(dw: &IDWriteFactory, text: PCWSTR, display: PCWSTR, icons: PCW
             status_icon: format(icons, DWRITE_FONT_WEIGHT_NORMAL, 21.0)?,
             matrix: format(icons, DWRITE_FONT_WEIGHT_NORMAL, 14.0)?,
             badge: format(icons, DWRITE_FONT_WEIGHT_NORMAL, 8.0)?,
+            badge_text: format(text, DWRITE_FONT_WEIGHT_NORMAL, 8.0)?,
             tip,
             row,
             thumb_row,
@@ -1987,7 +1990,7 @@ fn draw_badge(
                 };
                 target.brush.SetColor(&ink);
             }
-            text(&target.rt, &target.brush, &formats.badge, &label, area);
+            text(&target.rt, &target.brush, &formats.badge_text, &label, area);
         }
     }
     Ok(())

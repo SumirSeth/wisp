@@ -8,7 +8,7 @@
 # fill the backdrop and cropped, not stretched.
 # -Mock fills the dock with common Windows apps and tray icons and puts the
 # clock first, instead of showing the apps running on this PC.
-param([string]$Prefix = 'shot', [string]$Demo = 'target\release\examples\launcher_demo.exe', [string]$Phase = 'now', [string[]]$Themes = @('dark','light'), [int[]]$Dpis = @(96,120), [string[]]$States = @('dock','launcher'), [ValidateSet('pattern','wallpaper','image')][string]$Backdrop = 'pattern', [string]$Image = '', [switch]$Mock, [string]$Query = '', [int]$WaitSeconds = 3, [int]$Slowdown = 4, [int]$Transparency = -1)
+param([string]$Prefix = 'shot', [string]$Demo = 'target\release\examples\launcher_demo.exe', [string]$Phase = 'now', [string[]]$Themes = @('dark','light'), [int[]]$Dpis = @(96,120), [string[]]$States = @('dock','launcher'), [ValidateSet('pattern','wallpaper','image')][string]$Backdrop = 'pattern', [string]$Image = '', [switch]$Mock, [string]$Query = '', [int]$WaitSeconds = 3, [int]$Slowdown = 4, [int]$Transparency = -1, [string]$DockPart = '')
 $ErrorActionPreference = 'Stop'
 New-Item -ItemType Directory -Force 'target\shots' | Out-Null
 Add-Type -AssemblyName System.Windows.Forms,System.Drawing
@@ -91,6 +91,7 @@ try {
   New-Item -ItemType Directory -Force "$env:APPDATA\wisp-demo" | Out-Null
   "theme = `"$theme`"`nposition = `"bottom`"`ndock = true`ndock_autohide = $(if($state -eq 'reel') {'true'} else {'false'})`nhide_taskbar = false`nfile_search = false$(if($Transparency -ge 0) {"`ntransparency = $Transparency"})$order" | Set-Content "$env:APPDATA\wisp-demo\config.toml"
   $env:WISP_CAPTURE='1'; if ($Mock) { $env:WISP_CAPTURE_MOCK='1' }; $env:DOCK_DEMO_DPI="$dpi"; $env:WISP_CAPTURE_QUERY=if($Query) {$Query} elseif($state -eq 'results8') {'e'} elseif($state -eq 'results1') {'zzzzzzzz'} else {'time'}; $env:WISP_FRAME_TIMING='1'; $env:WISP_CAPTURE_ROWS=if($state.StartsWith('results')) {$state.Substring(7)} else {'3'}
+  if ($DockPart) { $env:WISP_CAPTURE_DOCK_PART=$DockPart } else { Remove-Item Env:\WISP_CAPTURE_DOCK_PART -ErrorAction SilentlyContinue }
   if ($state.StartsWith('morph')) { $env:WISP_CAPTURE_MORPH=([int]$state.Substring(5)/100.0).ToString([Globalization.CultureInfo]::InvariantCulture) } else { Remove-Item Env:\WISP_CAPTURE_MORPH -ErrorAction SilentlyContinue }
   if ($state -eq 'reel') {
    Remove-Item Env:\WISP_CAPTURE_QUERY -ErrorAction SilentlyContinue
@@ -123,6 +124,6 @@ try {
   $p.WaitForExit()
   Write-Output $path
  } } }
-} finally { $env:APPDATA=$originalAppData; $form.Close(); $form.Dispose(); if ($picture) { $picture.Dispose() }; Remove-Item Env:\WISP_CAPTURE,Env:\WISP_CAPTURE_MOCK,Env:\WISP_CAPTURE_SCENARIO,Env:\WISP_CAPTURE_DURATION_MS,Env:\WISP_CAPTURE_QUERY,Env:\DOCK_DEMO_DPI,Env:\WISP_CAPTURE_MORPH,Env:\WISP_CAPTURE_ROWS,Env:\WISP_FRAME_TIMING -ErrorAction SilentlyContinue }
+} finally { $env:APPDATA=$originalAppData; $form.Close(); $form.Dispose(); if ($picture) { $picture.Dispose() }; Remove-Item Env:\WISP_CAPTURE,Env:\WISP_CAPTURE_MOCK,Env:\WISP_CAPTURE_SCENARIO,Env:\WISP_CAPTURE_DURATION_MS,Env:\WISP_CAPTURE_QUERY,Env:\DOCK_DEMO_DPI,Env:\WISP_CAPTURE_MORPH,Env:\WISP_CAPTURE_ROWS,Env:\WISP_CAPTURE_DOCK_PART,Env:\WISP_FRAME_TIMING -ErrorAction SilentlyContinue }
 
 
