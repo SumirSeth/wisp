@@ -33,6 +33,7 @@ enum Event {
     ContextChanged,
     Activate(Revision, u16),
     Interact(Revision, Interaction),
+    Shortcut(u8),
     Received(u64, Message),
     Disconnected(u64),
 }
@@ -203,20 +204,21 @@ impl Worker {
                         let root = manifest::plugins_dir(&data)?;
                         registration = Registration::new(root.join(id.as_str()), &control);
                         if registration.is_some() {
-                            let (exe, settings, sections) = manifest::executable(&root, id)?;
-                            let keys: Box<[_]> = sections
+                            let executable = manifest::executable(&root, id)?;
+                            let keys: Box<[_]> = executable
+                                .sections
                                 .iter()
                                 .map(|section| SectionKey::new(id, &section.id).expect("validated section ID"))
                                 .collect();
                             let section_count = keys.len();
                             mailbox.sections(keys);
                             supervise(
-                                &exe,
+                                &executable.path,
                                 id,
                                 &mailbox,
                                 &control,
                                 &receiver,
-                                (&settings, section_count),
+                                (&executable.settings, section_count, executable.shortcuts.len()),
                                 retry,
                             );
                         }
@@ -279,6 +281,10 @@ impl Worker {
             .try_send(Event::Interact(revision, Interaction::Scroll { part, action, notches }));
     }
 
+    pub fn shortcut(&self, shortcut: u8) {
+        let _ = self.control.events.try_send(Event::Shortcut(shortcut));
+    }
+
     pub fn finished(&self) -> bool {
         self.mailbox.finished() || self.thread.as_ref().is_none_or(JoinHandle::is_finished)
     }
@@ -329,7 +335,7 @@ fn supervise(
     mailbox: &Mailbox,
     control: &Control,
     input: &Receiver<Event>,
-    context: (&[Setting], usize),
+    context: (&[Setting], usize, usize),
     retry: Duration,
 ) {
     let mut delay = retry;
@@ -370,7 +376,7 @@ fn run(
     mailbox: &Mailbox,
     control: &Control,
     input: &Receiver<Event>,
-    context: (&[Setting], usize),
+    context: (&[Setting], usize, usize),
     epoch: u64,
 ) -> io::Result<()> {
     let started = Instant::now();
@@ -401,6 +407,7 @@ fn run(
         control,
         settings: context.0,
         section_count: context.1,
+        shortcut_count: context.2,
         connected: &connected,
         epoch,
     };
@@ -417,6 +424,7 @@ struct Connection<'a> {
     control: &'a Control,
     settings: &'a [Setting],
     section_count: usize,
+    shortcut_count: usize,
     connected: &'a AtomicBool,
     epoch: u64,
 }
@@ -550,6 +558,13 @@ impl Connection<'_> {
                             super::write_message(&message, &mut output)?;
                         }
                     }
+                    Event::Shortcut(shortcut) if usize::from(shortcut) < self.shortcut_count => {
+                        let now = tick();
+                        let until = now.saturating_add(REQUEST.as_millis() as u64);
+                        if let Some(message) = host.shortcut(shortcut, now, until).map_err(io::Error::other)? {
+                            super::write_message(&message, &mut output)?;
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -602,6 +617,7 @@ default = true
                 control: &control,
                 settings: declared,
                 section_count: 1,
+                shortcut_count: 1,
                 connected: &connected,
                 epoch: 1,
             };
@@ -705,6 +721,7 @@ default = true
             control: &control,
             settings: &[],
             section_count: 2,
+            shortcut_count: 0,
             connected: &connected,
             epoch: 1,
         };
@@ -768,6 +785,7 @@ default = true
             control: &control,
             settings: &[],
             section_count: 1,
+            shortcut_count: 0,
             connected: &connected,
             epoch: 1,
         };

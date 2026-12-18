@@ -1,6 +1,7 @@
 use super::{
     Id, Status,
     settings::{self, Declaration, Setting},
+    shortcuts::{self, Shortcut},
 };
 use std::collections::BTreeMap;
 use std::fs::{self, File};
@@ -22,6 +23,8 @@ struct Manifest {
     max_width: Option<u16>,
     #[serde(default, rename = "setting")]
     settings: Vec<Declaration>,
+    #[serde(default, rename = "shortcut")]
+    shortcuts: Vec<shortcuts::Declaration>,
     #[serde(default, rename = "section")]
     sections: Vec<SectionDeclaration>,
 }
@@ -52,6 +55,7 @@ pub(crate) enum Contribution {
 
 pub(super) struct Package {
     pub(super) settings: Vec<Setting>,
+    pub(super) shortcuts: Vec<Shortcut>,
     name: Option<String>,
     description: Option<String>,
     pub(super) contribution: Result<Contribution, String>,
@@ -59,7 +63,7 @@ pub(super) struct Package {
     sections: Vec<SectionDeclaration>,
 }
 
-fn parse(text: &str, expected: Id) -> Result<Package, String> {
+pub(super) fn parse(text: &str, expected: Id) -> Result<Package, String> {
     let mut manifest: Manifest = toml::from_str(text).map_err(|error| error.message().to_owned())?;
     if Id::parse(&manifest.id) != Some(expected) {
         return Err("plugin ID must match its folder".into());
@@ -77,6 +81,7 @@ fn parse(text: &str, expected: Id) -> Result<Package, String> {
     let name = manifest.name.take().filter(|name| !name.trim().is_empty());
     let description = manifest.description.take();
     let settings = settings::validate(std::mem::take(&mut manifest.settings))?;
+    let shortcuts = shortcuts::validate(std::mem::take(&mut manifest.shortcuts))?;
     let compatible = manifest.api == wisp_plugin_api::API;
     let mut sections = std::mem::take(&mut manifest.sections);
     let contribution = if compatible {
@@ -87,6 +92,7 @@ fn parse(text: &str, expected: Id) -> Result<Package, String> {
     };
     Ok(Package {
         settings,
+        shortcuts,
         name,
         description,
         contribution,
@@ -221,12 +227,22 @@ pub(super) fn package(data: &Path, id: Id) -> Result<Package, String> {
     read(data, id).map(|(_, package)| package)
 }
 
-pub(super) fn executable(plugins: &Path, id: Id) -> Result<(PathBuf, Vec<Setting>, Vec<SectionDeclaration>), String> {
+pub(super) struct Executable {
+    pub path: PathBuf,
+    pub settings: Vec<Setting>,
+    pub shortcuts: Vec<Shortcut>,
+    pub sections: Vec<SectionDeclaration>,
+}
+
+pub(super) fn executable(plugins: &Path, id: Id) -> Result<Executable, String> {
     let (folder, package) = read_from_plugins_dir(plugins, id)?;
     match package.contribution? {
-        Contribution::DockSection { executable } => {
-            Ok((child(&folder, &executable, false)?, package.settings, package.sections))
-        }
+        Contribution::DockSection { executable } => Ok(Executable {
+            path: child(&folder, &executable, false)?,
+            settings: package.settings,
+            shortcuts: package.shortcuts,
+            sections: package.sections,
+        }),
         _ => Err("plugin has no executable".into()),
     }
 }
@@ -243,6 +259,7 @@ pub(crate) fn create_plugins_dir(data: &Path) -> Result<PathBuf, String> {
 
 pub(crate) struct InstalledPackage {
     pub settings: Vec<Setting>,
+    pub shortcuts: Vec<Shortcut>,
     pub name: String,
     pub description: String,
     pub status: Option<Status>,
@@ -273,6 +290,7 @@ pub(crate) fn installed(data: &Path) -> BTreeMap<String, InstalledPackage> {
             .and_then(|id| read_manifest(&child(&folder, "plugin.toml", false)?, id));
         let mut row = InstalledPackage {
             settings: Vec::new(),
+            shortcuts: Vec::new(),
             name: id.clone(),
             description: String::new(),
             status: Some(Status::InvalidPackage),
@@ -282,6 +300,7 @@ pub(crate) fn installed(data: &Path) -> BTreeMap<String, InstalledPackage> {
             row.description = package.description.unwrap_or_default();
             if package.contribution.is_ok() {
                 row.settings = package.settings;
+                row.shortcuts = package.shortcuts;
             }
             row.status = if !package.compatible {
                 Some(Status::Incompatible)
@@ -409,6 +428,113 @@ unknown = "ignored"
         );
         assert_eq!(settings::snapshot(&package.settings, saved).unwrap().iter().len(), 4);
         assert!(settings::snapshot(&[], saved).is_none());
+    }
+
+    const RICH_SETTINGS: &str = r##"
+[[setting]]
+key = "volume"
+label = "Volume"
+type = "slider"
+default = 50
+min = 0
+max = 100
+step = 5
+unit = "%"
+
+[[setting]]
+key = "accent"
+label = "Accent"
+type = "color"
+default = "#112233"
+
+[[setting]]
+key = "save-to"
+label = "Save to"
+type = "path"
+default = ""
+folder = true
+
+[[setting]]
+key = "token"
+label = "Token"
+type = "secret"
+default = ""
+"##;
+
+    #[test]
+    fn validates_sliders_colors_paths_and_secrets() {
+        use crate::plugins::secret;
+        use settings::Value::{Number, Text};
+        let id = Id::parse("test@wisp").unwrap();
+        let base = "id = 'test@wisp'\napi = '0.1'\nextension = 'dock-section'\nexecutable = 'test.exe'\n";
+        let package = parse(&format!("{base}{RICH_SETTINGS}"), id).unwrap();
+        let token = secret::protect("hunter2").unwrap();
+        let config = crate::config::Config::parse(&format!(
+            r##"
+[plugin-settings."test@wisp"]
+volume = 80
+accent = "#445566"
+save-to = "C:\\Temp"
+token = "{token}"
+"##
+        ))
+        .unwrap();
+        let saved = config.plugin_settings.get(id.as_str());
+        let values: Vec<_> = package
+            .settings
+            .iter()
+            .map(|setting| setting.value(saved).clone())
+            .collect();
+        assert_eq!(
+            values,
+            [
+                Number(80),
+                Text("#445566".into()),
+                Text("C:\\Temp".into()),
+                Text(token.clone())
+            ]
+        );
+        let wire: Vec<_> = package
+            .settings
+            .iter()
+            .filter_map(|setting| setting.wire(saved))
+            .collect();
+        assert_eq!(
+            wire,
+            [
+                wisp_plugin_api::SettingValue::Number(80),
+                wisp_plugin_api::SettingValue::color("#445566").unwrap(),
+                wisp_plugin_api::SettingValue::path("C:\\Temp").unwrap(),
+                wisp_plugin_api::SettingValue::secret("hunter2").unwrap(),
+            ]
+        );
+        for (from, to) in [
+            (
+                "type = \"slider\"\ndefault = 50",
+                "type = \"slider\"\ndefault = 50\nstep = 0",
+            ),
+            ("min = 0", ""),
+            ("default = \"#112233\"", "default = \"112233\""),
+            ("default = \"#112233\"", "default = \"#11223\""),
+            ("folder = true", "folder = true\nmax-length = 3"),
+        ] {
+            assert!(
+                parse(&format!("{base}{}", RICH_SETTINGS.replace(from, to)), id).is_err(),
+                "{to}"
+            );
+        }
+        let plain = crate::config::Config::parse(
+            r#"
+[plugin-settings."test@wisp"]
+token = "hunter2"
+"#,
+        )
+        .unwrap();
+        let token_setting = package.settings.last().unwrap();
+        assert_eq!(
+            token_setting.value(plain.plugin_settings.get(id.as_str())),
+            &Text(String::new())
+        );
     }
 
     #[test]

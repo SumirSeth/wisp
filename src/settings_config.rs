@@ -158,8 +158,50 @@ impl Store {
         keys: &[&str],
         value: Option<&crate::plugins::settings::Value>,
     ) -> Result<Config, String> {
-        use crate::plugins::settings::SECTION;
+        self.edit_plugin_values(
+            crate::plugins::settings::SECTION,
+            id,
+            keys,
+            value.map(|value| value.into()),
+        )
+    }
 
+    pub(crate) fn set_plugin_shortcut(
+        &self,
+        id: crate::plugins::Id,
+        shortcut: &str,
+        spec: &str,
+    ) -> Result<Config, String> {
+        if !wisp_plugin_api::valid_setting_key(shortcut)
+            || spec.len() > crate::plugins::shortcuts::MAX_SPEC
+            || (!spec.is_empty() && crate::hotkey::parse(spec).is_err())
+        {
+            return Err("Not a valid shortcut.".into());
+        }
+        self.edit_plugin_values(
+            crate::plugins::shortcuts::SECTION,
+            id,
+            &[shortcut],
+            (!spec.is_empty()).then(|| spec.into()),
+        )
+    }
+
+    pub(crate) fn reset_plugin_shortcuts(
+        &self,
+        id: crate::plugins::Id,
+        shortcuts: &[crate::plugins::shortcuts::Shortcut],
+    ) -> Result<Config, String> {
+        let keys: Vec<_> = shortcuts.iter().map(|shortcut| shortcut.id.as_str()).collect();
+        self.edit_plugin_values(crate::plugins::shortcuts::SECTION, id, &keys, None)
+    }
+
+    fn edit_plugin_values(
+        &self,
+        section: &str,
+        id: crate::plugins::Id,
+        keys: &[&str],
+        value: Option<toml_edit::Value>,
+    ) -> Result<Config, String> {
         let _edit = EDIT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let text = self.text()?;
         let config = parse(&text)?;
@@ -168,11 +210,11 @@ impl Store {
             .map_err(|error| format!("Cannot parse config.toml: {error}"))?;
 
         if let Some(value) = value {
-            let section = edit_table(doc.as_table_mut(), SECTION);
+            let section = edit_table(doc.as_table_mut(), section);
             let plugin = edit_table(section, id.as_str());
-            write::replace(plugin, keys[0], value.into());
+            write::replace(plugin, keys[0], value);
         } else if let Some(plugin) = doc
-            .get_mut(SECTION)
+            .get_mut(section)
             .and_then(Item::as_table_like_mut)
             .and_then(|section| section.get_mut(id.as_str()))
             .and_then(Item::as_table_like_mut)
@@ -206,7 +248,11 @@ impl Store {
             write::replace(plugins, id, enabled.into());
         } else {
             let mut changed = false;
-            for key in ["plugins", crate::plugins::settings::SECTION] {
+            for key in [
+                "plugins",
+                crate::plugins::settings::SECTION,
+                crate::plugins::shortcuts::SECTION,
+            ] {
                 if let Some(table) = doc.get_mut(key).and_then(Item::as_table_like_mut) {
                     changed |= table.remove(id).is_some();
                 }
@@ -571,6 +617,35 @@ enabled = true
         store.set_plugin_setting(id, width, Value::Number(168)).unwrap();
         let saved = std::fs::read_to_string(&store.path).unwrap();
         assert!(saved.contains("max-width = 168") && saved.contains("# Inline"));
+    }
+
+    #[test]
+    fn plugin_shortcuts_write_reset_and_remove_with_the_plugin() {
+        use crate::plugins::{Id, shortcuts::Shortcut};
+        let dir = tempfile::tempdir().unwrap();
+        let id = Id::parse("timer@wisp").unwrap();
+        let store = Store::new(dir.path().join("config.toml"));
+        std::fs::write(
+            &store.path,
+            "# Keep\n[plugin-shortcuts.\"timer@wisp\"] # Keys\nstart-stop = \"Alt+T\" # Note\nother = \"Alt+O\"\n",
+        )
+        .unwrap();
+        store.set_plugin_shortcut(id, "start-stop", "Win+Alt+T").unwrap();
+        let saved = std::fs::read_to_string(&store.path).unwrap();
+        assert!(saved.contains("Win+Alt+T") && saved.contains("# Note") && saved.contains("# Keep"));
+        assert!(store.set_plugin_shortcut(id, "start-stop", "Alt+Nope").is_err());
+        assert_eq!(std::fs::read_to_string(&store.path).unwrap(), saved);
+        let shortcuts = [Shortcut {
+            id: "start-stop".into(),
+            name: "Start or stop".into(),
+            default: None,
+        }];
+        store.reset_plugin_shortcuts(id, &shortcuts).unwrap();
+        let saved = std::fs::read_to_string(&store.path).unwrap();
+        assert!(!saved.contains("start-stop") && saved.contains("other = \"Alt+O\""));
+        store.set_plugin_shortcut(id, "start-stop", "Win+Alt+T").unwrap();
+        store.remove_plugin(id.as_str()).unwrap();
+        assert!(!std::fs::read_to_string(&store.path).unwrap().contains(id.as_str()));
     }
 
     #[test]

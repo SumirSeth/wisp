@@ -1,3 +1,4 @@
+use super::secret;
 use std::collections::BTreeMap;
 use wisp_plugin_api::{self as api, MAX_SETTING_TEXT, MAX_SETTINGS};
 
@@ -17,7 +18,7 @@ impl Value {
     pub(crate) fn read(b: Option<bool>, n: Option<i64>, s: Option<&str>) -> Option<Self> {
         b.map(Self::Toggle)
             .or_else(|| n.map(Self::Number))
-            .or_else(|| s.filter(|s| api::valid_setting_text(s)).map(|s| Self::Text(s.into())))
+            .or_else(|| s.filter(|s| valid_config_text(s)).map(|s| Self::Text(s.into())))
     }
 }
 
@@ -46,7 +47,12 @@ pub(crate) fn read_config<'de, D: serde::Deserializer<'de>>(input: D) -> Result<
                     if !api::valid_setting_key(&key) {
                         return None;
                     }
-                    Value::read(value.as_bool(), value.as_integer(), value.as_str()).map(|value| (key, value))
+                    Value::read(
+                        value.as_bool(),
+                        value.as_integer(),
+                        value.as_str().filter(|text| valid_config_text(text)),
+                    )
+                    .map(|value| (key, value))
                 })
                 .collect();
             plugins.insert(id, values);
@@ -76,6 +82,17 @@ pub(crate) enum Kind {
     Text {
         max_length: usize,
     },
+    Slider {
+        min: i64,
+        max: i64,
+        step: i64,
+        unit: String,
+    },
+    Color,
+    Path {
+        folder: bool,
+    },
+    Secret,
 }
 
 #[derive(Clone, Debug, serde::Deserialize)]
@@ -89,11 +106,18 @@ impl Setting {
     pub(crate) fn accepts(&self, value: &Value) -> bool {
         match (&self.kind, value) {
             (Kind::Toggle, Value::Toggle(_)) => true,
-            (Kind::Number { min, max, .. }, Value::Number(value)) => (min..=max).contains(&value),
+            (Kind::Number { min, max, .. } | Kind::Slider { min, max, .. }, Value::Number(value)) => {
+                (min..=max).contains(&value)
+            }
             (Kind::Choice(choices), Value::Text(value)) => choices.iter().any(|c| c.value == *value),
             (Kind::Text { max_length }, Value::Text(value)) => {
                 value.len() <= *max_length && api::valid_setting_text(value)
             }
+            (Kind::Color, Value::Text(value)) => value.is_empty() || valid_color(value),
+            (Kind::Path { .. }, Value::Text(value)) => {
+                value.len() <= MAX_SETTING_TEXT && api::valid_setting_text(value)
+            }
+            (Kind::Secret, Value::Text(value)) => value.is_empty() || secret::stored(value),
             _ => false,
         }
     }
@@ -104,6 +128,40 @@ impl Setting {
             .filter(|value| self.accepts(value))
             .unwrap_or(&self.default)
     }
+
+    /// The value the companion sees. Secrets are decrypted here and nowhere
+    /// else; a value that cannot be decrypted falls back to empty.
+    pub(crate) fn wire(&self, saved: Option<&Values>) -> Option<api::SettingValue> {
+        Some(match (&self.kind, self.value(saved)) {
+            (Kind::Color, Value::Text(text)) => api::SettingValue::color(text).ok()?,
+            (Kind::Path { .. }, Value::Text(text)) => api::SettingValue::path(text).ok()?,
+            (Kind::Secret, Value::Text(text)) => {
+                let plain = if text.is_empty() {
+                    String::new()
+                } else {
+                    secret::unprotect(text).unwrap_or_default()
+                };
+                api::SettingValue::secret(&plain)
+                    .unwrap_or_else(|_| api::SettingValue::secret("").expect("an empty secret is valid"))
+            }
+            (_, Value::Toggle(value)) => api::SettingValue::Toggle(*value),
+            (_, Value::Number(value)) => api::SettingValue::Number(*value),
+            (_, Value::Text(value)) => api::SettingValue::text(value).ok()?,
+        })
+    }
+}
+
+/// Config text may hold DPAPI ciphertext, which is longer than a wire value.
+/// Each setting kind bounds its own value after this.
+fn valid_config_text(text: &str) -> bool {
+    text.len() <= secret::MAX_STORED
+        && !text
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+}
+
+fn valid_color(value: &str) -> bool {
+    value.len() == 7 && value.starts_with('#') && value[1..].bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 #[derive(serde::Deserialize)]
@@ -120,6 +178,7 @@ pub(super) struct Declaration {
     unit: Option<String>,
     choices: Option<Vec<Choice>>,
     max_length: Option<usize>,
+    folder: Option<bool>,
 }
 
 #[derive(serde::Deserialize)]
@@ -129,6 +188,10 @@ enum Type {
     Number,
     Choice,
     Text,
+    Slider,
+    Color,
+    Path,
+    Secret,
 }
 
 pub(super) fn validate(declarations: Vec<Declaration>) -> Result<Vec<Setting>, String> {
@@ -148,15 +211,18 @@ pub(super) fn validate(declarations: Vec<Declaration>) -> Result<Vec<Setting>, S
             unit,
             choices,
             max_length,
+            folder,
         } = declaration;
         let invalid = || format!("invalid plugin setting {key:?}");
         let is_label = |s: &str| !s.trim().is_empty() && super::manifest::valid_display_text(s, 40);
         if !api::valid_setting_key(&key) || settings.iter().any(|setting| setting.key == key) || !is_label(&label) {
             return Err(invalid());
         }
-        if (!matches!(kind, Type::Number) && (min.is_some() || max.is_some() || step.is_some() || unit.is_some()))
+        if (!matches!(kind, Type::Number | Type::Slider)
+            && (min.is_some() || max.is_some() || step.is_some() || unit.is_some()))
             || (!matches!(kind, Type::Choice) && choices.is_some())
             || (!matches!(kind, Type::Text) && max_length.is_some())
+            || (!matches!(kind, Type::Path) && folder.is_some())
         {
             return Err(invalid());
         }
@@ -191,6 +257,22 @@ pub(super) fn validate(declarations: Vec<Declaration>) -> Result<Vec<Setting>, S
                 let max_length = max_length.filter(|n| *n <= MAX_SETTING_TEXT).ok_or_else(invalid)?;
                 Kind::Text { max_length }
             }
+            Type::Slider => {
+                let (Some(min), Some(max)) = (min, max) else {
+                    return Err(invalid());
+                };
+                let step = step.unwrap_or(1);
+                let unit = unit.unwrap_or_default();
+                if min > max || step <= 0 || !super::manifest::valid_display_text(&unit, 16) {
+                    return Err(invalid());
+                }
+                Kind::Slider { min, max, step, unit }
+            }
+            Type::Color => Kind::Color,
+            Type::Path => Kind::Path {
+                folder: folder.unwrap_or(false),
+            },
+            Type::Secret => Kind::Secret,
         };
         let setting = Setting {
             key,
@@ -212,11 +294,7 @@ pub(super) fn snapshot(settings: &[Setting], saved: Option<&Values>) -> Option<a
     }
     let mut snapshot = api::Settings::default();
     for setting in settings {
-        let value = match setting.value(saved) {
-            Value::Toggle(value) => api::SettingValue::Toggle(*value),
-            Value::Number(value) => api::SettingValue::Number(*value),
-            Value::Text(value) => api::SettingValue::text(value).expect("validated setting text"),
-        };
+        let value = setting.wire(saved).expect("validated setting declarations");
         snapshot
             .push(&setting.key, value)
             .expect("validated setting declarations");

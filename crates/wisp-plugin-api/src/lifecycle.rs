@@ -138,6 +138,10 @@ impl Host {
                 self.phase = HostPhase::Ready { pending: None };
                 Ok(HostEvent::Replied(Disposition::Replied(id)))
             }
+            (HostPhase::Ready { pending: Some(request) }, Route::ShortcutDone { id }) if request.id == id => {
+                self.phase = HostPhase::Ready { pending: None };
+                Ok(HostEvent::Replied(Disposition::Replied(id)))
+            }
             (HostPhase::Ready { .. }, Route::Attention { section, active })
                 if self.revisions[section.index()].is_some() =>
             {
@@ -184,6 +188,28 @@ impl Host {
                 notches,
             })
         }))
+    }
+
+    /// Asks a ready companion to handle a shortcut press by its manifest index.
+    /// Like a click, one request is pending at a time; the companion replies
+    /// with ShortcutDone.
+    pub fn shortcut(&mut self, shortcut: u8, now: Tick, until: Tick) -> Result<Option<Message>, Error> {
+        if !matches!(self.phase, HostPhase::Ready { pending: None }) {
+            return Ok(None);
+        }
+        if now >= until {
+            return Err(Error::Deadline);
+        }
+        let id = self.next;
+        self.next = id.checked_add(1).ok_or(Error::Number)?;
+        self.phase = HostPhase::Ready {
+            pending: Some(Request {
+                section: Section::FIRST,
+                id,
+                until,
+            }),
+        };
+        Ok(Some(Message::V01(Route::Shortcut { id, shortcut })))
     }
 
     fn request(&mut self, observed: Revision, now: Tick, until: Tick) -> Result<Option<(Number, Number)>, Error> {
@@ -257,6 +283,12 @@ pub enum PluginEvent {
         action: u16,
         notches: NonZeroI16,
         current: bool,
+    },
+    /// A plugin shortcut was pressed, by its manifest index. Reply with
+    /// `shortcut_reply`.
+    Shortcut {
+        id: Number,
+        shortcut: u8,
     },
 }
 
@@ -338,8 +370,41 @@ impl Plugin {
                     }),
                 }
             }
+            (PluginPhase::Ready { last, pending: None }, Route::Shortcut { id, shortcut }) if id > last => {
+                if now >= until {
+                    return Err(Error::Deadline);
+                }
+                self.phase = PluginPhase::Ready {
+                    last: id,
+                    pending: Some(Request {
+                        section: Section::FIRST,
+                        id,
+                        until,
+                    }),
+                };
+                Ok(PluginEvent::Shortcut { id, shortcut })
+            }
             _ => Err(Error::State),
         }
+    }
+
+    /// Answers a Shortcut request. The host accepts it while its request is pending.
+    pub fn shortcut_reply(&mut self, now: Tick, id: Number) -> Result<Message, Error> {
+        let PluginPhase::Ready {
+            last,
+            pending: Some(request),
+        } = self.phase
+        else {
+            return Err(Error::State);
+        };
+        if now >= request.until {
+            return Err(Error::Deadline);
+        }
+        if request.id != id {
+            return Err(Error::State);
+        }
+        self.phase = PluginPhase::Ready { last, pending: None };
+        Ok(Message::V01(Route::ShortcutDone { id }))
     }
 
     pub fn reply(&mut self, now: Tick, id: Number, accepted: bool) -> Result<Message, Error> {

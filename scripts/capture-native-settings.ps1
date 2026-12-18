@@ -1,4 +1,4 @@
-param([Parameter(Mandatory=$true)][string]$Exe,[Parameter(Mandatory=$true)][string]$Name,[switch]$Native,[int]$Wheel=0,[ValidateSet("general","dock","launcher","appearance","search","plugins","about")][string]$Page="general",[switch]$Welcome,[switch]$Advanced,[switch]$Picker,[ValidateSet("none","latest","available","error")][string]$UpdateState="none",[int]$Tab=0,[ValidateSet(0,96,144)][int]$Dpi=0,[ValidateSet("none","browse","search","store-search","store-empty","official-tooltip","remove-tooltip","remove-confirm","unofficial-confirm","installing","load-failure","hover-open-plugins","hover-install","hover-website","hover-remove","updates","updating")][string]$PluginStoreState="none",[ValidateSet("none","gear","expanded","changed")][string]$PluginSettingsState="none")
+param([Parameter(Mandatory=$true)][string]$Exe,[Parameter(Mandatory=$true)][string]$Name,[switch]$Native,[int]$Wheel=0,[ValidateSet("general","dock","launcher","appearance","search","plugins","about")][string]$Page="general",[switch]$Welcome,[switch]$Advanced,[switch]$Picker,[ValidateSet("none","latest","available","error")][string]$UpdateState="none",[int]$Tab=0,[ValidateSet(0,96,144)][int]$Dpi=0,[ValidateSet("none","browse","search","store-search","store-empty","official-tooltip","remove-tooltip","remove-confirm","unofficial-confirm","installing","load-failure","hover-open-plugins","hover-install","hover-website","hover-remove","updates","updating")][string]$PluginStoreState="none",[ValidateSet("none","gear","expanded","changed","kinds")][string]$PluginSettingsState="none")
 $ErrorActionPreference='Stop'
 if($PluginStoreState -ne 'none' -and (!$Native -or $Page -ne 'plugins' -or $Welcome)) {
  throw 'Plugin store captures require -Native -Page plugins.'
@@ -23,6 +23,30 @@ public static class SettingsWindowCapture {
  [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr hwnd);
  [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr hwnd,IntPtr after,int x,int y,int width,int height,uint flags);
  [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr hwnd,IntPtr dc,uint flags);
+}
+'@
+}
+if (-not ('DpapiFixture' -as [type])) {
+Add-Type @'
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+public static class DpapiFixture {
+ [StructLayout(LayoutKind.Sequential)] public struct Blob { public int cbData; public IntPtr pbData; }
+ [DllImport("crypt32.dll", SetLastError=true)] static extern bool CryptProtectData(ref Blob pIn, IntPtr desc, IntPtr entropy, IntPtr reserved, IntPtr prompt, int flags, out Blob pOut);
+ [DllImport("kernel32.dll")] static extern IntPtr LocalFree(IntPtr h);
+ public static string Protect(string text) {
+  var bytes=System.Text.Encoding.UTF8.GetBytes(text);
+  var input=new Blob{cbData=bytes.Length,pbData=Marshal.AllocHGlobal(bytes.Length)};
+  Marshal.Copy(bytes,0,input.pbData,bytes.Length);
+  Blob output;
+  if(!CryptProtectData(ref input,IntPtr.Zero,IntPtr.Zero,IntPtr.Zero,IntPtr.Zero,0,out output)) throw new Win32Exception();
+  var result=new byte[output.cbData]; Marshal.Copy(output.pbData,result,0,output.cbData);
+  LocalFree(output.pbData); Marshal.FreeHGlobal(input.pbData);
+  var hex=new System.Text.StringBuilder(result.Length*2);
+  foreach(var b in result) hex.Append(b.ToString("x2"));
+  return "dpapi:"+hex.ToString();
+ }
 }
 '@
 }
@@ -70,6 +94,74 @@ presentation = 'list'
    $package=Join-Path $data "plugins/$id"
    New-Item -ItemType Directory -Force $package | Out-Null
    Copy-Item -LiteralPath (Join-Path $PSScriptRoot "../tests/fixtures/plugins/$id/plugin.toml") -Destination $package
+  }
+  if($PluginSettingsState -eq 'kinds') {
+   $package=Join-Path $data 'plugins/kitchen-sink@wisp'
+   New-Item -ItemType Directory -Force $package | Out-Null
+   [IO.File]::WriteAllText((Join-Path $package 'plugin.toml'), @'
+id = 'kitchen-sink@wisp'
+name = 'Kitchen Sink'
+description = 'Every setting kind.'
+api = '0.1'
+extension = 'dock-section'
+executable = 'kitchen-sink.exe'
+
+[[section]]
+id = 'main'
+name = 'Kitchen Sink'
+
+[[setting]]
+key = 'step'
+label = 'Step'
+type = 'choice'
+default = '5'
+choices = [{ value = '1', label = '1 minute' }, { value = '5', label = '5 minutes' }, { value = '10', label = '10 minutes' }]
+
+[[setting]]
+key = 'volume'
+label = 'Volume'
+type = 'slider'
+default = 50
+min = 0
+max = 100
+step = 5
+unit = '%'
+
+[[setting]]
+key = 'accent'
+label = 'Accent'
+type = 'color'
+default = '#1E3A8A'
+
+[[setting]]
+key = 'folder'
+label = 'Folder'
+type = 'path'
+default = ''
+folder = true
+
+[[setting]]
+key = 'token'
+label = 'Token'
+type = 'secret'
+default = ''
+
+[[shortcut]]
+id = 'start-stop'
+name = 'Start or stop'
+
+[[shortcut]]
+id = 'reset'
+name = 'Reset'
+default = 'Win+Alt+R'
+
+[[shortcut]]
+id = 'clash'
+name = 'Launcher clash'
+default = 'Alt+Space'
+'@)
+   $token=[DpapiFixture]::Protect('hunter2')
+   Add-Content -LiteralPath $config -Value "`n[plugin-settings.`"kitchen-sink@wisp`"]`ntoken = `"$token`""
   }
  }
  $start.EnvironmentVariables['WISP_RELEASE_URL']='file:///nonexistent-native-settings-fixture.json'
@@ -150,7 +242,12 @@ presentation = 'list'
    $scale=if($Dpi){$Dpi/96.0}else{[SettingsWindowCapture]::GetDpiForWindow($script:settingsCaptureHandle)/96.0}
    [void][SettingsWindowCapture]::SetWindowPos($script:settingsCaptureHandle,[IntPtr]::Zero,0,0,($bounds.Right-$bounds.Left),[int](740 * $scale),0x16)
    Start-Sleep -Milliseconds 300
-   if($PluginSettingsState -ne 'gear') {
+   if($PluginSettingsState -eq 'kinds') {
+    # Search, navigation, then the first package's switch, Remove and Settings.
+    for($k=0;$k -lt 10;$k++) {[void][SettingsWindowCapture]::PostMessageW($script:settingsCaptureHandle,0x0100,[IntPtr]9,[IntPtr]::Zero)}
+    [void][SettingsWindowCapture]::PostMessageW($script:settingsCaptureHandle,0x0100,[IntPtr]13,[IntPtr]::Zero)
+    Start-Sleep -Milliseconds 500
+   } elseif($PluginSettingsState -ne 'gear') {
     # Search, navigation, then the first package's switch, Remove and Settings.
     for($k=0;$k -lt 10;$k++) {[void][SettingsWindowCapture]::PostMessageW($script:settingsCaptureHandle,0x0100,[IntPtr]9,[IntPtr]::Zero)}
     [void][SettingsWindowCapture]::PostMessageW($script:settingsCaptureHandle,0x0100,[IntPtr]13,[IntPtr]::Zero)

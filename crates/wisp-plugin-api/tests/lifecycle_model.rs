@@ -285,7 +285,10 @@ impl Model for Scenario {
                     let event = plugin.received(state.now, state.now + 2, ID, packet.wire()).unwrap();
                     state.reply = Some(match event {
                         PluginEvent::Initialize(id) | PluginEvent::Activate { id, .. } => id,
-                        PluginEvent::Settings(_) | PluginEvent::Environment(_) | PluginEvent::Scroll { .. } => {
+                        PluginEvent::Settings(_)
+                        | PluginEvent::Environment(_)
+                        | PluginEvent::Scroll { .. }
+                        | PluginEvent::Shortcut { .. } => {
                             return None;
                         }
                     });

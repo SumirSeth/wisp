@@ -42,6 +42,8 @@ const SLIDER_TIMER: usize = 43;
 /// Long enough that a drag or a held arrow key saves once it pauses, and
 /// short enough that the dock follows a slow drag.
 const SLIDER_SAVE_DELAY_MS: u32 = 150;
+/// Stands in for a saved plugin secret; typing replaces it.
+const MASKED: &str = "\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}";
 
 pub fn post_update_notice() {
     HANDLE.with(|handle| {
@@ -134,7 +136,7 @@ struct Settings {
     extent: f32,
     page: usize,
     editor: Editor,
-    recording: Option<&'static str>,
+    recording: Option<String>,
     dragging: Option<String>,
     error: Option<String>,
     autostart: bool,
@@ -699,7 +701,7 @@ impl Settings {
 
     fn slider_step(&self, id: &str) -> i64 {
         match self.plugin_setting(id).map(|(_, setting)| &setting.kind) {
-            Some(plugin_settings::Kind::Number { step, .. }) => *step,
+            Some(plugin_settings::Kind::Number { step, .. } | plugin_settings::Kind::Slider { step, .. }) => *step,
             _ => 1,
         }
     }
@@ -726,6 +728,39 @@ impl Settings {
         ))
     }
 
+    /// A file or folder chosen with the Windows picker, if the person picks one.
+    fn pick_path(&self, folder: bool) -> Option<PathBuf> {
+        use windows::Win32::System::Com::{
+            CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
+            CoUninitialize,
+        };
+        use windows::Win32::UI::Shell::{
+            FOS_FILEMUSTEXIST, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH,
+        };
+        let initialized = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
+        let pick = || -> Option<PathBuf> {
+            let dialog: IFileOpenDialog =
+                unsafe { CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER) }.ok()?;
+            let mut options = unsafe { dialog.GetOptions() }.ok()?;
+            options |= FOS_FILEMUSTEXIST | FOS_PATHMUSTEXIST;
+            if folder {
+                options |= FOS_PICKFOLDERS;
+            }
+            unsafe { dialog.SetOptions(options) }.ok()?;
+            unsafe { dialog.Show(Some(self.hwnd)) }.ok()?;
+            let item = unsafe { dialog.GetResult() }.ok()?;
+            let name = unsafe { item.GetDisplayName(SIGDN_FILESYSPATH) }.ok()?;
+            let path = unsafe { name.to_string() }.ok().map(PathBuf::from);
+            unsafe { CoTaskMemFree(Some(name.0.cast())) };
+            path
+        };
+        let path = pick();
+        if initialized {
+            unsafe { CoUninitialize() };
+        }
+        path
+    }
+
     fn save(&mut self, key: &str, value: toml_edit::Value) {
         // The saved config replaces the shown one, so a slider still waiting
         // is saved first. A new value for the same slider takes its place.
@@ -734,15 +769,36 @@ impl Settings {
         }
         self.cancel_slider();
         let saved = if let Some((id, setting)) = self.plugin_setting(key) {
-            let number = match &setting.kind {
-                plugin_settings::Kind::Number { .. } => {
-                    value.as_integer().or_else(|| value.as_str()?.trim().parse().ok())
+            let text = value.as_str().unwrap_or_default();
+            let value = match &setting.kind {
+                plugin_settings::Kind::Secret => {
+                    if text.is_empty() || text == MASKED {
+                        return;
+                    }
+                    crate::plugins::secret::protect(text).map(plugin_settings::Value::Text)
                 }
-                _ => None,
+                _ => {
+                    let number = match &setting.kind {
+                        plugin_settings::Kind::Number { .. } | plugin_settings::Kind::Slider { .. } => {
+                            value.as_integer().or_else(|| text.trim().parse().ok())
+                        }
+                        _ => None,
+                    };
+                    plugin_settings::Value::read(value.as_bool(), number, value.as_str())
+                        .ok_or_else(|| format!("Enter a valid value for {}.", setting.label))
+                }
             };
-            plugin_settings::Value::read(value.as_bool(), number, value.as_str())
-                .ok_or_else(|| format!("Enter a valid value for {}.", setting.label))
-                .and_then(|value| self.store.set_plugin_setting(id, setting, value))
+            value.and_then(|value| self.store.set_plugin_setting(id, setting, value))
+        } else if let Some(rest) = key.strip_prefix("plugin-shortcut:") {
+            match rest.split_once(':') {
+                Some((id, shortcut)) => match PluginId::parse(id) {
+                    Some(id) => self
+                        .store
+                        .set_plugin_shortcut(id, shortcut, value.as_str().unwrap_or_default()),
+                    None => return,
+                },
+                None => return,
+            }
         } else if let Some(id) = key.strip_prefix("plugin:") {
             self.store
                 .set_plugin(id, value.as_bool().expect("plugin switch uses a boolean"))
@@ -770,7 +826,7 @@ impl Settings {
         let Some(control) = self.focus.and_then(|i| self.controls.get(i)) else {
             return;
         };
-        let Kind::Text(shown) = &control.kind else {
+        let (Kind::Text(shown) | Kind::Color(shown)) = &control.kind else {
             return;
         };
         let id = control.id.clone();
@@ -785,7 +841,7 @@ impl Settings {
             "dock_hotkey" if text == self.config.dock_hotkey && self.error.is_none() => {}
             "search_url" if text == self.config.search_url && self.error.is_none() => {}
             "hotkey" | "dock_hotkey" | "search_url" => self.save(&id, text.into()),
-            _ if id.starts_with("plugin-setting:") => {
+            _ if id.starts_with("plugin-setting:") || id.starts_with("plugin-shortcut:") => {
                 if *shown != text || self.error.is_some() {
                     self.save(&id, text.into());
                 }
@@ -834,8 +890,44 @@ impl Settings {
                 .as_ref()
                 .and_then(|packages| packages.get(id.as_str()))
             {
-                let saved = self.store.reset_plugin_settings(id, &package.settings);
+                let saved = self
+                    .store
+                    .reset_plugin_settings(id, &package.settings)
+                    .and_then(|_| self.store.reset_plugin_shortcuts(id, &package.shortcuts));
                 self.finish_save(saved);
+            }
+            return;
+        }
+        if let Some(target) = c.id.strip_prefix("plugin-shortcut-record:") {
+            self.recording = Some(format!("plugin-shortcut:{target}"));
+            self.rebuild();
+            return;
+        }
+        if let Some(target) = c.id.strip_prefix("plugin-path:") {
+            let picked = target.split_once(':').and_then(|(id, key)| {
+                let (id, setting) = self.plugin_setting(&format!("plugin-setting:{id}:{key}"))?;
+                let plugin_settings::Kind::Path { folder } = &setting.kind else {
+                    return None;
+                };
+                Some((id, setting.key.clone(), *folder))
+            });
+            if let Some((id, key, folder)) = picked
+                && let Some(path) = self.pick_path(folder)
+            {
+                self.save(
+                    &format!("plugin-setting:{}:{}", id.as_str(), key),
+                    path.display().to_string().into(),
+                );
+            }
+            return;
+        }
+        if let Some(target) = c.id.strip_prefix("plugin-secret-clear:") {
+            let cleared = target.split_once(':').and_then(|(id, key)| {
+                self.plugin_setting(&format!("plugin-setting:{id}:{key}"))
+                    .map(|(id, setting)| (id, setting.key.clone()))
+            });
+            if let Some((id, key)) = cleared {
+                self.save(&format!("plugin-setting:{}:{}", id.as_str(), key), "".into());
             }
             return;
         }
@@ -853,11 +945,11 @@ impl Settings {
                 }
             }
             "record" => {
-                self.recording = Some("hotkey");
+                self.recording = Some("hotkey".into());
                 self.rebuild();
             }
             "record_dock" => {
-                self.recording = Some("dock_hotkey");
+                self.recording = Some("dock_hotkey".into());
                 self.rebuild();
             }
             "reload" => {
@@ -1051,11 +1143,16 @@ impl Settings {
         self.recording = None;
         self.focus = next;
         if let Some(c) = next.and_then(|i| self.controls.get(i)) {
+            let secret = self
+                .plugin_setting(&c.id)
+                .is_some_and(|(_, setting)| matches!(&setting.kind, plugin_settings::Kind::Secret));
             if !matches!(c.id.as_str(), "find" | controls::STORE_SEARCH)
-                && let Kind::Text(text) = &c.kind
+                && let Kind::Text(text) | Kind::Color(text) = &c.kind
             {
                 self.editor = Editor::default();
-                self.editor.insert(text);
+                if !secret {
+                    self.editor.insert(text);
+                }
             }
             if next.is_some_and(|i| i >= SIDEBAR_COUNT) {
                 let bounds = if matches!(c.kind, Kind::PluginListing { .. }) {
@@ -1077,7 +1174,7 @@ impl Settings {
         let pressed = |key: VIRTUAL_KEY| unsafe { GetKeyState(key.0 as i32) < 0 };
         let shift = pressed(VK_SHIFT);
         let ctrl = pressed(VK_CONTROL);
-        if let Some(target) = self.recording {
+        if let Some(target) = self.recording.clone() {
             if vk == VK_ESCAPE.0 {
                 self.recording = None;
                 self.rebuild();
@@ -1128,7 +1225,7 @@ impl Settings {
             }
             parts.push(key);
             self.recording = None;
-            self.save(target, parts.join("+").into());
+            self.save(&target, parts.join("+").into());
             return;
         }
         if vk == VK_ESCAPE.0 && self.plugin_store.confirmation.is_some() {
@@ -1167,7 +1264,10 @@ impl Settings {
             return;
         }
         let Some(i) = self.focus else { return };
-        let text = self.controls.get(i).is_some_and(|c| matches!(c.kind, Kind::Text(_)));
+        let text = self
+            .controls
+            .get(i)
+            .is_some_and(|c| matches!(c.kind, Kind::Text(_) | Kind::Color(_)));
         if text {
             match vk {
                 0x0d => {
@@ -1425,7 +1525,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let editing = s
                     .focus
                     .and_then(|i| s.controls.get(i))
-                    .is_some_and(|c| matches!(c.kind, Kind::Text(_)));
+                    .is_some_and(|c| matches!(c.kind, Kind::Text(_) | Kind::Color(_)));
                 if s.recording.is_none() {
                     if editing && s.active_editor().push_utf16(wp.0 as u16) {
                         s.text_changed();
@@ -1535,7 +1635,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                             SetCapture(hwnd);
                         }
                         s.queue_slider(&c.id.clone(), value);
-                    } else if !s.controls.get(i).is_some_and(|c| matches!(c.kind, Kind::Text(_))) {
+                    } else if !s
+                        .controls
+                        .get(i)
+                        .is_some_and(|c| matches!(c.kind, Kind::Text(_) | Kind::Color(_)))
+                    {
                         let choice = s.controls.get(i).and_then(|c| controls::choice_at(c, x));
                         s.activate(i, 1, true, choice);
                     }

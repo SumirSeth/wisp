@@ -138,7 +138,7 @@ impl Settings {
             "",
             "",
             Kind::Button(
-                if self.recording == Some("hotkey") {
+                if self.recording.as_deref() == Some("hotkey") {
                     "Press a shortcut..."
                 } else {
                     "Record"
@@ -302,7 +302,7 @@ impl Settings {
             "",
             "",
             Kind::Button(
-                if self.recording == Some("dock_hotkey") {
+                if self.recording.as_deref() == Some("dock_hotkey") {
                     "Press a shortcut..."
                 } else {
                     "Record"
@@ -603,11 +603,30 @@ impl Settings {
         }
     }
 
+    fn shortcut_plan(&self) -> Vec<crate::plugins::shortcuts::Assigned> {
+        let Some(installed) = &self.installed_plugins else {
+            return Vec::new();
+        };
+        let declared: Vec<_> = installed
+            .iter()
+            .filter(|(_, package)| !package.shortcuts.is_empty())
+            .filter_map(|(id, package)| Some((PluginId::parse(id)?, package.shortcuts.as_slice())))
+            .collect();
+        crate::plugins::shortcuts::assign(
+            declared,
+            &self.config.plugins,
+            &self.config.plugin_shortcuts,
+            &[self.config.hotkey.as_str(), self.config.dock_hotkey.as_str()],
+            self.config.win_number_keys,
+        )
+    }
+
     fn plugin_setting_rows(
         &self,
         rows: &mut Vec<Control>,
         id: PluginId,
         settings: &[plugin_settings::Setting],
+        shortcuts: &[crate::plugins::shortcuts::Shortcut],
         query: &str,
     ) {
         use plugin_settings::{Kind as SettingKind, Value};
@@ -625,6 +644,9 @@ impl Settings {
                 (SettingKind::Toggle, Value::Toggle(value)) => Kind::Toggle(*value),
                 (
                     SettingKind::Number {
+                        min, max, unit: units, ..
+                    }
+                    | SettingKind::Slider {
                         min, max, unit: units, ..
                     },
                     Value::Number(value),
@@ -651,10 +673,24 @@ impl Settings {
                         .map(|choice| (choice.value.clone(), choice.label.clone()))
                         .collect(),
                 },
+                (SettingKind::Color, Value::Text(value)) => Kind::Color(value.clone()),
+                (SettingKind::Path { .. }, Value::Text(value)) => Kind::Text(value.clone()),
+                (SettingKind::Secret, Value::Text(value)) => {
+                    Kind::Text(if value.is_empty() { String::new() } else { MASKED.into() })
+                }
                 (SettingKind::Text { .. }, Value::Text(value)) => Kind::Text(value.clone()),
                 _ => unreachable!("validated plugin setting"),
             };
-            let hint = if matches!(kind, Kind::Text(_)) { unit } else { "" };
+            let hint = if matches!(kind, Kind::Text(_) | Kind::Color(_)) {
+                unit
+            } else {
+                ""
+            };
+            let trailing = match &setting.kind {
+                SettingKind::Path { .. } => 126.,
+                SettingKind::Secret if matches!(value, Value::Text(text) if !text.is_empty()) => 126.,
+                _ => 0.,
+            };
             rows.push(
                 Control::new(
                     &format!("plugin-setting:{}:{}", id.as_str(), setting.key),
@@ -664,10 +700,66 @@ impl Settings {
                     true,
                 )
                 .indented()
-                .with_unit(unit),
+                .with_unit(unit)
+                .reserve_trailing(trailing),
+            );
+            match &setting.kind {
+                SettingKind::Path { .. } => rows.push(
+                    Control::new(
+                        &format!("plugin-path:{}:{}", id.as_str(), setting.key),
+                        "",
+                        "",
+                        Kind::Button("Browse".into()),
+                        true,
+                    )
+                    .indented(),
+                ),
+                SettingKind::Secret if matches!(value, Value::Text(text) if !text.is_empty()) => rows.push(
+                    Control::new(
+                        &format!("plugin-secret-clear:{}:{}", id.as_str(), setting.key),
+                        "",
+                        "",
+                        Kind::Button("Clear".into()),
+                        true,
+                    )
+                    .indented(),
+                ),
+                _ => {}
+            }
+        }
+        let plan = self.shortcut_plan();
+        let mut shortcuts_modified = false;
+        for (index, shortcut) in shortcuts.iter().enumerate() {
+            let assigned = plan
+                .iter()
+                .find(|assigned| assigned.plugin == id && assigned.index == index as u8);
+            let spec = assigned.map(|assigned| assigned.spec.as_str()).unwrap_or_default();
+            shortcuts_modified |= !spec.is_empty();
+            if !query.is_empty() && controls::matched(&shortcut.name, query).is_none() {
+                continue;
+            }
+            let hint = assigned
+                .and_then(|assigned| assigned.problem.clone())
+                .unwrap_or_default();
+            let target = format!("plugin-shortcut:{}:{}", id.as_str(), shortcut.id);
+            rows.push(
+                Control::new(&target, &shortcut.name, &hint, Kind::Text(spec.to_owned()), true)
+                    .indented()
+                    .reserve_trailing(126.),
+            );
+            let recording = self.recording.as_deref() == Some(target.as_str());
+            rows.push(
+                Control::new(
+                    &format!("plugin-shortcut-record:{}:{}", id.as_str(), shortcut.id),
+                    "",
+                    "",
+                    Kind::Button(if recording { "Press a shortcut..." } else { "Record" }.into()),
+                    true,
+                )
+                .indented(),
             );
         }
-        if modified {
+        if modified || shortcuts_modified {
             rows.push(
                 Control::new(
                     &format!("plugin-reset:{}", id.as_str()),
@@ -727,13 +819,16 @@ impl Settings {
                 // Match against the regular row even while its actions and text change.
                 let toggle_id = format!("plugin:{}", row.id);
                 let toggle = Control::new(&toggle_id, row.name, &hint, Kind::Toggle(row.enabled), true);
-                let settings = installed
-                    .get(row.id)
-                    .map_or(&[][..], |package| package.settings.as_slice());
+                let package = installed.get(row.id);
+                let settings = package.map_or(&[][..], |package| package.settings.as_slice());
+                let shortcuts = package.map_or(&[][..], |package| package.shortcuts.as_slice());
                 let setting_matches = !query.is_empty()
-                    && settings
+                    && (settings
                         .iter()
-                        .any(|setting| controls::matched(&setting.label, query).is_some());
+                        .any(|setting| controls::matched(&setting.label, query).is_some())
+                        || shortcuts
+                            .iter()
+                            .any(|shortcut| controls::matched(&shortcut.name, query).is_some()));
                 let row_matches = query.is_empty() || toggle.matches(query);
                 if !row_matches && !setting_matches {
                     continue;
@@ -787,7 +882,7 @@ impl Settings {
                 if let Some(error) = self.plugin_store.errors.get(&id) {
                     append_notice(&mut hint, error);
                 }
-                let gear = !settings.is_empty() && !setting_matches;
+                let gear = (!settings.is_empty() || !shortcuts.is_empty()) && !setting_matches;
                 let expanded = self.expanded_plugin_settings.contains(&id);
                 rows.push(
                     Control::new(&toggle_id, row.name, &hint, Kind::Toggle(row.enabled), true)
@@ -841,7 +936,7 @@ impl Settings {
                 }
                 if expanded || setting_matches {
                     let query = if row_matches { "" } else { query };
-                    self.plugin_setting_rows(rows, id, settings, query);
+                    self.plugin_setting_rows(rows, id, settings, shortcuts, query);
                 }
             }
         } else if query.is_empty() {

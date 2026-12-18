@@ -1,6 +1,8 @@
 mod framing;
 mod manifest;
+pub(crate) mod secret;
 pub(crate) mod settings;
+pub(crate) mod shortcuts;
 pub(crate) mod store;
 mod supervisor;
 mod transport;
@@ -129,6 +131,11 @@ pub(crate) fn enabled_ids(config: &BTreeMap<String, bool>) -> impl Iterator<Item
     config
         .iter()
         .filter_map(|(name, enabled)| enabled.then(|| Id::parse(name)).flatten())
+}
+
+/// A plugin's declared shortcuts, read only for a plugin the caller enables.
+pub(crate) fn shortcuts(data: &Path, id: Id) -> Result<Vec<shortcuts::Shortcut>, String> {
+    manifest::package(data, id).map(|package| package.shortcuts)
 }
 
 /// Plugins that change how Wisp draws parts it already has. They run no process.
@@ -700,6 +707,15 @@ impl Host {
         self.workers
             .get_mut(&id.plugin())
             .is_some_and(|worker| worker.attention.remove(&id))
+    }
+
+    /// Sends a shortcut press to a running plugin by its manifest index.
+    pub(crate) fn shortcut(&self, plugin: Id, shortcut: u8) -> bool {
+        let Some(worker) = self.workers.get(&plugin) else {
+            return false;
+        };
+        worker.shortcut(shortcut);
+        true
     }
 
     pub(crate) fn scroll(&self, id: SectionKey, part: u8, notches: Option<NonZeroI16>) -> bool {
