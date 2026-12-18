@@ -47,7 +47,7 @@ impl Interaction {
     fn available(self, view: &api::DockView) -> bool {
         match self {
             Self::Menu(action) => view.menu.iter().any(|item| item.action == api::Action::Plugin(action)),
-            Self::Scroll { part, action, .. } => view.action_at(usize::from(part)) == Some(api::Action::Scroll(action)),
+            Self::Scroll { part, action, .. } => view.scroll_at(usize::from(part)) == Some(action),
         }
     }
 }
@@ -183,8 +183,8 @@ impl Worker {
                         let root = manifest::plugins_dir(&data)?;
                         registration = Registration::new(root.join(id.as_str()), &control);
                         if registration.is_some() {
-                            let companion = manifest::executable(&root, id)?;
-                            supervise(&companion, id, &mailbox, &control, &receiver, retry);
+                            let (exe, settings) = manifest::executable(&root, id)?;
+                            supervise(&exe, id, &mailbox, &control, &receiver, &settings, retry);
                         }
                         Ok::<(), String>(())
                     };
@@ -280,11 +280,12 @@ fn receive(input: &Receiver<Event>, stopping: impl Fn() -> bool, deadline: Optio
 }
 
 fn supervise(
-    companion: &manifest::Companion,
+    exe: &Path,
     id: Id,
     mailbox: &Mailbox,
     control: &Control,
     input: &Receiver<Event>,
+    settings: &[Setting],
     retry: Duration,
 ) {
     let mut delay = retry;
@@ -297,7 +298,7 @@ fn supervise(
         }
         let started = Instant::now();
         mailbox.starting();
-        if let Err(error) = run(companion, id, mailbox, control, input, epoch)
+        if let Err(error) = run(exe, id, mailbox, control, input, settings, epoch)
             && !control.stopping.is_set()
         {
             mailbox.fail(error.kind());
@@ -320,15 +321,16 @@ fn supervise(
 }
 
 fn run(
-    companion: &manifest::Companion,
+    exe: &Path,
     id: Id,
     mailbox: &Mailbox,
     control: &Control,
     input: &Receiver<Event>,
+    settings: &[Setting],
     epoch: u64,
 ) -> io::Result<()> {
     let started = Instant::now();
-    let (process, pipe) = Process::start(&companion.path, STARTUP, &control.stopping)?;
+    let (process, pipe) = Process::start(exe, STARTUP, &control.stopping)?;
     if control.stopping.is_set() {
         return Err(io::ErrorKind::Interrupted.into());
     }
@@ -353,8 +355,7 @@ fn run(
         mailbox,
         input,
         control,
-        settings: &companion.settings,
-        version: companion.version,
+        settings,
         connected: &connected,
         epoch,
     };
@@ -370,7 +371,6 @@ struct Connection<'a> {
     input: &'a Receiver<Event>,
     control: &'a Control,
     settings: &'a [Setting],
-    version: api::Version,
     connected: &'a AtomicBool,
     epoch: u64,
 }
@@ -378,7 +378,7 @@ struct Connection<'a> {
 impl Connection<'_> {
     fn exchange(&self, id: Id, started: Instant, startup: Duration, mut output: impl io::Write) -> io::Result<()> {
         let tick = || started.elapsed().as_millis().try_into().unwrap_or(u64::MAX);
-        let mut host = Host::starting_with(self.version, self.epoch, startup.as_millis() as u64);
+        let mut host = Host::starting(self.epoch, startup.as_millis() as u64);
         let result = (|| {
             let init = host.connected(tick(), id).map_err(io::Error::other)?;
             super::write_message(&init, &mut output)?;
@@ -398,7 +398,7 @@ impl Connection<'_> {
                     let saved = self.control.settings.lock().unwrap();
                     if checked.as_ref() != Some(&*saved) {
                         let message = settings::snapshot(self.settings, saved.as_ref())
-                            .map(|snapshot| self.version.message(api::Route::Settings(snapshot)));
+                            .map(|snapshot| Message::V01(api::Route::Settings(snapshot)));
                         checked = Some(saved.clone());
                         drop(saved);
                         if message != sent
@@ -456,12 +456,12 @@ impl Connection<'_> {
                             HostEvent::Replied(_) => {}
                         }
                     }
-                    Event::Interact(revision, interaction) if self.version == api::Version::V02 => {
+                    Event::Interact(revision, interaction) => {
                         if interactions.len() < QUEUE {
                             interactions.push_back((revision, interaction));
                         }
                     }
-                    Event::Activate(revision, action) | Event::Interact(revision, Interaction::Menu(action))
+                    Event::Activate(revision, action)
                         if latest
                             .as_ref()
                             .is_some_and(|(_, view)| view.has_action(api::Action::Plugin(action))) =>
@@ -522,7 +522,6 @@ default = true
                 input: &input,
                 control: &control,
                 settings: declared,
-                version: api::Version::V01,
                 connected: &connected,
                 epoch: 1,
             };
@@ -603,7 +602,6 @@ default = true
             input: &input,
             control: &control,
             settings: &[],
-            version: api::Version::V01,
             connected: &connected,
             epoch: 1,
         };

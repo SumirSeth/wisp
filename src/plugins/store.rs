@@ -45,7 +45,7 @@ pub(crate) struct Listing {
     pub version: String,
     pub channel: Channel,
     /// The plugin API version the package was built for. A listing whose
-    /// API is unsupported cannot be installed.
+    /// API differs from `wisp_plugin_api::API` cannot be installed.
     pub api: String,
     pub homepage: Option<String>,
     files: Vec<File>,
@@ -53,7 +53,7 @@ pub(crate) struct Listing {
 
 impl Listing {
     pub fn compatible(&self) -> bool {
-        wisp_plugin_api::Version::parse(&self.api).is_some()
+        self.api == wisp_plugin_api::API
     }
 }
 

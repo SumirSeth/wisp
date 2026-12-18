@@ -46,7 +46,7 @@ pub(super) struct Package {
     name: Option<String>,
     description: Option<String>,
     pub(super) contribution: Result<Contribution, String>,
-    version: Option<wisp_plugin_api::Version>,
+    compatible: bool,
 }
 
 fn parse(text: &str, expected: Id) -> Result<Package, String> {
@@ -67,8 +67,8 @@ fn parse(text: &str, expected: Id) -> Result<Package, String> {
     let name = manifest.name.take().filter(|name| !name.trim().is_empty());
     let description = manifest.description.take();
     let settings = settings::validate(std::mem::take(&mut manifest.settings))?;
-    let version = wisp_plugin_api::Version::parse(&manifest.api);
-    let contribution = if version.is_some() {
+    let compatible = manifest.api == wisp_plugin_api::API;
+    let contribution = if compatible {
         parse_contribution(manifest)
     } else {
         Err("unsupported plugin API version".into())
@@ -78,7 +78,7 @@ fn parse(text: &str, expected: Id) -> Result<Package, String> {
         name,
         description,
         contribution,
-        version,
+        compatible,
     })
 }
 
@@ -178,20 +178,10 @@ pub(super) fn package(data: &Path, id: Id) -> Result<Package, String> {
     read(data, id).map(|(_, package)| package)
 }
 
-pub(super) struct Companion {
-    pub path: PathBuf,
-    pub settings: Vec<Setting>,
-    pub version: wisp_plugin_api::Version,
-}
-
-pub(super) fn executable(plugins: &Path, id: Id) -> Result<Companion, String> {
+pub(super) fn executable(plugins: &Path, id: Id) -> Result<(PathBuf, Vec<Setting>), String> {
     let (folder, package) = read_from_plugins_dir(plugins, id)?;
     match package.contribution? {
-        Contribution::DockSection { executable } => Ok(Companion {
-            path: child(&folder, &executable, false)?,
-            settings: package.settings,
-            version: package.version.expect("compatible contribution"),
-        }),
+        Contribution::DockSection { executable } => Ok((child(&folder, &executable, false)?, package.settings)),
         _ => Err("plugin has no executable".into()),
     }
 }
@@ -248,7 +238,7 @@ pub(crate) fn installed(data: &Path) -> BTreeMap<String, InstalledPackage> {
             if package.contribution.is_ok() {
                 row.settings = package.settings;
             }
-            row.status = if package.version.is_none() {
+            row.status = if !package.compatible {
                 Some(Status::Incompatible)
             } else {
                 match package.contribution {
@@ -467,22 +457,15 @@ default = true
     fn validates_package_identity_api_extension_and_entry_point() {
         let id = Id::parse("media@wisp").unwrap();
         let valid = "id = 'media@wisp'\napi = '0.1'\nextension = 'dock-section'\nexecutable = 'wisp-media.exe'";
-        for (api, version) in [
-            ("0.1", wisp_plugin_api::Version::V01),
-            ("0.2", wisp_plugin_api::Version::V02),
-        ] {
-            let package = parse(&valid.replace("0.1", api), id).unwrap();
-            assert_eq!(package.version, Some(version));
-            assert_eq!(
-                package.contribution,
-                Ok(Contribution::DockSection {
-                    executable: "wisp-media.exe".into()
-                })
-            );
-        }
+        assert_eq!(
+            contribution_from_text(valid, id),
+            Ok(Contribution::DockSection {
+                executable: "wisp-media.exe".into()
+            })
+        );
         for (from, to) in [
             ("media@wisp", "media@other"),
-            ("0.1", "0.3"),
+            ("0.1", "0.2"),
             ("dock-section", "dock-apps"),
             ("dock-section", "tray-flyout"),
             ("wisp-media.exe", "sub/wisp-media.exe"),

@@ -3,7 +3,7 @@ use super::*;
 pub const HEADER: usize = 4;
 /// The dock view is larger than a settings snapshot, whose maximum is
 /// 2 + 1 + MAX_SETTINGS * (2 + MAX_SETTING_KEY + 1 + 2 + MAX_SETTING_TEXT).
-/// Largest 0.2 payload: the version and route, revision, option tag, and a
+/// Largest 0.1 payload: the version and route, revision, option tag, and a
 /// view with its largest tooltip and card, three app buttons and six menu items.
 pub const MAX_FRAME: usize = 2
     + 8
@@ -11,16 +11,15 @@ pub const MAX_FRAME: usize = 2
     + 2
     + MAX_TOOLTIP
     + CARD
-    + 1 // API 0.2 card glyph
     + 1
-    + MAX_BUTTONS * (1 + 2 + MAX_APP_ID + 3)
+    + MAX_BUTTONS * (1 + 2 + MAX_APP_ID + 3 + 3)
     + 1
     + MAX_MENU * (2 + MAX_LABEL + 3);
 
 const _: () = assert!(2 + 1 + MAX_SETTINGS * (2 + MAX_SETTING_KEY + 1 + 2 + MAX_SETTING_TEXT) <= MAX_FRAME);
 
-/// A card's tag, title, subtitle, app, image and action.
-const CARD: usize = 1 + (2 + MAX_TITLE) + (1 + 2 + MAX_TITLE) + (1 + 2 + MAX_APP_ID) + (1 + 1 + ART_BYTES) + 3;
+/// A card's tag, title, subtitle, app, image, glyph, click action and scroll action.
+const CARD: usize = 1 + (2 + MAX_TITLE) + (1 + 2 + MAX_TITLE) + (1 + 2 + MAX_APP_ID) + (1 + 1 + ART_BYTES) + 1 + 3 + 3;
 
 pub fn payload_len(header: [u8; HEADER]) -> Result<usize, Error> {
     let value = u32::from_le_bytes(header);
@@ -30,24 +29,76 @@ pub fn payload_len(header: [u8; HEADER]) -> Result<usize, Error> {
     Ok(value as usize)
 }
 
+const VERSION_01: u8 = 1;
+
 pub fn decode(frame: &[u8]) -> Result<Message, Error> {
     let (header, payload) = frame.split_first_chunk::<HEADER>().ok_or(Error::Length)?;
     if payload.len() != payload_len(*header)? {
         return Err(Error::Length);
     }
     let mut input = Input(payload);
-    let message = match input.byte()? {
-        1 => {
-            let tag = input.byte()?;
-            Message::V01(input.route(Version::V01, tag)?)
+    if input.byte()? != VERSION_01 {
+        return Err(Error::Version);
+    }
+    let route = match input.byte()? {
+        1 => Route::Initialize {
+            id: input.number()?,
+            plugin: PluginId::parse(input.string::<MAX_ID>()?).ok_or(Error::Text)?,
+        },
+        2 => Route::Initialized { id: input.number()? },
+        3 => Route::DockView {
+            revision: input.number()?,
+            view: if input.boolean()? { Some(input.view()?) } else { None },
+        },
+        4 => Route::Activate {
+            id: input.number()?,
+            revision: input.number()?,
+            action: input.short()?,
+        },
+        5 => Route::Activated {
+            id: input.number()?,
+            accepted: input.boolean()?,
+        },
+        6 => {
+            let count = usize::from(input.byte()?);
+            if count > MAX_SETTINGS {
+                return Err(Error::Count);
+            }
+            let mut settings = Settings::default();
+            for _ in 0..count {
+                let key = input.string::<MAX_SETTING_KEY>()?;
+                let value = match input.byte()? {
+                    0 => SettingValue::Toggle(input.boolean()?),
+                    1 => SettingValue::Number(i64::from_le_bytes(input.fixed()?)),
+                    2 => {
+                        let len = usize::from(input.short()?);
+                        if len > MAX_SETTING_TEXT {
+                            return Err(Error::Text);
+                        }
+                        let text = core::str::from_utf8(input.take(len)?).map_err(|_| Error::Text)?;
+                        SettingValue::text(text)?
+                    }
+                    _ => return Err(Error::Tag),
+                };
+                settings.push(key, value)?;
+            }
+            Route::Settings(settings)
         }
-        2 => Message::V02(input.route02()?),
-        _ => return Err(Error::Version),
+        7 => Route::Scroll {
+            id: input.number()?,
+            revision: input.number()?,
+            action: input.short()?,
+            notches: core::num::NonZeroI16::new(i16::from_le_bytes(input.fixed()?)).ok_or(Error::Number)?,
+        },
+        8 => Route::Attention {
+            active: input.boolean()?,
+        },
+        _ => return Err(Error::Tag),
     };
     if !input.0.is_empty() {
         return Err(Error::Trailing);
     }
-    Ok(message)
+    Ok(Message::V01(route))
 }
 
 pub fn encode(message: &Message, frame: &mut [u8]) -> Result<usize, Error> {
@@ -56,32 +107,73 @@ pub fn encode(message: &Message, frame: &mut [u8]) -> Result<usize, Error> {
         bytes: payload,
         written: 0,
     };
-    match message {
-        Message::V01(route) => {
-            output.byte(1)?;
-            output.route(Version::V01, route)?;
-        }
-        Message::V02(route) => {
-            output.byte(2)?;
-            match route {
-                Route02::Common(route) => output.route(Version::V02, route)?,
-                Route02::Scroll {
-                    id,
-                    revision,
-                    action,
-                    notches,
-                } => {
-                    output.byte(7)?;
-                    output.number(*id)?;
-                    output.number(*revision)?;
-                    output.put(&action.to_le_bytes())?;
-                    output.put(&notches.get().to_le_bytes())?;
-                }
-                Route02::Attention { active } => {
-                    output.byte(8)?;
-                    output.byte(u8::from(*active))?;
+    let Message::V01(route) = message;
+    output.byte(VERSION_01)?;
+    match route {
+        Route::Settings(settings) => {
+            output.byte(6)?;
+            output.byte(settings.iter().len() as u8)?;
+            for (key, value) in settings.iter() {
+                output.text(key)?;
+                match value {
+                    SettingValue::Toggle(value) => {
+                        output.byte(0)?;
+                        output.byte(u8::from(*value))?;
+                    }
+                    SettingValue::Number(value) => {
+                        output.byte(1)?;
+                        output.put(&value.to_le_bytes())?;
+                    }
+                    SettingValue::Text(value) => {
+                        output.byte(2)?;
+                        output.text(value.as_str())?;
+                    }
                 }
             }
+        }
+        Route::Initialize { id, plugin } => {
+            output.byte(1)?;
+            output.number(*id)?;
+            output.text(plugin.as_str())?;
+        }
+        Route::Initialized { id } => {
+            output.byte(2)?;
+            output.number(*id)?;
+        }
+        Route::DockView { revision, view } => {
+            output.byte(3)?;
+            output.number(*revision)?;
+            output.byte(u8::from(view.is_some()))?;
+            if let Some(view) = view {
+                output.view(view)?;
+            }
+        }
+        Route::Activate { id, revision, action } => {
+            output.byte(4)?;
+            output.number(*id)?;
+            output.number(*revision)?;
+            output.put(&action.to_le_bytes())?;
+        }
+        Route::Activated { id, accepted } => {
+            output.byte(5)?;
+            output.number(*id)?;
+            output.byte(u8::from(*accepted))?;
+        }
+        Route::Scroll {
+            id,
+            revision,
+            action,
+            notches,
+        } => {
+            output.byte(7)?;
+            output.number(*id)?;
+            output.number(*revision)?;
+            output.put(&action.to_le_bytes())?;
+            output.put(&notches.get().to_le_bytes())?;
+        }
+        Route::Attention { active } => {
+            output.byte(8)?;
+            output.byte(u8::from(*active))?;
         }
     }
     header.copy_from_slice(&(output.written as u32).to_le_bytes());
@@ -91,75 +183,6 @@ pub fn encode(message: &Message, frame: &mut [u8]) -> Result<usize, Error> {
 struct Input<'a>(&'a [u8]);
 
 impl<'a> Input<'a> {
-    fn route02(&mut self) -> Result<Route02, Error> {
-        match self.byte()? {
-            7 => Ok(Route02::Scroll {
-                id: self.number()?,
-                revision: self.number()?,
-                action: self.short()?,
-                notches: core::num::NonZeroI16::new(i16::from_le_bytes(self.fixed()?)).ok_or(Error::Number)?,
-            }),
-            8 => Ok(Route02::Attention {
-                active: self.boolean()?,
-            }),
-            tag @ 1..=6 => Ok(Route02::Common(self.route(Version::V02, tag)?)),
-            _ => Err(Error::Tag),
-        }
-    }
-
-    fn route(&mut self, version: Version, tag: u8) -> Result<Route, Error> {
-        Ok(match tag {
-            1 => Route::Initialize {
-                id: self.number()?,
-                plugin: PluginId::parse(self.string::<MAX_ID>()?).ok_or(Error::Text)?,
-            },
-            2 => Route::Initialized { id: self.number()? },
-            3 => Route::DockView {
-                revision: self.number()?,
-                view: if self.boolean()? {
-                    Some(self.view(version)?)
-                } else {
-                    None
-                },
-            },
-            4 => Route::Activate {
-                id: self.number()?,
-                revision: self.number()?,
-                action: self.short()?,
-            },
-            5 => Route::Activated {
-                id: self.number()?,
-                accepted: self.boolean()?,
-            },
-            6 => {
-                let count = usize::from(self.byte()?);
-                if count > MAX_SETTINGS {
-                    return Err(Error::Count);
-                }
-                let mut settings = Settings::default();
-                for _ in 0..count {
-                    let key = self.string::<MAX_SETTING_KEY>()?;
-                    let value = match self.byte()? {
-                        0 => SettingValue::Toggle(self.boolean()?),
-                        1 => SettingValue::Number(i64::from_le_bytes(self.fixed()?)),
-                        2 => {
-                            let len = usize::from(self.short()?);
-                            if len > MAX_SETTING_TEXT {
-                                return Err(Error::Text);
-                            }
-                            let text = core::str::from_utf8(self.take(len)?).map_err(|_| Error::Text)?;
-                            SettingValue::text(text)?
-                        }
-                        _ => return Err(Error::Tag),
-                    };
-                    settings.push(key, value)?;
-                }
-                Route::Settings(settings)
-            }
-            _ => return Err(Error::Tag),
-        })
-    }
-
     fn take(&mut self, count: usize) -> Result<&'a [u8], Error> {
         let (head, tail) = self.0.split_at_checked(count).ok_or(Error::Length)?;
         self.0 = tail;
@@ -205,17 +228,24 @@ impl<'a> Input<'a> {
         Text::new(self.string::<N>()?)
     }
 
-    fn action(&mut self, version: Version) -> Result<Option<Action>, Error> {
+    fn action(&mut self) -> Result<Option<Action>, Error> {
         match self.byte()? {
             0 => Ok(None),
             1 => Ok(Some(Action::OpenNow)),
             2 => Ok(Some(Action::Plugin(self.short()?))),
-            3 if version == Version::V02 => Ok(Some(Action::Scroll(self.short()?))),
             _ => Err(Error::Tag),
         }
     }
 
-    fn card(&mut self, version: Version) -> Result<Card, Error> {
+    fn scroll(&mut self) -> Result<Option<u16>, Error> {
+        if self.boolean()? {
+            Ok(Some(self.short()?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn card(&mut self) -> Result<Card, Error> {
         let title = self.text()?;
         let subtitle = if self.boolean()? { Some(self.text()?) } else { None };
         let app = if self.boolean()? { Some(self.text()?) } else { None };
@@ -233,18 +263,19 @@ impl<'a> Input<'a> {
             subtitle,
             app,
             art,
-            action: self.action(version)?,
+            glyph: match self.byte()? {
+                0 => None,
+                1 => Some(CardGlyph::Timer),
+                _ => return Err(Error::Tag),
+            },
+            action: self.action()?,
+            scroll: self.scroll()?,
         })
     }
 
-    fn view(&mut self, version: Version) -> Result<DockView, Error> {
+    fn view(&mut self) -> Result<DockView, Error> {
         let tooltip = self.text()?;
-        let card = if self.boolean()? {
-            Some(self.card(version)?)
-        } else {
-            None
-        };
-        let timer_card_icon = version == Version::V02 && card.is_some() && self.boolean()?;
+        let card = if self.boolean()? { Some(self.card()?) } else { None };
         let count = usize::from(self.byte()?);
         if !(1..=MAX_BUTTONS).contains(&count) {
             return Err(Error::Count);
@@ -258,13 +289,14 @@ impl<'a> Input<'a> {
                 3 => Icon::App(self.text()?),
                 4 => Icon::Previous,
                 5 => Icon::Next,
-                6 if version == Version::V02 => Icon::Timer,
-                7 if version == Version::V02 => Icon::Label(self.text()?),
+                6 => Icon::Timer,
+                7 => Icon::Label(self.text()?),
                 _ => return Err(Error::Tag),
             };
             buttons.push(Button {
                 icon,
-                action: self.action(version)?,
+                action: self.action()?,
+                scroll: self.scroll()?,
             })?;
         }
         let count = usize::from(self.byte()?);
@@ -275,12 +307,11 @@ impl<'a> Input<'a> {
         for _ in 0..count {
             menu.push(MenuItem {
                 label: self.text()?,
-                action: self.action(Version::V01)?.ok_or(Error::Tag)?,
+                action: self.action()?.ok_or(Error::Tag)?,
             })?;
         }
         let mut view = DockView::new(tooltip, buttons, menu)?;
         view.card = card;
-        view.timer_card_icon = timer_card_icon;
         Ok(view)
     }
 }
@@ -291,61 +322,6 @@ struct Output<'a> {
 }
 
 impl Output<'_> {
-    fn route(&mut self, version: Version, route: &Route) -> Result<(), Error> {
-        match route {
-            Route::Settings(settings) => {
-                self.byte(6)?;
-                self.byte(settings.iter().len() as u8)?;
-                for (key, value) in settings.iter() {
-                    self.text(key)?;
-                    match value {
-                        SettingValue::Toggle(value) => {
-                            self.byte(0)?;
-                            self.byte(u8::from(*value))?;
-                        }
-                        SettingValue::Number(value) => {
-                            self.byte(1)?;
-                            self.put(&value.to_le_bytes())?;
-                        }
-                        SettingValue::Text(value) => {
-                            self.byte(2)?;
-                            self.text(value.as_str())?;
-                        }
-                    }
-                }
-            }
-            Route::Initialize { id, plugin } => {
-                self.byte(1)?;
-                self.number(*id)?;
-                self.text(plugin.as_str())?;
-            }
-            Route::Initialized { id } => {
-                self.byte(2)?;
-                self.number(*id)?;
-            }
-            Route::DockView { revision, view } => {
-                self.byte(3)?;
-                self.number(*revision)?;
-                self.byte(u8::from(view.is_some()))?;
-                if let Some(view) = view {
-                    self.view(view, version)?;
-                }
-            }
-            Route::Activate { id, revision, action } => {
-                self.byte(4)?;
-                self.number(*id)?;
-                self.number(*revision)?;
-                self.put(&action.to_le_bytes())?;
-            }
-            Route::Activated { id, accepted } => {
-                self.byte(5)?;
-                self.number(*id)?;
-                self.byte(u8::from(*accepted))?;
-            }
-        }
-        Ok(())
-    }
-
     fn put(&mut self, bytes: &[u8]) -> Result<(), Error> {
         let remaining = self.bytes.get_mut(self.written..).ok_or(Error::Length)?;
         let target = remaining.get_mut(..bytes.len()).ok_or(Error::Length)?;
@@ -369,7 +345,7 @@ impl Output<'_> {
         self.put(bytes)
     }
 
-    fn action(&mut self, action: Option<Action>, version: Version) -> Result<(), Error> {
+    fn action(&mut self, action: Option<Action>) -> Result<(), Error> {
         match action {
             None => self.byte(0),
             Some(Action::OpenNow) => self.byte(1),
@@ -377,11 +353,6 @@ impl Output<'_> {
                 self.byte(2)?;
                 self.put(&id.to_le_bytes())
             }
-            Some(Action::Scroll(id)) if version == Version::V02 => {
-                self.byte(3)?;
-                self.put(&id.to_le_bytes())
-            }
-            Some(Action::Scroll(_)) => Err(Error::Tag),
         }
     }
 
@@ -390,7 +361,15 @@ impl Output<'_> {
         value.map_or(Ok(()), |value| self.text(value))
     }
 
-    fn card(&mut self, card: &Card, version: Version) -> Result<(), Error> {
+    fn scroll(&mut self, scroll: Option<u16>) -> Result<(), Error> {
+        self.byte(u8::from(scroll.is_some()))?;
+        if let Some(action) = scroll {
+            self.put(&action.to_le_bytes())?;
+        }
+        Ok(())
+    }
+
+    fn card(&mut self, card: &Card) -> Result<(), Error> {
         self.text(card.title.as_str())?;
         self.optional(card.subtitle.as_ref().map(Text::as_str))?;
         self.optional(card.app.as_ref().map(Text::as_str))?;
@@ -399,20 +378,19 @@ impl Output<'_> {
             self.byte(art.side() as u8)?;
             self.put(art.rgb())?;
         }
-        self.action(card.action, version)
+        self.byte(match card.glyph {
+            None => 0,
+            Some(CardGlyph::Timer) => 1,
+        })?;
+        self.action(card.action)?;
+        self.scroll(card.scroll)
     }
 
-    fn view(&mut self, view: &DockView, version: Version) -> Result<(), Error> {
-        if view.timer_card_icon && (version == Version::V01 || view.card.is_none()) {
-            return Err(Error::Tag);
-        }
+    fn view(&mut self, view: &DockView) -> Result<(), Error> {
         self.text(view.tooltip.as_str())?;
         self.byte(u8::from(view.card.is_some()))?;
         if let Some(card) = &view.card {
-            self.card(card, version)?;
-            if version == Version::V02 {
-                self.byte(u8::from(view.timer_card_icon))?;
-            }
+            self.card(card)?;
         }
         self.byte(view.buttons().len() as u8)?;
         for button in view.buttons() {
@@ -426,19 +404,19 @@ impl Output<'_> {
                 }
                 Icon::Previous => self.byte(4)?,
                 Icon::Next => self.byte(5)?,
-                Icon::Timer if version == Version::V02 => self.byte(6)?,
-                Icon::Label(label) if version == Version::V02 => {
+                Icon::Timer => self.byte(6)?,
+                Icon::Label(label) => {
                     self.byte(7)?;
                     self.text(label.as_str())?;
                 }
-                Icon::Timer | Icon::Label(_) => return Err(Error::Tag),
             }
-            self.action(button.action, version)?;
+            self.action(button.action)?;
+            self.scroll(button.scroll)?;
         }
         self.byte(view.menu.len() as u8)?;
         for item in &*view.menu {
             self.text(item.label.as_str())?;
-            self.action(Some(item.action), Version::V01)?;
+            self.action(Some(item.action))?;
         }
         Ok(())
     }

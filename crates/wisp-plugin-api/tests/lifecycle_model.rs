@@ -40,9 +40,7 @@ impl Packet {
     }
 
     fn from_wire(message: Message) -> Self {
-        let Message::V01(route) = message else {
-            panic!("unexpected fixture version")
-        };
+        let Message::V01(route) = message;
         match route {
             Route::Initialize { id, .. } => Self::Init(id),
             Route::Initialized { id } => Self::InitAck(id),

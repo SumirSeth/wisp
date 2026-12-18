@@ -56,7 +56,7 @@ fn activated_round_trip() {
 fn scroll_round_trip() {
     let steps: i16 = kani::any();
     kani::assume(steps != 0);
-    round_trip::<26>(Message::V02(Route02::Scroll {
+    round_trip::<26>(Message::V01(Route::Scroll {
         id: number(),
         revision: number(),
         action: kani::any(),
@@ -68,9 +68,9 @@ fn scroll_round_trip() {
 #[kani::unwind(12)]
 fn attention_round_trip() {
     let active: bool = kani::any();
-    round_trip::<7>(Message::V02(Route02::Attention { active }));
-    let old = [3, 0, 0, 0, 1, 8, u8::from(active)];
-    assert!(matches!(decode(&old), Err(Error::Tag)));
+    round_trip::<7>(Message::V01(Route::Attention { active }));
+    let invalid = [3, 0, 0, 0, 1, 8, 2];
+    assert!(matches!(decode(&invalid), Err(Error::Tag)));
 }
 
 #[kani::proof]

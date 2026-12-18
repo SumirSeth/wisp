@@ -10,29 +10,6 @@ pub use wire::{HEADER, MAX_FRAME, decode, encode, payload_len};
 
 pub const API: &str = "0.1";
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum Version {
-    #[default]
-    V01,
-    V02,
-}
-
-impl Version {
-    pub fn parse(api: &str) -> Option<Self> {
-        match api {
-            API => Some(Self::V01),
-            "0.2" => Some(Self::V02),
-            _ => None,
-        }
-    }
-
-    pub fn message(self, route: Route) -> Message {
-        match self {
-            Self::V01 => Message::V01(route),
-            Self::V02 => Message::V02(Route02::Common(route)),
-        }
-    }
-}
 pub const MAX_SETTINGS: usize = 12;
 pub const MAX_SETTING_KEY: usize = 32;
 pub const MAX_SETTING_TEXT: usize = 256;
@@ -246,9 +223,6 @@ pub enum Action {
     #[default]
     OpenNow,
     Plugin(u16),
-    /// API 0.2. Handle wheel input over this part. Keep action IDs stable
-    /// across view revisions so queued wheel input keeps its meaning.
-    Scroll(u16),
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -261,9 +235,8 @@ pub enum Icon {
     App(Text<MAX_APP_ID>),
     Previous,
     Next,
-    /// API 0.2.
     Timer,
-    /// API 0.2. Short text that fits in a button.
+    /// Short text that fits in a button.
     Label(Text<8>),
 }
 
@@ -305,6 +278,12 @@ impl fmt::Debug for Art {
     }
 }
 
+/// A built-in fallback glyph for a card.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CardGlyph {
+    Timer,
+}
+
 /// What a section is showing, such as the playing track: a title, an optional
 /// second line and an image. Without an image, the app's icon stands in.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -313,13 +292,16 @@ pub struct Card {
     pub subtitle: Option<Text<MAX_TITLE>>,
     pub app: Option<Text<MAX_APP_ID>>,
     pub art: Option<Art>,
+    pub glyph: Option<CardGlyph>,
     pub action: Option<Action>,
+    pub scroll: Option<u16>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Button {
     pub icon: Icon,
     pub action: Option<Action>,
+    pub scroll: Option<u16>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -355,7 +337,6 @@ pub struct DockView {
     /// Drawn before the buttons.
     pub card: Option<Card>,
     buttons: Buttons,
-    timer_card_icon: bool,
     pub menu: Menu,
 }
 
@@ -368,18 +349,8 @@ impl DockView {
             tooltip,
             card: None,
             buttons,
-            timer_card_icon: false,
             menu,
         })
-    }
-
-    /// Use the timer glyph as the card's fallback image in API 0.2.
-    pub fn set_timer_card_icon(&mut self, enabled: bool) {
-        self.timer_card_icon = enabled;
-    }
-
-    pub fn timer_card_icon(&self) -> bool {
-        self.timer_card_icon
     }
 
     pub fn buttons(&self) -> &[Button] {
@@ -400,6 +371,15 @@ impl DockView {
         }
     }
 
+    /// The wheel action of the part at the same index used by clicks.
+    pub fn scroll_at(&self, index: usize) -> Option<u16> {
+        match (&self.card, index) {
+            (Some(card), 0) => card.scroll,
+            (Some(_), index) => self.buttons.get(index - 1)?.scroll,
+            (None, index) => self.buttons.get(index)?.scroll,
+        }
+    }
+
     pub fn has_action(&self, action: Action) -> bool {
         self.card.as_ref().is_some_and(|card| card.action == Some(action))
             || self.buttons.iter().any(|button| button.action == Some(action))
@@ -407,23 +387,38 @@ impl DockView {
     }
 }
 
-/// A version-specific, closed set of messages. New wire versions get separate
-/// variants and decode tables so their payloads cannot cross version boundaries.
-// Use explicit discriminants for the nested versioned enums. Kani can then
-// track their active variants without reasoning about payload niches.
-#[repr(u8)]
+/// A version-specific, closed set of messages.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Message {
     V01(Route),
-    V02(Route02),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[allow(clippy::large_enum_variant)] // Shared payloads still use bounded inline storage.
-#[repr(u8)]
-pub enum Route02 {
-    Common(Route),
-    /// Scroll over a part with a plugin action. Replied to with Activated.
+#[allow(clippy::large_enum_variant)] // Inline view storage keeps the wire path allocation free.
+pub enum Route {
+    Settings(Settings),
+    Initialize {
+        id: Number,
+        plugin: PluginId,
+    },
+    Initialized {
+        id: Number,
+    },
+    DockView {
+        revision: Number,
+        view: Option<DockView>,
+    },
+    Activate {
+        id: Number,
+        revision: Number,
+        action: u16,
+    },
+    Activated {
+        id: Number,
+        accepted: bool,
+    },
+    /// Wheel input over a part. Replied to with Activated. Keep action IDs
+    /// stable across view revisions so queued wheel input keeps its meaning.
     Scroll {
         id: Number,
         revision: Number,
@@ -434,17 +429,6 @@ pub enum Route02 {
     Attention {
         active: bool,
     },
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-#[allow(clippy::large_enum_variant)] // Inline view storage keeps the wire path allocation free.
-pub enum Route {
-    Settings(Settings),
-    Initialize { id: Number, plugin: PluginId },
-    Initialized { id: Number },
-    DockView { revision: Number, view: Option<DockView> },
-    Activate { id: Number, revision: Number, action: u16 },
-    Activated { id: Number, accepted: bool },
 }
 
 #[cfg(kani)]

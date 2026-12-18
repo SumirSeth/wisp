@@ -504,7 +504,7 @@ impl Host {
         let Some(view) = &worker.view else {
             return false;
         };
-        let Some(Action::Scroll(action)) = view.body.action_at(usize::from(part)) else {
+        let Some(action) = view.body.scroll_at(usize::from(part)) else {
             return false;
         };
         if let Some(notches) = notches {
@@ -523,12 +523,11 @@ impl Host {
             return false;
         }
         match action {
-            Action::OpenNow => self.activate(id, revision, action),
+            Action::OpenNow => true,
             Action::Plugin(action) => {
                 worker.menu(revision, action);
                 false
             }
-            Action::Scroll(_) => false,
         }
     }
 
@@ -544,7 +543,6 @@ impl Host {
             return false;
         }
         match action {
-            Action::Scroll(_) => false,
             Action::OpenNow => true,
             Action::Plugin(action) => {
                 worker.activate(revision, action);
@@ -578,7 +576,7 @@ mod tests {
         );
         write(
             "other@wisp",
-            "id = 'other@wisp'\napi = '0.3'\nextension = 'tray-flyout'\npresentation = 'list'\nname = 'Other'",
+            "id = 'other@wisp'\napi = '0.2'\nextension = 'tray-flyout'\npresentation = 'list'\nname = 'Other'",
         );
         write("broken@wisp", "invalid");
         write("invalid-folder", "invalid");

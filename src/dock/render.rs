@@ -1772,10 +1772,9 @@ fn draw_plugin_card(
             draw_app_bitmap(target, Some(key), pixels, icon, 1.0)?;
         } else {
             unsafe { target.brush.SetColor(&p.icon) };
-            let glyph = if view.body.timer_card_icon() {
-                TIMER_GLYPH
-            } else {
-                "\u{E8D6}"
+            let glyph = match card.glyph {
+                Some(wisp_plugin_api::CardGlyph::Timer) => TIMER_GLYPH,
+                None => "\u{E8D6}",
             };
             text(&target.rt, &target.brush, &formats.chevron, glyph, area);
         }
