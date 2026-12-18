@@ -10,11 +10,18 @@ pub const MAX_FRAME: usize = 2
     + MAX_TOOLTIP
     + CARD
     + 1
-    + MAX_BUTTONS * (ICON + 3 + 3)
+    + MAX_BUTTONS * (ICON + 3 + 3 + BADGE)
     + 1
-    + MAX_MENU * (1 + 2 + MAX_LABEL + 1 + ICON + 3 + 2);
+    + MAX_MENU * (1 + 2 + MAX_LABEL + 1 + ICON + 3 + 2)
+    + 1
+    + HOVER
+    + BADGE;
 
 const ICON: usize = 1 + 2 + MAX_APP_ID;
+const BADGE: usize = 1 + 1 + 2;
+/// The widest row is a text pair.
+const HOVER_ROW: usize = 1 + 2 * (2 + MAX_LABEL);
+const HOVER: usize = (2 + MAX_LABEL) + 1 + MAX_HOVER_ROWS * HOVER_ROW;
 const CARD: usize =
     1 + (2 + MAX_TITLE) + (1 + 2 + MAX_TITLE) + (1 + 2 + MAX_APP_ID) + (1 + 1 + ART_BYTES) + (1 + ICON) + 3 + 3;
 const _: () = assert!(2 + 1 + MAX_SETTINGS * (2 + MAX_SETTING_KEY + 1 + 2 + MAX_SETTING_TEXT) <= MAX_FRAME);
@@ -292,6 +299,62 @@ impl<'a> Input<'a> {
         }
     }
 
+    fn badge(&mut self) -> Result<Option<Badge>, Error> {
+        if !self.boolean()? {
+            return Ok(None);
+        }
+        Ok(Some(match self.byte()? {
+            0 => Badge::Dot,
+            1 => Badge::Count(self.short()?),
+            _ => return Err(Error::Tag),
+        }))
+    }
+
+    fn hover_icon(&mut self) -> Result<HoverIcon, Error> {
+        Ok(match self.byte()? {
+            0 => HoverIcon::Music,
+            1 => HoverIcon::Play,
+            2 => HoverIcon::Pause,
+            3 => HoverIcon::Previous,
+            4 => HoverIcon::Next,
+            5 => HoverIcon::Timer,
+            6 => HoverIcon::Custom(self.short()?),
+            7 => HoverIcon::CustomAccent(self.short()?),
+            8 => HoverIcon::Label(self.text()?),
+            _ => return Err(Error::Tag),
+        })
+    }
+
+    fn hover_row(&mut self) -> Result<HoverRow, Error> {
+        Ok(match self.byte()? {
+            0 => HoverRow::Text {
+                label: self.text()?,
+                value: self.text()?,
+            },
+            1 => HoverRow::IconText {
+                icon: self.hover_icon()?,
+                text: self.text()?,
+            },
+            2 => HoverRow::Progress {
+                label: self.text()?,
+                fraction: self.short()?,
+            },
+            _ => return Err(Error::Tag),
+        })
+    }
+
+    fn hover_card(&mut self) -> Result<HoverCard, Error> {
+        let mut card = HoverCard::new(self.text()?);
+        let count = usize::from(self.byte()?);
+        if count > MAX_HOVER_ROWS {
+            return Err(Error::Count);
+        }
+        for _ in 0..count {
+            card.push(self.hover_row()?)?;
+        }
+        Ok(card)
+    }
+
     fn scroll(&mut self) -> Result<Option<u16>, Error> {
         if self.boolean()? {
             Ok(Some(self.short()?))
@@ -403,6 +466,7 @@ impl<'a> Input<'a> {
                 icon,
                 action: self.action()?,
                 scroll: self.scroll()?,
+                badge: self.badge()?,
             })?;
         }
         let count = usize::from(self.byte()?);
@@ -425,6 +489,12 @@ impl<'a> Input<'a> {
         }
         let mut view = DockView::new(tooltip, buttons, menu)?;
         view.card = card;
+        view.hover = if self.boolean()? {
+            Some(self.hover_card()?)
+        } else {
+            None
+        };
+        view.badge = self.badge()?;
         Ok(view)
     }
 }
@@ -489,6 +559,71 @@ impl Output<'_> {
                 self.put(&id.to_le_bytes())
             }
         }
+    }
+
+    fn badge(&mut self, badge: Option<Badge>) -> Result<(), Error> {
+        self.byte(u8::from(badge.is_some()))?;
+        match badge {
+            Some(Badge::Dot) => self.byte(0),
+            Some(Badge::Count(count)) => {
+                self.byte(1)?;
+                self.put(&count.to_le_bytes())
+            }
+            None => Ok(()),
+        }
+    }
+
+    fn hover_icon(&mut self, icon: &HoverIcon) -> Result<(), Error> {
+        match icon {
+            HoverIcon::Music => self.byte(0),
+            HoverIcon::Play => self.byte(1),
+            HoverIcon::Pause => self.byte(2),
+            HoverIcon::Previous => self.byte(3),
+            HoverIcon::Next => self.byte(4),
+            HoverIcon::Timer => self.byte(5),
+            HoverIcon::Custom(id) => {
+                self.byte(6)?;
+                self.put(&id.to_le_bytes())
+            }
+            HoverIcon::CustomAccent(id) => {
+                self.byte(7)?;
+                self.put(&id.to_le_bytes())
+            }
+            HoverIcon::Label(label) => {
+                self.byte(8)?;
+                self.text(label.as_str())
+            }
+        }
+    }
+
+    fn hover_row(&mut self, row: &HoverRow) -> Result<(), Error> {
+        match row {
+            HoverRow::Text { label, value } => {
+                self.byte(0)?;
+                self.text(label.as_str())?;
+                self.text(value.as_str())?;
+            }
+            HoverRow::IconText { icon, text } => {
+                self.byte(1)?;
+                self.hover_icon(icon)?;
+                self.text(text.as_str())?;
+            }
+            HoverRow::Progress { label, fraction } => {
+                self.byte(2)?;
+                self.text(label.as_str())?;
+                self.put(&fraction.to_le_bytes())?;
+            }
+        }
+        Ok(())
+    }
+
+    fn hover_card(&mut self, card: &HoverCard) -> Result<(), Error> {
+        self.text(card.title.as_str())?;
+        self.byte(card.rows().len() as u8)?;
+        for row in card.rows() {
+            self.hover_row(row)?;
+        }
+        Ok(())
     }
 
     fn optional(&mut self, value: Option<&str>) -> Result<(), Error> {
@@ -586,6 +721,7 @@ impl Output<'_> {
             self.icon(&button.icon)?;
             self.action(button.action)?;
             self.scroll(button.scroll)?;
+            self.badge(button.badge)?;
         }
         self.byte(view.menu.len() as u8)?;
         for item in &*view.menu {
@@ -607,7 +743,11 @@ impl Output<'_> {
                 }
             }
         }
-        Ok(())
+        self.byte(u8::from(view.hover.is_some()))?;
+        if let Some(hover) = &view.hover {
+            self.hover_card(hover)?;
+        }
+        self.badge(view.badge)
     }
 }
 
@@ -680,6 +820,101 @@ mod proofs {
         assert!(decoded.pixels == pixels && input.0.is_empty());
         let premultiplied = format == IconFormat::Mask || pixel[..3].iter().all(|channel| *channel <= pixel[3]);
         assert!(format.valid_pixels(pixels) == premultiplied);
+    }
+
+    /// Compares rows by their text, so Kani doesn't unwind a byte compare over
+    /// each row's full fixed buffer.
+    fn same_row(left: &HoverRow, right: &HoverRow) -> bool {
+        match (left, right) {
+            (
+                HoverRow::Text { label, value },
+                HoverRow::Text {
+                    label: other_label,
+                    value: other_value,
+                },
+            ) => label.as_str() == other_label.as_str() && value.as_str() == other_value.as_str(),
+            (
+                HoverRow::IconText { icon, text },
+                HoverRow::IconText {
+                    icon: other_icon,
+                    text: other_text,
+                },
+            ) => icon == other_icon && text.as_str() == other_text.as_str(),
+            (
+                HoverRow::Progress { label, fraction },
+                HoverRow::Progress {
+                    label: other_label,
+                    fraction: other_fraction,
+                },
+            ) => label.as_str() == other_label.as_str() && fraction == other_fraction,
+            _ => false,
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn hover_row_round_trip() {
+        let text_row = HoverRow::Text {
+            label: Text::new("a").unwrap(),
+            value: Text::new("b").unwrap(),
+        };
+        let mut bytes = [0; 7];
+        let mut output = Output {
+            bytes: &mut bytes,
+            written: 0,
+        };
+        output.hover_row(&text_row).ok().unwrap();
+        assert!(output.written == bytes.len());
+        let mut input = Input(&bytes);
+        let decoded = input.hover_row().ok().unwrap();
+        assert!(same_row(&decoded, &text_row) && input.0.is_empty());
+
+        let icon_row = HoverRow::IconText {
+            icon: HoverIcon::Music,
+            text: Text::new("c").unwrap(),
+        };
+        let mut bytes = [0; 5];
+        let mut output = Output {
+            bytes: &mut bytes,
+            written: 0,
+        };
+        output.hover_row(&icon_row).ok().unwrap();
+        assert!(output.written == bytes.len());
+        let mut input = Input(&bytes);
+        let decoded = input.hover_row().ok().unwrap();
+        assert!(same_row(&decoded, &icon_row) && input.0.is_empty());
+
+        let fraction: u16 = kani::any();
+        kani::assume(fraction <= PROGRESS_STEPS);
+        let progress_row = HoverRow::Progress {
+            label: Text::new("d").unwrap(),
+            fraction,
+        };
+        let mut bytes = [0; 6];
+        let mut output = Output {
+            bytes: &mut bytes,
+            written: 0,
+        };
+        output.hover_row(&progress_row).ok().unwrap();
+        assert!(output.written == bytes.len());
+        let mut input = Input(&bytes);
+        let decoded = input.hover_row().ok().unwrap();
+        assert!(same_row(&decoded, &progress_row) && input.0.is_empty());
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn badge_round_trip() {
+        let count: u16 = kani::any();
+        let mut bytes = [0; 4];
+        let mut output = Output {
+            bytes: &mut bytes,
+            written: 0,
+        };
+        output.badge(Some(Badge::Count(count))).ok().unwrap();
+        assert!(output.written == bytes.len());
+        let mut input = Input(&bytes);
+        assert!(input.badge() == Ok(Some(Badge::Count(count))) && input.0.is_empty());
     }
 
     #[kani::proof]

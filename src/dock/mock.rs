@@ -99,7 +99,9 @@ pub fn tray() -> Vec<Icon> {
 
 /// A playing track in the media plugin's section, as `media@wisp` draws it.
 pub fn media() -> Option<(crate::plugins::SectionKey, wisp_plugin_api::DockView)> {
-    use wisp_plugin_api::{Action, Art, Button, Buttons, Card, DockView, Icon, Menu, MenuItem, Text};
+    use wisp_plugin_api::{
+        Action, Art, Badge, Button, Buttons, Card, DockView, HoverCard, HoverIcon, HoverRow, Icon, Menu, MenuItem, Text,
+    };
     let mut buttons = Buttons::default();
     for (icon, action) in [(Icon::Previous, 3), (Icon::Pause, 2), (Icon::Next, 4)] {
         buttons
@@ -107,6 +109,7 @@ pub fn media() -> Option<(crate::plugins::SectionKey, wisp_plugin_api::DockView)
                 icon,
                 action: Some(Action::Plugin(action)),
                 scroll: None,
+                badge: None,
             })
             .ok()?;
     }
@@ -132,6 +135,33 @@ pub fn media() -> Option<(crate::plugins::SectionKey, wisp_plugin_api::DockView)
         action: Some(Action::OpenNow),
         scroll: None,
     });
+    let mut hover = HoverCard::new(Text::new("Now playing").ok()?);
+    hover
+        .push(HoverRow::Text {
+            label: Text::new("Artist").ok()?,
+            value: Text::new("M83").ok()?,
+        })
+        .ok()?;
+    hover
+        .push(HoverRow::Text {
+            label: Text::new("Album").ok()?,
+            value: Text::new("Hurry Up, We're Dreaming").ok()?,
+        })
+        .ok()?;
+    hover
+        .push(HoverRow::IconText {
+            icon: HoverIcon::Timer,
+            text: Text::new("3:42 left").ok()?,
+        })
+        .ok()?;
+    hover
+        .push(HoverRow::Progress {
+            label: Text::new("Track").ok()?,
+            fraction: 420,
+        })
+        .ok()?;
+    view.hover = Some(hover);
+    view.badge = Some(Badge::Count(3));
     Some((crate::plugins::SectionKey::parse("plugin:media@wisp/main")?, view))
 }
 
@@ -141,13 +171,16 @@ pub fn media_status() -> Option<(
     wisp_plugin_api::DockView,
     [wisp_plugin_api::IconImage; 2],
 )> {
-    use wisp_plugin_api::{Action, Button, Buttons, Card, DockView, Icon, IconFormat, IconImage, Menu, MenuItem, Text};
+    use wisp_plugin_api::{
+        Action, Badge, Button, Buttons, Card, DockView, Icon, IconFormat, IconImage, Menu, MenuItem, Text,
+    };
     let mut buttons = Buttons::default();
     buttons
         .push(Button {
             icon: Icon::CustomAccent(1),
             action: Some(Action::Plugin(1)),
             scroll: None,
+            badge: Some(Badge::Dot),
         })
         .ok()?;
     let mut menu = Menu::default();
@@ -198,6 +231,7 @@ pub fn media_status() -> Option<(
         action: None,
         scroll: None,
     });
+    view.badge = Some(Badge::Count(150));
     Some((
         crate::plugins::SectionKey::parse("plugin:media@wisp/status")?,
         view,

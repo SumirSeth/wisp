@@ -23,6 +23,9 @@ const REQUEST: Duration = Duration::from_secs(2);
 const STABLE: Duration = Duration::from_secs(60);
 const QUEUE: usize = api::MAX_ICONS + api::MAX_SECTIONS + 8;
 static GENERATION: AtomicU64 = AtomicU64::new(1);
+// A message is about as large as a frame, and debug builds keep several copies on
+// the stack. Windows commits stack pages only as they are touched.
+const STACK: usize = 8 << 20;
 
 #[cfg(test)]
 mod windows_tests;
@@ -198,6 +201,7 @@ impl Worker {
             let data = data.to_owned();
             thread::Builder::new()
                 .name(format!("plugin {}", id.as_str()))
+                .stack_size(STACK)
                 .spawn(move || {
                     let mut registration = None;
                     let mut run = || {
@@ -391,6 +395,7 @@ fn run(
         let connected = connected.clone();
         thread::Builder::new()
             .name("plugin pipe reader".into())
+            .stack_size(STACK)
             .spawn(move || {
                 while let Ok(message) = super::read_message(&mut pipe) {
                     if events.try_send(Event::Received(epoch, message)).is_err() {
@@ -578,8 +583,21 @@ impl Connection<'_> {
 mod tests {
     use super::*;
 
+    fn on_plugin_stack(test: fn()) {
+        thread::Builder::new()
+            .stack_size(STACK)
+            .spawn(test)
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
     #[test]
     fn connection_sends_settings_after_handshake_and_only_when_effective_values_change() {
+        on_plugin_stack(connection_sends_settings_after_handshake_and_only_when_effective_values_change_body);
+    }
+
+    fn connection_sends_settings_after_handshake_and_only_when_effective_values_change_body() {
         let data = tempfile::tempdir().unwrap();
         let id = Id::parse("test@wisp").unwrap();
         let folder = data.path().join("plugins").join(id.as_str());
@@ -685,6 +703,10 @@ default = true
 
     #[test]
     fn environment_is_sent_after_handshake_and_coalesces_changes() {
+        on_plugin_stack(environment_is_sent_after_handshake_and_coalesces_changes_body);
+    }
+
+    fn environment_is_sent_after_handshake_and_coalesces_changes_body() {
         let (events, input) = mpsc::sync_channel(QUEUE);
         let initial = api::Environment {
             dark: true,
@@ -770,6 +792,10 @@ default = true
 
     #[test]
     fn startup_deadline_expires_without_a_response() {
+        on_plugin_stack(startup_deadline_expires_without_a_response_body);
+    }
+
+    fn startup_deadline_expires_without_a_response_body() {
         let (events, input) = mpsc::sync_channel(1);
         let control = Control {
             events,

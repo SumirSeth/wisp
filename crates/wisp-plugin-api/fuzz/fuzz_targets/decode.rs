@@ -1,12 +1,60 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use wisp_plugin_api::{HEADER, MAX_FRAME, decode, encode};
+use wisp_plugin_api::{
+    HEADER, MAX_FRAME, decode, encode, Action, Badge, Button, Buttons, DockView, HoverCard,
+    HoverIcon, HoverRow, Icon, Menu, Message, Number, PROGRESS_STEPS, Route, Section, Text,
+};
 
 fuzz_target!(|input: &[u8]| {
     // Check arbitrary input and also reach the payload decoder with a valid
     // length prefix even if the mutation engine has never seen a valid frame.
     check(input);
+    if input.len() >= 4 {
+        // A view carrying every hover and badge field, so mutations around
+        // them stay reachable.
+        let count = u16::from_le_bytes([input[0], input[1]]);
+        let fraction = u16::from_le_bytes([input[2], input[3]]) % (PROGRESS_STEPS + 1);
+        let mut buttons = Buttons::default();
+        buttons
+            .push(Button {
+                icon: Icon::Label(Text::new("4:58").unwrap()),
+                action: Some(Action::Plugin(count)),
+                scroll: Some(count),
+                badge: Some(Badge::Count(count)),
+            })
+            .unwrap();
+        let mut hover = HoverCard::new(Text::new("Ends at 16:36").unwrap());
+        hover
+            .push(HoverRow::Progress {
+                label: Text::new("Time left").unwrap(),
+                fraction,
+            })
+            .unwrap();
+        hover
+            .push(HoverRow::IconText {
+                icon: HoverIcon::Custom(count),
+                text: Text::new("Running").unwrap(),
+            })
+            .unwrap();
+        hover
+            .push(HoverRow::Text {
+                label: Text::new("Total").unwrap(),
+                value: Text::new("25:00").unwrap(),
+            })
+            .unwrap();
+        let mut view = DockView::new(Text::new("Focus Timer").unwrap(), buttons, Menu::default()).unwrap();
+        view.hover = Some(hover);
+        view.badge = Some(Badge::Dot);
+        let message = Message::V01(Route::DockView {
+            section: Section::FIRST,
+            revision: Number::MIN,
+            view: Some(view),
+        });
+        let mut frame = [0; HEADER + MAX_FRAME];
+        let len = encode(&message, &mut frame).unwrap();
+        check(&frame[..len]);
+    }
     if (2..=MAX_FRAME).contains(&input.len()) {
         let mut frame = [0; HEADER + MAX_FRAME];
         frame[..HEADER].copy_from_slice(&(input.len() as u32).to_le_bytes());

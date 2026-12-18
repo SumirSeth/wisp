@@ -25,6 +25,9 @@ const ICON_BYTES: usize = MAX_ICON_SIDE * MAX_ICON_SIDE * 4;
 pub const MAX_MENU: usize = 16;
 pub const MAX_TOOLTIP: usize = 384;
 pub const MAX_LABEL: usize = 80;
+pub const MAX_HOVER_ROWS: usize = 8;
+/// A progress row's whole is split into this many steps.
+pub const PROGRESS_STEPS: u16 = 1000;
 pub const MAX_APP_ID: usize = 256;
 pub const MAX_TITLE: usize = 128;
 /// The longest side of a card's image, in pixels.
@@ -454,6 +457,7 @@ pub struct Button {
     pub icon: Icon,
     pub action: Option<Action>,
     pub scroll: Option<u16>,
+    pub badge: Option<Badge>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -498,6 +502,76 @@ impl Default for MenuItem {
     }
 }
 
+// --- Hover cards and badges -------------------------------------------------
+
+/// An icon in a hover row: a built-in glyph, a registered icon, or short text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HoverIcon {
+    Music,
+    Play,
+    Pause,
+    Previous,
+    Next,
+    Timer,
+    Custom(u16),
+    CustomAccent(u16),
+    Label(Text<8>),
+}
+
+/// A row of a section's hover card. Wisp draws the card; the plugin only
+/// describes its content.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)] // Rows use bounded inline storage.
+pub enum HoverRow {
+    /// A label on the left and a value on the right.
+    Text {
+        label: Text<MAX_LABEL>,
+        value: Text<MAX_LABEL>,
+    },
+    /// An icon, custom or built in, then a line of text.
+    IconText { icon: HoverIcon, text: Text<MAX_LABEL> },
+    /// A label over a bar filled to `fraction` of [`PROGRESS_STEPS`].
+    Progress { label: Text<MAX_LABEL>, fraction: u16 },
+}
+
+/// What a section shows when the pointer rests on it: a title and a few rows.
+/// It replaces the section's tooltip.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HoverCard {
+    pub title: Text<MAX_LABEL>,
+    rows: List<Option<HoverRow>, MAX_HOVER_ROWS>,
+}
+
+impl HoverCard {
+    pub fn new(title: Text<MAX_LABEL>) -> Self {
+        Self {
+            title,
+            rows: List::default(),
+        }
+    }
+
+    pub fn push(&mut self, row: HoverRow) -> Result<(), Error> {
+        if matches!(row, HoverRow::Progress { fraction, .. } if fraction > PROGRESS_STEPS) {
+            return Err(Error::Number);
+        }
+        self.rows.push(Some(row))
+    }
+
+    pub fn rows(&self) -> impl ExactSizeIterator<Item = &HoverRow> {
+        self.rows.iter().map(|row| row.as_ref().expect("initialized hover row"))
+    }
+}
+
+/// A small mark at a part's top right: a dot, or a count capped at "99+".
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Badge {
+    #[default]
+    Dot,
+    Count(u16),
+}
+
+// ---------------------------------------------------------------------------
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DockView {
     pub tooltip: Text<MAX_TOOLTIP>,
@@ -505,6 +579,8 @@ pub struct DockView {
     pub card: Option<Card>,
     buttons: Buttons,
     pub menu: Menu,
+    pub hover: Option<HoverCard>,
+    pub badge: Option<Badge>,
 }
 
 impl DockView {
@@ -517,6 +593,8 @@ impl DockView {
             card: None,
             buttons,
             menu,
+            hover: None,
+            badge: None,
         })
     }
 

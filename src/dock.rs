@@ -528,6 +528,14 @@ impl TrayMotion {
     }
 }
 
+/// What the tip popup shows over a dock part.
+enum Card {
+    /// The clock's month, cities and timer.
+    Clock(calendar::Card),
+    /// A plugin section's hover card, already measured.
+    Hover(render::HoverLayout),
+}
+
 struct State {
     win_number_keys: bool,
     hwnd: HWND,
@@ -685,8 +693,8 @@ struct State {
     /// What the pointer rests on, and the text the tooltip shows for it.
     tip_target: Option<tray::Tip>,
     tip_text: String,
-    /// The clock's card while its tooltip shows it.
-    card: Option<calendar::Card>,
+    /// The clock's calendar or a plugin's hover card while its tooltip shows it.
+    card: Option<Card>,
     card_aim: logic::PointerTrail,
     card_hover: Option<usize>,
     /// Cities the clock's card shows the time in.
@@ -3668,7 +3676,7 @@ impl State {
         if self.tray_host.is_none()
             && !matches!(
                 self.hover_part,
-                Some(logic::Part::Status | logic::Part::Icon(_) | logic::Part::Clock)
+                Some(logic::Part::Status | logic::Part::Icon(_) | logic::Part::Clock | logic::Part::Plugin(..))
             )
         {
             return;
@@ -3684,6 +3692,7 @@ impl State {
                 Some(part @ (logic::Part::Status | logic::Part::Icon(_))) => Some(tray::Tip::Status(part)),
                 Some(logic::Part::Chevron) => Some(tray::Tip::Chevron),
                 Some(logic::Part::Clock) => Some(tray::Tip::Clock),
+                Some(logic::Part::Plugin(id, index)) => Some(tray::Tip::Plugin(id, index)),
                 Some(logic::Part::Tray(i)) if i < self.inline.len() => Some(tray::Tip::Inline(i)),
                 _ => None,
             };
@@ -3800,7 +3809,7 @@ impl State {
 
     fn sync_hover_popups(&mut self, now: Instant) {
         if self.card.is_some() {
-            if self.hover_part == Some(logic::Part::Clock) {
+            if self.hover_part.is_some() && self.hover_part == self.card_part() {
                 unsafe {
                     let _ = KillTimer(Some(self.hwnd), CARD_HIDE_TIMER);
                 }
@@ -5372,6 +5381,7 @@ unsafe fn popup_wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
                     desktop_pill,
                     card,
                     card_hover,
+                    plugins,
                     ..
                 } = &mut *s;
                 let result = if let Some(pill) = desktop_pill.as_ref().filter(|_| tip) {
@@ -5383,7 +5393,10 @@ unsafe fn popup_wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
                         &pill.names[pill.current],
                     )
                 } else if let Some(card) = card.as_ref().filter(|_| tip) {
-                    tip_renderer.draw_card(hwnd, *dpi, palette, card, *card_hover)
+                    match card {
+                        Card::Clock(card) => tip_renderer.draw_card(hwnd, *dpi, palette, card, *card_hover),
+                        Card::Hover(card) => tip_renderer.draw_hover(hwnd, *dpi, palette, card, plugins),
+                    }
                 } else if tip {
                     tip_renderer.draw_tip(hwnd, *dpi, palette, tip_text)
                 } else {
@@ -5413,10 +5426,10 @@ unsafe fn popup_wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
                 let _ = KillTimer(Some(s.hwnd), CARD_HIDE_TIMER);
                 track_leave(hwnd);
                 let (x, y) = s.client_dips(lp);
-                let hover = s
-                    .card
-                    .as_ref()
-                    .and_then(|card| render::card_day_at(x, y, card.days.len()));
+                let hover = s.card.as_ref().and_then(|card| match card {
+                    Card::Clock(card) => render::card_day_at(x, y, card.days.len()),
+                    Card::Hover(_) => None,
+                });
                 if hover != s.card_hover {
                     s.card_hover = hover;
                     let _ = InvalidateRect(Some(hwnd), None, false);
