@@ -20,6 +20,11 @@ const CARD: usize =
 const _: () = assert!(2 + 1 + MAX_SETTINGS * (2 + MAX_SETTING_KEY + 1 + 2 + MAX_SETTING_TEXT) <= MAX_FRAME);
 const _: () = assert!(2 + 2 + 1 + 1 + ICON_BYTES <= MAX_FRAME);
 
+// Launcher routes.
+const LAUNCHER_ITEM: usize = (2 + MAX_LAUNCHER_TITLE) + 1 + (2 + MAX_LAUNCHER_SUBTITLE) + 1 + ICON + 2;
+const _: () = assert!(2 + 8 + 1 + 1 + MAX_LAUNCHER_ITEMS * LAUNCHER_ITEM <= MAX_FRAME);
+const _: () = assert!(2 + 8 + 2 + MAX_QUERY <= MAX_FRAME);
+
 pub fn payload_len(header: [u8; HEADER]) -> Result<usize, Error> {
     let value = u32::from_le_bytes(header);
     if !(2..=MAX_FRAME as u32).contains(&value) {
@@ -106,6 +111,28 @@ pub fn decode(frame: &[u8]) -> Result<Message, Error> {
             let image = IconImage::new(icon.side, icon.format, icon.pixels)?;
             Route::RegisterIcon { id: icon.id, image }
         }
+        // Launcher routes.
+        11 => Route::Query {
+            id: input.number()?,
+            text: input.text()?,
+        },
+        12 => {
+            let id = input.number()?;
+            let done = input.boolean()?;
+            let count = usize::from(input.byte()?);
+            if count > MAX_LAUNCHER_ITEMS {
+                return Err(Error::Count);
+            }
+            let mut items = LauncherItems::default();
+            for _ in 0..count {
+                items.push(input.launcher_item()?)?;
+            }
+            Route::Results { id, done, items }
+        }
+        13 => Route::OpenResult {
+            id: input.number()?,
+            action: input.short()?,
+        },
         _ => return Err(Error::Tag),
     };
     if !input.0.is_empty() {
@@ -214,6 +241,26 @@ pub fn encode(message: &Message, frame: &mut [u8]) -> Result<usize, Error> {
                 pixels: image.pixels(),
             })?;
         }
+        // Launcher routes.
+        Route::Query { id, text } => {
+            output.byte(11)?;
+            output.number(*id)?;
+            output.text(text.as_str())?;
+        }
+        Route::Results { id, done, items } => {
+            output.byte(12)?;
+            output.number(*id)?;
+            output.byte(u8::from(*done))?;
+            output.byte(items.len() as u8)?;
+            for item in &**items {
+                output.launcher_item(item)?;
+            }
+        }
+        Route::OpenResult { id, action } => {
+            output.byte(13)?;
+            output.number(*id)?;
+            output.put(&action.to_le_bytes())?;
+        }
     }
     header.copy_from_slice(&(output.written as u32).to_le_bytes());
     Ok(HEADER + output.written)
@@ -313,6 +360,15 @@ impl<'a> Input<'a> {
         } else {
             Ok(None)
         }
+    }
+
+    fn launcher_item(&mut self) -> Result<LauncherItem, Error> {
+        Ok(LauncherItem {
+            title: self.text()?,
+            subtitle: if self.boolean()? { Some(self.text()?) } else { None },
+            icon: self.optional_icon()?,
+            action: self.short()?,
+        })
     }
 
     fn card(&mut self) -> Result<Card, Error> {
@@ -501,6 +557,13 @@ impl Output<'_> {
         icon.map_or(Ok(()), |icon| self.icon(icon))
     }
 
+    fn launcher_item(&mut self, item: &LauncherItem) -> Result<(), Error> {
+        self.text(item.title.as_str())?;
+        self.optional(item.subtitle.as_ref().map(Text::as_str))?;
+        self.optional_icon(item.icon.as_ref())?;
+        self.put(&item.action.to_le_bytes())
+    }
+
     fn card(&mut self, card: &Card) -> Result<(), Error> {
         self.text(card.title.as_str())?;
         self.optional(card.subtitle.as_ref().map(Text::as_str))?;
@@ -649,6 +712,112 @@ mod proofs {
         assert!(decoded.pixels == pixels && input.0.is_empty());
         let premultiplied = format == IconFormat::Mask || pixel[..3].iter().all(|channel| *channel <= pixel[3]);
         assert!(format.valid_pixels(pixels) == premultiplied);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn launcher_query_round_trip() {
+        let id: u64 = kani::any();
+        kani::assume(id != 0);
+        let message = Message::V01(Route::Query {
+            id: Number::new(id).unwrap(),
+            text: Text::new("ab").unwrap(),
+        });
+        let mut bytes = [0; 18];
+        let len = encode(&message, &mut bytes).ok().unwrap();
+        assert!(len == bytes.len());
+        let Message::V01(Route::Query { id: got, text }) = decode(&bytes).ok().unwrap() else {
+            unreachable!()
+        };
+        assert!(got == Number::new(id).unwrap() && text.as_str() == "ab");
+    }
+
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn launcher_item_round_trip() {
+        let action: u16 = kani::any();
+        let item = LauncherItem {
+            title: Text::new("t").unwrap(),
+            subtitle: if kani::any() {
+                Some(Text::new("s").unwrap())
+            } else {
+                None
+            },
+            icon: if kani::any() {
+                Some(Icon::Custom(kani::any()))
+            } else {
+                None
+            },
+            action,
+        };
+        // Title, optional subtitle, optional custom icon, and the action.
+        let mut bytes = [0; 3 + 4 + 4 + 2];
+        let mut output = Output {
+            bytes: &mut bytes,
+            written: 0,
+        };
+        output.launcher_item(&item).ok().unwrap();
+        let written = output.written;
+        let mut input = Input(&bytes[..written]);
+        let decoded = input.launcher_item().ok().unwrap();
+        assert!(decoded.title.as_str() == item.title.as_str());
+        assert!(decoded.subtitle.as_ref().map(Text::as_str) == item.subtitle.as_ref().map(Text::as_str));
+        assert!(decoded.icon == item.icon && decoded.action == item.action && input.0.is_empty());
+    }
+
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn launcher_results_round_trip() {
+        let id: u64 = kani::any();
+        kani::assume(id != 0);
+        let action: u16 = kani::any();
+        let done: bool = kani::any();
+        let mut items = LauncherItems::default();
+        items
+            .push(LauncherItem::new(Text::new("t").unwrap(), action))
+            .ok()
+            .unwrap();
+        let message = Message::V01(Route::Results {
+            id: Number::new(id).unwrap(),
+            done,
+            items,
+        });
+        let mut bytes = [0; 23];
+        let len = encode(&message, &mut bytes).ok().unwrap();
+        assert!(len == bytes.len());
+        let Message::V01(Route::Results {
+            id: got,
+            done: got_done,
+            items,
+        }) = decode(&bytes).ok().unwrap()
+        else {
+            unreachable!()
+        };
+        assert!(got == Number::new(id).unwrap() && got_done == done);
+        assert!(items.len() == 1 && items[0].title.as_str() == "t" && items[0].action == action);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn launcher_open_result_round_trip() {
+        let id: u64 = kani::any();
+        kani::assume(id != 0);
+        let action: u16 = kani::any();
+        let message = Message::V01(Route::OpenResult {
+            id: Number::new(id).unwrap(),
+            action,
+        });
+        let mut bytes = [0; 16];
+        let len = encode(&message, &mut bytes).ok().unwrap();
+        assert!(len == bytes.len());
+        let Message::V01(Route::OpenResult {
+            id: got,
+            action: got_action,
+        }) = decode(&bytes).ok().unwrap()
+        else {
+            unreachable!()
+        };
+        assert!(got == Number::new(id).unwrap() && got_action == action);
     }
 
     #[kani::proof]
