@@ -2,7 +2,7 @@ name: Plugin protocol
 
 on:
   push:
-    branches: [main, feat/plugins, feat/focus-plugin, feat/plugin-foundation, feat/plugins-now, feat/plugins-launcher]
+    branches: [main, feat/plugins, feat/plugins-stack, feat/focus-plugin, feat/plugin-foundation, feat/plugins-now, feat/plugins-launcher]
   pull_request:
   workflow_dispatch:
 

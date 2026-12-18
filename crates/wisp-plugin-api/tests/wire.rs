@@ -361,8 +361,7 @@ proptest! {
     }
 }
 
-#[test]
-fn exact_frame_limit_includes_a_full_dock_view() {
+fn full_dock_view() -> DockView {
     let mut buttons = Buttons::default();
     let mut menu = Menu::default();
     for _ in 0..MAX_BUTTONS {
@@ -407,16 +406,208 @@ fn exact_frame_limit_includes_a_full_dock_view() {
     }
     view.hover = Some(hover);
     view.badge = Some(Badge::Count(u16::MAX));
+    view
+}
+
+#[test]
+fn exact_frame_limit_includes_a_full_dock_view() {
     let message = Message::V01(Route::DockView {
         section: Section::FIRST,
         revision: Number::MAX,
-        view: Some(view),
+        view: Some(full_dock_view()),
     });
     let mut frame = [0; HEADER + MAX_FRAME];
     assert_eq!(encode(&message, &mut frame).unwrap(), frame.len());
     assert_eq!(decode(&frame).unwrap(), message);
     frame[HEADER] += 1;
     assert_eq!(decode(&frame), Err(Error::Version));
+}
+
+#[test]
+fn every_route_fits_on_a_one_megabyte_stack() {
+    use wisp_plugin_api::lifecycle::{Host, HostEvent, Plugin, PluginEvent, Revision};
+
+    const GENERATION: u64 = 1;
+    const UNTIL: u64 = 100;
+
+    fn round_trip(message: &Message) -> Message {
+        let mut frame = [0; HEADER + MAX_FRAME];
+        let len = encode(message, &mut frame).unwrap();
+        let decoded = decode(&frame[..len]).unwrap();
+        assert_eq!(&decoded, message);
+        decoded
+    }
+
+    fn receive_host(host: &mut Host, message: &Message) -> HostEvent {
+        host.received(GENERATION, 0, round_trip(message)).unwrap()
+    }
+
+    fn receive_plugin(plugin: &mut Plugin, id: PluginId, message: &Message) -> PluginEvent {
+        plugin.received(0, UNTIL, id.as_str(), round_trip(message)).unwrap()
+    }
+
+    std::thread::Builder::new()
+        .stack_size(1 << 20)
+        .spawn(|| {
+            let id = PluginId::parse(&format!("{}@b", "a".repeat(MAX_ID - 2))).unwrap();
+            let mut host = Host::starting(GENERATION, UNTIL);
+            let mut plugin = Plugin::connected(UNTIL);
+
+            let init = host.connected(0, id).unwrap();
+            assert!(matches!(
+                receive_plugin(&mut plugin, id, &init),
+                PluginEvent::Initialize(Number::MIN)
+            ));
+            let initialized = plugin.reply(0, Number::MIN, true).unwrap();
+            assert!(matches!(receive_host(&mut host, &initialized), HostEvent::Initialized));
+            let view = plugin.view(Some(full_dock_view())).unwrap();
+            let HostEvent::View(revision, Some(_)) = receive_host(&mut host, &view) else {
+                panic!("expected a dock view");
+            };
+
+            dock_routes(&mut host, &mut plugin, id, revision);
+            update_routes(&mut host, &mut plugin, id);
+            tile_routes(&mut host, &mut plugin, id);
+            launcher_routes(&mut host, &mut plugin, id);
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+
+    fn dock_routes(host: &mut Host, plugin: &mut Plugin, id: PluginId, revision: Revision) {
+        let activate = host.activate(revision, u16::MAX, 0, UNTIL).unwrap().unwrap();
+        let PluginEvent::Activate {
+            id: request,
+            current: true,
+            ..
+        } = receive_plugin(plugin, id, &activate)
+        else {
+            panic!("expected an activation");
+        };
+        let reply = plugin.reply(0, request, true).unwrap();
+        assert!(matches!(receive_host(host, &reply), HostEvent::Replied(_)));
+
+        let notches = NonZeroI16::new(i16::MIN).unwrap();
+        let scroll = host.scroll(revision, u16::MAX, notches, 0, UNTIL).unwrap().unwrap();
+        let PluginEvent::Scroll {
+            id: request,
+            current: true,
+            ..
+        } = receive_plugin(plugin, id, &scroll)
+        else {
+            panic!("expected a scroll");
+        };
+        let reply = plugin.reply(0, request, true).unwrap();
+        assert!(matches!(receive_host(host, &reply), HostEvent::Replied(_)));
+        assert!(matches!(
+            receive_host(host, &plugin.attention(true).unwrap()),
+            HostEvent::Attention(_, true)
+        ));
+
+        let shortcut = host.shortcut(u8::MAX, 0, UNTIL).unwrap().unwrap();
+        let PluginEvent::Shortcut { id: request, .. } = receive_plugin(plugin, id, &shortcut) else {
+            panic!("expected a shortcut");
+        };
+        let reply = plugin.shortcut_reply(0, request).unwrap();
+        assert!(matches!(receive_host(host, &reply), HostEvent::Replied(_)));
+    }
+
+    fn update_routes(host: &mut Host, plugin: &mut Plugin, id: PluginId) {
+        let mut settings = Settings::default();
+        for i in 0..MAX_SETTINGS {
+            let key = format!("{}{:02}", "a".repeat(MAX_SETTING_KEY - 2), i);
+            let value = SettingValue::text(&"s".repeat(MAX_SETTING_TEXT)).unwrap();
+            settings.push(&key, value).unwrap();
+        }
+        assert!(matches!(
+            receive_plugin(plugin, id, &Message::V01(Route::Settings(settings))),
+            PluginEvent::Settings(_)
+        ));
+        let environment = Environment {
+            dark: true,
+            accent: [u8::MAX; 3],
+            edge: Edge::Right,
+            dpi: NonZeroU16::MAX,
+            language: Text::new(&"e".repeat(MAX_LANGUAGE)).unwrap(),
+            reduced_motion: true,
+        };
+        assert!(matches!(
+            receive_plugin(plugin, id, &Message::V01(Route::Environment(environment))),
+            PluginEvent::Environment(_)
+        ));
+
+        let pixels = [7; MAX_ICON_SIDE * MAX_ICON_SIDE * 4];
+        let image = IconImage::new(MAX_ICON_SIDE, IconFormat::Rgba, &pixels).unwrap();
+        let icon = plugin.register_icon(u16::MAX, image).unwrap();
+        assert!(matches!(receive_host(host, &icon), HostEvent::RegisterIcon(..)));
+    }
+
+    fn tile_routes(host: &mut Host, plugin: &mut Plugin, id: PluginId) {
+        let tile = Tile {
+            icon: Some(Icon::App(Text::new(&"a".repeat(MAX_APP_ID)).unwrap())),
+            label: Text::new(&"l".repeat(MAX_LABEL)).unwrap(),
+            state: TileState::Value(Text::new(&"v".repeat(MAX_TILE_TEXT)).unwrap()),
+            action: Some(u16::MAX),
+            enabled: true,
+        };
+        let message = plugin.tile_view(TileIndex::FIRST, Some(tile)).unwrap();
+        let HostEvent::Tile(revision, Some(_)) = receive_host(host, &message) else {
+            panic!("expected a tile view");
+        };
+        let activate = host.tile_activate(revision, u16::MAX, 0, UNTIL).unwrap().unwrap();
+        let PluginEvent::TileActivate {
+            id: request,
+            current: true,
+            ..
+        } = receive_plugin(plugin, id, &activate)
+        else {
+            panic!("expected a tile activation");
+        };
+        let reply = plugin.reply(0, request, true).unwrap();
+        assert!(matches!(receive_host(host, &reply), HostEvent::Replied(_)));
+
+        let notice = plugin
+            .notify(
+                Text::new(&"t".repeat(MAX_TITLE)).unwrap(),
+                Text::new(&"n".repeat(MAX_NOTICE)).unwrap(),
+                Some(u16::MAX),
+            )
+            .unwrap();
+        assert!(matches!(receive_host(host, &notice), HostEvent::Notify { .. }));
+    }
+
+    fn launcher_routes(host: &mut Host, plugin: &mut Plugin, id: PluginId) {
+        let query = host
+            .query(Number::MAX, Text::new(&"q".repeat(MAX_QUERY)).unwrap())
+            .unwrap()
+            .unwrap();
+        assert!(matches!(receive_plugin(plugin, id, &query), PluginEvent::Query { .. }));
+        let mut items = LauncherItems::default();
+        for _ in 0..MAX_LAUNCHER_ITEMS {
+            items
+                .push(LauncherItem {
+                    title: Text::new(&"t".repeat(MAX_LAUNCHER_TITLE)).unwrap(),
+                    subtitle: Some(Text::new(&"s".repeat(MAX_LAUNCHER_SUBTITLE)).unwrap()),
+                    icon: Some(Icon::App(Text::new(&"a".repeat(MAX_APP_ID)).unwrap())),
+                    action: u16::MAX,
+                })
+                .unwrap();
+        }
+        // The supervisor handles Results before dispatching to Host::received.
+        let results = round_trip(&Message::V01(Route::Results {
+            id: Number::MAX,
+            done: true,
+            items,
+        }));
+        assert!(matches!(results, Message::V01(Route::Results { id, .. }) if host.launcher() == Some(id)));
+
+        let open = host.open_result(Number::MAX, u16::MAX, 0, UNTIL).unwrap().unwrap();
+        let PluginEvent::OpenResult { id: request, .. } = receive_plugin(plugin, id, &open) else {
+            panic!("expected an open result");
+        };
+        let reply = plugin.reply(0, request, true).unwrap();
+        assert!(matches!(receive_host(host, &reply), HostEvent::Replied(_)));
+    }
 }
 
 #[test]

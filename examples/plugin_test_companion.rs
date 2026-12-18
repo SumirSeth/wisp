@@ -13,17 +13,6 @@ use wisp_plugin_api::{
 };
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // Debug builds keep a copy of each route on the stack while decoding,
-    // which outgrows the 1 MB main thread.
-    std::thread::Builder::new()
-        .stack_size(8 << 20)
-        .spawn(|| run().map_err(|error| error.to_string()))?
-        .join()
-        .map_err(|_| "companion thread panicked")??;
-    Ok(())
-}
-
-fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args_os().skip(1);
     let (Some(flag), Some(name), None) = (args.next(), args.next(), args.next()) else {
         return Err("test fixture expects --pipe".into());
@@ -37,11 +26,16 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         .security_qos_flags(0x0011_0000)
         .open(name)?;
     let mut protocol = Plugin::connected(100);
-    let command = framing::read_message(&mut pipe)?;
+    start(&mut protocol, &mut pipe)?;
+    serve(&mut protocol, &mut pipe)
+}
+
+fn start(protocol: &mut Plugin, pipe: &mut std::fs::File) -> Result<(), Box<dyn std::error::Error>> {
+    let command = framing::read_message(&mut *pipe)?;
     let PluginEvent::Initialize(id) = protocol.received(0, 100, "fixture@wisp", command)? else {
         return Err("expected initialize".into());
     };
-    framing::write_message(&protocol.reply(0, id, true)?, &mut pipe)?;
+    framing::write_message(&protocol.reply(0, id, true)?, &mut *pipe)?;
     let mut buttons = Buttons::default();
     buttons.push(Button {
         action: Some(Action::Plugin(1)),
@@ -52,24 +46,22 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         ..Button::default()
     })?;
     let view = DockView::new(Text::new("Fixture playing")?, buttons, Menu::default())?;
-    framing::write_message(&protocol.view(Some(view))?, &mut pipe)?;
-    let mut on = false;
-    let tile = |on: bool| -> Result<Tile, wisp_plugin_api::Error> {
-        let mut tile = Tile::new(Text::new("Fixture tile")?);
-        tile.state = if on { TileState::On } else { TileState::Off };
-        tile.action = Some(5);
-        Ok(tile)
-    };
-    framing::write_message(&protocol.tile_view(TileIndex::FIRST, Some(tile(on)?))?, &mut pipe)?;
+    framing::write_message(&protocol.view(Some(view))?, &mut *pipe)?;
+    write_tile(protocol, false, pipe)?;
     // Four at once: the host's burst is three, so the fourth is dropped.
     for title in ["Fixture 1", "Fixture 2", "Fixture 3", "Fixture 4"] {
         framing::write_message(
             &protocol.notify(Text::new(title)?, Text::new("A tile is ready")?, Some(5))?,
-            &mut pipe,
+            &mut *pipe,
         )?;
     }
+    Ok(())
+}
+
+fn serve(protocol: &mut Plugin, pipe: &mut std::fs::File) -> Result<(), Box<dyn std::error::Error>> {
+    let mut on = false;
     loop {
-        let command = match framing::read_message(&mut pipe) {
+        let command = match framing::read_message(&mut *pipe) {
             Ok(message) => message,
             Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => break,
             Err(error) => return Err(error.into()),
@@ -85,11 +77,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 let mut items = LauncherItems::default();
                 items.push(LauncherItem::new(Text::new("Fixture result")?, 1))?;
-                framing::write_message(&Message::V01(Route::Results { id, done: true, items }), &mut pipe)?;
+                framing::write_message(&Message::V01(Route::Results { id, done: true, items }), &mut *pipe)?;
                 continue;
             }
             PluginEvent::OpenResult { id, action } => {
-                framing::write_message(&protocol.reply(0, id, action == 1)?, &mut pipe)?;
+                framing::write_message(&protocol.reply(0, id, action == 1)?, &mut *pipe)?;
                 continue;
             }
             PluginEvent::Activate {
@@ -98,7 +90,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             PluginEvent::TileActivate {
                 id, action, current, ..
             } => {
-                tile_reply(&mut protocol, &mut on, id, current, action, &mut pipe)?;
+                tile_reply(protocol, &mut on, id, current, action, pipe)?;
                 continue;
             }
             PluginEvent::Environment(_) => continue,
@@ -114,7 +106,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 std::thread::park();
             }
         }
-        framing::write_message(&protocol.reply(0, id, current)?, &mut pipe)?;
+        framing::write_message(&protocol.reply(0, id, current)?, &mut *pipe)?;
     }
     Ok(())
 }
@@ -131,8 +123,12 @@ fn tile_reply(
         *on = !*on;
     }
     framing::write_message(&protocol.reply(0, id, current)?, &mut *pipe)?;
+    write_tile(protocol, *on, pipe)
+}
+
+fn write_tile(protocol: &mut Plugin, on: bool, pipe: &mut std::fs::File) -> Result<(), Box<dyn std::error::Error>> {
     let mut tile = Tile::new(Text::new("Fixture tile")?);
-    tile.state = if *on { TileState::On } else { TileState::Off };
+    tile.state = if on { TileState::On } else { TileState::Off };
     tile.action = Some(5);
     framing::write_message(&protocol.tile_view(TileIndex::FIRST, Some(tile))?, &mut *pipe)?;
     Ok(())

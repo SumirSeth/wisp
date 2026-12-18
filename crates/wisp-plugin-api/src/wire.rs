@@ -57,119 +57,36 @@ pub fn decode(frame: &[u8]) -> Result<Message, Error> {
     if input.byte()? != VERSION_01 {
         return Err(Error::Version);
     }
-    let route = match input.byte()? {
-        1 => Route::Initialize {
-            id: input.number()?,
-            plugin: PluginId::parse(input.string::<MAX_ID>()?).ok_or(Error::Text)?,
-        },
-        2 => Route::Initialized { id: input.number()? },
-        3 => {
-            let (section, revision, present) = input.view_header()?;
-            Route::DockView {
-                section,
-                revision,
-                view: if present { Some(input.view()?) } else { None },
-            }
-        }
-        4 => Route::Activate {
-            section: Section::new(input.byte()?).ok_or(Error::Count)?,
-            id: input.number()?,
-            revision: input.number()?,
-            action: input.short()?,
-        },
-        5 => Route::Activated {
-            section: Section::new(input.byte()?).ok_or(Error::Count)?,
-            id: input.number()?,
-            accepted: input.boolean()?,
-        },
-        6 => {
-            let count = usize::from(input.byte()?);
-            if count > MAX_SETTINGS {
-                return Err(Error::Count);
-            }
-            let mut settings = Settings::default();
-            for _ in 0..count {
-                let key = input.string::<MAX_SETTING_KEY>()?;
-                let value = input.setting_value()?;
-                settings.push(key, value)?;
-            }
-            Route::Settings(settings)
-        }
-        7 => Route::Scroll {
-            section: Section::new(input.byte()?).ok_or(Error::Count)?,
-            id: input.number()?,
-            revision: input.number()?,
-            action: input.short()?,
-            notches: core::num::NonZeroI16::new(i16::from_le_bytes(input.fixed()?)).ok_or(Error::Number)?,
-        },
-        8 => Route::Attention {
-            section: Section::new(input.byte()?).ok_or(Error::Count)?,
-            active: input.boolean()?,
-        },
-        9 => Route::Environment(input.environment()?),
-        10 => {
-            let icon = input.registration()?;
-            let image = IconImage::new(icon.side, icon.format, icon.pixels)?;
-            Route::RegisterIcon { id: icon.id, image }
-        }
-        11 => Route::Shortcut {
-            id: input.number()?,
-            shortcut: input.byte()?,
-        },
-        12 => Route::ShortcutDone { id: input.number()? },
-        // --- Now tiles and notifications ---
-        13 => {
-            let (tile, revision, present) = input.tile_header()?;
-            Route::TileView {
-                tile,
-                revision,
-                view: if present { Some(input.tile()?) } else { None },
-            }
-        }
-        14 => Route::TileActivate {
-            tile: input.tile_index()?,
-            id: input.number()?,
-            revision: input.number()?,
-            action: input.short()?,
-        },
-        15 => Route::TileActivated {
-            tile: input.tile_index()?,
-            id: input.number()?,
-            accepted: input.boolean()?,
-        },
-        16 => Route::Notify {
-            title: input.text()?,
-            body: input.text()?,
-            action: input.optional_short()?,
-        },
-        // Launcher routes.
-        17 => Route::Query {
-            id: input.number()?,
-            text: input.text()?,
-        },
-        18 => {
-            let id = input.number()?;
-            let done = input.boolean()?;
-            let count = usize::from(input.byte()?);
-            if count > MAX_LAUNCHER_ITEMS {
-                return Err(Error::Count);
-            }
-            let mut items = LauncherItems::default();
-            for _ in 0..count {
-                items.push(input.launcher_item()?)?;
-            }
-            Route::Results { id, done, items }
-        }
-        19 => Route::OpenResult {
-            id: input.number()?,
-            action: input.short()?,
-        },
+    // In debug builds each Route construction reserves a full enum slot.
+    // Keep those slots in separate call frames so only the selected route uses one.
+    let mut message = Message::V01(Route::Initialized { id: Number::MIN });
+    let Message::V01(route) = &mut message;
+    match input.byte()? {
+        1 => input.decode_initialize(route),
+        2 => input.decode_initialized(route),
+        3 => input.decode_dock_view(route),
+        4 => input.decode_activate(route),
+        5 => input.decode_activated(route),
+        6 => input.decode_settings(route),
+        7 => input.decode_scroll(route),
+        8 => input.decode_attention(route),
+        9 => input.decode_environment(route),
+        10 => input.decode_register_icon(route),
+        11 => input.decode_shortcut(route),
+        12 => input.decode_shortcut_done(route),
+        13 => input.decode_tile_view(route),
+        14 => input.decode_tile_activate(route),
+        15 => input.decode_tile_activated(route),
+        16 => input.decode_notify(route),
+        17 => input.decode_query(route),
+        18 => input.decode_results(route),
+        19 => input.decode_open_result(route),
         _ => return Err(Error::Tag),
-    };
+    }?;
     if !input.0.is_empty() {
         return Err(Error::Trailing);
     }
-    Ok(Message::V01(route))
+    Ok(message)
 }
 
 pub fn encode(message: &Message, frame: &mut [u8]) -> Result<usize, Error> {
@@ -215,17 +132,10 @@ pub fn encode(message: &Message, frame: &mut [u8]) -> Result<usize, Error> {
             revision,
             action,
         } => {
-            output.byte(4)?;
-            output.byte(section.0)?;
-            output.number(*id)?;
-            output.number(*revision)?;
-            output.put(&action.to_le_bytes())?;
+            output.activation(4, section.0, *id, *revision, *action)?;
         }
         Route::Activated { section, id, accepted } => {
-            output.byte(5)?;
-            output.byte(section.0)?;
-            output.number(*id)?;
-            output.byte(u8::from(*accepted))?;
+            output.activation_reply(5, section.0, *id, *accepted)?;
         }
         Route::Scroll {
             section,
@@ -234,11 +144,7 @@ pub fn encode(message: &Message, frame: &mut [u8]) -> Result<usize, Error> {
             action,
             notches,
         } => {
-            output.byte(7)?;
-            output.byte(section.0)?;
-            output.number(*id)?;
-            output.number(*revision)?;
-            output.put(&action.to_le_bytes())?;
+            output.activation(7, section.0, *id, *revision, *action)?;
             output.put(&notches.get().to_le_bytes())?;
         }
         Route::Attention { section, active } => {
@@ -282,17 +188,10 @@ pub fn encode(message: &Message, frame: &mut [u8]) -> Result<usize, Error> {
             revision,
             action,
         } => {
-            output.byte(14)?;
-            output.byte(tile.0)?;
-            output.number(*id)?;
-            output.number(*revision)?;
-            output.put(&action.to_le_bytes())?;
+            output.activation(14, tile.0, *id, *revision, *action)?;
         }
         Route::TileActivated { tile, id, accepted } => {
-            output.byte(15)?;
-            output.byte(tile.0)?;
-            output.number(*id)?;
-            output.byte(u8::from(*accepted))?;
+            output.activation_reply(15, tile.0, *id, *accepted)?;
         }
         Route::Notify { title, body, action } => {
             output.byte(16)?;
@@ -335,6 +234,201 @@ struct IconRegistration<'a> {
 struct Input<'a>(&'a [u8]);
 
 impl<'a> Input<'a> {
+    #[inline(never)]
+    fn decode_initialize(&mut self, route: &mut Route) -> Result<(), Error> {
+        *route = Route::Initialize {
+            id: self.number()?,
+            plugin: PluginId::parse(self.string::<MAX_ID>()?).ok_or(Error::Text)?,
+        };
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn decode_initialized(&mut self, route: &mut Route) -> Result<(), Error> {
+        *route = Route::Initialized { id: self.number()? };
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn decode_dock_view(&mut self, route: &mut Route) -> Result<(), Error> {
+        let (section, revision, present) = self.view_header()?;
+        *route = Route::DockView {
+            section,
+            revision,
+            view: None,
+        };
+        if present {
+            let Route::DockView { view, .. } = route else {
+                unreachable!();
+            };
+            self.view(view)?;
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn decode_activate(&mut self, route: &mut Route) -> Result<(), Error> {
+        *route = Route::Activate {
+            section: Section::new(self.byte()?).ok_or(Error::Count)?,
+            id: self.number()?,
+            revision: self.number()?,
+            action: self.short()?,
+        };
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn decode_activated(&mut self, route: &mut Route) -> Result<(), Error> {
+        *route = Route::Activated {
+            section: Section::new(self.byte()?).ok_or(Error::Count)?,
+            id: self.number()?,
+            accepted: self.boolean()?,
+        };
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn decode_settings(&mut self, route: &mut Route) -> Result<(), Error> {
+        let count = usize::from(self.byte()?);
+        if count > MAX_SETTINGS {
+            return Err(Error::Count);
+        }
+        let mut settings = Settings::default();
+        for _ in 0..count {
+            let key = self.string::<MAX_SETTING_KEY>()?;
+            let value = self.setting_value()?;
+            settings.push(key, value)?;
+        }
+        *route = Route::Settings(settings);
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn decode_scroll(&mut self, route: &mut Route) -> Result<(), Error> {
+        *route = Route::Scroll {
+            section: Section::new(self.byte()?).ok_or(Error::Count)?,
+            id: self.number()?,
+            revision: self.number()?,
+            action: self.short()?,
+            notches: core::num::NonZeroI16::new(i16::from_le_bytes(self.fixed()?)).ok_or(Error::Number)?,
+        };
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn decode_attention(&mut self, route: &mut Route) -> Result<(), Error> {
+        *route = Route::Attention {
+            section: Section::new(self.byte()?).ok_or(Error::Count)?,
+            active: self.boolean()?,
+        };
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn decode_environment(&mut self, route: &mut Route) -> Result<(), Error> {
+        *route = Route::Environment(self.environment()?);
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn decode_register_icon(&mut self, route: &mut Route) -> Result<(), Error> {
+        let icon = self.registration()?;
+        let image = IconImage::new(icon.side, icon.format, icon.pixels)?;
+        *route = Route::RegisterIcon { id: icon.id, image };
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn decode_shortcut(&mut self, route: &mut Route) -> Result<(), Error> {
+        *route = Route::Shortcut {
+            id: self.number()?,
+            shortcut: self.byte()?,
+        };
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn decode_shortcut_done(&mut self, route: &mut Route) -> Result<(), Error> {
+        *route = Route::ShortcutDone { id: self.number()? };
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn decode_tile_view(&mut self, route: &mut Route) -> Result<(), Error> {
+        let (tile, revision, present) = self.tile_header()?;
+        *route = Route::TileView {
+            tile,
+            revision,
+            view: if present { Some(self.tile()?) } else { None },
+        };
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn decode_tile_activate(&mut self, route: &mut Route) -> Result<(), Error> {
+        *route = Route::TileActivate {
+            tile: self.tile_index()?,
+            id: self.number()?,
+            revision: self.number()?,
+            action: self.short()?,
+        };
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn decode_tile_activated(&mut self, route: &mut Route) -> Result<(), Error> {
+        *route = Route::TileActivated {
+            tile: self.tile_index()?,
+            id: self.number()?,
+            accepted: self.boolean()?,
+        };
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn decode_notify(&mut self, route: &mut Route) -> Result<(), Error> {
+        *route = Route::Notify {
+            title: self.text()?,
+            body: self.text()?,
+            action: self.optional_short()?,
+        };
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn decode_query(&mut self, route: &mut Route) -> Result<(), Error> {
+        *route = Route::Query {
+            id: self.number()?,
+            text: self.text()?,
+        };
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn decode_results(&mut self, route: &mut Route) -> Result<(), Error> {
+        let id = self.number()?;
+        let done = self.boolean()?;
+        let count = usize::from(self.byte()?);
+        if count > MAX_LAUNCHER_ITEMS {
+            return Err(Error::Count);
+        }
+        let mut items = LauncherItems::default();
+        for _ in 0..count {
+            items.push(self.launcher_item()?)?;
+        }
+        *route = Route::Results { id, done, items };
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn decode_open_result(&mut self, route: &mut Route) -> Result<(), Error> {
+        *route = Route::OpenResult {
+            id: self.number()?,
+            action: self.short()?,
+        };
+        Ok(())
+    }
+
     fn take(&mut self, count: usize) -> Result<&'a [u8], Error> {
         let (head, tail) = self.0.split_at_checked(count).ok_or(Error::Length)?;
         self.0 = tail;
@@ -506,28 +600,40 @@ impl<'a> Input<'a> {
         })
     }
 
-    fn card(&mut self) -> Result<Card, Error> {
+    fn card(&mut self, card: &mut Option<Card>) -> Result<(), Error> {
         let title = self.text()?;
         let subtitle = if self.boolean()? { Some(self.text()?) } else { None };
         let app = if self.boolean()? { Some(self.text()?) } else { None };
-        let art = if self.boolean()? {
-            let side = usize::from(self.byte()?);
-            if !(1..=MAX_ART_SIDE).contains(&side) {
-                return Err(Error::Count);
-            }
-            Some(Art::new(side, self.take(side * side * 3)?)?)
-        } else {
-            None
-        };
-        Ok(Card {
+        let card = card.insert(Card {
             title,
             subtitle,
             app,
-            art,
-            icon: self.optional_icon()?,
-            action: self.action()?,
-            scroll: self.scroll()?,
-        })
+            art: None,
+            icon: None,
+            action: None,
+            scroll: None,
+        });
+        if self.boolean()? {
+            self.art(&mut card.art)?;
+        }
+        card.icon = self.optional_icon()?;
+        card.action = self.action()?;
+        card.scroll = self.scroll()?;
+        Ok(())
+    }
+
+    fn art(&mut self, art: &mut Option<Art>) -> Result<(), Error> {
+        let side = usize::from(self.byte()?);
+        if !(1..=MAX_ART_SIDE).contains(&side) {
+            return Err(Error::Count);
+        }
+        let rgb = self.take(side * side * 3)?;
+        let art = art.insert(Art {
+            side: side as u8,
+            pixels: [0; ART_BYTES],
+        });
+        art.pixels[..rgb.len()].copy_from_slice(rgb);
+        Ok(())
     }
 
     fn view_header(&mut self) -> Result<(Section, Number, bool), Error> {
@@ -607,17 +713,25 @@ impl<'a> Input<'a> {
         })
     }
 
-    fn view(&mut self) -> Result<DockView, Error> {
-        let tooltip = self.text()?;
-        let card = if self.boolean()? { Some(self.card()?) } else { None };
+    fn view(&mut self, view: &mut Option<DockView>) -> Result<(), Error> {
+        let view = view.insert(DockView {
+            tooltip: self.text()?,
+            card: None,
+            buttons: Buttons::default(),
+            menu: Menu::default(),
+            hover: None,
+            badge: None,
+        });
+        if self.boolean()? {
+            self.card(&mut view.card)?;
+        }
         let count = usize::from(self.byte()?);
         if !(1..=MAX_BUTTONS).contains(&count) {
             return Err(Error::Count);
         }
-        let mut buttons = Buttons::default();
         for _ in 0..count {
             let icon = self.icon()?;
-            buttons.push(Button {
+            view.buttons.push(Button {
                 icon,
                 action: self.action()?,
                 scroll: self.scroll()?,
@@ -628,9 +742,8 @@ impl<'a> Input<'a> {
         if count > MAX_MENU {
             return Err(Error::Count);
         }
-        let mut menu = Menu::default();
         for _ in 0..count {
-            menu.push(if self.boolean()? {
+            view.menu.push(if self.boolean()? {
                 MenuItem::Item {
                     label: self.text()?,
                     icon: self.optional_icon()?,
@@ -642,15 +755,13 @@ impl<'a> Input<'a> {
                 MenuItem::Separator
             })?;
         }
-        let mut view = DockView::new(tooltip, buttons, menu)?;
-        view.card = card;
         view.hover = if self.boolean()? {
             Some(self.hover_card()?)
         } else {
             None
         };
         view.badge = self.badge()?;
-        Ok(view)
+        Ok(())
     }
 }
 
@@ -674,6 +785,21 @@ impl Output<'_> {
 
     fn number(&mut self, value: Number) -> Result<(), Error> {
         self.put(&value.get().to_le_bytes())
+    }
+
+    fn activation(&mut self, tag: u8, index: u8, id: Number, revision: Number, action: u16) -> Result<(), Error> {
+        self.byte(tag)?;
+        self.byte(index)?;
+        self.number(id)?;
+        self.number(revision)?;
+        self.put(&action.to_le_bytes())
+    }
+
+    fn activation_reply(&mut self, tag: u8, index: u8, id: Number, accepted: bool) -> Result<(), Error> {
+        self.byte(tag)?;
+        self.byte(index)?;
+        self.number(id)?;
+        self.byte(u8::from(accepted))
     }
 
     fn text(&mut self, value: &str) -> Result<(), Error> {

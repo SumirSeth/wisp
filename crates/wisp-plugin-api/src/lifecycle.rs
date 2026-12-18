@@ -166,19 +166,23 @@ impl Host {
             return Err(Error::Deadline);
         }
         let Message::V01(route) = message;
-        match (self.phase, route) {
-            (HostPhase::Handshake(request), Route::Initialized { id }) if request.id == id => {
+        let initialized = matches!(self.phase, HostPhase::FirstView(_) | HostPhase::Ready { .. });
+        Ok(match route {
+            Route::Initialized { id } => {
+                let HostPhase::Handshake(request) = self.phase else {
+                    return Err(Error::State);
+                };
+                if request.id != id {
+                    return Err(Error::State);
+                }
                 self.phase = HostPhase::FirstView(request.until);
-                Ok(HostEvent::Initialized)
+                HostEvent::Initialized
             }
-            (
-                HostPhase::FirstView(_) | HostPhase::Ready { .. },
-                Route::DockView {
-                    section,
-                    revision,
-                    view,
-                },
-            ) => {
+            Route::DockView {
+                section,
+                revision,
+                view,
+            } if initialized => {
                 let current = &mut self.revisions[section.index()];
                 if current.is_some_and(|current| revision <= current) {
                     return Err(Error::State);
@@ -187,23 +191,20 @@ impl Host {
                 if matches!(self.phase, HostPhase::FirstView(_)) {
                     self.phase = HostPhase::Ready { pending: None };
                 }
-                Ok(HostEvent::View(
+                HostEvent::View(
                     Revision {
                         generation,
                         section,
                         number: revision,
                     },
                     view,
-                ))
+                )
             }
-            (HostPhase::Ready { pending: Some(request) }, Route::Activated { section, id, .. })
-                if request.id == id && request.target == Target::Section(section) =>
-            {
-                self.phase = HostPhase::Ready { pending: None };
-                Ok(HostEvent::Replied(Disposition::Replied(id)))
+            Route::Activated { section, id, .. } => {
+                HostEvent::Replied(self.finish_request(id, Some(Target::Section(section)))?)
             }
             // --- Now tiles and notifications ---
-            (HostPhase::FirstView(_) | HostPhase::Ready { .. }, Route::TileView { tile, revision, view }) => {
+            Route::TileView { tile, revision, view } if initialized => {
                 let current = &mut self.tiles[tile.index()];
                 if current.is_some_and(|current| revision <= current) {
                     return Err(Error::State);
@@ -212,39 +213,40 @@ impl Host {
                 if matches!(self.phase, HostPhase::FirstView(_)) {
                     self.phase = HostPhase::Ready { pending: None };
                 }
-                Ok(HostEvent::Tile(
+                HostEvent::Tile(
                     TileRevision {
                         generation,
                         tile,
                         number: revision,
                     },
                     view,
-                ))
+                )
             }
-            (HostPhase::FirstView(_) | HostPhase::Ready { .. }, Route::Notify { title, body, action }) => {
-                Ok(HostEvent::Notify { title, body, action })
+            Route::Notify { title, body, action } if initialized => HostEvent::Notify { title, body, action },
+            Route::TileActivated { tile, id, .. } => {
+                HostEvent::Replied(self.finish_request(id, Some(Target::Tile(tile)))?)
             }
-            (HostPhase::Ready { pending: Some(request) }, Route::TileActivated { tile, id, .. })
-                if request.id == id && request.target == Target::Tile(tile) =>
-            {
-                self.phase = HostPhase::Ready { pending: None };
-                Ok(HostEvent::Replied(Disposition::Replied(id)))
-            }
-            (HostPhase::Ready { pending: Some(request) }, Route::ShortcutDone { id }) if request.id == id => {
-                self.phase = HostPhase::Ready { pending: None };
-                Ok(HostEvent::Replied(Disposition::Replied(id)))
-            }
+            Route::ShortcutDone { id } => HostEvent::Replied(self.finish_request(id, None)?),
             // --- end Now tiles and notifications ---
-            (HostPhase::Ready { .. }, Route::Attention { section, active })
-                if self.revisions[section.index()].is_some() =>
+            Route::Attention { section, active }
+                if matches!(self.phase, HostPhase::Ready { .. }) && self.revisions[section.index()].is_some() =>
             {
-                Ok(HostEvent::Attention(section, active))
+                HostEvent::Attention(section, active)
             }
-            (HostPhase::FirstView(_) | HostPhase::Ready { .. }, Route::RegisterIcon { id, image }) => {
-                Ok(HostEvent::RegisterIcon(id, image))
-            }
-            _ => Err(Error::State),
+            Route::RegisterIcon { id, image } if initialized => HostEvent::RegisterIcon(id, image),
+            _ => return Err(Error::State),
+        })
+    }
+
+    fn finish_request(&mut self, id: Number, target: Option<Target>) -> Result<Disposition, Error> {
+        let HostPhase::Ready { pending: Some(request) } = self.phase else {
+            return Err(Error::State);
+        };
+        if request.id != id || target.is_some_and(|target| request.target != target) {
+            return Err(Error::State);
         }
+        self.phase = HostPhase::Ready { pending: None };
+        Ok(Disposition::Replied(id))
     }
 
     pub fn activate(
@@ -465,28 +467,14 @@ impl Plugin {
 
     pub fn received(&mut self, now: Tick, until: Tick, expected: &str, message: Message) -> Result<PluginEvent, Error> {
         let Message::V01(route) = message;
-        let (route, notches) = match route {
-            Route::Scroll {
-                section,
-                id,
-                revision,
-                action,
-                notches,
-            } => (
-                Route::Activate {
-                    section,
-                    id,
-                    revision,
-                    action,
-                },
-                Some(notches),
-            ),
-            route => (route, None),
-        };
-        match (self.phase, route) {
-            (PluginPhase::Ready { .. }, Route::Environment(environment)) => Ok(PluginEvent::Environment(environment)),
-            (PluginPhase::Ready { .. }, Route::Settings(settings)) => Ok(PluginEvent::Settings(settings)),
-            (PluginPhase::Handshake(deadline), Route::Initialize { id, plugin }) => {
+        let ready = matches!(self.phase, PluginPhase::Ready { .. });
+        Ok(match route {
+            Route::Environment(environment) if ready => PluginEvent::Environment(environment),
+            Route::Settings(settings) if ready => PluginEvent::Settings(settings),
+            Route::Initialize { id, plugin } => {
+                let PluginPhase::Handshake(deadline) = self.phase else {
+                    return Err(Error::State);
+                };
                 if now >= deadline {
                     return Err(Error::Deadline);
                 }
@@ -498,114 +486,121 @@ impl Plugin {
                     id,
                     until: deadline,
                 });
-                Ok(PluginEvent::Initialize(id))
+                PluginEvent::Initialize(id)
             }
             // Launcher queries have their own rising ID space, so they never
             // collide with the dock's activate and scroll IDs.
-            (PluginPhase::Ready { .. }, Route::Query { id, text })
-                if self.launcher_last.is_none_or(|last| id > last) =>
-            {
+            Route::Query { id, text } if ready && self.launcher_last.is_none_or(|last| id > last) => {
                 self.launcher_last = Some(id);
-                Ok(PluginEvent::Query { id, text })
+                PluginEvent::Query { id, text }
             }
-            (PluginPhase::Ready { last, pending: None }, Route::OpenResult { id, action })
-                if self.launcher_last == Some(id) =>
-            {
-                if now >= until {
-                    return Err(Error::Deadline);
-                }
-                self.phase = PluginPhase::Ready {
+            Route::OpenResult { id, action } if self.launcher_last == Some(id) => {
+                let PluginPhase::Ready { last, pending: None } = self.phase else {
+                    return Err(Error::State);
+                };
+                self.begin_request(
+                    now,
                     last,
-                    pending: Some(Request {
+                    Request {
                         target: Target::Section(Section::FIRST),
                         id,
                         until,
-                    }),
-                };
-                Ok(PluginEvent::OpenResult { id, action })
+                    },
+                )?;
+                PluginEvent::OpenResult { id, action }
             }
-            (
-                PluginPhase::Ready { last, pending: None },
-                Route::Activate {
+            Route::Activate {
+                section,
+                id,
+                revision,
+                action,
+            } => {
+                let current = self.begin_control_request(now, until, Target::Section(section), id, revision)?;
+                PluginEvent::Activate {
                     section,
                     id,
-                    revision: target,
                     action,
-                },
-            ) if id > last && self.revisions[section.index()].is_some() => {
-                if now >= until {
-                    return Err(Error::Deadline);
-                }
-                self.phase = PluginPhase::Ready {
-                    last: id,
-                    pending: Some(Request {
-                        target: Target::Section(section),
-                        id,
-                        until,
-                    }),
-                };
-                let current = self.revisions[section.index()] == Some(target);
-                match notches {
-                    Some(notches) => Ok(PluginEvent::Scroll {
-                        section,
-                        id,
-                        action,
-                        notches,
-                        current,
-                    }),
-                    None => Ok(PluginEvent::Activate {
-                        section,
-                        id,
-                        action,
-                        current,
-                    }),
+                    current,
                 }
             }
-            (PluginPhase::Ready { last, pending: None }, Route::Shortcut { id, shortcut }) if id > last => {
-                if now >= until {
-                    return Err(Error::Deadline);
+            Route::Scroll {
+                section,
+                id,
+                revision,
+                action,
+                notches,
+            } => {
+                let current = self.begin_control_request(now, until, Target::Section(section), id, revision)?;
+                PluginEvent::Scroll {
+                    section,
+                    id,
+                    action,
+                    notches,
+                    current,
                 }
-                self.phase = PluginPhase::Ready {
-                    last: id,
-                    pending: Some(Request {
+            }
+            Route::Shortcut { id, shortcut } if self.accepts_request(id) => {
+                self.begin_request(
+                    now,
+                    id,
+                    Request {
                         target: Target::Section(Section::FIRST),
                         id,
                         until,
-                    }),
-                };
-                Ok(PluginEvent::Shortcut { id, shortcut })
+                    },
+                )?;
+                PluginEvent::Shortcut { id, shortcut }
             }
-            // --- Now tiles and notifications ---
-            (
-                PluginPhase::Ready { last, pending: None },
-                Route::TileActivate {
+            Route::TileActivate {
+                tile,
+                id,
+                revision,
+                action,
+            } => {
+                let current = self.begin_control_request(now, until, Target::Tile(tile), id, revision)?;
+                PluginEvent::TileActivate {
                     tile,
                     id,
-                    revision: target,
                     action,
-                },
-            ) if id > last && self.tiles[tile.index()].is_some() => {
-                if now >= until {
-                    return Err(Error::Deadline);
+                    current,
                 }
-                self.phase = PluginPhase::Ready {
-                    last: id,
-                    pending: Some(Request {
-                        target: Target::Tile(tile),
-                        id,
-                        until,
-                    }),
-                };
-                Ok(PluginEvent::TileActivate {
-                    tile,
-                    id,
-                    action,
-                    current: self.tiles[tile.index()] == Some(target),
-                })
             }
-            // --- end Now tiles and notifications ---
-            _ => Err(Error::State),
+            _ => return Err(Error::State),
+        })
+    }
+
+    fn accepts_request(&self, id: Number) -> bool {
+        matches!(self.phase, PluginPhase::Ready { last, pending: None } if id > last)
+    }
+
+    fn begin_control_request(
+        &mut self,
+        now: Tick,
+        until: Tick,
+        target: Target,
+        id: Number,
+        revision: Number,
+    ) -> Result<bool, Error> {
+        let current = match target {
+            Target::Section(section) => self.revisions[section.index()],
+            Target::Tile(tile) => self.tiles[tile.index()],
+        };
+        if current.is_none() || !self.accepts_request(id) {
+            return Err(Error::State);
         }
+        self.begin_request(now, id, Request { target, id, until })?;
+        Ok(current == Some(revision))
+    }
+
+    fn begin_request(&mut self, now: Tick, last: Number, request: Request) -> Result<(), Error> {
+        if now >= request.until {
+            return Err(Error::Deadline);
+        }
+        self.phase = PluginPhase::Ready {
+            last,
+            pending: Some(request),
+        };
+        Ok(())
     }
 
     /// Answers a Shortcut request. The host accepts it while its request is pending.
