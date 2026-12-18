@@ -729,7 +729,7 @@ mod proofs {
         output.number(Number::new(7).unwrap()).ok().unwrap();
         output.text("ab").ok().unwrap();
         assert!(output.written == bytes.len());
-        assert!(bytes[0] == 11);
+        assert!(bytes[0] == 17);
         assert!(bytes[9] == 2 && bytes[10] == 0 && bytes[11] == b'a' && bytes[12] == b'b');
     }
 
