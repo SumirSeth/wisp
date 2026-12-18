@@ -120,7 +120,7 @@ try {
    $env:WISP_CAPTURE_SCENARIO = 'now'
    Remove-Item Env:\WISP_CAPTURE_QUERY -ErrorAction SilentlyContinue
   } else { Remove-Item Env:\WISP_CAPTURE_SCENARIO -ErrorAction SilentlyContinue }
-  $arg = if($state.StartsWith('results') -or $state -eq 'launcher' -or $state.StartsWith('morph')) { '--show' } else { '--capture' }
+  $arg = if($state.StartsWith('results') -or $state -in @('launcher','now') -or $state.StartsWith('morph')) { '--show' } else { '--capture' }
   $env:WISP_CAPTURE_DURATION_MS="$($WaitSeconds * 1000 + 1500)"
   $p=Start-Process $Demo -ArgumentList $arg -PassThru -WindowStyle Hidden -RedirectStandardError (Join-Path $PWD "target\shots\$Prefix-$Phase-$state-$theme-$dpi.log")
   $until=[DateTime]::UtcNow.AddSeconds($WaitSeconds)
