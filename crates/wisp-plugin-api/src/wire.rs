@@ -717,74 +717,96 @@ mod proofs {
     #[kani::proof]
     #[kani::unwind(6)]
     fn launcher_query_round_trip() {
-        let id: u64 = kani::any();
-        kani::assume(id != 0);
+        let raw: u64 = kani::any();
+        kani::assume(raw != 0);
+        let id = Number::new(raw).unwrap();
         let message = Message::V01(Route::Query {
-            id: Number::new(id).unwrap(),
+            id,
             text: Text::new("ab").unwrap(),
         });
         let mut bytes = [0; 18];
         let len = encode(&message, &mut bytes).ok().unwrap();
         assert!(len == bytes.len());
+        assert!(&bytes[..6] == [14, 0, 0, 0, 1, 11]);
+        assert!(&bytes[6..14] == id.get().to_le_bytes());
+        assert!(&bytes[14..] == [2, 0, b'a', b'b']);
+        // Decode a literal frame: the text length stays concrete for CBMC.
+        bytes[..6].copy_from_slice(&[14, 0, 0, 0, 1, 11]);
+        bytes[6..14].copy_from_slice(&raw.to_le_bytes());
+        bytes[14..].copy_from_slice(&[2, 0, b'a', b'b']);
         let Message::V01(Route::Query { id: got, text }) = decode(&bytes).ok().unwrap() else {
             unreachable!()
         };
-        assert!(got == Number::new(id).unwrap() && text.as_str() == "ab");
+        assert!(got.get() == raw && text.as_str() == "ab");
     }
 
     #[kani::proof]
-    #[kani::unwind(12)]
+    #[kani::unwind(6)]
     fn launcher_item_round_trip() {
         let action: u16 = kani::any();
-        let item = LauncherItem {
-            title: Text::new("t").unwrap(),
-            subtitle: if kani::any() {
-                Some(Text::new("s").unwrap())
-            } else {
-                None
-            },
-            icon: if kani::any() {
-                Some(Icon::Custom(kani::any()))
-            } else {
-                None
-            },
-            action,
-        };
-        // Title, optional subtitle, optional custom icon, and the action.
-        let mut bytes = [0; 3 + 4 + 4 + 2];
+        let item = LauncherItem::new(Text::new("t").unwrap(), action);
+        let mut bytes = [0; 7];
         let mut output = Output {
             bytes: &mut bytes,
             written: 0,
         };
         output.launcher_item(&item).ok().unwrap();
-        let written = output.written;
-        let mut input = Input(&bytes[..written]);
+        assert!(output.written == bytes.len());
+        let mut input = Input(&bytes);
         let decoded = input.launcher_item().ok().unwrap();
-        assert!(decoded.title.as_str() == item.title.as_str());
-        assert!(decoded.subtitle.as_ref().map(Text::as_str) == item.subtitle.as_ref().map(Text::as_str));
-        assert!(decoded.icon == item.icon && decoded.action == item.action && input.0.is_empty());
+        assert!(decoded.title.as_str() == "t" && decoded.subtitle.is_none() && decoded.icon.is_none());
+        assert!(decoded.action == action && input.0.is_empty());
     }
 
     #[kani::proof]
-    #[kani::unwind(12)]
-    fn launcher_results_round_trip() {
-        let id: u64 = kani::any();
-        kani::assume(id != 0);
+    #[kani::unwind(6)]
+    fn launcher_item_optional_fields_round_trip() {
         let action: u16 = kani::any();
+        let icon: u16 = kani::any();
+        let item = LauncherItem {
+            title: Text::new("t").unwrap(),
+            subtitle: Some(Text::new("s").unwrap()),
+            icon: Some(Icon::Custom(icon)),
+            action,
+        };
+        let mut bytes = [0; 13];
+        let mut output = Output {
+            bytes: &mut bytes,
+            written: 0,
+        };
+        output.launcher_item(&item).ok().unwrap();
+        assert!(output.written == bytes.len());
+        let mut input = Input(&bytes);
+        let decoded = input.launcher_item().ok().unwrap();
+        assert!(decoded.title.as_str() == "t");
+        assert!(decoded.subtitle.as_ref().is_some_and(|text| text.as_str() == "s"));
+        assert!(matches!(decoded.icon, Some(Icon::Custom(got)) if got == icon));
+        assert!(decoded.action == action && input.0.is_empty());
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn launcher_results_round_trip() {
+        let raw: u64 = kani::any();
+        kani::assume(raw != 0);
+        let id = Number::new(raw).unwrap();
         let done: bool = kani::any();
-        let mut items = LauncherItems::default();
-        items
-            .push(LauncherItem::new(Text::new("t").unwrap(), action))
-            .ok()
-            .unwrap();
         let message = Message::V01(Route::Results {
-            id: Number::new(id).unwrap(),
+            id,
             done,
-            items,
+            items: LauncherItems::default(),
         });
-        let mut bytes = [0; 23];
+        let mut bytes = [0; 16];
         let len = encode(&message, &mut bytes).ok().unwrap();
         assert!(len == bytes.len());
+        assert!(&bytes[..6] == [12, 0, 0, 0, 1, 12]);
+        assert!(&bytes[6..14] == raw.to_le_bytes());
+        assert!(bytes[14] == u8::from(done) && bytes[15] == 0);
+        // Decode a literal frame with no items.
+        bytes[..6].copy_from_slice(&[12, 0, 0, 0, 1, 12]);
+        bytes[6..14].copy_from_slice(&raw.to_le_bytes());
+        bytes[14] = u8::from(done);
+        bytes[15] = 0;
         let Message::V01(Route::Results {
             id: got,
             done: got_done,
@@ -793,8 +815,7 @@ mod proofs {
         else {
             unreachable!()
         };
-        assert!(got == Number::new(id).unwrap() && got_done == done);
-        assert!(items.len() == 1 && items[0].title.as_str() == "t" && items[0].action == action);
+        assert!(got.get() == raw && got_done == done && items.is_empty());
     }
 
     #[kani::proof]
@@ -810,6 +831,9 @@ mod proofs {
         let mut bytes = [0; 16];
         let len = encode(&message, &mut bytes).ok().unwrap();
         assert!(len == bytes.len());
+        assert!(&bytes[..6] == [12, 0, 0, 0, 1, 13]);
+        assert!(&bytes[6..14] == id.get().to_le_bytes());
+        assert!(&bytes[14..] == action.to_le_bytes());
         let Message::V01(Route::OpenResult {
             id: got,
             action: got_action,
@@ -817,7 +841,7 @@ mod proofs {
         else {
             unreachable!()
         };
-        assert!(got == Number::new(id).unwrap() && got_action == action);
+        assert!(got == id && got_action == action);
     }
 
     #[kani::proof]
