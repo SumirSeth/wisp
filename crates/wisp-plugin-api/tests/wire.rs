@@ -107,11 +107,17 @@ fn view() -> impl Strategy<Value = DockView> {
 }
 
 fn settings() -> impl Strategy<Value = Settings> {
+    let text = || {
+        proptest::collection::vec(0x20..=0x7e_u8, 0..=MAX_SETTING_TEXT)
+            .prop_map(|bytes| core::str::from_utf8(&bytes).unwrap().to_owned())
+    };
     let value = prop_oneof![
         any::<bool>().prop_map(SettingValue::Toggle),
         any::<i64>().prop_map(SettingValue::Number),
-        proptest::collection::vec(0x20..=0x7e_u8, 0..=MAX_SETTING_TEXT)
-            .prop_map(|bytes| SettingValue::text(core::str::from_utf8(&bytes).unwrap()).unwrap()),
+        text().prop_map(|text| SettingValue::text(&text).unwrap()),
+        text().prop_map(|text| SettingValue::color(&text).unwrap()),
+        text().prop_map(|text| SettingValue::path(&text).unwrap()),
+        text().prop_map(|text| SettingValue::secret(&text).unwrap()),
     ];
     proptest::collection::btree_map("[a-z0-9-]{1,32}", value, 0..=MAX_SETTINGS).prop_map(|values| {
         let mut settings = Settings::default();
@@ -201,6 +207,8 @@ fn route() -> impl Strategy<Value = Route> {
                 notches
             }),
         (section(), any::<bool>()).prop_map(|(section, active)| Route::Attention { section, active }),
+        (number(), any::<u8>()).prop_map(|(id, shortcut)| Route::Shortcut { id, shortcut }),
+        number().prop_map(|id| Route::ShortcutDone { id }),
     ]
 }
 
@@ -470,6 +478,86 @@ fn scroll_and_attention_have_bounded_routes() {
         frame[len - 1] = 2;
         assert_eq!(decode(&frame[..len]), Err(Error::Tag));
     }
+}
+
+#[test]
+fn richer_setting_kinds_and_shortcuts_have_bounded_routes() {
+    let values = [
+        (2, SettingValue::text("plain").unwrap()),
+        (3, SettingValue::color("#112233").unwrap()),
+        (4, SettingValue::path(r"C:\Users\me\file.txt").unwrap()),
+        (5, SettingValue::secret("hunter2").unwrap()),
+    ];
+    let mut frame = [0; HEADER + MAX_FRAME];
+    for (tag, value) in values {
+        let mut settings = Settings::default();
+        settings.push("k", value).unwrap();
+        let message = Message::V01(Route::Settings(settings));
+        let len = encode(&message, &mut frame).unwrap();
+        // Version, route, count, key length, key, value tag.
+        assert_eq!(frame[HEADER + 6], tag);
+        assert_eq!(decode(&frame[..len]), Ok(message));
+        frame[HEADER + 6] = 6;
+        assert_eq!(decode(&frame[..len]), Err(Error::Tag));
+        frame[HEADER + 6] = tag;
+        frame[HEADER + 7..HEADER + 9].copy_from_slice(&((MAX_SETTING_TEXT + 1) as u16).to_le_bytes());
+        assert_eq!(decode(&frame[..len]), Err(Error::Text));
+    }
+
+    for (tag, route, len_with_header) in [
+        (
+            11,
+            Route::Shortcut {
+                id: Number::MIN,
+                shortcut: 7,
+            },
+            HEADER + 11,
+        ),
+        (12, Route::ShortcutDone { id: Number::MAX }, HEADER + 10),
+    ] {
+        let message = Message::V01(route);
+        let len = encode(&message, &mut frame).unwrap();
+        assert_eq!(len, len_with_header);
+        assert_eq!(frame[HEADER + 1], tag);
+        assert_eq!(decode(&frame[..len]), Ok(message));
+        frame[HEADER + 2..HEADER + 10].fill(0);
+        assert_eq!(decode(&frame[..len]), Err(Error::Number));
+        frame[HEADER + 1] = 13;
+        assert_eq!(decode(&frame[..len]), Err(Error::Tag));
+    }
+}
+
+#[test]
+fn shortcut_uses_the_pending_request() {
+    use wisp_plugin_api::lifecycle::{Disposition, Host, HostEvent, Plugin, PluginEvent};
+    let mut host = Host::starting(7, 10);
+    let mut plugin = Plugin::connected(10);
+    let init = host.connected(0, PluginId::parse("test@wisp").unwrap()).unwrap();
+    let PluginEvent::Initialize(id) = plugin.received(1, 10, "test@wisp", init).unwrap() else {
+        panic!("expected initialize");
+    };
+    let reply = plugin.reply(1, id, true).unwrap();
+    assert!(matches!(host.received(7, 2, reply), Ok(HostEvent::Initialized)));
+    let HostEvent::View(revision, _) = host.received(7, 3, plugin.view(None).unwrap()).unwrap() else {
+        panic!("expected view");
+    };
+    let press = host.shortcut(3, 4, 10).unwrap().unwrap();
+    assert!(matches!(host.shortcut(3, 4, 10), Ok(None)));
+    assert!(host.activate(revision, 1, 4, 10).unwrap().is_none());
+    let PluginEvent::Shortcut { id, shortcut } = plugin.received(5, 10, "test@wisp", press).unwrap() else {
+        panic!("expected shortcut");
+    };
+    assert_eq!(shortcut, 3);
+    let reply = plugin.shortcut_reply(6, id).unwrap();
+    assert!(matches!(
+        host.received(7, 7, reply),
+        Ok(HostEvent::Replied(Disposition::Replied(actual))) if actual == id
+    ));
+    assert!(plugin.shortcut_reply(8, id).is_err());
+    assert!(matches!(
+        host.shortcut(3, 9, 10),
+        Ok(Some(Message::V01(Route::Shortcut { shortcut: 3, .. })))
+    ));
 }
 
 #[test]

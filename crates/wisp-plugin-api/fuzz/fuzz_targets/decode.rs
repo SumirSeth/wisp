@@ -16,9 +16,34 @@ fuzz_target!(|input: &[u8]| {
         frame[HEADER] = 1;
         check(&frame[..len]);
         // Exercise each parser even when mutations never generate its route tag.
-        for route in 1..=10 {
+        for route in 1..=12 {
             frame[HEADER + 1] = route;
             check(&frame[..len]);
+        }
+        // Reach every setting value tag with a valid key and length framing.
+        for tag in 0..=5u8 {
+            let mut payload = vec![1, 6, 1, 1, 0, b'k', tag];
+            match tag {
+                0 => payload.push(1),
+                1 => payload.extend_from_slice(&[0; 8]),
+                _ => {
+                    payload.extend_from_slice(&2u16.to_le_bytes());
+                    payload.extend_from_slice(b"ab");
+                }
+            }
+            frame[..HEADER].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+            frame[HEADER..HEADER + payload.len()].copy_from_slice(&payload);
+            check(&frame[..HEADER + payload.len()]);
+        }
+        // Shortcut requests and replies carry one number, and a request also
+        // carries the shortcut index.
+        for payload in [
+            &[1, 11, 1, 0, 0, 0, 0, 0, 0, 0, 2][..],
+            &[1, 12, 1, 0, 0, 0, 0, 0, 0, 0][..],
+        ] {
+            frame[..HEADER].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+            frame[HEADER..HEADER + payload.len()].copy_from_slice(payload);
+            check(&frame[..HEADER + payload.len()]);
         }
         // Supply valid framing and a bounded side to reach the icon pixel checks.
         for (tag, channels) in [(0, 1), (1, 4)] {

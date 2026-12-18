@@ -86,6 +86,15 @@ fn attention_round_trip() {
 }
 
 #[kani::proof]
+#[kani::unwind(12)]
+fn shortcut_round_trip() {
+    let id = number();
+    let shortcut: u8 = kani::any();
+    round_trip::<15>(Message::V01(Route::Shortcut { id, shortcut }));
+    round_trip::<14>(Message::V01(Route::ShortcutDone { id }));
+}
+
+#[kani::proof]
 #[kani::unwind(4)]
 fn checked_text_validates_every_two_byte_input() {
     let bytes: [u8; 2] = kani::any();

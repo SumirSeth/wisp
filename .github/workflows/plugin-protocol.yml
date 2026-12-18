@@ -27,6 +27,8 @@ jobs:
           - activated_round_trip
           - scroll_round_trip
           - attention_round_trip
+          - shortcut_round_trip
+          - setting_value_round_trip
           - environment_round_trip
           - register_icon_round_trip
           - view_header_round_trip

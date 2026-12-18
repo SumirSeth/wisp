@@ -72,19 +72,7 @@ pub fn decode(frame: &[u8]) -> Result<Message, Error> {
             let mut settings = Settings::default();
             for _ in 0..count {
                 let key = input.string::<MAX_SETTING_KEY>()?;
-                let value = match input.byte()? {
-                    0 => SettingValue::Toggle(input.boolean()?),
-                    1 => SettingValue::Number(i64::from_le_bytes(input.fixed()?)),
-                    2 => {
-                        let len = usize::from(input.short()?);
-                        if len > MAX_SETTING_TEXT {
-                            return Err(Error::Text);
-                        }
-                        let text = core::str::from_utf8(input.take(len)?).map_err(|_| Error::Text)?;
-                        SettingValue::text(text)?
-                    }
-                    _ => return Err(Error::Tag),
-                };
+                let value = input.setting_value()?;
                 settings.push(key, value)?;
             }
             Route::Settings(settings)
@@ -106,6 +94,11 @@ pub fn decode(frame: &[u8]) -> Result<Message, Error> {
             let image = IconImage::new(icon.side, icon.format, icon.pixels)?;
             Route::RegisterIcon { id: icon.id, image }
         }
+        11 => Route::Shortcut {
+            id: input.number()?,
+            shortcut: input.byte()?,
+        },
+        12 => Route::ShortcutDone { id: input.number()? },
         _ => return Err(Error::Tag),
     };
     if !input.0.is_empty() {
@@ -128,20 +121,7 @@ pub fn encode(message: &Message, frame: &mut [u8]) -> Result<usize, Error> {
             output.byte(settings.iter().len() as u8)?;
             for (key, value) in settings.iter() {
                 output.text(key)?;
-                match value {
-                    SettingValue::Toggle(value) => {
-                        output.byte(0)?;
-                        output.byte(u8::from(*value))?;
-                    }
-                    SettingValue::Number(value) => {
-                        output.byte(1)?;
-                        output.put(&value.to_le_bytes())?;
-                    }
-                    SettingValue::Text(value) => {
-                        output.byte(2)?;
-                        output.text(value.as_str())?;
-                    }
-                }
+                output.setting_value(value)?;
             }
         }
         Route::Initialize { id, plugin } => {
@@ -214,6 +194,15 @@ pub fn encode(message: &Message, frame: &mut [u8]) -> Result<usize, Error> {
                 pixels: image.pixels(),
             })?;
         }
+        Route::Shortcut { id, shortcut } => {
+            output.byte(11)?;
+            output.number(*id)?;
+            output.byte(*shortcut)?;
+        }
+        Route::ShortcutDone { id } => {
+            output.byte(12)?;
+            output.number(*id)?;
+        }
     }
     header.copy_from_slice(&(output.written as u32).to_le_bytes());
     Ok(HEADER + output.written)
@@ -272,6 +261,26 @@ impl<'a> Input<'a> {
 
     fn text<const N: usize>(&mut self) -> Result<Text<N>, Error> {
         Text::new(self.string::<N>()?)
+    }
+
+    fn setting_value(&mut self) -> Result<SettingValue, Error> {
+        Ok(match self.byte()? {
+            0 => SettingValue::Toggle(self.boolean()?),
+            1 => SettingValue::Number(i64::from_le_bytes(self.fixed()?)),
+            2 => SettingValue::text(self.setting_text()?)?,
+            3 => SettingValue::color(self.setting_text()?)?,
+            4 => SettingValue::path(self.setting_text()?)?,
+            5 => SettingValue::secret(self.setting_text()?)?,
+            _ => return Err(Error::Tag),
+        })
+    }
+
+    fn setting_text(&mut self) -> Result<&'a str, Error> {
+        let len = usize::from(self.short()?);
+        if len > MAX_SETTING_TEXT {
+            return Err(Error::Text);
+        }
+        core::str::from_utf8(self.take(len)?).map_err(|_| Error::Text)
     }
 
     fn action(&mut self) -> Result<Option<Action>, Error> {
@@ -447,6 +456,28 @@ impl Output<'_> {
         let len = u16::try_from(bytes.len()).map_err(|_| Error::Length)?;
         self.put(&len.to_le_bytes())?;
         self.put(bytes)
+    }
+
+    fn setting_value(&mut self, value: &SettingValue) -> Result<(), Error> {
+        match value {
+            SettingValue::Toggle(value) => {
+                self.byte(0)?;
+                self.byte(u8::from(*value))
+            }
+            SettingValue::Number(value) => {
+                self.byte(1)?;
+                self.put(&value.to_le_bytes())
+            }
+            SettingValue::Text(value) => self.setting_text(2, value),
+            SettingValue::Color(value) => self.setting_text(3, value),
+            SettingValue::Path(value) => self.setting_text(4, value),
+            SettingValue::Secret(value) => self.setting_text(5, value),
+        }
+    }
+
+    fn setting_text(&mut self, tag: u8, value: &Text<MAX_SETTING_TEXT>) -> Result<(), Error> {
+        self.byte(tag)?;
+        self.text(value.as_str())
     }
 
     fn action(&mut self, action: Option<Action>) -> Result<(), Error> {
@@ -670,5 +701,29 @@ mod proofs {
         assert!(output.written == bytes.len());
         let mut input = Input(&bytes);
         assert!(input.view_header() == Ok((section, revision, present)) && input.0.is_empty());
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn setting_value_round_trip() {
+        let tag: u8 = kani::any();
+        kani::assume(tag < 6);
+        let value = match tag {
+            0 => SettingValue::Toggle(kani::any()),
+            1 => SettingValue::Number(kani::any()),
+            2 => SettingValue::text("ab").unwrap(),
+            3 => SettingValue::color("ab").unwrap(),
+            4 => SettingValue::path("ab").unwrap(),
+            _ => SettingValue::secret("ab").unwrap(),
+        };
+        let mut bytes = [0; 10];
+        let mut output = Output {
+            bytes: &mut bytes,
+            written: 0,
+        };
+        output.setting_value(&value).ok().unwrap();
+        let written = output.written;
+        let mut input = Input(&bytes[..written]);
+        assert!(input.setting_value() == Ok(value) && input.0.is_empty());
     }
 }

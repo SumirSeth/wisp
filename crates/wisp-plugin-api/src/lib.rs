@@ -132,6 +132,9 @@ pub enum SettingValue {
     Toggle(bool),
     Number(i64),
     Text(Text<MAX_SETTING_TEXT>),
+    Color(Text<MAX_SETTING_TEXT>),
+    Path(Text<MAX_SETTING_TEXT>),
+    Secret(Text<MAX_SETTING_TEXT>),
 }
 
 pub fn valid_setting_key(key: &str) -> bool {
@@ -158,13 +161,40 @@ impl SettingValue {
         bytes[..text.len()].copy_from_slice(text.as_bytes());
         Ok(Self::Text(Text { bytes, len: text.len() }))
     }
+
+    pub fn color(text: &str) -> Result<Self, Error> {
+        Self::variant(text, Self::Color)
+    }
+
+    pub fn path(text: &str) -> Result<Self, Error> {
+        Self::variant(text, Self::Path)
+    }
+
+    pub fn secret(text: &str) -> Result<Self, Error> {
+        Self::variant(text, Self::Secret)
+    }
+
+    fn variant(text: &str, wrap: fn(Text<MAX_SETTING_TEXT>) -> Self) -> Result<Self, Error> {
+        match Self::text(text)? {
+            Self::Text(value) => Ok(wrap(value)),
+            _ => Err(Error::Tag),
+        }
+    }
+
+    /// The text of every value that carries one.
+    pub fn as_text(&self) -> Option<&str> {
+        match self {
+            Self::Text(value) | Self::Color(value) | Self::Path(value) | Self::Secret(value) => Some(value.as_str()),
+            Self::Toggle(_) | Self::Number(_) => None,
+        }
+    }
 }
 
 impl Settings {
     pub fn push(&mut self, key: &str, value: SettingValue) -> Result<(), Error> {
         if !valid_setting_key(key)
             || self.iter().any(|(existing, _)| existing == key)
-            || matches!(&value, SettingValue::Text(text) if !valid_setting_text(text.as_str()))
+            || value.as_text().is_some_and(|text| !valid_setting_text(text))
         {
             return Err(Error::Text);
         }
@@ -575,6 +605,16 @@ pub enum Route {
     Attention {
         section: Section,
         active: bool,
+    },
+    /// A plugin shortcut was pressed, by its manifest index. Replied to with
+    /// ShortcutDone.
+    Shortcut {
+        id: Number,
+        shortcut: u8,
+    },
+    /// The companion finished handling Shortcut.
+    ShortcutDone {
+        id: Number,
     },
 }
 
