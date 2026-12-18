@@ -902,24 +902,6 @@ impl Settings {
                     rows.push(plugin_button("store-update", id, "Update", 64., offset, !busy));
                     offset += 72.;
                 }
-                if website {
-                    rows.push(
-                        Control::new(
-                            &format!("installed-homepage:{}", id.as_str()),
-                            "",
-                            "",
-                            Kind::PluginButton {
-                                label: "Website",
-                                icon: Some("\u{e774}"),
-                                width: 28.,
-                                offset,
-                                destructive: false,
-                            },
-                            true,
-                        )
-                        .with_tooltip("Website"),
-                    );
-                }
                 rows.push(
                     Control::new(
                         &format!("store-remove:{}", id.as_str()),
@@ -953,6 +935,24 @@ impl Settings {
                         )
                         .with_tooltip("Settings")
                         .with_selected(expanded),
+                    );
+                }
+                if website {
+                    rows.push(
+                        Control::new(
+                            &format!("installed-homepage:{}", id.as_str()),
+                            "",
+                            "",
+                            Kind::PluginButton {
+                                label: "Website",
+                                icon: Some("\u{e774}"),
+                                width: 28.,
+                                offset,
+                                destructive: false,
+                            },
+                            true,
+                        )
+                        .with_tooltip("Website"),
                     );
                 }
                 if expanded || setting_matches {

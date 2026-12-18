@@ -216,8 +216,8 @@ default = 'Alt+Space'
     'store-search' {12}
     'store-empty' {12}
     'official-tooltip' {8}
-    'remove-tooltip' {10}
-    'remove-confirm' {10}
+    'remove-tooltip' {9}
+    'remove-confirm' {9}
     'installing' {16}
     'updating' {8}
     'unofficial-confirm' {19}
