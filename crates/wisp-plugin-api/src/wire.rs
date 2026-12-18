@@ -1356,7 +1356,8 @@ mod proofs {
         };
         output.hover_row(&row).ok().unwrap();
         assert_eq!(output.written, bytes.len());
-        assert_eq!(bytes, [1, 0, 1, 0, b'c']);
+        let [tag, icon, length_low, length_high, label] = bytes;
+        assert!(tag == 1 && icon == 0 && length_low == 1 && length_high == 0 && label == b'c');
     }
 
     #[kani::proof]
