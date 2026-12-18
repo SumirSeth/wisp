@@ -827,7 +827,14 @@ mod proofs {
         }
         let written = output.written;
         let mut input = Input(&bytes[..written]);
-        assert!(input.tile_state().ok().unwrap() == state && input.0.is_empty());
+        let decoded = input.tile_state().ok().unwrap();
+        // Compare the text by value, not the full fixed-size array.
+        assert!(match (&decoded, &state) {
+            (TileState::Off, TileState::Off) | (TileState::On, TileState::On) => true,
+            (TileState::Value(a), TileState::Value(b)) => a.as_str() == b.as_str(),
+            _ => false,
+        });
+        assert!(input.0.is_empty());
     }
 
     #[kani::proof]
