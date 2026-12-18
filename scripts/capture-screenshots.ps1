@@ -124,6 +124,6 @@ try {
   $p.WaitForExit()
   Write-Output $path
  } } }
-} finally { $env:APPDATA=$originalAppData; $form.Close(); $form.Dispose(); if ($picture) { $picture.Dispose() }; Remove-Item Env:\WISP_CAPTURE,Env:\WISP_CAPTURE_MOCK,Env:\WISP_CAPTURE_SCENARIO,Env:\WISP_CAPTURE_DURATION_MS,Env:\WISP_CAPTURE_QUERY,Env:\DOCK_DEMO_DPI,Env:\WISP_CAPTURE_MORPH,Env:\WISP_CAPTURE_ROWS,Env:\WISP_CAPTURE_DOCK_PART,Env:\WISP_FRAME_TIMING -ErrorAction SilentlyContinue }
+} finally { $env:APPDATA=$originalAppData; $form.Close(); $form.Dispose(); if ($picture) { $picture.Dispose() }; Remove-Item Env:\WISP_CAPTURE,Env:\WISP_CAPTURE_MOCK,Env:\WISP_CAPTURE_SCENARIO,Env:\WISP_CAPTURE_DURATION_MS,Env:\WISP_CAPTURE_QUERY,Env:\DOCK_DEMO_DPI,Env:\WISP_CAPTURE_MORPH,Env:\WISP_CAPTURE_ROWS,Env:\WISP_CAPTURE_DOCK_PART,Env:\WISP_CAPTURE_CARD_MS,Env:\WISP_FRAME_TIMING -ErrorAction SilentlyContinue }
 
 

@@ -11,7 +11,7 @@ use crate::tray_host::Key;
 use crate::util::with_utf16;
 use std::collections::HashMap;
 use std::sync::{Arc, Weak};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{D2DERR_RECREATE_TARGET, HWND, RECT};
 use windows::Win32::Graphics::Direct2D::{Common::*, *};
 use windows::Win32::Graphics::DirectWrite::*;
@@ -87,6 +87,12 @@ struct Formats {
     /// A plugin card's two lines, cut short with an ellipsis.
     plugin_title: IDWriteTextFormat,
     plugin_subtitle: IDWriteTextFormat,
+    /// A hover card's title, scrolling or trimmed, its quiet lines and times.
+    hover_title: IDWriteTextFormat,
+    hover_title_trimmed: IDWriteTextFormat,
+    hover_line: IDWriteTextFormat,
+    hover_time: IDWriteTextFormat,
+    hover_time_right: IDWriteTextFormat,
     card_head: IDWriteTextFormat,
     card_right: IDWriteTextFormat,
 }
@@ -325,6 +331,11 @@ fn create_formats(dw: &IDWriteFactory, text: PCWSTR, display: PCWSTR, icons: PCW
         Ok(Formats {
             plugin_title: trimmed(DWRITE_FONT_WEIGHT_SEMI_BOLD, 12.5)?,
             plugin_subtitle: trimmed(DWRITE_FONT_WEIGHT_NORMAL, 11.0)?,
+            hover_title: line(DWRITE_FONT_WEIGHT_SEMI_BOLD, 13.0, DWRITE_TEXT_ALIGNMENT_LEADING)?,
+            hover_title_trimmed: trimmed(DWRITE_FONT_WEIGHT_SEMI_BOLD, 13.0)?,
+            hover_line: trimmed(DWRITE_FONT_WEIGHT_NORMAL, 11.5)?,
+            hover_time: line(DWRITE_FONT_WEIGHT_NORMAL, 10.5, DWRITE_TEXT_ALIGNMENT_LEADING)?,
+            hover_time_right: line(DWRITE_FONT_WEIGHT_NORMAL, 10.5, DWRITE_TEXT_ALIGNMENT_TRAILING)?,
             card_title: line(DWRITE_FONT_WEIGHT_SEMI_BOLD, 12.5, DWRITE_TEXT_ALIGNMENT_LEADING)?,
             card_head: line(DWRITE_FONT_WEIGHT_NORMAL, 10.0, DWRITE_TEXT_ALIGNMENT_CENTER)?,
             card_right: line(DWRITE_FONT_WEIGHT_NORMAL, 11.5, DWRITE_TEXT_ALIGNMENT_TRAILING)?,
@@ -661,26 +672,58 @@ impl Renderer {
     // --- Plugin hover cards and badges -------------------------------------
 
     /// Measures a plugin's hover card. Runs once per update, not per frame.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn layout_hover(
         &self,
         key: crate::plugins::SectionKey,
+        revision: crate::plugins::Revision,
+        updated: Instant,
+        shown: Instant,
+        art: bool,
         card: &wisp_plugin_api::HoverCard,
     ) -> Result<HoverLayout> {
+        use wisp_plugin_api::HoverRow;
         let formats = &self.formats;
-        let title = self.layout(&formats.card_title, card.title.as_str(), HOVER_WIDTH, CARD_TITLE)?;
+        let text_width = if art {
+            HOVER_WIDTH - HOVER_HEADER_ART - HOVER_HEADER_GAP
+        } else {
+            HOVER_WIDTH
+        };
+        let title_text = card.title.as_str().to_owned();
+        let title_scroll = self.layout(&formats.hover_title, &title_text, HOVER_TITLE_MAX, HOVER_TITLE_H)?;
+        let title_span = unsafe {
+            let mut metrics = DWRITE_TEXT_METRICS::default();
+            title_scroll.GetMetrics(&mut metrics)?;
+            metrics.widthIncludingTrailingWhitespace
+        };
+        let title = self.layout(&formats.hover_title_trimmed, &title_text, text_width, HOVER_TITLE_H)?;
+        let overflow = title_span > text_width + 0.5;
+        let mut header_lines = Vec::new();
         let mut rows = Vec::with_capacity(card.rows().len());
-        let mut height = 0.0;
-        for row in card.rows() {
+        let mut row_height = 0.0;
+        let mut rows_iter = card.rows().peekable();
+        while matches!(rows_iter.peek(), Some(HoverRow::Line { .. })) {
+            let Some(HoverRow::Line { text }) = rows_iter.next() else {
+                break;
+            };
+            header_lines.push(self.layout(&formats.hover_line, text.as_str(), text_width, HOVER_LINE_H)?);
+        }
+        for row in rows_iter {
             rows.push(match row {
-                wisp_plugin_api::HoverRow::Text { label, value } => {
-                    height += HOVER_ROW;
+                HoverRow::Line { text } => {
+                    row_height += HOVER_LINE_ROW;
+                    let text = self.layout(&formats.hover_line, text.as_str(), HOVER_WIDTH, HOVER_LINE_ROW)?;
+                    HoverRowLayout::Line { text }
+                }
+                HoverRow::Text { label, value } => {
+                    row_height += HOVER_ROW;
                     let label = self.layout(&formats.plugin_subtitle, label.as_str(), HOVER_WIDTH * 0.55, HOVER_ROW)?;
                     let value = self.layout(&formats.plugin_subtitle, value.as_str(), HOVER_WIDTH, HOVER_ROW)?;
                     unsafe { value.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING)? };
                     HoverRowLayout::Text { label, value }
                 }
-                wisp_plugin_api::HoverRow::IconText { icon, text } => {
-                    height += HOVER_ROW;
+                HoverRow::IconText { icon, text } => {
+                    row_height += HOVER_ROW;
                     let text = self.layout(
                         &formats.plugin_subtitle,
                         text.as_str(),
@@ -692,23 +735,53 @@ impl Renderer {
                         text,
                     }
                 }
-                wisp_plugin_api::HoverRow::Progress { label, fraction } => {
-                    height += HOVER_PROGRESS;
+                HoverRow::Progress { label, fraction } => {
+                    row_height += HOVER_PROGRESS;
                     let label = self.layout(&formats.plugin_subtitle, label.as_str(), HOVER_WIDTH, 14.0)?;
                     HoverRowLayout::Progress {
                         label,
                         fraction: *fraction,
                     }
                 }
+                HoverRow::Timeline {
+                    position_ms,
+                    duration_ms,
+                    playing,
+                } => {
+                    row_height += HOVER_TIMELINE_ROW;
+                    let duration_ms = (*duration_ms).max(1);
+                    HoverRowLayout::Timeline {
+                        position_ms: (*position_ms).min(duration_ms),
+                        duration_ms,
+                        playing: *playing,
+                    }
+                }
             });
         }
+        let text_block = HOVER_TITLE_H + header_lines.len() as f32 * HOVER_LINE_H;
+        let header_height = if art {
+            HOVER_HEADER_ART.max(text_block)
+        } else {
+            text_block
+        };
+        let gap = if rows.is_empty() { 0.0 } else { HOVER_SECTION_GAP };
         Ok(HoverLayout {
             key,
+            revision,
+            updated,
+            shown,
+            art,
+            title_text,
             title,
+            title_scroll,
+            title_span,
+            text_width,
+            overflow,
+            header_lines,
             rows,
             size: (
                 HOVER_WIDTH + 2.0 * CARD_PAD,
-                CARD_PAD + CARD_TITLE + CARD_GAP + height + CARD_PAD,
+                CARD_PAD + header_height + gap + row_height + CARD_PAD,
             ),
         })
     }
@@ -719,7 +792,8 @@ impl Renderer {
         })
     }
 
-    /// Draws a measured hover card. `plugins` resolves its icons.
+    /// Draws a measured hover card. `plugins` resolves its art and icons.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn draw_hover(
         &mut self,
         hwnd: HWND,
@@ -727,17 +801,95 @@ impl Renderer {
         palette: &Palette,
         card: &HoverLayout,
         plugins: &crate::plugins::Host,
+        now: Instant,
+        animations_enabled: bool,
     ) -> Result<()> {
         self.paint(hwnd, dpi, palette, |target, formats| {
             background(target, palette);
-            let size = unsafe { target.rt.GetSize() };
-            let (left, right) = (CARD_PAD, size.width - CARD_PAD);
-            let mut y = CARD_PAD;
+            let left = CARD_PAD;
+            let right = left + HOVER_WIDTH;
+            let text_x = if card.art {
+                left + HOVER_HEADER_ART + HOVER_HEADER_GAP
+            } else {
+                left
+            };
+            let text_width = if card.art {
+                HOVER_WIDTH - HOVER_HEADER_ART - HOVER_HEADER_GAP
+            } else {
+                HOVER_WIDTH
+            };
+            let text_block = HOVER_TITLE_H + card.header_lines.len() as f32 * HOVER_LINE_H;
+            let header_height = if card.art {
+                HOVER_HEADER_ART.max(text_block)
+            } else {
+                text_block
+            };
+            if card.art {
+                let art_rect = rect(left, CARD_PAD, left + HOVER_HEADER_ART, CARD_PAD + HOVER_HEADER_ART);
+                let corner = rounded(art_rect, 6.0);
+                if let Some(view) = plugins.view(card.key) {
+                    if let Some(art) = view.body.card.as_ref().and_then(|body| body.art.as_ref()) {
+                        let brush = art_brush(target, card.key, view.revision, art)?.clone();
+                        let zoom = HOVER_HEADER_ART / art.side() as f32;
+                        unsafe {
+                            brush
+                                .SetTransform(&(Matrix3x2::scale(zoom, zoom) * Matrix3x2::translation(left, CARD_PAD)));
+                            target.rt.FillRoundedRectangle(&corner, &brush);
+                        }
+                    } else if card.revision == view.revision {
+                        unsafe {
+                            target.brush.SetColor(&D2D1_COLOR_F {
+                                a: 0.08,
+                                ..palette.text
+                            });
+                            target.rt.FillRoundedRectangle(&corner, &target.brush);
+                        }
+                    }
+                }
+            }
+            let title_y = CARD_PAD + (header_height - text_block) / 2.0;
             unsafe { target.brush.SetColor(&palette.text) };
-            draw_layout(target, &card.title, left, y);
-            y += CARD_TITLE + CARD_GAP;
+            if animations_enabled && card.overflow {
+                let offset = marquee_offset(now.saturating_duration_since(card.shown), card.marquee_span());
+                let clip = rect(text_x, title_y, text_x + text_width, title_y + HOVER_TITLE_H);
+                // The title fades out at an edge it has more text beyond.
+                let fade = marquee_fade(target, text_x, text_width, offset, card.marquee_span());
+                unsafe {
+                    match &fade {
+                        Some(mask) => target.rt.PushLayer(
+                            &D2D1_LAYER_PARAMETERS {
+                                contentBounds: clip,
+                                opacity: 1.0,
+                                opacityBrush: std::mem::ManuallyDrop::new(Some(mask.clone().into())),
+                                maskTransform: Matrix3x2::identity(),
+                                ..Default::default()
+                            },
+                            None,
+                        ),
+                        None => target.rt.PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_ALIASED),
+                    }
+                    draw_layout(target, &card.title_scroll, text_x - offset, title_y);
+                    match fade {
+                        Some(_) => target.rt.PopLayer(),
+                        None => target.rt.PopAxisAlignedClip(),
+                    }
+                }
+            } else {
+                draw_layout(target, &card.title, text_x, title_y);
+            }
+            let mut line_y = title_y + HOVER_TITLE_H;
+            unsafe { target.brush.SetColor(&palette.subtext) };
+            for line in &card.header_lines {
+                draw_layout(target, line, text_x, line_y);
+                line_y += HOVER_LINE_H;
+            }
+            let mut y = CARD_PAD + header_height + if card.rows.is_empty() { 0.0 } else { HOVER_SECTION_GAP };
             for row in &card.rows {
                 match row {
+                    HoverRowLayout::Line { text } => {
+                        unsafe { target.brush.SetColor(&palette.subtext) };
+                        draw_layout(target, text, left, y);
+                    }
                     HoverRowLayout::Text { label, value } => {
                         unsafe { target.brush.SetColor(&palette.text) };
                         draw_layout(target, label, left, y);
@@ -775,9 +927,29 @@ impl Renderer {
                             }
                         }
                     }
+                    HoverRowLayout::Timeline {
+                        position_ms,
+                        duration_ms,
+                        playing,
+                    } => {
+                        let elapsed = now.saturating_duration_since(card.updated);
+                        let position = timeline_position(*position_ms, *duration_ms, *playing, elapsed);
+                        draw_hover_timeline(
+                            target,
+                            formats,
+                            palette,
+                            (left, right),
+                            y,
+                            position,
+                            *duration_ms,
+                            dpi as f32 / 96.0,
+                        );
+                    }
                 }
                 y += match row {
+                    HoverRowLayout::Line { .. } => HOVER_LINE_ROW,
                     HoverRowLayout::Progress { .. } => HOVER_PROGRESS,
+                    HoverRowLayout::Timeline { .. } => HOVER_TIMELINE_ROW,
                     _ => HOVER_ROW,
                 };
             }
@@ -1197,13 +1369,69 @@ fn calendar_hover_excludes_headers_padding_and_zone_rows() {
 /// A plugin section's hover card, measured once when it appears.
 pub(super) struct HoverLayout {
     key: crate::plugins::SectionKey,
+    revision: crate::plugins::Revision,
+    /// When the view this card describes arrived, for advancing its timeline.
+    updated: Instant,
+    /// When this card first showed, for its title's marquee.
+    shown: Instant,
+    art: bool,
+    title_text: String,
     title: IDWriteTextLayout,
+    title_scroll: IDWriteTextLayout,
+    title_span: f32,
+    text_width: f32,
+    overflow: bool,
+    header_lines: Vec<IDWriteTextLayout>,
     rows: Vec<HoverRowLayout>,
     pub size: (f32, f32),
 }
 
+impl HoverLayout {
+    /// The start time of a marquee that carries on across a view refresh.
+    pub(super) fn continues(&self, key: crate::plugins::SectionKey, title: &str) -> Option<Instant> {
+        (self.key == key && self.title_text == title).then_some(self.shown)
+    }
+
+    pub(super) fn shown(&self) -> Instant {
+        self.shown
+    }
+
+    fn marquee_span(&self) -> f32 {
+        (self.title_span - self.text_width).max(0.0)
+    }
+
+    fn timeline_running(&self, now: Instant) -> bool {
+        let elapsed = now.saturating_duration_since(self.updated);
+        self.rows.iter().any(|row| match row {
+            HoverRowLayout::Timeline {
+                position_ms,
+                duration_ms,
+                playing: true,
+            } => timeline_position(*position_ms, *duration_ms, true, elapsed) < *duration_ms,
+            _ => false,
+        })
+    }
+
+    /// Whether a timer is needed to keep this card current.
+    pub(super) fn animating(&self, animations_enabled: bool, now: Instant) -> bool {
+        (animations_enabled && self.overflow) || self.timeline_running(now)
+    }
+
+    /// Whether the next animation tick changes anything on screen.
+    pub(super) fn should_redraw(&self, animations_enabled: bool, now: Instant) -> bool {
+        let marquee = animations_enabled
+            && self.overflow
+            && marquee_moving(now.saturating_duration_since(self.shown), self.marquee_span());
+        let timeline = self.timeline_running(now);
+        marquee || timeline
+    }
+}
+
 #[allow(clippy::large_enum_variant)] // Rows keep their layouts inline, like the protocol's rows.
 enum HoverRowLayout {
+    Line {
+        text: IDWriteTextLayout,
+    },
     Text {
         label: IDWriteTextLayout,
         value: IDWriteTextLayout,
@@ -1216,13 +1444,216 @@ enum HoverRowLayout {
         label: IDWriteTextLayout,
         fraction: u16,
     },
+    Timeline {
+        position_ms: u32,
+        duration_ms: u32,
+        playing: bool,
+    },
 }
 /// A hover card's content width, row heights, icon size and gap, in DIPs.
-const HOVER_WIDTH: f32 = 220.0;
+const HOVER_WIDTH: f32 = 248.0;
 const HOVER_ROW: f32 = 20.0;
+const HOVER_LINE_ROW: f32 = 18.0;
 const HOVER_PROGRESS: f32 = 26.0;
+const HOVER_TIMELINE_ROW: f32 = 30.0;
 const HOVER_ICON: f32 = 14.0;
 const HOVER_GAP: f32 = 6.0;
+const HOVER_ART: f32 = 56.0;
+const HOVER_HEADER_ART: f32 = HOVER_ART;
+const HOVER_HEADER_GAP: f32 = 12.0;
+const HOVER_TITLE_H: f32 = 18.0;
+const HOVER_LINE_H: f32 = 15.0;
+const HOVER_SECTION_GAP: f32 = 10.0;
+const HOVER_TITLE_MAX: f32 = 16_384.0;
+const HOVER_TIMELINE_TRACK: f32 = 5.0;
+const HOVER_TIMELINE_KNOB: f32 = 4.0;
+const HOVER_TIMELINE_TRACK_Y: f32 = 6.0;
+const HOVER_TIMELINE_TIME_Y: f32 = 15.0;
+const HOVER_TIMELINE_TIME_H: f32 = 14.0;
+/// How far a marquee title fades out at an edge, in DIPs.
+const MARQUEE_FADE: f32 = 16.0;
+
+/// A horizontal mask over a marquee title of `width` at `x`: opaque, except
+/// where an edge has more title beyond it.
+fn marquee_fade(target: &Target, x: f32, width: f32, offset: f32, span: f32) -> Option<ID2D1LinearGradientBrush> {
+    let edge = (MARQUEE_FADE / width).min(0.5);
+    let left = if offset > 0.5 { 0.0 } else { 1.0 };
+    let right = if offset < span - 0.5 { 0.0 } else { 1.0 };
+    let stop = |position, a| D2D1_GRADIENT_STOP {
+        position,
+        color: D2D1_COLOR_F {
+            r: 0.0,
+            g: 0.0,
+            b: 0.0,
+            a,
+        },
+    };
+    let stops = [
+        stop(0.0, left),
+        stop(edge, 1.0),
+        stop(1.0 - edge, 1.0),
+        stop(1.0, right),
+    ];
+    unsafe {
+        let stops = target
+            .rt
+            .CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
+            .ok()?;
+        target
+            .rt
+            .CreateLinearGradientBrush(
+                &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                    startPoint: Vector2 { X: x, Y: 0.0 },
+                    endPoint: Vector2 { X: x + width, Y: 0.0 },
+                },
+                None,
+                &stops,
+            )
+            .ok()
+    }
+}
+
+/// The marquee waits this long at each end, in milliseconds.
+const MARQUEE_PAUSE_MS: u64 = 1400;
+/// The marquee travels this many DIPs per second.
+const MARQUEE_SPEED: f64 = 24.0;
+
+/// A title's horizontal scroll offset after `elapsed`, in DIPs.
+fn marquee_offset(elapsed: Duration, span: f32) -> f32 {
+    if span <= 0.0 {
+        return 0.0;
+    }
+    let pause = MARQUEE_PAUSE_MS as f64 / 1000.0;
+    let span64 = f64::from(span);
+    let travel = span64 / MARQUEE_SPEED;
+    let cycle = 2.0 * (pause + travel);
+    let t = elapsed.as_secs_f64() % cycle;
+    if t < pause {
+        0.0
+    } else if t < pause + travel {
+        ((t - pause) / travel * span64) as f32
+    } else if t < 2.0 * pause + travel {
+        span
+    } else {
+        ((cycle - t) / travel * span64) as f32
+    }
+}
+
+/// Whether the marquee is between its end pauses at `elapsed`.
+fn marquee_moving(elapsed: Duration, span: f32) -> bool {
+    if span <= 0.0 {
+        return false;
+    }
+    let pause = MARQUEE_PAUSE_MS as f64 / 1000.0;
+    let travel = f64::from(span) / MARQUEE_SPEED;
+    let cycle = 2.0 * (pause + travel);
+    let t = elapsed.as_secs_f64() % cycle;
+    (t >= pause && t < pause + travel) || (t >= 2.0 * pause + travel && t < cycle)
+}
+
+/// A playback time as `m:ss`, with no leading zero on the minutes.
+fn playback_time(ms: u32) -> Short {
+    let seconds = u64::from(ms) / 1000;
+    Short::new(format_args!("{}:{:02}", seconds / 60, seconds % 60))
+}
+
+/// The timeline position shown at `now`, advanced only while playing.
+fn timeline_position(base: u32, duration: u32, playing: bool, elapsed: Duration) -> u32 {
+    if duration == 0 {
+        return 0;
+    }
+    let base = base.min(duration);
+    if !playing {
+        return base;
+    }
+    let advance = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
+    u64::from(base).saturating_add(advance).min(u64::from(duration)) as u32
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_hover_timeline(
+    target: &mut Target,
+    formats: &Formats,
+    palette: &Palette,
+    (left, right): (f32, f32),
+    y: f32,
+    position_ms: u32,
+    duration_ms: u32,
+    scale: f32,
+) {
+    let snap = |dip: f32| (dip * scale).round() / scale;
+    let track_left = snap(left + HOVER_TIMELINE_KNOB);
+    let track_right = snap(right - HOVER_TIMELINE_KNOB);
+    let track_top = snap(y + HOVER_TIMELINE_TRACK_Y);
+    let track_bottom = snap(track_top + HOVER_TIMELINE_TRACK);
+    let fraction = if duration_ms > 0 {
+        position_ms.min(duration_ms) as f32 / duration_ms as f32
+    } else {
+        0.0
+    };
+    let knob_x = snap(track_left + (track_right - track_left) * fraction).clamp(track_left, track_right);
+    unsafe {
+        target.brush.SetColor(&palette.divider);
+        target.rt.FillRoundedRectangle(
+            &rounded(
+                rect(track_left, track_top, track_right, track_bottom),
+                HOVER_TIMELINE_TRACK / 2.0,
+            ),
+            &target.brush,
+        );
+        if knob_x > track_left {
+            target.brush.SetColor(&palette.accent);
+            let width = knob_x - track_left;
+            target.rt.FillRoundedRectangle(
+                &rounded(
+                    rect(track_left, track_top, knob_x, track_bottom),
+                    (HOVER_TIMELINE_TRACK / 2.0).min(width / 2.0),
+                ),
+                &target.brush,
+            );
+        }
+        target.brush.SetColor(&palette.accent);
+        target.rt.FillEllipse(
+            &D2D1_ELLIPSE {
+                point: Vector2 {
+                    X: knob_x,
+                    Y: (track_top + track_bottom) / 2.0,
+                },
+                radiusX: HOVER_TIMELINE_KNOB,
+                radiusY: HOVER_TIMELINE_KNOB,
+            },
+            &target.brush,
+        );
+        target.brush.SetColor(&palette.subtext);
+    }
+    let position = playback_time(position_ms);
+    let duration = playback_time(duration_ms);
+    let time_top = y + HOVER_TIMELINE_TIME_Y;
+    text(
+        &target.rt,
+        &target.brush,
+        &formats.hover_time,
+        position.as_str(),
+        rect(
+            left,
+            time_top,
+            left + HOVER_WIDTH / 2.0,
+            time_top + HOVER_TIMELINE_TIME_H,
+        ),
+    );
+    text(
+        &target.rt,
+        &target.brush,
+        &formats.hover_time_right,
+        duration.as_str(),
+        rect(
+            right - HOVER_WIDTH / 2.0,
+            time_top,
+            right,
+            time_top + HOVER_TIMELINE_TIME_H,
+        ),
+    );
+}
 
 fn draw_layout(target: &Target, layout: &IDWriteTextLayout, x: f32, y: f32) {
     unsafe {
@@ -2694,5 +3125,41 @@ mod own_width_tests {
         assert_eq!(battery_glyph(100, false), Some('\u{EBAA}'));
         assert_eq!(battery_glyph(250, true), Some('\u{EBB5}'));
         assert_eq!(battery_glyph(44, false), battery_glyph(40, false));
+    }
+
+    #[test]
+    fn marquee_waits_at_each_end_and_ping_pongs() {
+        let span = 96.0;
+        let at = |ms| Duration::from_millis(ms);
+        assert_eq!(marquee_offset(at(0), span), 0.0);
+        assert!(!marquee_moving(at(0), span));
+        assert_eq!(marquee_offset(at(700), span), 0.0);
+        assert!(!marquee_moving(at(700), span));
+        assert_eq!(marquee_offset(at(1400), span), 0.0);
+        assert!(marquee_moving(at(1400), span));
+        assert!((marquee_offset(at(2400), span) - 24.0).abs() < 0.01);
+        assert!((marquee_offset(at(5400), span) - 96.0).abs() < 0.01);
+        assert!(!marquee_moving(at(5400), span));
+        assert_eq!(marquee_offset(at(6100), span), 96.0);
+        assert!(!marquee_moving(at(6100), span));
+        assert!((marquee_offset(at(7800), span) - 72.0).abs() < 0.01);
+        assert!(marquee_moving(at(7800), span));
+        assert_eq!(marquee_offset(at(10800), span), 0.0);
+        assert!(!marquee_moving(at(10800), span));
+        assert_eq!(marquee_offset(at(1000), 0.0), 0.0);
+        assert!(!marquee_moving(at(1000), 0.0));
+    }
+
+    #[test]
+    fn playback_times_and_live_timeline_are_clamped() {
+        assert_eq!(playback_time(0).as_str(), "0:00");
+        assert_eq!(playback_time(83_400).as_str(), "1:23");
+        assert_eq!(playback_time(225_000).as_str(), "3:45");
+        assert_eq!(playback_time(3_600_000).as_str(), "60:00");
+        let elapsed = Duration::from_millis(2500);
+        assert_eq!(timeline_position(83_400, 225_000, true, elapsed), 85_900);
+        assert_eq!(timeline_position(83_400, 225_000, false, elapsed), 83_400);
+        assert_eq!(timeline_position(224_000, 225_000, true, elapsed), 225_000);
+        assert_eq!(timeline_position(10, 0, true, elapsed), 0);
     }
 }

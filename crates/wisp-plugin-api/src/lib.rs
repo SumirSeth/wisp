@@ -553,6 +553,15 @@ pub enum HoverRow {
     IconText { icon: HoverIcon, text: Text<MAX_LABEL> },
     /// A label over a bar filled to `fraction` of [`PROGRESS_STEPS`].
     Progress { label: Text<MAX_LABEL>, fraction: u16 },
+    /// A quieter, single line of secondary text, such as an artist or album.
+    Line { text: Text<MAX_LABEL> },
+    /// Playback progress through a track or other timed item. `duration_ms`
+    /// must be positive and `position_ms` may not pass it.
+    Timeline {
+        position_ms: u32,
+        duration_ms: u32,
+        playing: bool,
+    },
 }
 
 /// What a section shows when the pointer rests on it: a title and a few rows.
@@ -572,7 +581,16 @@ impl HoverCard {
     }
 
     pub fn push(&mut self, row: HoverRow) -> Result<(), Error> {
-        if matches!(row, HoverRow::Progress { fraction, .. } if fraction > PROGRESS_STEPS) {
+        if matches!(row, HoverRow::Progress { fraction, .. } if fraction > PROGRESS_STEPS)
+            || matches!(
+                row,
+                HoverRow::Timeline {
+                    position_ms,
+                    duration_ms,
+                    ..
+                } if duration_ms == 0 || position_ms > duration_ms
+            )
+        {
             return Err(Error::Number);
         }
         self.rows.push(Some(row))

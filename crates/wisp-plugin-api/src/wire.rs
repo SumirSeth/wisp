@@ -21,6 +21,10 @@ const ICON: usize = 1 + 2 + MAX_APP_ID;
 const BADGE: usize = 1 + 1 + 2;
 /// The widest row is a text pair.
 const HOVER_ROW: usize = 1 + 2 * (2 + MAX_LABEL);
+const HOVER_LINE: usize = 1 + (2 + MAX_LABEL);
+const HOVER_TIMELINE: usize = 1 + 4 + 4 + 1;
+const _: () = assert!(HOVER_LINE <= HOVER_ROW);
+const _: () = assert!(HOVER_TIMELINE <= HOVER_ROW);
 const HOVER: usize = (2 + MAX_LABEL) + 1 + MAX_HOVER_ROWS * HOVER_ROW;
 const CARD: usize =
     1 + (2 + MAX_TITLE) + (1 + 2 + MAX_TITLE) + (1 + 2 + MAX_APP_ID) + (1 + 1 + ART_BYTES) + (1 + ICON) + 3 + 3;
@@ -535,6 +539,10 @@ impl<'a> Input<'a> {
         Ok(u16::from_le_bytes(self.fixed()?))
     }
 
+    fn word(&mut self) -> Result<u32, Error> {
+        Ok(u32::from_le_bytes(self.fixed()?))
+    }
+
     fn number(&mut self) -> Result<Number, Error> {
         Number::new(u64::from_le_bytes(self.fixed()?)).ok_or(Error::Number)
     }
@@ -619,6 +627,12 @@ impl<'a> Input<'a> {
             2 => HoverRow::Progress {
                 label: self.text()?,
                 fraction: self.short()?,
+            },
+            3 => HoverRow::Line { text: self.text()? },
+            4 => HoverRow::Timeline {
+                position_ms: self.word()?,
+                duration_ms: self.word()?,
+                playing: self.boolean()?,
             },
             _ => return Err(Error::Tag),
         })
@@ -971,6 +985,20 @@ impl Output<'_> {
                 self.text(label.as_str())?;
                 self.put(&fraction.to_le_bytes())?;
             }
+            HoverRow::Line { text } => {
+                self.byte(3)?;
+                self.text(text.as_str())?;
+            }
+            HoverRow::Timeline {
+                position_ms,
+                duration_ms,
+                playing,
+            } => {
+                self.byte(4)?;
+                self.put(&position_ms.to_le_bytes())?;
+                self.put(&duration_ms.to_le_bytes())?;
+                self.byte(u8::from(*playing))?;
+            }
         }
         Ok(())
     }
@@ -1309,6 +1337,19 @@ mod proofs {
                     fraction: other_fraction,
                 },
             ) => label.as_str() == other_label.as_str() && fraction == other_fraction,
+            (HoverRow::Line { text }, HoverRow::Line { text: other_text }) => text.as_str() == other_text.as_str(),
+            (
+                HoverRow::Timeline {
+                    position_ms,
+                    duration_ms,
+                    playing,
+                },
+                HoverRow::Timeline {
+                    position_ms: other_position,
+                    duration_ms: other_duration,
+                    playing: other_playing,
+                },
+            ) => position_ms == other_position && duration_ms == other_duration && playing == other_playing,
             _ => false,
         }
     }
@@ -1362,6 +1403,48 @@ mod proofs {
         let mut input = Input(&bytes);
         let decoded = input.hover_row().ok().unwrap();
         assert!(same_row(&decoded, &progress_row) && input.0.is_empty());
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn hover_line_round_trip() {
+        let line_row = HoverRow::Line {
+            text: Text::new("e").unwrap(),
+        };
+        let mut bytes = [0; 4];
+        let mut output = Output {
+            bytes: &mut bytes,
+            written: 0,
+        };
+        output.hover_row(&line_row).ok().unwrap();
+        assert!(output.written == bytes.len());
+        let mut input = Input(&bytes);
+        let decoded = input.hover_row().ok().unwrap();
+        assert!(same_row(&decoded, &line_row) && input.0.is_empty());
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn hover_timeline_round_trip() {
+        let position_ms: u32 = kani::any();
+        let duration_ms: u32 = kani::any();
+        kani::assume(duration_ms > 0 && position_ms <= duration_ms);
+        let playing: bool = kani::any();
+        let timeline_row = HoverRow::Timeline {
+            position_ms,
+            duration_ms,
+            playing,
+        };
+        let mut bytes = [0; 10];
+        let mut output = Output {
+            bytes: &mut bytes,
+            written: 0,
+        };
+        output.hover_row(&timeline_row).ok().unwrap();
+        assert!(output.written == bytes.len());
+        let mut input = Input(&bytes);
+        let decoded = input.hover_row().ok().unwrap();
+        assert!(same_row(&decoded, &timeline_row) && input.0.is_empty());
     }
 
     #[kani::proof]

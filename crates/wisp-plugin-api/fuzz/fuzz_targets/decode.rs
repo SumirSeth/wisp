@@ -37,6 +37,19 @@ fuzz_target!(|input: &[u8]| {
                 text: Text::new("Running").unwrap(),
             })
             .unwrap();
+        let time = u32::from_le_bytes([input[0], input[1], input[2], input[3]]);
+        hover
+            .push(HoverRow::Line {
+                text: Text::new("M83").unwrap(),
+            })
+            .unwrap();
+        hover
+            .push(HoverRow::Timeline {
+                position_ms: time / 2,
+                duration_ms: time.max(1),
+                playing: input[0] % 2 == 0,
+            })
+            .unwrap();
         hover
             .push(HoverRow::Text {
                 label: Text::new("Total").unwrap(),

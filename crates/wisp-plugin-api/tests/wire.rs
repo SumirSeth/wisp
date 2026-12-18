@@ -79,11 +79,23 @@ fn hover_icon() -> impl Strategy<Value = HoverIcon> {
     ]
 }
 
+fn timeline() -> impl Strategy<Value = (u32, u32, bool)> {
+    (1..=u32::MAX).prop_flat_map(|duration_ms| {
+        (0..=duration_ms, any::<bool>()).prop_map(move |(position_ms, playing)| (position_ms, duration_ms, playing))
+    })
+}
+
 fn hover_row() -> impl Strategy<Value = HoverRow> {
     prop_oneof![
         (text(), text()).prop_map(|(label, value)| HoverRow::Text { label, value }),
         (hover_icon(), text()).prop_map(|(icon, text)| HoverRow::IconText { icon, text }),
         (text(), 0..=PROGRESS_STEPS).prop_map(|(label, fraction)| HoverRow::Progress { label, fraction }),
+        text().prop_map(|text| HoverRow::Line { text }),
+        timeline().prop_map(|(position_ms, duration_ms, playing)| HoverRow::Timeline {
+            position_ms,
+            duration_ms,
+            playing,
+        }),
     ]
 }
 
@@ -908,6 +920,61 @@ fn hover_cards_and_badges_are_bounded() {
             })
             .is_err()
     );
+}
+
+#[test]
+fn line_and_timeline_rows_round_trip_and_reject_invalid_times() {
+    let mut hover = HoverCard::new(Text::new("Midnight City").unwrap());
+    hover
+        .push(HoverRow::Line {
+            text: Text::new("M83").unwrap(),
+        })
+        .unwrap();
+    hover
+        .push(HoverRow::Timeline {
+            position_ms: 83_400,
+            duration_ms: 225_000,
+            playing: true,
+        })
+        .unwrap();
+    hover
+        .push(HoverRow::Timeline {
+            position_ms: 5,
+            duration_ms: 5,
+            playing: false,
+        })
+        .unwrap();
+    let mut buttons = Buttons::default();
+    buttons
+        .push(Button {
+            icon: Icon::Music,
+            action: None,
+            scroll: None,
+            badge: None,
+        })
+        .unwrap();
+    let mut view = DockView::new(Text::new("Playing").unwrap(), buttons, Menu::default()).unwrap();
+    view.hover = Some(hover);
+    let message = Message::V01(Route::DockView {
+        section: Section::FIRST,
+        revision: Number::MIN,
+        view: Some(view),
+    });
+    let mut frame = [0; HEADER + MAX_FRAME];
+    let len = encode(&message, &mut frame).unwrap();
+    assert_eq!(decode(&frame[..len]), Ok(message));
+
+    for (position_ms, duration_ms) in [(0, 0), (1, 0), (10, 9), (u32::MAX, u32::MAX - 1)] {
+        assert!(
+            HoverCard::new(Text::new("Title").unwrap())
+                .push(HoverRow::Timeline {
+                    position_ms,
+                    duration_ms,
+                    playing: false,
+                })
+                .is_err()
+        );
+    }
 }
 
 #[test]
