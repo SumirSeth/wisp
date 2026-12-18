@@ -152,7 +152,7 @@ The dock appears when the pointer touches its screen edge, and hides when you mo
 | Scroll over sound | Change the volume by 2% a notch |
 | Right-click a status icon | Open its Windows settings page |
 | Click the clock | Open notifications and the calendar |
-| Hover the clock | See this month's calendar, the cities in `clock_zones`, and when the timer ends |
+| Hover the clock | See this month's calendar and the cities in `clock_zones` |
 | Scroll anywhere else | Switch virtual desktops |
 | <kbd>Shift</kbd>+scroll | Scroll through the apps |
 

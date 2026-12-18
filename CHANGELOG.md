@@ -4,7 +4,9 @@ User-facing changes in each release. Each release on GitHub lists these notes an
 
 ## Unreleased
 
-The focus timer is now the Focus Timer plugin.
+### Changes
+
+- The focus timer is now the **Focus Timer** plugin. Install it from **Settings → Plugins**, then scroll over it in the dock to set a countdown.
 
 ### New
 
@@ -26,6 +28,7 @@ The focus timer is now the Focus Timer plugin.
 - Right-click the dock's search button or an empty spot on the dock to open the Win+X menu beside the dock, with Device Manager, Terminal and the like. (#199, by @RayTrunk, fixes #183)
 - Press Ctrl+Y in the launcher to preview the selected file or folder in [qlite](https://github.com/DavidMoffatt-web/qlite) or QuickLook. Wisp starts an installed previewer if needed. With qlite 0.1.9 or later, the launcher grows into the preview and back. qlite is a fast, light file previewer for Windows by @DavidMoffatt-web. (#196, fixes #186)
 - A more compact dock. Apps sit closer together, with shorter dividers and a tighter status group. Side docks keep their spacing. The dock and launcher have a thin light border, brightest along the top. (#184)
+- A focus timer on the dock clock. Scroll over the clock to add or remove 5 minutes. The countdown replaces the time, and the clock lights up when it ends. (#185)
 - Rest the pointer on the clock to see this month's calendar and when the timer ends. Add cities to `clock_zones` to show their time there too. (#185)
 - Bangs search a site from the launcher: type `!yt cats` or `cats !yt`. `!yt` alone opens YouTube, and typing `!g` lists the bangs that start with it. 10,875 bangs from Kagi's open list are built in; its site searches use your `search_url`. Add your own with `[[bangs]]` in the config, in Kagi's format; they win over the built-in ones. (#176, by @RayTrunk, fixes #95)
 
