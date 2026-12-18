@@ -45,6 +45,7 @@ jobs:
           - lifecycle_replied_once
           - lifecycle_canceled_once
           - lifecycle_timed_out_once
+          - lifecycle_rejects_a_stale_generation
           - clock_face_round_trip
           - clock_input_round_trip
           - tile_state_round_trip

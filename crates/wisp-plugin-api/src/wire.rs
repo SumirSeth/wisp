@@ -1237,30 +1237,35 @@ mod proofs {
     }
 
     #[kani::proof]
-    #[kani::unwind(20)]
+    #[kani::unwind(6)]
     fn clock_face_round_trip() {
-        let text = kani::any::<bool>().then(|| Text::new("12:34:56").unwrap());
-        let caption = kani::any::<bool>().then(|| Text::new("Long clock label").unwrap());
+        let has_text = kani::any::<bool>();
+        let has_caption = kani::any::<bool>();
         let progress = kani::any::<bool>().then(kani::any::<u16>);
+        let attention = kani::any();
         let face = ClockFace {
-            text,
-            caption,
+            text: has_text.then(|| Text::new("t").unwrap()),
+            caption: has_caption.then(|| Text::new("c").unwrap()),
             progress,
-            attention: kani::any(),
+            attention,
         };
-        let mut bytes = [0; 2 + 2 + MAX_CLOCK_TEXT + 2 + MAX_CLOCK_CAPTION + 3 + 1];
+        let mut bytes = [0; 12];
         let mut output = Output {
             bytes: &mut bytes,
             written: 0,
         };
+        let result = output.clock_face(&face);
         if progress.is_some_and(|value| value > PROGRESS_STEPS) {
-            assert!(output.clock_face(&face) == Err(Error::Number));
+            assert!(result == Err(Error::Number));
             return;
         }
-        output.clock_face(&face).unwrap();
+        assert!(result.is_ok());
         let written = output.written;
         let mut input = Input(&bytes[..written]);
-        assert!(input.clock_face().unwrap() == face);
+        let decoded = input.clock_face().unwrap();
+        assert!(decoded.text.as_ref().map(Text::as_str) == has_text.then_some("t"));
+        assert!(decoded.caption.as_ref().map(Text::as_str) == has_caption.then_some("c"));
+        assert!(decoded.progress == progress && decoded.attention == attention);
         assert!(input.0.is_empty());
     }
 

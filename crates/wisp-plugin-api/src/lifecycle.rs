@@ -809,3 +809,91 @@ impl Plugin {
         })
     }
 }
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    // The startup and revision proof exercises the transition into Ready.
+    // Seed that state here so each check ends one real request without keeping
+    // the handshake and view messages in the same CBMC program.
+    fn ready() -> (Host, Revision) {
+        let generation = kani::any();
+        let mut host = Host::starting(generation, 10);
+        host.phase = HostPhase::Ready { pending: None };
+        host.revisions[Section::FIRST.index()] = Some(Number::MIN);
+        let revision = Revision {
+            generation,
+            section: Section::FIRST,
+            number: Number::MIN,
+        };
+        (host, revision)
+    }
+
+    fn activate(host: &mut Host, revision: Revision) -> Number {
+        let Some(Message::V01(Route::Activate { id, .. })) = host.activate(revision, kani::any(), 3, 10).unwrap()
+        else {
+            unreachable!()
+        };
+        assert!(host.activate(revision, 0, 5, 10).unwrap().is_none());
+        id
+    }
+
+    fn reply(id: Number) -> Message {
+        Message::V01(Route::Activated {
+            section: Section::FIRST,
+            id,
+            accepted: true,
+        })
+    }
+
+    #[kani::proof]
+    fn lifecycle_replied_once() {
+        let (mut host, revision) = ready();
+        let id = activate(&mut host, revision);
+        assert!(matches!(
+            host.received(revision.generation, 5, reply(id)),
+            Ok(HostEvent::Replied(Disposition::Replied(got))) if got == id
+        ));
+        assert!(matches!(
+            host.received(revision.generation, 6, reply(id)),
+            Err(Error::State)
+        ));
+        assert!(host.close(6).is_none());
+    }
+
+    #[kani::proof]
+    fn lifecycle_canceled_once() {
+        let (mut host, revision) = ready();
+        let id = activate(&mut host, revision);
+        assert!(host.close(5) == Some(Disposition::Canceled(id)));
+        assert!(matches!(
+            host.received(revision.generation, 6, reply(id)),
+            Err(Error::State)
+        ));
+        assert!(host.close(11).is_none());
+    }
+
+    #[kani::proof]
+    fn lifecycle_timed_out_once() {
+        let (mut host, revision) = ready();
+        let id = activate(&mut host, revision);
+        assert!(matches!(
+            host.received(revision.generation, 10, reply(id)),
+            Err(Error::Deadline)
+        ));
+        assert!(host.close(10) == Some(Disposition::TimedOut(id)));
+        assert!(host.close(11).is_none());
+    }
+
+    #[kani::proof]
+    fn lifecycle_rejects_a_stale_generation() {
+        let (mut host, revision) = ready();
+        let id = activate(&mut host, revision);
+        assert!(matches!(
+            host.received(revision.generation ^ 1, 5, reply(id)),
+            Err(Error::Stale)
+        ));
+        assert!(host.close(5) == Some(Disposition::Canceled(id)));
+    }
+}
