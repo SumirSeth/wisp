@@ -112,11 +112,11 @@ pub fn decode(frame: &[u8]) -> Result<Message, Error> {
             Route::RegisterIcon { id: icon.id, image }
         }
         // Launcher routes.
-        11 => Route::Query {
+        17 => Route::Query {
             id: input.number()?,
             text: input.text()?,
         },
-        12 => {
+        18 => {
             let id = input.number()?;
             let done = input.boolean()?;
             let count = usize::from(input.byte()?);
@@ -129,7 +129,7 @@ pub fn decode(frame: &[u8]) -> Result<Message, Error> {
             }
             Route::Results { id, done, items }
         }
-        13 => Route::OpenResult {
+        19 => Route::OpenResult {
             id: input.number()?,
             action: input.short()?,
         },
@@ -243,12 +243,12 @@ pub fn encode(message: &Message, frame: &mut [u8]) -> Result<usize, Error> {
         }
         // Launcher routes.
         Route::Query { id, text } => {
-            output.byte(11)?;
+            output.byte(17)?;
             output.number(*id)?;
             output.text(text.as_str())?;
         }
         Route::Results { id, done, items } => {
-            output.byte(12)?;
+            output.byte(18)?;
             output.number(*id)?;
             output.byte(u8::from(*done))?;
             output.byte(items.len() as u8)?;
@@ -257,7 +257,7 @@ pub fn encode(message: &Message, frame: &mut [u8]) -> Result<usize, Error> {
             }
         }
         Route::OpenResult { id, action } => {
-            output.byte(13)?;
+            output.byte(19)?;
             output.number(*id)?;
             output.put(&action.to_le_bytes())?;
         }
@@ -725,7 +725,7 @@ mod proofs {
             bytes: &mut bytes,
             written: 0,
         };
-        output.byte(11).ok().unwrap();
+        output.byte(17).ok().unwrap();
         output.number(Number::new(7).unwrap()).ok().unwrap();
         output.text("ab").ok().unwrap();
         assert!(output.written == bytes.len());
@@ -737,7 +737,7 @@ mod proofs {
     #[kani::unwind(16)]
     fn launcher_query_decode() {
         let mut bytes = [0; 18];
-        bytes[..6].copy_from_slice(&[14, 0, 0, 0, 1, 11]);
+        bytes[..6].copy_from_slice(&[14, 0, 0, 0, 1, 17]);
         bytes[6..14].copy_from_slice(&7u64.to_le_bytes());
         bytes[14..].copy_from_slice(&[2, 0, b'a', b'b']);
         let Message::V01(Route::Query { id, text }) = decode(&bytes).ok().unwrap() else {
@@ -818,10 +818,10 @@ mod proofs {
         let mut bytes = [0; 16];
         let len = encode(&message, &mut bytes).ok().unwrap();
         assert!(len == bytes.len());
-        assert!(bytes[4] == 1 && bytes[5] == 12);
+        assert!(bytes[4] == 1 && bytes[5] == 18);
         assert!(bytes[14] == u8::from(done) && bytes[15] == 0);
         // Decode a literal frame with no items.
-        bytes[..6].copy_from_slice(&[12, 0, 0, 0, 1, 12]);
+        bytes[..6].copy_from_slice(&[12, 0, 0, 0, 1, 18]);
         bytes[6..14].copy_from_slice(&raw.to_le_bytes());
         bytes[14] = u8::from(done);
         bytes[15] = 0;
@@ -847,7 +847,7 @@ mod proofs {
         let mut bytes = [0; 16];
         let len = encode(&message, &mut bytes).ok().unwrap();
         assert!(len == bytes.len());
-        assert!(bytes[4] == 1 && bytes[5] == 13);
+        assert!(bytes[4] == 1 && bytes[5] == 19);
         let Message::V01(Route::OpenResult {
             id: got,
             action: got_action,
