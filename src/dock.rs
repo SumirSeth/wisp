@@ -29,7 +29,7 @@ pub(crate) mod logic;
 #[path = "dock/menu.rs"]
 mod menu;
 #[path = "dock/mock.rs"]
-mod mock;
+pub(crate) mod mock;
 #[path = "dock/motion.rs"]
 mod motion;
 #[path = "dock/pins.rs"]
@@ -123,7 +123,7 @@ pub use crate::messages::WM_SHOW_LAUNCHER;
 pub use crate::messages::WM_SHOW_NOW;
 use crate::messages::{WM_DOCK_DODGE, WM_DOCK_NUMBER, WM_DOCK_STATUS};
 /// The tray host's icons changed.
-use crate::messages::{WM_PLUGINS_CHANGED, WM_TRAY_CHANGED};
+use crate::messages::{WM_PLUGIN_RESULTS, WM_PLUGINS_CHANGED, WM_TRAY_CHANGED};
 /// Shows a notification icon's tooltip after a short hover.
 const TIP_TIMER: usize = 104;
 const TIP_MS: u32 = 450;
@@ -910,6 +910,7 @@ pub struct DockConfig {
     order: Vec<logic::Section>,
     plugins: std::collections::BTreeMap<String, bool>,
     plugin_settings: crate::plugins::settings::ConfigValues,
+    launcher: Vec<crate::plugins::LauncherPlugin>,
     size: f32,
     mode: WindowListMode,
     search: bool,
@@ -961,6 +962,7 @@ impl From<&crate::config::Config> for DockConfig {
                     max_width,
                 }),
             plugin_settings: config.plugin_settings.clone(),
+            launcher: presenters.launcher,
             win_number_keys: config.win_number_keys,
             clock_zones: config.clock_zones.clone(),
             placement,
@@ -993,6 +995,8 @@ pub struct Dock {
     presenter: Cell<Option<presenter::Labelled>>,
     margin: Cell<f32>,
     edge: Cell<logic::Edge>,
+    /// Launcher providers among the enabled plugins.
+    launcher_plugins: Vec<crate::plugins::LauncherPlugin>,
 }
 
 impl Dock {
@@ -1213,6 +1217,7 @@ impl Dock {
             presenter: Cell::new(None),
             margin: Cell::new(logic::MARGIN),
             edge: Cell::new(logic::Edge::Bottom),
+            launcher_plugins: Vec::new(),
         };
         // The flyout and tooltips are owned by the dock, so they stay above it.
         let popup = WNDCLASSEXW {
@@ -1564,6 +1569,44 @@ impl Dock {
         });
     }
 
+    /// Launcher providers among the enabled plugins.
+    pub fn launcher_plugins(&self) -> &[crate::plugins::LauncherPlugin] {
+        &self.launcher_plugins
+    }
+
+    /// Sends a launcher query to one plugin. The plugin host supersedes it.
+    pub fn query_launcher(
+        &mut self,
+        plugin: crate::plugins::Id,
+        id: wisp_plugin_api::Number,
+        text: wisp_plugin_api::Text<{ wisp_plugin_api::MAX_QUERY }>,
+    ) {
+        // A reentrant call drops the query; the next keystroke asks again.
+        if let Ok(mut state) = self.state.try_borrow_mut() {
+            state.plugins.query(plugin, id, text);
+        }
+    }
+
+    /// Opens a launcher result, reusing the activation request and reply.
+    pub fn open_launcher_result(&mut self, plugin: crate::plugins::Id, id: wisp_plugin_api::Number, action: u16) {
+        if let Ok(mut state) = self.state.try_borrow_mut() {
+            state.plugins.open_result(plugin, id, action);
+        }
+    }
+
+    /// Rows that arrived since the launcher last asked.
+    pub fn take_launcher_results(&mut self) -> Vec<(crate::plugins::Id, crate::plugins::LauncherUpdate)> {
+        self.state
+            .try_borrow_mut()
+            .map(|mut state| state.plugins.take_launcher_results())
+            .unwrap_or_default()
+    }
+
+    /// A registered plugin icon, shared with the launcher's icon cache.
+    pub fn plugin_icon(&self, plugin: crate::plugins::Id, id: u16) -> Option<std::sync::Arc<crate::plugins::Bitmap>> {
+        self.state.try_borrow().ok()?.plugins.icon(plugin, id).cloned()
+    }
+
     pub fn configure(&mut self, config: &DockConfig) {
         let DockConfig {
             presenter,
@@ -1574,6 +1617,7 @@ impl Dock {
             mut order,
             plugins,
             plugin_settings,
+            launcher,
             size,
             mode,
             search,
@@ -1590,6 +1634,7 @@ impl Dock {
         self.autohide.set(autohide);
         self.margin.set(margin);
         self.edge.set(edge);
+        self.launcher_plugins = launcher;
         self.update(Some("configure"), move |s| {
             s.clock_zones = clock_zones;
             let numbers_changed = s.win_number_keys != win_number_keys;
@@ -3984,6 +4029,12 @@ impl State {
 
     fn sync_plugins(&mut self) {
         let (changed, layout) = self.plugins.take_updates(self.hwnd);
+        if self.plugins.has_launcher_results() {
+            // The launcher owns the rows; this window only drains the mailbox.
+            unsafe {
+                let _ = PostMessageW(Some(self.owner), WM_PLUGIN_RESULTS, WPARAM(0), LPARAM(0));
+            }
+        }
         self.renderer.prune_plugin_assets(&self.plugins);
         if !changed && !layout {
             return;

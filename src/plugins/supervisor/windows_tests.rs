@@ -261,6 +261,53 @@ fn windows_plugin_soak() {
 }
 
 #[test]
+#[ignore = "requires an isolated APPDATA and the built plugin_test_companion example"]
+fn windows_launcher_queries_supersede_and_recover_from_a_crash() {
+    let (root, id) = package("fixture@wisp", "WISP_PLUGIN_TEST_FIXTURE");
+    let worker = start(root.path(), id);
+    let (first_view, _) = view(&worker, 0);
+    let text = |text: &str| wisp_plugin_api::Text::new(text).unwrap();
+    let number = |value: u64| wisp_plugin_api::Number::new(value).unwrap();
+    // The slow first query is superseded: its late rows never reach the mailbox.
+    worker.query(number(1), text("slow"));
+    worker.query(number(2), text("two"));
+    let update = wait_for("superseding launcher query", Duration::from_secs(10), || {
+        worker
+            .mailbox
+            .take_updates()
+            .launcher
+            .filter(|update| update.id == number(2))
+    });
+    assert_eq!(update.items.len(), 1);
+    assert_eq!(update.items[0].title.as_str(), "Fixture result");
+    // Opening a row reuses the query ID and gets an Activate-style reply.
+    worker.open_result(number(2), 1);
+    worker.query(number(5), text("five"));
+    let update = wait_for("query after opening a row", Duration::from_secs(10), || {
+        worker
+            .mailbox
+            .take_updates()
+            .launcher
+            .filter(|update| update.id == number(5))
+    });
+    assert_eq!(update.items.len(), 1);
+    // This query makes the fixture exit. The worker restarts with a new generation.
+    worker.query(number(6), text("crash"));
+    let (restarted, _) = view(&worker, first_view.generation);
+    assert!(restarted.generation > first_view.generation);
+    worker.query(number(7), text("seven"));
+    let update = wait_for("launcher query after restart", Duration::from_secs(10), || {
+        worker
+            .mailbox
+            .take_updates()
+            .launcher
+            .filter(|update| update.id == number(7))
+    });
+    assert_eq!(update.items.len(), 1);
+    stop(worker);
+}
+
+#[test]
 #[ignore = "requires an isolated APPDATA and the separately built media companion"]
 fn windows_live_media_companion() {
     let (root, id) = package("media@wisp", "WISP_PLUGIN_TEST_MEDIA");

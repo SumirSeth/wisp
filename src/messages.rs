@@ -49,6 +49,8 @@ pub const WM_DOCK_DODGE: u32 = WM_APP + 32;
 pub const WM_DOCK_RESCAN: u32 = WM_APP + 33;
 /// The latest plugin views are ready to consume.
 pub const WM_PLUGINS_CHANGED: u32 = WM_APP + 34;
+/// Launcher rows from plugins are ready to consume.
+pub const WM_PLUGIN_RESULTS: u32 = WM_APP + 35;
 pub const WM_TASKBAR_SHOW: u32 = WM_APP + 40;
 pub const WM_RECOVERY_DONE: u32 = WM_APP + 41;
 /// The taskbar thread finished a job.
@@ -94,6 +96,7 @@ mod tests {
             WM_DOCK_DODGE,
             WM_DOCK_RESCAN,
             WM_PLUGINS_CHANGED,
+            WM_PLUGIN_RESULTS,
             WM_FLYOUT_MENU,
             WM_TASKBAR_SHOW,
             WM_RECOVERY_DONE,
