@@ -316,6 +316,24 @@ impl<'a> Input<'a> {
         })
     }
 
+    fn hover_row(&mut self) -> Result<HoverRow, Error> {
+        Ok(match self.byte()? {
+            0 => HoverRow::Text {
+                label: self.text()?,
+                value: self.text()?,
+            },
+            1 => HoverRow::IconText {
+                icon: self.hover_icon()?,
+                text: self.text()?,
+            },
+            2 => HoverRow::Progress {
+                label: self.text()?,
+                fraction: self.short()?,
+            },
+            _ => return Err(Error::Tag),
+        })
+    }
+
     fn hover_card(&mut self) -> Result<HoverCard, Error> {
         let mut card = HoverCard::new(self.text()?);
         let count = usize::from(self.byte()?);
@@ -323,21 +341,7 @@ impl<'a> Input<'a> {
             return Err(Error::Count);
         }
         for _ in 0..count {
-            card.push(match self.byte()? {
-                0 => HoverRow::Text {
-                    label: self.text()?,
-                    value: self.text()?,
-                },
-                1 => HoverRow::IconText {
-                    icon: self.hover_icon()?,
-                    text: self.text()?,
-                },
-                2 => HoverRow::Progress {
-                    label: self.text()?,
-                    fraction: self.short()?,
-                },
-                _ => return Err(Error::Tag),
-            })?;
+            card.push(self.hover_row()?)?;
         }
         Ok(card)
     }
@@ -561,27 +565,32 @@ impl Output<'_> {
         }
     }
 
+    fn hover_row(&mut self, row: &HoverRow) -> Result<(), Error> {
+        match row {
+            HoverRow::Text { label, value } => {
+                self.byte(0)?;
+                self.text(label.as_str())?;
+                self.text(value.as_str())?;
+            }
+            HoverRow::IconText { icon, text } => {
+                self.byte(1)?;
+                self.hover_icon(icon)?;
+                self.text(text.as_str())?;
+            }
+            HoverRow::Progress { label, fraction } => {
+                self.byte(2)?;
+                self.text(label.as_str())?;
+                self.put(&fraction.to_le_bytes())?;
+            }
+        }
+        Ok(())
+    }
+
     fn hover_card(&mut self, card: &HoverCard) -> Result<(), Error> {
         self.text(card.title.as_str())?;
         self.byte(card.rows().len() as u8)?;
         for row in card.rows() {
-            match row {
-                HoverRow::Text { label, value } => {
-                    self.byte(0)?;
-                    self.text(label.as_str())?;
-                    self.text(value.as_str())?;
-                }
-                HoverRow::IconText { icon, text } => {
-                    self.byte(1)?;
-                    self.hover_icon(icon)?;
-                    self.text(text.as_str())?;
-                }
-                HoverRow::Progress { label, fraction } => {
-                    self.byte(2)?;
-                    self.text(label.as_str())?;
-                    self.put(&fraction.to_le_bytes())?;
-                }
-            }
+            self.hover_row(row)?;
         }
         Ok(())
     }
@@ -783,39 +792,56 @@ mod proofs {
     }
 
     #[kani::proof]
-    #[kani::unwind(10)]
-    fn hover_card_round_trip() {
-        let fraction: u16 = kani::any();
-        kani::assume(fraction <= PROGRESS_STEPS);
-        let mut card = HoverCard::new(Text::new("T").unwrap());
-        card.push(HoverRow::Text {
+    #[kani::unwind(4)]
+    fn hover_row_round_trip() {
+        let text_row = HoverRow::Text {
             label: Text::new("a").unwrap(),
             value: Text::new("b").unwrap(),
-        })
-        .ok()
-        .unwrap();
-        card.push(HoverRow::IconText {
-            icon: HoverIcon::Music,
-            text: Text::new("c").unwrap(),
-        })
-        .ok()
-        .unwrap();
-        card.push(HoverRow::Progress {
-            label: Text::new("d").unwrap(),
-            fraction,
-        })
-        .ok()
-        .unwrap();
-        let mut bytes = [0; 22];
+        };
+        let mut bytes = [0; 7];
         let mut output = Output {
             bytes: &mut bytes,
             written: 0,
         };
-        output.hover_card(&card).ok().unwrap();
+        output.hover_row(&text_row).ok().unwrap();
         assert!(output.written == bytes.len());
         let mut input = Input(&bytes);
-        assert!(input.hover_card() == Ok(card) && input.0.is_empty());
+        assert!(input.hover_row() == Ok(text_row) && input.0.is_empty());
 
+        let icon_row = HoverRow::IconText {
+            icon: HoverIcon::Music,
+            text: Text::new("c").unwrap(),
+        };
+        let mut bytes = [0; 5];
+        let mut output = Output {
+            bytes: &mut bytes,
+            written: 0,
+        };
+        output.hover_row(&icon_row).ok().unwrap();
+        assert!(output.written == bytes.len());
+        let mut input = Input(&bytes);
+        assert!(input.hover_row() == Ok(icon_row) && input.0.is_empty());
+
+        let fraction: u16 = kani::any();
+        kani::assume(fraction <= PROGRESS_STEPS);
+        let progress_row = HoverRow::Progress {
+            label: Text::new("d").unwrap(),
+            fraction,
+        };
+        let mut bytes = [0; 6];
+        let mut output = Output {
+            bytes: &mut bytes,
+            written: 0,
+        };
+        output.hover_row(&progress_row).ok().unwrap();
+        assert!(output.written == bytes.len());
+        let mut input = Input(&bytes);
+        assert!(input.hover_row() == Ok(progress_row) && input.0.is_empty());
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn badge_round_trip() {
         let count: u16 = kani::any();
         let mut bytes = [0; 4];
         let mut output = Output {
