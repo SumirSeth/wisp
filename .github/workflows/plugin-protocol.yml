@@ -42,7 +42,9 @@ jobs:
           - section_revisions_are_independent
           - companion_rejects_duplicate_and_expired_requests
           - checked_text_validates_every_two_byte_input
-          - lifecycle_generation_and_single_disposition
+          - lifecycle_replied_once
+          - lifecycle_canceled_once
+          - lifecycle_timed_out_once
     steps:
       - uses: actions/checkout@v4
       - uses: actions/cache@v4

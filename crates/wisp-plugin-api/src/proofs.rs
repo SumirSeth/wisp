@@ -115,9 +115,32 @@ fn fixture_id() -> PluginId {
     PluginId { bytes, len: 3 }
 }
 
+// One harness per ending keeps each model within the CI runner's memory.
 #[kani::proof]
 #[kani::unwind(12)]
-fn lifecycle_generation_and_single_disposition() {
+fn lifecycle_replied_once() {
+    lifecycle_generation_and_single_disposition(Ending::Replied);
+}
+
+#[kani::proof]
+#[kani::unwind(12)]
+fn lifecycle_canceled_once() {
+    lifecycle_generation_and_single_disposition(Ending::Canceled);
+}
+
+#[kani::proof]
+#[kani::unwind(12)]
+fn lifecycle_timed_out_once() {
+    lifecycle_generation_and_single_disposition(Ending::TimedOut);
+}
+
+enum Ending {
+    Replied,
+    Canceled,
+    TimedOut,
+}
+
+fn lifecycle_generation_and_single_disposition(ending: Ending) {
     let generation: u64 = kani::any();
     let mut host = Host::starting(generation, 10);
     let init = host.connected(0, fixture_id()).ok().unwrap();
@@ -153,21 +176,19 @@ fn lifecycle_generation_and_single_disposition() {
         })
     };
     assert!(matches!(host.activate(revision, 0, 5, 10), Ok(None)));
-    let case: u8 = kani::any();
-    kani::assume(case < 3);
-    match case {
-        0 => {
+    match ending {
+        Ending::Replied => {
             assert!(
                 matches!(host.received(generation, 5, reply()), Ok(HostEvent::Replied(Disposition::Replied(got))) if got == id)
             );
             assert!(matches!(host.received(generation, 6, reply()), Err(Error::State)));
             assert!(host.close(6).is_none());
         }
-        1 => {
+        Ending::Canceled => {
             assert!(host.close(5) == Some(Disposition::Canceled(id)));
             assert!(matches!(host.received(generation, 6, reply()), Err(Error::State)));
         }
-        _ => {
+        Ending::TimedOut => {
             assert!(matches!(host.received(generation, 10, reply()), Err(Error::Deadline)));
             assert!(host.close(10) == Some(Disposition::TimedOut(id)));
         }
