@@ -4,14 +4,41 @@
 use super::*;
 
 impl State {
-    /// The clock's card shows this month and the time in the configured cities.
+    /// The part the current card belongs to, if the tip has one.
+    pub(super) fn card_part(&self) -> Option<logic::Part> {
+        match self.tip_target {
+            Some(tray::Tip::Clock) => Some(logic::Part::Clock),
+            Some(tray::Tip::Plugin(id, index)) => Some(logic::Part::Plugin(id, index)),
+            _ => None,
+        }
+    }
+
+    /// The clock's card or a plugin section's hover card, above its part.
     pub(super) fn show_card(&mut self) {
-        let Some(anchor) = self.part_rect(logic::Part::Clock) else {
+        let Some(part) = self.card_part() else {
             return;
         };
-        let card = calendar::card(&self.clock_zones);
+        let Some(anchor) = self.part_rect(part) else {
+            return;
+        };
+        let card = match self.tip_target {
+            Some(tray::Tip::Clock) => Card::Clock(calendar::card(&self.clock_zones)),
+            Some(tray::Tip::Plugin(id, _)) => {
+                let Some(hover) = self.plugins.view(id).and_then(|view| view.body.hover.clone()) else {
+                    return;
+                };
+                let Ok(layout) = self.tip_renderer.layout_hover(id, &hover) else {
+                    return;
+                };
+                Card::Hover(layout)
+            }
+            _ => return,
+        };
+        let (width, height) = match &card {
+            Card::Clock(card) => render::Renderer::measure_card(card),
+            Card::Hover(card) => card.size,
+        };
         let scale = self.scale();
-        let (width, height) = render::Renderer::measure_card(&card);
         let (width, height) = ((width * scale).ceil() as i32, (height * scale).ceil() as i32);
         let info = self.window_monitor_info().unwrap_or_default();
         let gap = (6.0 * scale).round() as i32;
@@ -43,12 +70,17 @@ impl State {
     }
 
     pub(super) fn aiming_at_card(&self, now: Instant) -> bool {
-        let Some(clock) = self.part_rect(logic::Part::Clock) else {
+        let Some(part) = self.card_part() else {
+            return false;
+        };
+        let Some(anchor) = self.part_rect(part) else {
             return false;
         };
         let mut popup = RECT::default();
         unsafe { GetWindowRect(self.tip, &mut popup) }.is_ok()
-            && self.card_aim.aiming_at_edge(now, clock, popup, self.scale(), self.edge)
+            && self
+                .card_aim
+                .aiming_at_edge(now, anchor, popup, self.scale(), self.edge)
     }
 
     /// The pointer rests on `target`; its tooltip follows after a moment.
@@ -100,7 +132,12 @@ impl State {
         unsafe {
             let _ = KillTimer(Some(self.hwnd), TIP_TIMER);
         }
-        if self.tip_target == Some(tray::Tip::Clock) {
+        if self.tip_target == Some(tray::Tip::Clock)
+            || self.tip_target.is_some_and(|tip| match tip {
+                tray::Tip::Plugin(id, _) => self.plugins.view(id).is_some_and(|view| view.body.hover.is_some()),
+                _ => false,
+            })
+        {
             self.show_card();
             return;
         }

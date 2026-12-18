@@ -18,7 +18,7 @@ use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, GetForegroundWindow};
 use windows::core::{PCWSTR, Result, w};
-use windows_numerics::Matrix3x2;
+use windows_numerics::{Matrix3x2, Vector2};
 
 /// Vertical layout, in DIPs, shared by the app slots and the status parts.
 /// Icons sit a little above center to leave room for the running indicator.
@@ -655,6 +655,135 @@ impl Renderer {
         })
     }
 
+    // --- Plugin hover cards and badges -------------------------------------
+
+    /// Measures a plugin's hover card. Runs once per update, not per frame.
+    pub(super) fn layout_hover(
+        &self,
+        key: crate::plugins::SectionKey,
+        card: &wisp_plugin_api::HoverCard,
+    ) -> Result<HoverLayout> {
+        let formats = &self.formats;
+        let title = self.layout(&formats.card_title, card.title.as_str(), HOVER_WIDTH, CARD_TITLE)?;
+        let mut rows = Vec::with_capacity(card.rows().len());
+        let mut height = 0.0;
+        for row in card.rows() {
+            rows.push(match row {
+                wisp_plugin_api::HoverRow::Text { label, value } => {
+                    height += HOVER_ROW;
+                    let label = self.layout(&formats.plugin_subtitle, label.as_str(), HOVER_WIDTH * 0.55, HOVER_ROW)?;
+                    let value = self.layout(&formats.plugin_subtitle, value.as_str(), HOVER_WIDTH, HOVER_ROW)?;
+                    unsafe { value.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING)? };
+                    HoverRowLayout::Text { label, value }
+                }
+                wisp_plugin_api::HoverRow::IconText { icon, text } => {
+                    height += HOVER_ROW;
+                    let text = self.layout(
+                        &formats.plugin_subtitle,
+                        text.as_str(),
+                        HOVER_WIDTH - HOVER_ICON - HOVER_GAP,
+                        HOVER_ROW,
+                    )?;
+                    HoverRowLayout::IconText {
+                        icon: icon.clone(),
+                        text,
+                    }
+                }
+                wisp_plugin_api::HoverRow::Progress { label, fraction } => {
+                    height += HOVER_PROGRESS;
+                    let label = self.layout(&formats.plugin_subtitle, label.as_str(), HOVER_WIDTH, 14.0)?;
+                    HoverRowLayout::Progress {
+                        label,
+                        fraction: *fraction,
+                    }
+                }
+            });
+        }
+        Ok(HoverLayout {
+            key,
+            title,
+            rows,
+            size: (
+                HOVER_WIDTH + 2.0 * CARD_PAD,
+                CARD_PAD + CARD_TITLE + CARD_GAP + height + CARD_PAD,
+            ),
+        })
+    }
+
+    fn layout(&self, format: &IDWriteTextFormat, text: &str, width: f32, height: f32) -> Result<IDWriteTextLayout> {
+        with_utf16(text, |wide| unsafe {
+            self.shared.dw.CreateTextLayout(wide, format, width, height)
+        })
+    }
+
+    /// Draws a measured hover card. `plugins` resolves its icons.
+    pub(super) fn draw_hover(
+        &mut self,
+        hwnd: HWND,
+        dpi: u32,
+        palette: &Palette,
+        card: &HoverLayout,
+        plugins: &crate::plugins::Host,
+    ) -> Result<()> {
+        self.paint(hwnd, dpi, palette, |target, formats| {
+            background(target, palette);
+            let size = unsafe { target.rt.GetSize() };
+            let (left, right) = (CARD_PAD, size.width - CARD_PAD);
+            let mut y = CARD_PAD;
+            unsafe { target.brush.SetColor(&palette.text) };
+            draw_layout(target, &card.title, left, y);
+            y += CARD_TITLE + CARD_GAP;
+            for row in &card.rows {
+                match row {
+                    HoverRowLayout::Text { label, value } => {
+                        unsafe { target.brush.SetColor(&palette.text) };
+                        draw_layout(target, label, left, y);
+                        unsafe { target.brush.SetColor(&palette.subtext) };
+                        draw_layout(target, value, left, y);
+                    }
+                    HoverRowLayout::IconText { icon, text } => {
+                        let top = y + (HOVER_ROW - HOVER_ICON) / 2.0;
+                        draw_hover_icon(
+                            target,
+                            formats,
+                            palette,
+                            plugins,
+                            card.key,
+                            icon,
+                            rect(left, top, left + HOVER_ICON, top + HOVER_ICON),
+                        )?;
+                        unsafe { target.brush.SetColor(&palette.text) };
+                        draw_layout(target, text, left + HOVER_ICON + HOVER_GAP, y);
+                    }
+                    HoverRowLayout::Progress { label, fraction } => {
+                        unsafe { target.brush.SetColor(&palette.text) };
+                        draw_layout(target, label, left, y);
+                        let top = y + 15.0;
+                        let bar = |end: f32| rounded(rect(left, top, end, top + 5.0), 2.5);
+                        unsafe {
+                            target.brush.SetColor(&palette.divider);
+                            target.rt.FillRoundedRectangle(&bar(right), &target.brush);
+                            if *fraction > 0 {
+                                target.brush.SetColor(&palette.accent);
+                                let filled = left
+                                    + (right - left) * f32::from(*fraction)
+                                        / f32::from(wisp_plugin_api::PROGRESS_STEPS);
+                                target.rt.FillRoundedRectangle(&bar(filled), &target.brush);
+                            }
+                        }
+                    }
+                }
+                y += match row {
+                    HoverRowLayout::Progress { .. } => HOVER_PROGRESS,
+                    _ => HOVER_ROW,
+                };
+            }
+            Ok(())
+        })
+    }
+
+    // -----------------------------------------------------------------------
+
     /// Paints the tile chrome beneath the popup's DWM thumbnails.
     #[allow(clippy::too_many_arguments)]
     pub fn draw_windows(
@@ -1059,6 +1188,115 @@ fn calendar_hover_excludes_headers_padding_and_zone_rows() {
         assert_eq!(card_day_at(CARD_PAD, top + (days / 7) as f32 * CARD_CELL.1, days), None);
     }
 }
+
+// --- Plugin hover cards and badges -----------------------------------------
+
+/// A plugin section's hover card, measured once when it appears.
+pub(super) struct HoverLayout {
+    key: crate::plugins::SectionKey,
+    title: IDWriteTextLayout,
+    rows: Vec<HoverRowLayout>,
+    pub size: (f32, f32),
+}
+
+#[allow(clippy::large_enum_variant)] // Rows keep their layouts inline, like the protocol's rows.
+enum HoverRowLayout {
+    Text {
+        label: IDWriteTextLayout,
+        value: IDWriteTextLayout,
+    },
+    IconText {
+        icon: wisp_plugin_api::HoverIcon,
+        text: IDWriteTextLayout,
+    },
+    Progress {
+        label: IDWriteTextLayout,
+        fraction: u16,
+    },
+}
+/// A hover card's content width, row heights, icon size and gap, in DIPs.
+const HOVER_WIDTH: f32 = 220.0;
+const HOVER_ROW: f32 = 20.0;
+const HOVER_PROGRESS: f32 = 26.0;
+const HOVER_ICON: f32 = 14.0;
+const HOVER_GAP: f32 = 6.0;
+
+fn draw_layout(target: &Target, layout: &IDWriteTextLayout, x: f32, y: f32) {
+    unsafe {
+        target.rt.DrawTextLayout(
+            Vector2 { X: x, Y: y },
+            layout,
+            &target.brush,
+            D2D1_DRAW_TEXT_OPTIONS_NONE,
+        );
+    }
+}
+
+/// Draws a hover row's icon, using the same icon kinds as a dock button.
+fn draw_hover_icon(
+    target: &mut Target,
+    formats: &Formats,
+    palette: &Palette,
+    plugins: &crate::plugins::Host,
+    key: crate::plugins::SectionKey,
+    icon: &wisp_plugin_api::HoverIcon,
+    bounds: D2D_RECT_F,
+) -> Result<()> {
+    use wisp_plugin_api::HoverIcon;
+    if let HoverIcon::Custom(id) | HoverIcon::CustomAccent(id) = icon
+        && let Some(source) = plugins.icon(key.plugin(), *id)
+    {
+        let accent = matches!(icon, HoverIcon::CustomAccent(_));
+        let tint = if accent { palette.accent } else { palette.icon };
+        let rgb = if source.mask {
+            [tint.r, tint.g, tint.b].map(|channel| (channel * 255.0).round() as u8)
+        } else {
+            [0; 3]
+        };
+        let cache_key = (key.plugin(), *id, accent && source.mask);
+        if target
+            .plugin_icons
+            .get(&cache_key)
+            .is_none_or(|cached| cached.tint != rgb || cached.source.as_ptr() != Arc::as_ptr(source))
+        {
+            let bitmap = plugin_bitmap(&target.rt, source.side, &source.bgra(rgb))?;
+            target.plugin_icons.insert(
+                cache_key,
+                PluginBitmap {
+                    source: Arc::downgrade(source),
+                    tint: rgb,
+                    bitmap,
+                },
+            );
+        }
+        unsafe {
+            target.rt.DrawBitmap(
+                &target.plugin_icons[&cache_key].bitmap,
+                Some(&bounds),
+                if source.mask { tint.a } else { 1.0 },
+                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                None,
+            );
+        }
+        return Ok(());
+    }
+    let (label, format, color) = match icon {
+        HoverIcon::Label(label) => (label.as_str(), &formats.value, palette.accent),
+        HoverIcon::Music => ("\u{E8D6}", &formats.chevron, palette.icon),
+        HoverIcon::Play => ("\u{F5B0}", &formats.chevron, palette.icon),
+        HoverIcon::Pause => ("\u{F8AE}", &formats.chevron, palette.icon),
+        HoverIcon::Previous => ("\u{F8AC}", &formats.chevron, palette.icon),
+        HoverIcon::Next => ("\u{F8AD}", &formats.chevron, palette.icon),
+        HoverIcon::Timer => ("\u{E916}", &formats.chevron, palette.icon),
+        HoverIcon::Custom(_) | HoverIcon::CustomAccent(_) => ("\u{E8D6}", &formats.chevron, palette.icon),
+    };
+    unsafe { target.brush.SetColor(&color) };
+    text(&target.rt, &target.brush, format, label, bounds);
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+
 /// The desktop pill's dots and spacing, in DIPs.
 const DESKTOP_PAD: f32 = 10.0;
 const DESKTOP_DOT: f32 = 6.0;
@@ -1687,6 +1925,74 @@ fn draw_plugin_button(
     )
 }
 
+/// A section or button badge at the top right of the part's icon.
+fn draw_badge(
+    target: &mut Target,
+    formats: &Formats,
+    frame: &Frame,
+    badge: wisp_plugin_api::Badge,
+    right: f32,
+    top: f32,
+) -> Result<()> {
+    use wisp_plugin_api::Badge;
+    let scale = frame.layout_scale;
+    let accent = frame.palette.accent;
+    unsafe { target.brush.SetColor(&accent) };
+    match badge {
+        Badge::Dot => {
+            let radius = 3.5 * scale;
+            unsafe {
+                target.rt.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: Vector2 { X: right, Y: top },
+                        radiusX: radius,
+                        radiusY: radius,
+                    },
+                    &target.brush,
+                );
+            }
+        }
+        Badge::Count(count) => {
+            let label = if count > 99 {
+                "99+".to_string()
+            } else {
+                count.to_string()
+            };
+            let height = 11.0 * scale;
+            let width = (label.chars().count() as f32 * 4.8 + 6.0) * scale;
+            let area = rect(
+                right - width / 2.0,
+                top - height / 2.0,
+                right + width / 2.0,
+                top + height / 2.0,
+            );
+            unsafe {
+                target
+                    .rt
+                    .FillRoundedRectangle(&rounded(area, height / 2.0), &target.brush);
+                let ink = if 0.2126 * accent.r + 0.7152 * accent.g + 0.0722 * accent.b > 0.6 {
+                    D2D1_COLOR_F {
+                        r: 0.05,
+                        g: 0.05,
+                        b: 0.05,
+                        a: 1.0,
+                    }
+                } else {
+                    D2D1_COLOR_F {
+                        r: 1.0,
+                        g: 1.0,
+                        b: 1.0,
+                        a: 1.0,
+                    }
+                };
+                target.brush.SetColor(&ink);
+            }
+            text(&target.rt, &target.brush, &formats.badge, &label, area);
+        }
+    }
+    Ok(())
+}
+
 fn draw_plugin_icon(
     target: &mut Target,
     formats: &Formats,
@@ -2079,6 +2385,28 @@ fn draw_status(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
                             draw_plugin_button(target, formats, frame, id, button, (left, right))?;
                         }
                     }
+                }
+                let button_badge = index
+                    .checked_sub(card as u8)
+                    .and_then(|button| view.body.buttons().get(usize::from(button)))
+                    .and_then(|button| button.badge);
+                let badge = button_badge.or_else(|| (index == 0).then_some(view.body.badge).flatten());
+                if let Some(badge) = badge {
+                    let scale = frame.layout_scale;
+                    let middle = (TILE_TOP + TILE_BOTTOM) / 2.0 * scale;
+                    let (right, top) = if index == 0 && view.body.card.is_some() {
+                        let side = ART * scale;
+                        let x = if frame.edge.vertical() {
+                            frame.snap((left + right) / 2.0 - side / 2.0)
+                        } else {
+                            frame.snap(left + ART_INSET * scale)
+                        };
+                        (x + side, frame.snap(middle - side / 2.0))
+                    } else {
+                        let half = 9.0 * scale;
+                        ((left + right) / 2.0 + half, middle - half)
+                    };
+                    draw_badge(target, formats, frame, badge, right, top)?;
                 }
                 continue;
             }
