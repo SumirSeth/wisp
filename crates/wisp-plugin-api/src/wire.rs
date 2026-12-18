@@ -1344,15 +1344,28 @@ mod proofs {
 
     #[kani::proof]
     #[kani::unwind(4)]
-    fn hover_icon_round_trip() {
+    fn hover_icon_encode() {
         let row = HoverRow::IconText {
             icon: Icon::Music,
             text: Text::new("c").unwrap(),
         };
-        assert!(
-            matches!(round_trip_hover_row::<5>(&row), HoverRow::IconText { icon: Icon::Music, text }
-            if text.as_str() == "c")
-        );
+        let mut bytes = [0; 5];
+        let mut output = Output {
+            bytes: &mut bytes,
+            written: 0,
+        };
+        output.hover_row(&row).ok().unwrap();
+        assert_eq!(output.written, bytes.len());
+        assert_eq!(bytes, [1, 0, 1, 0, b'c']);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn hover_icon_decode() {
+        let mut input = Input(&[1, 0, 1, 0, b'c']);
+        let row = input.hover_row().ok().unwrap();
+        assert!(matches!(row, HoverRow::IconText { icon: Icon::Music, text } if text.as_str() == "c"));
+        assert!(input.0.is_empty());
     }
 
     #[kani::proof]
