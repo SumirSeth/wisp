@@ -26,6 +26,12 @@ const CARD: usize =
     1 + (2 + MAX_TITLE) + (1 + 2 + MAX_TITLE) + (1 + 2 + MAX_APP_ID) + (1 + 1 + ART_BYTES) + (1 + ICON) + 3 + 3;
 const _: () = assert!(2 + 1 + MAX_SETTINGS * (2 + MAX_SETTING_KEY + 1 + 2 + MAX_SETTING_TEXT) <= MAX_FRAME);
 const _: () = assert!(2 + 2 + 1 + 1 + ICON_BYTES <= MAX_FRAME);
+// Now tiles and notifications stay inside the same frame bound.
+const TILE: usize = 1 + ICON + (2 + MAX_LABEL) + 1 + (2 + MAX_TILE_TEXT) + 3 + 1;
+const TILE_VIEW: usize = 1 + 1 + 8 + 1 + TILE;
+const NOTICE: usize = 1 + (2 + MAX_TITLE) + (2 + MAX_NOTICE) + 3;
+const _: () = assert!(TILE_VIEW <= MAX_FRAME);
+const _: () = assert!(NOTICE <= MAX_FRAME);
 
 pub fn payload_len(header: [u8; HEADER]) -> Result<usize, Error> {
     let value = u32::from_le_bytes(header);
@@ -106,6 +112,31 @@ pub fn decode(frame: &[u8]) -> Result<Message, Error> {
             shortcut: input.byte()?,
         },
         12 => Route::ShortcutDone { id: input.number()? },
+        // --- Now tiles and notifications ---
+        13 => {
+            let (tile, revision, present) = input.tile_header()?;
+            Route::TileView {
+                tile,
+                revision,
+                view: if present { Some(input.tile()?) } else { None },
+            }
+        }
+        14 => Route::TileActivate {
+            tile: input.tile_index()?,
+            id: input.number()?,
+            revision: input.number()?,
+            action: input.short()?,
+        },
+        15 => Route::TileActivated {
+            tile: input.tile_index()?,
+            id: input.number()?,
+            accepted: input.boolean()?,
+        },
+        16 => Route::Notify {
+            title: input.text()?,
+            body: input.text()?,
+            action: input.optional_short()?,
+        },
         _ => return Err(Error::Tag),
     };
     if !input.0.is_empty() {
@@ -209,6 +240,38 @@ pub fn encode(message: &Message, frame: &mut [u8]) -> Result<usize, Error> {
         Route::ShortcutDone { id } => {
             output.byte(12)?;
             output.number(*id)?;
+        }
+        // --- Now tiles and notifications ---
+        Route::TileView { tile, revision, view } => {
+            output.byte(13)?;
+            output.tile_header(*tile, *revision, view.is_some())?;
+            if let Some(view) = view {
+                output.tile(view)?;
+            }
+        }
+        Route::TileActivate {
+            tile,
+            id,
+            revision,
+            action,
+        } => {
+            output.byte(14)?;
+            output.byte(tile.0)?;
+            output.number(*id)?;
+            output.number(*revision)?;
+            output.put(&action.to_le_bytes())?;
+        }
+        Route::TileActivated { tile, id, accepted } => {
+            output.byte(15)?;
+            output.byte(tile.0)?;
+            output.number(*id)?;
+            output.byte(u8::from(*accepted))?;
+        }
+        Route::Notify { title, body, action } => {
+            output.byte(16)?;
+            output.text(title.as_str())?;
+            output.text(body.as_str())?;
+            output.optional_short(*action)?;
         }
     }
     header.copy_from_slice(&(output.written as u32).to_le_bytes());
@@ -429,6 +492,42 @@ impl<'a> Input<'a> {
             dpi: core::num::NonZeroU16::new(self.short()?).ok_or(Error::Number)?,
             language: self.text()?,
             reduced_motion: self.boolean()?,
+        })
+    }
+
+    fn optional_short(&mut self) -> Result<Option<u16>, Error> {
+        if self.boolean()? {
+            Ok(Some(self.short()?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn tile_index(&mut self) -> Result<TileIndex, Error> {
+        TileIndex::new(self.byte()?).ok_or(Error::Count)
+    }
+
+    fn tile_header(&mut self) -> Result<(TileIndex, Number, bool), Error> {
+        let tile = self.tile_index()?;
+        Ok((tile, self.number()?, self.boolean()?))
+    }
+
+    fn tile_state(&mut self) -> Result<TileState, Error> {
+        Ok(match self.byte()? {
+            0 => TileState::Off,
+            1 => TileState::On,
+            2 => TileState::Value(self.text()?),
+            _ => return Err(Error::Tag),
+        })
+    }
+
+    fn tile(&mut self) -> Result<Tile, Error> {
+        Ok(Tile {
+            icon: self.optional_icon()?,
+            label: self.text()?,
+            state: self.tile_state()?,
+            action: self.optional_short()?,
+            enabled: self.boolean()?,
         })
     }
 
@@ -698,6 +797,35 @@ impl Output<'_> {
         self.put(&environment.dpi.get().to_le_bytes())?;
         self.text(environment.language.as_str())?;
         self.byte(u8::from(environment.reduced_motion))
+    }
+
+    fn optional_short(&mut self, value: Option<u16>) -> Result<(), Error> {
+        self.byte(u8::from(value.is_some()))?;
+        if let Some(value) = value {
+            self.put(&value.to_le_bytes())?;
+        }
+        Ok(())
+    }
+
+    fn tile_header(&mut self, tile: TileIndex, revision: Number, present: bool) -> Result<(), Error> {
+        self.byte(tile.0)?;
+        self.number(revision)?;
+        self.byte(u8::from(present))
+    }
+
+    fn tile(&mut self, tile: &Tile) -> Result<(), Error> {
+        self.optional_icon(tile.icon.as_ref())?;
+        self.text(tile.label.as_str())?;
+        match &tile.state {
+            TileState::Off => self.byte(0)?,
+            TileState::On => self.byte(1)?,
+            TileState::Value(value) => {
+                self.byte(2)?;
+                self.text(value.as_str())?;
+            }
+        }
+        self.optional_short(tile.action)?;
+        self.byte(u8::from(tile.enabled))
     }
 
     fn registration(&mut self, icon: IconRegistration<'_>) -> Result<(), Error> {
@@ -993,4 +1121,63 @@ mod proofs {
     fn setting_secret_round_trip() {
         setting_value_round_trip(SettingValue::secret("ab").unwrap());
     }
+
+    // --- Now tiles and notifications ---
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn tile_state_round_trip() {
+        let case: u8 = kani::any();
+        kani::assume(case < 3);
+        let state = match case {
+            0 => TileState::Off,
+            1 => TileState::On,
+            _ => TileState::Value(Text::new("12:30").unwrap()),
+        };
+        let mut bytes = [0; 8];
+        let mut output = Output {
+            bytes: &mut bytes,
+            written: 0,
+        };
+        match &state {
+            TileState::Off => output.byte(0).ok().unwrap(),
+            TileState::On => output.byte(1).ok().unwrap(),
+            TileState::Value(value) => {
+                output.byte(2).ok().unwrap();
+                output.text(value.as_str()).ok().unwrap();
+            }
+        }
+        let written = output.written;
+        let mut input = Input(&bytes[..written]);
+        let decoded = input.tile_state().ok().unwrap();
+        // Compare the text by value, not the full fixed-size array.
+        assert!(match (&decoded, &state) {
+            (TileState::Off, TileState::Off) | (TileState::On, TileState::On) => true,
+            (TileState::Value(a), TileState::Value(b)) => a.as_str() == b.as_str(),
+            _ => false,
+        });
+        assert!(input.0.is_empty());
+    }
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn notify_fields_round_trip() {
+        let action = if kani::any() { Some(kani::any()) } else { None };
+        let mut bytes = [0; 16];
+        let mut output = Output {
+            bytes: &mut bytes,
+            written: 0,
+        };
+        output.text("Timer").ok().unwrap();
+        output.text("Soon").ok().unwrap();
+        output.optional_short(action).ok().unwrap();
+        let written = output.written;
+        assert!(written == 14 + 2 * usize::from(action.is_some()));
+        let mut input = Input(&bytes[..written]);
+        assert!(input.text::<MAX_TITLE>().ok().unwrap().as_str() == "Timer");
+        assert!(input.text::<MAX_NOTICE>().ok().unwrap().as_str() == "Soon");
+        assert!(input.optional_short().ok().unwrap() == action && input.0.is_empty());
+    }
+
+    // --- end Now tiles and notifications ---
 }

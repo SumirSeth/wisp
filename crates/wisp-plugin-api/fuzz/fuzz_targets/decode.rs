@@ -64,10 +64,44 @@ fuzz_target!(|input: &[u8]| {
         frame[HEADER] = 1;
         check(&frame[..len]);
         // Exercise each parser even when mutations never generate its route tag.
-        for route in 1..=12 {
+        for route in 1..=16 {
             frame[HEADER + 1] = route;
             check(&frame[..len]);
         }
+        // A bounded Now tile with every field variant, then a notification.
+        let tile = [
+            1,
+            13,
+            input[0] % wisp_plugin_api::MAX_TILES as u8,
+            1,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            1,
+            0,
+            1,
+            b'T',
+            2,
+            1,
+            b'9',
+            1,
+            7,
+            0,
+            1,
+        ];
+        if input.len() >= tile.len() {
+            frame[..HEADER].copy_from_slice(&(tile.len() as u32).to_le_bytes());
+            frame[HEADER..HEADER + tile.len()].copy_from_slice(&tile);
+            check(&frame[..HEADER + tile.len()]);
+        }
+        let notice = [1, 16, 0, 1, b'N', 0, 1, b'B', 1, 3, 0];
+        frame[..HEADER].copy_from_slice(&(notice.len() as u32).to_le_bytes());
+        frame[HEADER..HEADER + notice.len()].copy_from_slice(&notice);
+        check(&frame[..HEADER + notice.len()]);
         // Reach every setting value tag with a valid key and length framing.
         for tag in 0..=5u8 {
             let mut payload = vec![1, 6, 1, 1, 0, b'k', tag];

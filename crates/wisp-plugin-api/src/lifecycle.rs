@@ -1,7 +1,8 @@
 use core::num::NonZeroI16;
 
 use crate::{
-    DockView, Environment, Error, IconImage, MAX_SECTIONS, Message, Number, PluginId, Route, Section, Settings,
+    DockView, Environment, Error, IconImage, MAX_NOTICE, MAX_SECTIONS, MAX_TILES, MAX_TITLE, Message, Number, PluginId,
+    Route, Section, Settings, Text, Tile, TileIndex,
 };
 
 pub type Tick = u64;
@@ -13,6 +14,24 @@ pub struct Revision {
     pub number: Number,
 }
 
+// --- Now tiles and notifications ---
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct TileRevision {
+    pub generation: u64,
+    pub tile: TileIndex,
+    pub number: Number,
+}
+
+/// Which control a pending request was sent for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Target {
+    Section(Section),
+    Tile(TileIndex),
+}
+
+// --- end Now tiles and notifications ---
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Disposition {
     Replied(Number),
@@ -22,7 +41,7 @@ pub enum Disposition {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct Request {
-    section: Section,
+    target: Target,
     id: Number,
     until: Tick,
 }
@@ -44,6 +63,7 @@ pub struct Host {
     next: Number,
     phase: HostPhase,
     revisions: [Option<Number>; MAX_SECTIONS],
+    tiles: [Option<Number>; MAX_TILES],
 }
 
 #[allow(clippy::large_enum_variant)] // The embedded wire view stays on the stack.
@@ -53,6 +73,13 @@ pub enum HostEvent {
     Replied(Disposition),
     Attention(Section, bool),
     RegisterIcon(u16, IconImage),
+    // --- Now tiles and notifications ---
+    Tile(TileRevision, Option<Tile>),
+    Notify {
+        title: Text<MAX_TITLE>,
+        body: Text<MAX_NOTICE>,
+        action: Option<u16>,
+    },
 }
 
 impl Host {
@@ -62,6 +89,7 @@ impl Host {
             next: Number::new(2).unwrap(),
             phase: HostPhase::Starting(until),
             revisions: [None; MAX_SECTIONS],
+            tiles: [None; MAX_TILES],
         }
     }
 
@@ -84,7 +112,7 @@ impl Host {
             return Err(Error::Deadline);
         }
         self.phase = HostPhase::Handshake(Request {
-            section: Section::FIRST,
+            target: Target::Section(Section::FIRST),
             id: INITIALIZE_ID,
             until,
         });
@@ -133,7 +161,35 @@ impl Host {
                 ))
             }
             (HostPhase::Ready { pending: Some(request) }, Route::Activated { section, id, .. })
-                if request.id == id && request.section == section =>
+                if request.id == id && request.target == Target::Section(section) =>
+            {
+                self.phase = HostPhase::Ready { pending: None };
+                Ok(HostEvent::Replied(Disposition::Replied(id)))
+            }
+            // --- Now tiles and notifications ---
+            (HostPhase::FirstView(_) | HostPhase::Ready { .. }, Route::TileView { tile, revision, view }) => {
+                let current = &mut self.tiles[tile.index()];
+                if current.is_some_and(|current| revision <= current) {
+                    return Err(Error::State);
+                }
+                *current = Some(revision);
+                if matches!(self.phase, HostPhase::FirstView(_)) {
+                    self.phase = HostPhase::Ready { pending: None };
+                }
+                Ok(HostEvent::Tile(
+                    TileRevision {
+                        generation,
+                        tile,
+                        number: revision,
+                    },
+                    view,
+                ))
+            }
+            (HostPhase::FirstView(_) | HostPhase::Ready { .. }, Route::Notify { title, body, action }) => {
+                Ok(HostEvent::Notify { title, body, action })
+            }
+            (HostPhase::Ready { pending: Some(request) }, Route::TileActivated { tile, id, .. })
+                if request.id == id && request.target == Target::Tile(tile) =>
             {
                 self.phase = HostPhase::Ready { pending: None };
                 Ok(HostEvent::Replied(Disposition::Replied(id)))
@@ -142,6 +198,7 @@ impl Host {
                 self.phase = HostPhase::Ready { pending: None };
                 Ok(HostEvent::Replied(Disposition::Replied(id)))
             }
+            // --- end Now tiles and notifications ---
             (HostPhase::Ready { .. }, Route::Attention { section, active })
                 if self.revisions[section.index()].is_some() =>
             {
@@ -161,14 +218,48 @@ impl Host {
         now: Tick,
         until: Tick,
     ) -> Result<Option<Message>, Error> {
-        Ok(self.request(observed, now, until)?.map(|(id, revision)| {
-            Message::V01(Route::Activate {
-                section: observed.section,
-                id,
-                revision,
-                action,
-            })
-        }))
+        Ok(self
+            .request(
+                observed.generation,
+                Target::Section(observed.section),
+                observed.number,
+                now,
+                until,
+            )?
+            .map(|(id, revision)| {
+                Message::V01(Route::Activate {
+                    section: observed.section,
+                    id,
+                    revision,
+                    action,
+                })
+            }))
+    }
+
+    /// A click on a Now tile. Replied to with TileActivated.
+    pub fn tile_activate(
+        &mut self,
+        observed: TileRevision,
+        action: u16,
+        now: Tick,
+        until: Tick,
+    ) -> Result<Option<Message>, Error> {
+        Ok(self
+            .request(
+                observed.generation,
+                Target::Tile(observed.tile),
+                observed.number,
+                now,
+                until,
+            )?
+            .map(|(id, revision)| {
+                Message::V01(Route::TileActivate {
+                    tile: observed.tile,
+                    id,
+                    revision,
+                    action,
+                })
+            }))
     }
 
     pub fn scroll(
@@ -179,15 +270,23 @@ impl Host {
         now: Tick,
         until: Tick,
     ) -> Result<Option<Message>, Error> {
-        Ok(self.request(observed, now, until)?.map(|(id, revision)| {
-            Message::V01(Route::Scroll {
-                section: observed.section,
-                id,
-                revision,
-                action,
-                notches,
-            })
-        }))
+        Ok(self
+            .request(
+                observed.generation,
+                Target::Section(observed.section),
+                observed.number,
+                now,
+                until,
+            )?
+            .map(|(id, revision)| {
+                Message::V01(Route::Scroll {
+                    section: observed.section,
+                    id,
+                    revision,
+                    action,
+                    notches,
+                })
+            }))
     }
 
     /// Asks a ready companion to handle a shortcut press by its manifest index.
@@ -204,7 +303,7 @@ impl Host {
         self.next = id.checked_add(1).ok_or(Error::Number)?;
         self.phase = HostPhase::Ready {
             pending: Some(Request {
-                section: Section::FIRST,
+                target: Target::Section(Section::FIRST),
                 id,
                 until,
             }),
@@ -212,10 +311,21 @@ impl Host {
         Ok(Some(Message::V01(Route::Shortcut { id, shortcut })))
     }
 
-    fn request(&mut self, observed: Revision, now: Tick, until: Tick) -> Result<Option<(Number, Number)>, Error> {
+    fn request(
+        &mut self,
+        generation: u64,
+        target: Target,
+        number: Number,
+        now: Tick,
+        until: Tick,
+    ) -> Result<Option<(Number, Number)>, Error> {
+        let current = match target {
+            Target::Section(section) => self.revisions[section.index()],
+            Target::Tile(tile) => self.tiles[tile.index()],
+        };
         if !matches!(self.phase, HostPhase::Ready { pending: None })
-            || observed.generation != self.generation
-            || self.revisions[observed.section.index()] != Some(observed.number)
+            || generation != self.generation
+            || current != Some(number)
         {
             return Ok(None);
         }
@@ -225,13 +335,9 @@ impl Host {
         let id = self.next;
         self.next = id.checked_add(1).ok_or(Error::Number)?;
         self.phase = HostPhase::Ready {
-            pending: Some(Request {
-                section: observed.section,
-                id,
-                until,
-            }),
+            pending: Some(Request { target, id, until }),
         };
-        Ok(Some((id, observed.number)))
+        Ok(Some((id, number)))
     }
 
     /// Close is idempotent. A pending request leaves the machine exactly once.
@@ -264,6 +370,7 @@ enum PluginPhase {
 pub struct Plugin {
     phase: PluginPhase,
     revisions: [Option<Number>; MAX_SECTIONS],
+    tiles: [Option<Number>; MAX_TILES],
 }
 
 #[allow(clippy::large_enum_variant)] // Keeps the protocol usable without an allocator.
@@ -290,6 +397,13 @@ pub enum PluginEvent {
         id: Number,
         shortcut: u8,
     },
+    // --- Now tiles and notifications ---
+    TileActivate {
+        tile: TileIndex,
+        id: Number,
+        action: u16,
+        current: bool,
+    },
 }
 
 impl Plugin {
@@ -297,6 +411,7 @@ impl Plugin {
         Self {
             phase: PluginPhase::Handshake(until),
             revisions: [None; MAX_SECTIONS],
+            tiles: [None; MAX_TILES],
         }
     }
 
@@ -331,7 +446,7 @@ impl Plugin {
                     return Err(Error::State);
                 }
                 self.phase = PluginPhase::Initializing(Request {
-                    section: Section::FIRST,
+                    target: Target::Section(Section::FIRST),
                     id,
                     until: deadline,
                 });
@@ -351,7 +466,11 @@ impl Plugin {
                 }
                 self.phase = PluginPhase::Ready {
                     last: id,
-                    pending: Some(Request { section, id, until }),
+                    pending: Some(Request {
+                        target: Target::Section(section),
+                        id,
+                        until,
+                    }),
                 };
                 let current = self.revisions[section.index()] == Some(target);
                 match notches {
@@ -377,13 +496,42 @@ impl Plugin {
                 self.phase = PluginPhase::Ready {
                     last: id,
                     pending: Some(Request {
-                        section: Section::FIRST,
+                        target: Target::Section(Section::FIRST),
                         id,
                         until,
                     }),
                 };
                 Ok(PluginEvent::Shortcut { id, shortcut })
             }
+            // --- Now tiles and notifications ---
+            (
+                PluginPhase::Ready { last, pending: None },
+                Route::TileActivate {
+                    tile,
+                    id,
+                    revision: target,
+                    action,
+                },
+            ) if id > last && self.tiles[tile.index()].is_some() => {
+                if now >= until {
+                    return Err(Error::Deadline);
+                }
+                self.phase = PluginPhase::Ready {
+                    last: id,
+                    pending: Some(Request {
+                        target: Target::Tile(tile),
+                        id,
+                        until,
+                    }),
+                };
+                Ok(PluginEvent::TileActivate {
+                    tile,
+                    id,
+                    action,
+                    current: self.tiles[tile.index()] == Some(target),
+                })
+            }
+            // --- end Now tiles and notifications ---
             _ => Err(Error::State),
         }
     }
@@ -423,10 +571,9 @@ impl Plugin {
             } => (
                 request,
                 PluginPhase::Ready { last, pending: None },
-                Route::Activated {
-                    section: request.section,
-                    id,
-                    accepted,
+                match request.target {
+                    Target::Section(section) => Route::Activated { section, id, accepted },
+                    Target::Tile(tile) => Route::TileActivated { tile, id, accepted },
                 },
             ),
             _ => return Err(Error::State),
@@ -479,6 +626,35 @@ impl Plugin {
         }
         Ok(Message::V01(Route::RegisterIcon { id, image }))
     }
+
+    // --- Now tiles and notifications ---
+
+    pub fn tile_view(&mut self, tile: TileIndex, view: Option<Tile>) -> Result<Message, Error> {
+        if !matches!(self.phase, PluginPhase::Ready { .. }) {
+            return Err(Error::State);
+        }
+        let current = &mut self.tiles[tile.index()];
+        let revision = match *current {
+            Some(previous) => previous.checked_add(1).ok_or(Error::Number)?,
+            None => Number::MIN,
+        };
+        *current = Some(revision);
+        Ok(Message::V01(Route::TileView { tile, revision, view }))
+    }
+
+    pub fn notify(
+        &self,
+        title: Text<MAX_TITLE>,
+        body: Text<MAX_NOTICE>,
+        action: Option<u16>,
+    ) -> Result<Message, Error> {
+        if !matches!(self.phase, PluginPhase::Ready { .. }) {
+            return Err(Error::State);
+        }
+        Ok(Message::V01(Route::Notify { title, body, action }))
+    }
+
+    // --- end Now tiles and notifications ---
 
     pub fn close(&mut self, now: Tick) -> Option<Disposition> {
         let pending = match self.phase {

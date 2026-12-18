@@ -27,11 +27,20 @@ struct Manifest {
     shortcuts: Vec<shortcuts::Declaration>,
     #[serde(default, rename = "section")]
     sections: Vec<SectionDeclaration>,
+    #[serde(default, rename = "tile")]
+    tiles: Vec<TileDeclaration>,
 }
 
 #[derive(Debug, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct SectionDeclaration {
+    pub(super) id: String,
+    pub(super) name: String,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct TileDeclaration {
     pub(super) id: String,
     pub(super) name: String,
 }
@@ -61,6 +70,7 @@ pub(super) struct Package {
     pub(super) contribution: Result<Contribution, String>,
     compatible: bool,
     sections: Vec<SectionDeclaration>,
+    tiles: Vec<TileDeclaration>,
 }
 
 pub(super) fn parse(text: &str, expected: Id) -> Result<Package, String> {
@@ -84,8 +94,10 @@ pub(super) fn parse(text: &str, expected: Id) -> Result<Package, String> {
     let shortcuts = shortcuts::validate(std::mem::take(&mut manifest.shortcuts))?;
     let compatible = manifest.api == wisp_plugin_api::API;
     let mut sections = std::mem::take(&mut manifest.sections);
+    let mut tiles = std::mem::take(&mut manifest.tiles);
     let contribution = if compatible {
         validate_sections(&mut sections, &manifest, name.as_deref().unwrap_or(expected.as_str()))
+            .and_then(|()| validate_tiles(&mut tiles, &manifest))
             .and_then(|()| parse_contribution(manifest))
     } else {
         Err("unsupported plugin API version".into())
@@ -98,7 +110,31 @@ pub(super) fn parse(text: &str, expected: Id) -> Result<Package, String> {
         contribution,
         compatible,
         sections,
+        tiles,
     })
+}
+
+fn validate_tiles(tiles: &mut Vec<TileDeclaration>, manifest: &Manifest) -> Result<(), String> {
+    if !matches!(manifest.extension, Extension::DockSection) {
+        return if tiles.is_empty() {
+            Ok(())
+        } else {
+            Err("only executable plugins can declare Now tiles".into())
+        };
+    }
+    if tiles.len() > wisp_plugin_api::MAX_TILES {
+        return Err("too many Now tiles".into());
+    }
+    let mut ids = std::collections::BTreeSet::new();
+    for tile in tiles {
+        if !wisp_plugin_api::valid_tile_id(&tile.id) || !ids.insert(&tile.id) {
+            return Err("invalid or duplicate Now tile ID".into());
+        }
+        if tile.name.trim().is_empty() || !valid_display_text(&tile.name, 40) {
+            return Err("Now tile names must be single-line text of at most 40 bytes".into());
+        }
+    }
+    Ok(())
 }
 
 fn validate_sections(sections: &mut Vec<SectionDeclaration>, manifest: &Manifest, name: &str) -> Result<(), String> {
@@ -229,22 +265,27 @@ pub(super) fn package(data: &Path, id: Id) -> Result<Package, String> {
 
 pub(super) struct Executable {
     pub path: PathBuf,
+    pub name: String,
     pub settings: Vec<Setting>,
     pub shortcuts: Vec<Shortcut>,
     pub sections: Vec<SectionDeclaration>,
+    pub tiles: Vec<TileDeclaration>,
 }
 
 pub(super) fn executable(plugins: &Path, id: Id) -> Result<Executable, String> {
     let (folder, package) = read_from_plugins_dir(plugins, id)?;
-    match package.contribution? {
-        Contribution::DockSection { executable } => Ok(Executable {
-            path: child(&folder, &executable, false)?,
-            settings: package.settings,
-            shortcuts: package.shortcuts,
-            sections: package.sections,
-        }),
-        _ => Err("plugin has no executable".into()),
-    }
+    let path = match package.contribution? {
+        Contribution::DockSection { executable } => child(&folder, &executable, false)?,
+        _ => return Err("plugin has no executable".into()),
+    };
+    Ok(Executable {
+        path,
+        name: package.name.unwrap_or_else(|| id.as_str().to_string()),
+        settings: package.settings,
+        shortcuts: package.shortcuts,
+        sections: package.sections,
+        tiles: package.tiles,
+    })
 }
 
 pub(crate) fn create_plugins_dir(data: &Path) -> Result<PathBuf, String> {
@@ -389,6 +430,37 @@ max-length = 32
         ] {
             assert!(parse(&invalid, id).unwrap().contribution.is_err());
         }
+    }
+
+    #[test]
+    fn validates_now_tile_declarations() {
+        let id = Id::parse("stats@wisp").unwrap();
+        let base = "id = 'stats@wisp'\napi = '0.1'\nextension = 'dock-section'\nexecutable = 'stats.exe'";
+        let tile = "\n[[tile]]\nid = 'cpu'\nname = 'CPU'";
+        let package = parse(&format!("{base}{tile}"), id).unwrap();
+        assert!(package.contribution.is_ok());
+        assert_eq!(package.tiles.len(), 1);
+        for invalid in [
+            format!("{base}{tile}{tile}"),
+            format!("{base}{}", tile.replace("cpu", "Cpu")),
+            format!("{base}{}", tile.replace("CPU", " ")),
+            format!(
+                "{base}{}",
+                (0..=wisp_plugin_api::MAX_TILES)
+                    .map(|n| tile.replace("cpu", &format!("cpu-{n}")))
+                    .collect::<String>()
+            ),
+        ] {
+            assert!(parse(&invalid, id).unwrap().contribution.is_err());
+        }
+        let tray = Id::parse("tray@wisp").unwrap();
+        let presenter = "id = 'tray@wisp'\napi = '0.1'\nextension = 'tray-flyout'\npresentation = 'list'";
+        assert!(
+            parse(&format!("{presenter}{tile}"), tray)
+                .unwrap()
+                .contribution
+                .is_err()
+        );
     }
 
     #[test]

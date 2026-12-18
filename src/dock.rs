@@ -1541,6 +1541,38 @@ impl Dock {
             .unwrap_or_default()
     }
 
+    pub(crate) fn plugin_tiles(&self) -> Vec<crate::plugins::TileEntry> {
+        self.state.try_borrow().map(|s| s.plugins.tiles()).unwrap_or_default()
+    }
+
+    pub(crate) fn plugin_icon(
+        &self,
+        plugin: crate::plugins::Id,
+        id: u16,
+    ) -> Option<std::sync::Arc<crate::plugins::Bitmap>> {
+        self.state
+            .try_borrow()
+            .ok()
+            .and_then(|s| s.plugins.icon(plugin, id).cloned())
+    }
+
+    pub(crate) fn plugin_tile_activate(
+        &self,
+        plugin: crate::plugins::Id,
+        tile: wisp_plugin_api::TileIndex,
+        action: u16,
+    ) -> bool {
+        self.state
+            .try_borrow()
+            .is_ok_and(|s| s.plugins.activate_tile(plugin, tile, action))
+    }
+
+    pub(crate) fn plugin_tile_action(&self, plugin: crate::plugins::Id, action: u16) -> bool {
+        self.state
+            .try_borrow()
+            .is_ok_and(|s| s.plugins.activate_tile_action(plugin, action))
+    }
+
     /// Call after index or icon batches.
     pub fn set_apps(&mut self, apps: &[AppEntry], icons: &HashMap<String, Arc<IconPixels>>) {
         // Usually the state is free: update it from the borrowed lists, and
@@ -1640,6 +1672,9 @@ impl Dock {
                     s.plugins.still_icon(id.plugin(), 2, &color);
                     plugins_changed |= s.plugins.show_still(id, view);
                 }
+            }
+            if let Some(tile) = mock::now_tile() {
+                s.plugins.show_still_tile(tile);
             }
             append_plugin_sections(&mut order, s.plugins.sections());
             s.renderer.prune_plugin_assets(&s.plugins);
@@ -4000,6 +4035,17 @@ impl State {
     fn sync_plugins(&mut self) {
         let (changed, layout) = self.plugins.take_updates(self.hwnd);
         self.renderer.prune_plugin_assets(&self.plugins);
+        // The tray icon lives on the launcher's window, which may differ from
+        // this dock's own window.
+        for notice in self.plugins.take_notices() {
+            crate::tray::notify_plugin(
+                self.owner,
+                &notice.name,
+                notice.title.as_str(),
+                notice.body.as_str(),
+                notice.action.map(|action| (notice.plugin, action)),
+            );
+        }
         if !changed && !layout {
             return;
         }

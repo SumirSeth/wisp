@@ -2397,6 +2397,14 @@ impl Launcher {
     /// commands close the launcher. Commands that lose work need a second Enter.
     fn run_command(&mut self, command: Command) {
         match &command {
+            Command::PluginTile { plugin, tile, action } => {
+                let tile = wisp_plugin_api::TileIndex::new(*tile);
+                if let (Some(dock), Some(tile)) = (&self.dock, tile) {
+                    dock.plugin_tile_activate(*plugin, tile, *action);
+                }
+                self.update_surface();
+                return;
+            }
             Command::RadioView(wifi) => {
                 if let Some(index) = self.surface_named(if *wifi { "Wi-Fi" } else { "Bluetooth" }) {
                     self.open_surface(index);
@@ -3515,21 +3523,33 @@ impl Launcher {
         let height = self.window_h();
         let accepts = NOW_SLIDERS.map(|slot| self.accepts_slider(slot));
         let now_height = self.now_height(self.surface.as_ref().and_then(|open| open.parent));
-        let Some(open) = &mut self.surface else {
+        let Some(index) = self.surface.as_ref().map(|open| open.index) else {
             return;
         };
-        let Some(spec) = self.surfaces.specs.get(open.index) else {
+        let has_quick = self
+            .surfaces
+            .specs
+            .get(index)
+            .is_some_and(|spec| spec.parts.iter().any(|part| matches!(part, surface::Part::Quick)));
+        let sound = self.surfaces.specs.get(index).is_some_and(|spec| spec.title == "Sound");
+        let query = self.editor.text().to_string();
+        let mut widgets = if self.radios.wifi.is_some() {
+            self.radios.widgets(&query)
+        } else if let Some(spec) = self.surfaces.specs.get(index) {
+            surface::resolve(spec, &self.command_state, &query)
+        } else {
+            return;
+        };
+        if has_quick && self.radios.wifi.is_none() {
+            self.append_plugin_tiles(&mut widgets, &query);
+        }
+        let Some(open) = &mut self.surface else {
             return;
         };
         let focused = open
             .widgets
             .get(open.focus)
             .map(|w| (w.id.clone(), w.command_at(open.stop).cloned()));
-        let widgets = if self.radios.wifi.is_some() {
-            self.radios.widgets(self.editor.text())
-        } else {
-            surface::resolve(spec, &self.command_state, self.editor.text())
-        };
         if open.live.is_some() {
             for (i, slot) in NOW_SLIDERS.into_iter().enumerate() {
                 let value = |widgets: &[Widget]| {
@@ -3547,7 +3567,7 @@ impl Launcher {
             }
         }
         open.widgets = widgets;
-        if spec.title == "Sound"
+        if sound
             && open
                 .parent
                 .and_then(|index| self.surfaces.specs.get(index))
@@ -3646,17 +3666,126 @@ impl Launcher {
     /// The Now panel's height if `parent`, the surface a submenu opened from,
     /// is Now. Its submenus (Wi-Fi, Bluetooth, Sound) keep that height rather
     /// than the search's row count.
-    fn now_height(&self, parent: Option<usize>) -> Option<f32> {
+    fn now_height(&mut self, parent: Option<usize>) -> Option<f32> {
         parent
             .and_then(|index| self.surfaces.specs.get(index))
             .is_some_and(|spec| spec.parts.iter().any(|part| matches!(part, surface::Part::Quick)))
             .then(|| {
-                let now = surface::quick::widgets(&self.command_state);
+                let now = self.now_widgets("");
                 nav::content_height(&nav::layout(
                     &now,
                     crate::render::surface_width_for(self.launcher_width),
                 ))
             })
+    }
+
+    /// The Now panel's widgets: the built-in grid, then one tile per tile a
+    /// running plugin shows.
+    fn now_widgets(&mut self, filter: &str) -> Vec<Widget> {
+        let mut widgets = surface::quick::widgets(&self.command_state);
+        self.append_plugin_tiles(&mut widgets, filter);
+        widgets
+    }
+
+    /// Adds a widget per Now tile a running plugin shows, keeping those that
+    /// match the surface filter.
+    fn append_plugin_tiles(&mut self, widgets: &mut Vec<Widget>, filter: &str) {
+        let tiles = self.dock.as_ref().map(Dock::plugin_tiles).unwrap_or_default();
+        let filter = filter.trim().to_lowercase();
+        for (slot, entry) in tiles.iter().enumerate() {
+            let Ok(slot) = u8::try_from(slot) else { break };
+            let widget = self.plugin_tile_widget(entry, slot);
+            if widget.matches(&filter) {
+                widgets.push(widget);
+            }
+        }
+    }
+
+    fn plugin_tile_widget(&mut self, entry: &crate::plugins::TileEntry, slot: u8) -> Widget {
+        let tile = &entry.view;
+        let detail = match &tile.state {
+            wisp_plugin_api::TileState::Off => "Off".to_string(),
+            wisp_plugin_api::TileState::On => "On".to_string(),
+            wisp_plugin_api::TileState::Value(value) => value.as_str().to_string(),
+        };
+        let input = match tile.action {
+            Some(action) if tile.enabled => Input::Toggle {
+                on: matches!(tile.state, wisp_plugin_api::TileState::On),
+                command: Command::PluginTile {
+                    plugin: entry.plugin,
+                    tile: entry.index.index() as u8,
+                    action,
+                },
+            },
+            _ => Input::Disabled,
+        };
+        let (icon, glyph) = self.plugin_tile_icon(entry.plugin, tile.icon.as_ref());
+        let mut widget = Widget::new(tile.label.as_str(), detail, glyph, input);
+        widget.id = format!("plugin-tile:{}/{}", entry.plugin.as_str(), entry.index.index());
+        widget.quick = Some(Slot::Plugin(slot));
+        widget.icon = icon;
+        widget
+    }
+
+    fn plugin_tile_icon(
+        &mut self,
+        plugin: crate::plugins::Id,
+        icon: Option<&wisp_plugin_api::Icon>,
+    ) -> (Option<String>, &'static str) {
+        use wisp_plugin_api::Icon;
+        const GENERIC: &str = "\u{E8D6}";
+        match icon {
+            Some(Icon::App(id)) => {
+                let key = self
+                    .icons
+                    .get_key_value(id.as_str())
+                    .map(|(key, _)| key.clone())
+                    .or_else(|| {
+                        self.icons
+                            .keys()
+                            .find(|key| key.eq_ignore_ascii_case(id.as_str()))
+                            .cloned()
+                    });
+                (key, GENERIC)
+            }
+            Some(icon @ (Icon::Custom(id) | Icon::CustomAccent(id))) => {
+                let Some(bitmap) = self.dock.as_ref().and_then(|dock| dock.plugin_icon(plugin, *id)) else {
+                    return (None, GENERIC);
+                };
+                let color = if matches!(icon, Icon::CustomAccent(_)) {
+                    self.palette.accent
+                } else {
+                    self.palette.icon
+                };
+                let tint = [color.r, color.g, color.b].map(|channel| (channel * 255.0).round() as u8);
+                let key = format!(
+                    "plugin:{}:{}:{:x}:{:02x}{:02x}{:02x}",
+                    plugin.as_str(),
+                    id,
+                    bitmap.digest(),
+                    tint[0],
+                    tint[1],
+                    tint[2]
+                );
+                if !self.icons.contains_key(&key) {
+                    self.icons
+                        .insert(key.clone(), std::sync::Arc::new(bitmap.icon_pixels(tint)));
+                }
+                (Some(key), GENERIC)
+            }
+            Some(icon) => (None, crate::plugins::icon_glyph(icon)),
+            None => (None, GENERIC),
+        }
+    }
+
+    /// A notification click names a tile action.
+    fn plugin_tile_action(&mut self, plugin: crate::plugins::Id, action: u16) {
+        if let Some(dock) = &self.dock {
+            dock.plugin_tile_action(plugin, action);
+        }
+        if self.surface.is_some() {
+            self.update_surface();
+        }
     }
 
     fn scroll_surface_to_focus(&mut self) {
@@ -4702,23 +4831,31 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             with_launcher(Launcher::sync_taskbar);
         }
         WM_ENDSESSION if wparam.0 != 0 => taskbar::emergency_restore(),
-        tray::WM_TRAY => match loword(lparam.0 as usize) {
-            event if tray::notification_click(event) => {
-                let _ = launch::update_settings();
+        tray::WM_TRAY => {
+            let event = loword(lparam.0 as usize);
+            match tray::notification_click(event) {
+                tray::Click::Update => {
+                    let _ = launch::update_settings();
+                }
+                tray::Click::Plugin { plugin, action } => {
+                    with_launcher(|l| l.plugin_tile_action(plugin, action));
+                }
+                tray::Click::None => match event {
+                    WM_LBUTTONUP => {
+                        with_launcher(Launcher::show);
+                    }
+                    WM_RBUTTONUP | WM_CONTEXTMENU => {
+                        // Release the launcher borrow before the menu's modal loop handles messages.
+                        let Some(hotkey) = with_launcher(|l| l.registered_hotkey.clone().unwrap_or_default()) else {
+                            return LRESULT(0);
+                        };
+                        let cmd = tray::show_menu(hwnd, &hotkey, system::autostart_enabled());
+                        with_launcher(|l| l.on_tray_command(cmd));
+                    }
+                    _ => {}
+                },
             }
-            WM_LBUTTONUP => {
-                with_launcher(Launcher::show);
-            }
-            WM_RBUTTONUP | WM_CONTEXTMENU => {
-                // Release the launcher borrow before the menu's modal loop handles messages.
-                let Some(hotkey) = with_launcher(|l| l.registered_hotkey.clone().unwrap_or_default()) else {
-                    return LRESULT(0);
-                };
-                let cmd = tray::show_menu(hwnd, &hotkey, system::autostart_enabled());
-                with_launcher(|l| l.on_tray_command(cmd));
-            }
-            _ => {}
-        },
+        }
         // Keep Wisp running after Alt+F4 so the shortcut can reopen the launcher.
         WM_CLOSE => {
             with_launcher(Launcher::hide);

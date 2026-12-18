@@ -18,6 +18,8 @@ pub enum Slot {
     Volume,
     Output,
     Footer(u8),
+    /// A Now tile from a plugin, in the order the host lists them.
+    Plugin(u8),
 }
 
 fn tile(slot: Slot, id: &str, mut widget: Widget) -> Widget {
@@ -220,12 +222,18 @@ pub fn layout(widgets: &[Widget], width: f32) -> Vec<Rect> {
     } else {
         0.0
     };
+    // Plugin tiles take whole rows after the built-in toggles.
+    let plugin_rows = widgets
+        .iter()
+        .filter(|w| matches!(w.quick, Some(Slot::Plugin(_))))
+        .count()
+        .div_ceil(4) as f32;
     let media_h = 2.0 * ROW + gap;
     widgets
         .iter()
         .map(|w| {
             let (x, y, w, h) = match w.quick {
-                Some(Slot::Hint) => (0.0, row(4.0 + below), width - 210.0, 34.0),
+                Some(Slot::Hint) => (0.0, row(4.0 + below + plugin_rows), width - 210.0, 34.0),
                 Some(Slot::Clock) => (0.0, 0.0, width - 150.0, 46.0),
                 Some(Slot::Battery) => (width - 150.0, 0.0, 150.0, 46.0),
                 Some(Slot::Radio(r) | Slot::RadioList(r)) => {
@@ -244,13 +252,24 @@ pub fn layout(widgets: &[Widget], width: f32) -> Vec<Rect> {
                     media_h,
                 ),
                 Some(Slot::Small(c)) => (c as f32 * (col_width(width) + gap), row(2.0), col_width(width), ROW),
+                Some(Slot::Plugin(i)) => (
+                    (i % 4) as f32 * (col_width(width) + gap),
+                    row(3.0 + (i / 4) as f32),
+                    col_width(width),
+                    ROW,
+                ),
                 // As wide as volume, so both sliders and their percents line up;
                 // its card still spans the row.
-                Some(Slot::Brightness) => (0.0, row(3.0), width - 178.0, ROW),
-                Some(Slot::Volume) => (0.0, row(3.0 + below), width - 178.0, ROW),
-                Some(Slot::Output) => (width - 178.0, row(3.0 + below), 178.0, ROW),
-                Some(Slot::Footer(c)) => (width - 5.0 * 40.0 + c as f32 * 40.0, row(4.0 + below), 34.0, 34.0),
-                None => (0.0, row(4.0 + below) + 44.0, width, 44.0),
+                Some(Slot::Brightness) => (0.0, row(3.0 + plugin_rows), width - 178.0, ROW),
+                Some(Slot::Volume) => (0.0, row(3.0 + below + plugin_rows), width - 178.0, ROW),
+                Some(Slot::Output) => (width - 178.0, row(3.0 + below + plugin_rows), 178.0, ROW),
+                Some(Slot::Footer(c)) => (
+                    width - 5.0 * 40.0 + c as f32 * 40.0,
+                    row(4.0 + below + plugin_rows),
+                    34.0,
+                    34.0,
+                ),
+                None => (0.0, row(4.0 + below + plugin_rows) + 44.0, width, 44.0),
             };
             Rect { x, y, w, h }
         })

@@ -154,7 +154,7 @@ pub struct Widget {
 }
 
 impl Widget {
-    fn new(label: impl Into<String>, detail: impl Into<String>, glyph: &'static str, input: Input) -> Self {
+    pub(crate) fn new(label: impl Into<String>, detail: impl Into<String>, glyph: &'static str, input: Input) -> Self {
         let wide = matches!(
             input,
             Input::Slider { .. } | Input::Choice { .. } | Input::Buttons { .. }
@@ -226,7 +226,7 @@ impl Widget {
         }
     }
 
-    fn matches(&self, filter: &str) -> bool {
+    pub(crate) fn matches(&self, filter: &str) -> bool {
         filter.is_empty() || self.label.to_lowercase().contains(filter) || self.detail.to_lowercase().contains(filter)
     }
 }

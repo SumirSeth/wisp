@@ -288,7 +288,8 @@ impl Model for Scenario {
                         PluginEvent::Settings(_)
                         | PluginEvent::Environment(_)
                         | PluginEvent::Scroll { .. }
-                        | PluginEvent::Shortcut { .. } => {
+                        | PluginEvent::Shortcut { .. }
+                        | PluginEvent::TileActivate { .. } => {
                             return None;
                         }
                     });
@@ -317,7 +318,10 @@ impl Model for Scenario {
                         HostEvent::View(revision, _) => state.seen = Some(revision),
                         HostEvent::Replied(outcome) => state.terminal(from, outcome),
                         HostEvent::Initialized => {}
-                        HostEvent::Attention(..) | HostEvent::RegisterIcon(..) => return None,
+                        HostEvent::Attention(..)
+                        | HostEvent::RegisterIcon(..)
+                        | HostEvent::Tile(..)
+                        | HostEvent::Notify { .. } => return None,
                     }
                 }
             }

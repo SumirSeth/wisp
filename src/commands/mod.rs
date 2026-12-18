@@ -109,6 +109,12 @@ pub enum Command {
     Quit,
     /// Opens Wisp's own Settings. The launcher handles it too.
     WispSettings,
+    /// A Now tile click. The launcher sends it to the plugin host.
+    PluginTile {
+        plugin: crate::plugins::Id,
+        tile: u8,
+        action: u16,
+    },
 }
 
 impl Command {
@@ -336,9 +342,11 @@ fn worker(
                             Command::FocusWindow(hwnd) => open_windows::focus(*hwnd),
                             Command::CloseWindow(hwnd) => open_windows::close(*hwnd),
                             Command::Power(power) => power::run(*power),
-                            Command::Quit | Command::WispSettings | Command::RadioView(_) | Command::RadioSelect(_) => {
-                                Ok(())
-                            }
+                            Command::Quit
+                            | Command::WispSettings
+                            | Command::RadioView(_)
+                            | Command::RadioSelect(_)
+                            | Command::PluginTile { .. } => Ok(()),
                         }
                     };
                     if let Err(error) = result {

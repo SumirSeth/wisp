@@ -178,6 +178,35 @@ fn section() -> impl Strategy<Value = Section> {
     (0..MAX_SECTIONS as u8).prop_map(|index| Section::new(index).unwrap())
 }
 
+fn tile_index() -> impl Strategy<Value = TileIndex> {
+    (0..MAX_TILES as u8).prop_map(|index| TileIndex::new(index).unwrap())
+}
+
+fn tile_state() -> impl Strategy<Value = TileState> {
+    prop_oneof![
+        Just(TileState::Off),
+        Just(TileState::On),
+        text().prop_map(TileState::Value)
+    ]
+}
+
+fn tile() -> impl Strategy<Value = Tile> {
+    (
+        proptest::option::of(icon()),
+        text(),
+        tile_state(),
+        proptest::option::of(any::<u16>()),
+        any::<bool>(),
+    )
+        .prop_map(|(icon, label, state, action, enabled)| Tile {
+            icon,
+            label,
+            state,
+            action,
+            enabled,
+        })
+}
+
 fn icon_image() -> impl Strategy<Value = IconImage> {
     (1..=MAX_ICON_SIDE, any::<bool>()).prop_flat_map(|(side, color)| {
         proptest::collection::vec(any::<[u8; 4]>(), side * side).prop_map(move |pixels| {
@@ -255,6 +284,27 @@ fn route() -> impl Strategy<Value = Route> {
         (section(), any::<bool>()).prop_map(|(section, active)| Route::Attention { section, active }),
         (number(), any::<u8>()).prop_map(|(id, shortcut)| Route::Shortcut { id, shortcut }),
         number().prop_map(|id| Route::ShortcutDone { id }),
+        (tile_index(), number(), proptest::option::of(tile())).prop_map(|(tile, revision, view)| Route::TileView {
+            tile,
+            revision,
+            view
+        }),
+        (tile_index(), number(), number(), any::<u16>()).prop_map(|(tile, id, revision, action)| Route::TileActivate {
+            tile,
+            id,
+            revision,
+            action
+        }),
+        (tile_index(), number(), any::<bool>()).prop_map(|(tile, id, accepted)| Route::TileActivated {
+            tile,
+            id,
+            accepted
+        }),
+        (text(), text(), proptest::option::of(any::<u16>())).prop_map(|(title, body, action)| Route::Notify {
+            title,
+            body,
+            action
+        }),
     ]
 }
 
@@ -654,7 +704,7 @@ fn richer_setting_kinds_and_shortcuts_have_bounded_routes() {
         assert_eq!(decode(&frame[..len]), Ok(message));
         frame[HEADER + 2..HEADER + 10].fill(0);
         assert_eq!(decode(&frame[..len]), Err(Error::Number));
-        frame[HEADER + 1] = 13;
+        frame[HEADER + 1] = 17;
         assert_eq!(decode(&frame[..len]), Err(Error::Tag));
     }
 }
@@ -690,6 +740,74 @@ fn shortcut_uses_the_pending_request() {
         host.shortcut(3, 9, 10),
         Ok(Some(Message::V01(Route::Shortcut { shortcut: 3, .. })))
     ));
+}
+
+#[test]
+fn tiles_and_notices_have_bounded_routes() {
+    let mut frame = [0; HEADER + MAX_FRAME];
+    let message = Message::V01(Route::TileView {
+        tile: TileIndex::FIRST,
+        revision: Number::MIN,
+        view: None,
+    });
+    let len = encode(&message, &mut frame).unwrap();
+    assert_eq!(len, HEADER + 12);
+    assert_eq!(frame[HEADER..HEADER + 2], [1, 13]);
+    assert_eq!(decode(&frame[..len]), Ok(message));
+    frame[HEADER + 2] = MAX_TILES as u8;
+    assert_eq!(decode(&frame[..len]), Err(Error::Count));
+    frame[HEADER + 2] = 0;
+
+    let tile = Tile {
+        icon: None,
+        label: Text::new("A").unwrap(),
+        state: TileState::Off,
+        action: None,
+        enabled: true,
+    };
+    let message = Message::V01(Route::TileView {
+        tile: TileIndex::FIRST,
+        revision: Number::MIN,
+        view: Some(tile),
+    });
+    let len = encode(&message, &mut frame).unwrap();
+    assert_eq!(decode(&frame[..len]), Ok(message));
+    let state = HEADER + 1 + 1 + 1 + 8 + 1 + 1 + 2 + 1;
+    assert_eq!(frame[state], 0);
+    frame[state] = 3;
+    assert_eq!(decode(&frame[..len]), Err(Error::Tag));
+    frame[state] = 0;
+    frame[len - 1] = 2;
+    assert_eq!(decode(&frame[..len]), Err(Error::Tag));
+
+    let message = Message::V01(Route::Notify {
+        title: Text::new("Timer").unwrap(),
+        body: Text::new("Time is up").unwrap(),
+        action: Some(2),
+    });
+    let len = encode(&message, &mut frame).unwrap();
+    assert_eq!(frame[HEADER..HEADER + 2], [1, 16]);
+    assert_eq!(decode(&frame[..len]), Ok(message));
+    frame[len - 3] = 2;
+    assert_eq!(decode(&frame[..len]), Err(Error::Tag));
+
+    let activate = Message::V01(Route::TileActivate {
+        tile: TileIndex::FIRST,
+        id: Number::MIN,
+        revision: Number::MIN,
+        action: 9,
+    });
+    let len = encode(&activate, &mut frame).unwrap();
+    assert_eq!(len, HEADER + 21);
+    assert_eq!(decode(&frame[..len]), Ok(activate));
+    let activated = Message::V01(Route::TileActivated {
+        tile: TileIndex::FIRST,
+        id: Number::MIN,
+        accepted: true,
+    });
+    let len = encode(&activated, &mut frame).unwrap();
+    assert_eq!(len, HEADER + 12);
+    assert_eq!(decode(&frame[..len]), Ok(activated));
 }
 
 #[test]
@@ -739,6 +857,47 @@ fn scroll_uses_the_pending_request_and_attention_is_independent() {
         Ok(HostEvent::Attention(Section::FIRST, false))
     ));
     assert!(host.close(7).is_none());
+}
+
+#[test]
+fn tile_activation_uses_the_pending_request() {
+    use wisp_plugin_api::lifecycle::{Disposition, Host, HostEvent, Plugin, PluginEvent};
+    let mut host = Host::starting(7, 10);
+    let mut plugin = Plugin::connected(10);
+    let init = host.connected(0, PluginId::parse("test@wisp").unwrap()).unwrap();
+    let PluginEvent::Initialize(id) = plugin.received(1, 10, "test@wisp", init).unwrap() else {
+        panic!("expected initialize");
+    };
+    let reply = plugin.reply(1, id, true).unwrap();
+    assert!(matches!(host.received(7, 2, reply), Ok(HostEvent::Initialized)));
+    let tile = Tile {
+        icon: Some(Icon::Timer),
+        label: Text::new("Timer").unwrap(),
+        state: TileState::On,
+        action: Some(4),
+        enabled: true,
+    };
+    let view = plugin.tile_view(TileIndex::FIRST, Some(tile.clone())).unwrap();
+    let HostEvent::Tile(revision, Some(shown)) = host.received(7, 3, view).unwrap() else {
+        panic!("expected tile view");
+    };
+    assert_eq!((shown, revision.tile), (tile, TileIndex::FIRST));
+    let click = host.tile_activate(revision, 4, 4, 10).unwrap().unwrap();
+    let PluginEvent::TileActivate {
+        tile,
+        id,
+        action,
+        current,
+    } = plugin.received(5, 10, "test@wisp", click).unwrap()
+    else {
+        panic!("expected tile activate");
+    };
+    assert_eq!((tile, action, current), (TileIndex::FIRST, 4, true));
+    let reply = plugin.reply(6, id, true).unwrap();
+    assert!(matches!(
+        host.received(7, 7, reply),
+        Ok(HostEvent::Replied(Disposition::Replied(actual))) if actual == id
+    ));
 }
 
 #[test]

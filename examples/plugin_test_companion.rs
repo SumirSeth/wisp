@@ -7,7 +7,7 @@ use std::fs::OpenOptions;
 use std::io;
 use std::os::windows::fs::OpenOptionsExt;
 use wisp_plugin_api::{
-    Action, Button, Buttons, DockView, Menu, Text,
+    Action, Button, Buttons, DockView, Menu, Text, Tile, TileIndex, TileState,
     lifecycle::{Plugin, PluginEvent},
 };
 
@@ -41,6 +41,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     })?;
     let view = DockView::new(Text::new("Fixture playing")?, buttons, Menu::default())?;
     framing::write_message(&protocol.view(Some(view))?, &mut pipe)?;
+    let mut on = false;
+    let tile = |on: bool| -> Result<Tile, wisp_plugin_api::Error> {
+        let mut tile = Tile::new(Text::new("Fixture tile")?);
+        tile.state = if on { TileState::On } else { TileState::Off };
+        tile.action = Some(5);
+        Ok(tile)
+    };
+    framing::write_message(&protocol.tile_view(TileIndex::FIRST, Some(tile(on)?))?, &mut pipe)?;
+    // Four at once: the host's burst is three, so the fourth is dropped.
+    for title in ["Fixture 1", "Fixture 2", "Fixture 3", "Fixture 4"] {
+        framing::write_message(
+            &protocol.notify(Text::new(title)?, Text::new("A tile is ready")?, Some(5))?,
+            &mut pipe,
+        )?;
+    }
     loop {
         let command = match framing::read_message(&mut pipe) {
             Ok(message) => message,
@@ -51,6 +66,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             PluginEvent::Activate {
                 id, action, current, ..
             } => (id, action, current),
+            PluginEvent::TileActivate {
+                id, action, current, ..
+            } => {
+                tile_reply(&mut protocol, &mut on, id, current, action, &mut pipe)?;
+                continue;
+            }
             PluginEvent::Environment(_) => continue,
             _ => return Err("expected activate".into()),
         };
@@ -66,5 +87,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         framing::write_message(&protocol.reply(0, id, current)?, &mut pipe)?;
     }
+    Ok(())
+}
+
+fn tile_reply(
+    protocol: &mut Plugin,
+    on: &mut bool,
+    id: wisp_plugin_api::Number,
+    current: bool,
+    action: u16,
+    pipe: &mut std::fs::File,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if current && action == 5 {
+        *on = !*on;
+    }
+    framing::write_message(&protocol.reply(0, id, current)?, &mut *pipe)?;
+    let mut tile = Tile::new(Text::new("Fixture tile")?);
+    tile.state = if *on { TileState::On } else { TileState::Off };
+    tile.action = Some(5);
+    framing::write_message(&protocol.tile_view(TileIndex::FIRST, Some(tile))?, &mut *pipe)?;
     Ok(())
 }
