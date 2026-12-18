@@ -1,4 +1,6 @@
-use crate::{DockView, Error, Message, Number, PluginId, Route, Settings};
+use core::num::NonZeroI16;
+
+use crate::{DockView, Error, Message, Number, PluginId, Route, Route02, Settings, Version};
 
 pub type Tick = u64;
 
@@ -34,6 +36,7 @@ enum HostPhase {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Host {
+    version: Version,
     generation: u64,
     next: Number,
     phase: HostPhase,
@@ -44,11 +47,17 @@ pub enum HostEvent {
     Initialized,
     View(Revision, Option<DockView>),
     Replied(Disposition),
+    Attention(bool),
 }
 
 impl Host {
     pub fn starting(generation: u64, until: Tick) -> Self {
+        Self::starting_with(Version::V01, generation, until)
+    }
+
+    pub fn starting_with(version: Version, generation: u64, until: Tick) -> Self {
         Self {
+            version,
             generation,
             next: Number::new(2).unwrap(),
             phase: HostPhase::Starting(until),
@@ -77,7 +86,7 @@ impl Host {
             id: INITIALIZE_ID,
             until,
         });
-        Ok(Message::V01(Route::Initialize {
+        Ok(self.version.message(Route::Initialize {
             id: INITIALIZE_ID,
             plugin,
         }))
@@ -90,7 +99,18 @@ impl Host {
         if self.deadline().is_some_and(|until| now >= until) {
             return Err(Error::Deadline);
         }
-        let Message::V01(route) = message;
+        let route = match (self.version, message) {
+            (Version::V01, Message::V01(route)) | (Version::V02, Message::V02(Route02::Common(route))) => route,
+            (Version::V02, Message::V02(Route02::Attention { active })) => {
+                return if matches!(self.phase, HostPhase::Ready { .. }) {
+                    Ok(HostEvent::Attention(active))
+                } else {
+                    Err(Error::State)
+                };
+            }
+            (Version::V02, Message::V02(Route02::Scroll { .. })) => return Err(Error::State),
+            _ => return Err(Error::Version),
+        };
         match (self.phase, route) {
             (HostPhase::Handshake(request), Route::Initialized { id }) if request.id == id => {
                 self.phase = HostPhase::FirstView(request.until);
@@ -149,6 +169,40 @@ impl Host {
         now: Tick,
         until: Tick,
     ) -> Result<Option<Message>, Error> {
+        let version = self.version;
+        self.request(observed, now, until, |id, revision| {
+            version.message(Route::Activate { id, revision, action })
+        })
+    }
+
+    pub fn scroll(
+        &mut self,
+        observed: Revision,
+        action: u16,
+        notches: NonZeroI16,
+        now: Tick,
+        until: Tick,
+    ) -> Result<Option<Message>, Error> {
+        if self.version != Version::V02 {
+            return Err(Error::Version);
+        }
+        self.request(observed, now, until, |id, revision| {
+            Message::V02(Route02::Scroll {
+                id,
+                revision,
+                action,
+                notches,
+            })
+        })
+    }
+
+    fn request(
+        &mut self,
+        observed: Revision,
+        now: Tick,
+        until: Tick,
+        message: impl FnOnce(Number, Number) -> Message,
+    ) -> Result<Option<Message>, Error> {
         let HostPhase::Ready {
             revision,
             pending: None,
@@ -173,7 +227,7 @@ impl Host {
             revision,
             pending: Some(Request { id, until }),
         };
-        Ok(Some(Message::V01(Route::Activate { id, revision, action })))
+        Ok(Some(message(id, revision)))
     }
 
     /// Close is idempotent. A pending request leaves the machine exactly once.
@@ -208,6 +262,7 @@ enum PluginPhase {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Plugin {
+    version: Version,
     phase: PluginPhase,
 }
 
@@ -215,18 +270,46 @@ pub struct Plugin {
 pub enum PluginEvent {
     Initialize(Number),
     Settings(Settings),
-    Activate { id: Number, action: u16, current: bool },
+    Activate {
+        id: Number,
+        action: u16,
+        current: bool,
+    },
+    Scroll {
+        id: Number,
+        action: u16,
+        notches: NonZeroI16,
+        current: bool,
+    },
 }
 
 impl Plugin {
     pub fn connected(until: Tick) -> Self {
+        Self::connected_with(Version::V01, until)
+    }
+
+    pub fn connected_with(version: Version, until: Tick) -> Self {
         Self {
+            version,
             phase: PluginPhase::Handshake(until),
         }
     }
 
     pub fn received(&mut self, now: Tick, until: Tick, expected: &str, message: Message) -> Result<PluginEvent, Error> {
-        let Message::V01(route) = message;
+        let (route, notches) = match (self.version, message) {
+            (Version::V01, Message::V01(route)) | (Version::V02, Message::V02(Route02::Common(route))) => (route, None),
+            (
+                Version::V02,
+                Message::V02(Route02::Scroll {
+                    id,
+                    revision,
+                    action,
+                    notches,
+                }),
+            ) => (Route::Activate { id, revision, action }, Some(notches)),
+            (Version::V02, Message::V02(Route02::Attention { .. })) => return Err(Error::State),
+            _ => return Err(Error::Version),
+        };
         match (self.phase, route) {
             (PluginPhase::Ready { .. }, Route::Settings(settings)) => Ok(PluginEvent::Settings(settings)),
             (PluginPhase::Handshake(deadline), Route::Initialize { id, plugin }) => {
@@ -259,11 +342,16 @@ impl Plugin {
                     revision: Some(revision),
                     pending: Some(Request { id, until }),
                 };
-                Ok(PluginEvent::Activate {
-                    id,
-                    action,
-                    current: target == revision,
-                })
+                let current = target == revision;
+                match notches {
+                    Some(notches) => Ok(PluginEvent::Scroll {
+                        id,
+                        action,
+                        notches,
+                        current,
+                    }),
+                    None => Ok(PluginEvent::Activate { id, action, current }),
+                }
             }
             _ => Err(Error::State),
         }
@@ -302,7 +390,7 @@ impl Plugin {
             return Err(Error::State);
         }
         self.phase = next;
-        Ok(Message::V01(message))
+        Ok(self.version.message(message))
     }
 
     pub fn view(&mut self, view: Option<DockView>) -> Result<Message, Error> {
@@ -323,7 +411,17 @@ impl Plugin {
             revision: Some(revision),
             pending,
         };
-        Ok(Message::V01(Route::DockView { revision, view }))
+        Ok(self.version.message(Route::DockView { revision, view }))
+    }
+
+    pub fn attention(&self, active: bool) -> Result<Message, Error> {
+        if self.version != Version::V02 {
+            return Err(Error::Version);
+        }
+        if !matches!(self.phase, PluginPhase::Ready { revision: Some(_), .. }) {
+            return Err(Error::State);
+        }
+        Ok(Message::V02(Route02::Attention { active }))
     }
 
     pub fn close(&mut self, now: Tick) -> Option<Disposition> {

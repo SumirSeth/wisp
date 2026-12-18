@@ -18,8 +18,7 @@ fn number() -> Number {
     Number::new(value).unwrap()
 }
 
-fn round_trip<const N: usize>(route: Route) {
-    let message = Message::V01(route);
+fn round_trip<const N: usize>(message: Message) {
     let mut output = [0; N];
     let len = encode(&message, &mut output).ok().unwrap();
     assert!(len == N);
@@ -30,26 +29,48 @@ fn round_trip<const N: usize>(route: Route) {
 #[kani::proof]
 #[kani::unwind(12)]
 fn initialized_round_trip() {
-    round_trip::<14>(Route::Initialized { id: number() });
+    round_trip::<14>(Message::V01(Route::Initialized { id: number() }));
 }
 
 #[kani::proof]
 #[kani::unwind(12)]
 fn activate_round_trip() {
-    round_trip::<24>(Route::Activate {
+    round_trip::<24>(Message::V01(Route::Activate {
         id: number(),
         revision: number(),
         action: kani::any(),
-    });
+    }));
 }
 
 #[kani::proof]
 #[kani::unwind(12)]
 fn activated_round_trip() {
-    round_trip::<15>(Route::Activated {
+    round_trip::<15>(Message::V01(Route::Activated {
         id: number(),
         accepted: kani::any(),
-    });
+    }));
+}
+
+#[kani::proof]
+#[kani::unwind(12)]
+fn scroll_round_trip() {
+    let steps: i16 = kani::any();
+    kani::assume(steps != 0);
+    round_trip::<26>(Message::V02(Route02::Scroll {
+        id: number(),
+        revision: number(),
+        action: kani::any(),
+        notches: core::num::NonZeroI16::new(steps).unwrap(),
+    }));
+}
+
+#[kani::proof]
+#[kani::unwind(12)]
+fn attention_round_trip() {
+    let active: bool = kani::any();
+    round_trip::<7>(Message::V02(Route02::Attention { active }));
+    let old = [3, 0, 0, 0, 1, 8, u8::from(active)];
+    assert!(matches!(decode(&old), Err(Error::Tag)));
 }
 
 #[kani::proof]

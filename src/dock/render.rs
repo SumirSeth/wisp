@@ -1,6 +1,6 @@
 //! Small Direct2D renderer, separate from the launcher's renderer.
 
-use super::calendar::{Card, Countdown};
+use super::calendar::Card;
 use super::logic::Part;
 use super::status::Status;
 use super::tray::Shown;
@@ -194,19 +194,6 @@ pub struct Frame<'a> {
     pub(super) tray_exits: &'a [TrayExit],
     pub inline: &'a [usize],
     pub flyout_open: bool,
-    /// A running focus timer, which the clock shows in place of the time.
-    pub focus: Option<Focus>,
-}
-
-/// The focus timer as the clock shows it.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Focus {
-    /// The time left, drawn as "24:12".
-    pub left: Countdown,
-    /// How much of the timer is left, 1 to 0.
-    pub fraction: f32,
-    /// The timer just ended: the clock lights up for a moment.
-    pub done: bool,
 }
 
 /// The notification-area flyout.
@@ -546,7 +533,7 @@ impl Renderer {
     pub fn measure_card(card: &Card) -> (f32, f32) {
         let rows = card.days.len().div_ceil(7) as f32;
         let mut height = CARD_PAD + CARD_TITLE + CARD_GAP + CARD_HEAD + rows * CARD_CELL.1;
-        let lines = card.zones.len() + usize::from(card.timer.is_some());
+        let lines = card.zones.len();
         if lines > 0 {
             height += 2.0 * CARD_RULE_GAP - 2.0 + lines as f32 * CARD_LINE;
         }
@@ -627,7 +614,6 @@ impl Renderer {
                     .zones
                     .iter()
                     .map(|(city, time, offset)| (city.as_str(), format!("{time}  {offset}")))
-                    .chain(card.timer.iter().map(|(name, end)| (name.as_str(), end.to_string())))
                     .collect();
                 if !lines.is_empty() {
                     y += CARD_RULE_GAP;
@@ -1596,7 +1582,7 @@ fn text(
 }
 
 /// A few characters formatted where they are drawn, without the heap: a
-/// percentage, a countdown, a tile's initial. Anything past its room is cut.
+/// percentage or a tile's initial. Anything past its room is cut.
 #[derive(Default)]
 struct Short {
     bytes: [u8; 24],
@@ -1686,6 +1672,17 @@ fn draw_plugin_button(
             );
         }
     }
+    if let Icon::Label(label) = &button.icon {
+        unsafe { target.brush.SetColor(&frame.palette.accent) };
+        text(
+            &target.rt,
+            &target.brush,
+            &formats.value,
+            label.as_str(),
+            rect(left, top, right, bottom),
+        );
+        return Ok(());
+    }
     // Filled play and pause, as in the Windows media controls.
     let glyph = match &button.icon {
         Icon::Music | Icon::App(_) => "\u{E8D6}",
@@ -1693,6 +1690,8 @@ fn draw_plugin_button(
         Icon::Pause => "\u{F8AE}",
         Icon::Previous => "\u{F8AC}",
         Icon::Next => "\u{F8AD}",
+        Icon::Timer => TIMER_GLYPH,
+        Icon::Label(_) => unreachable!(),
     };
     // A button the app does not allow right now stays in place, dimmed.
     let color = if button.action.is_some() {
@@ -1713,6 +1712,8 @@ fn draw_plugin_button(
     );
     Ok(())
 }
+
+const TIMER_GLYPH: &str = "\u{E916}";
 
 /// A plugin's card: its image, then a title over a quieter second line. Down
 /// a side only the image fits.
@@ -1771,7 +1772,12 @@ fn draw_plugin_card(
             draw_app_bitmap(target, Some(key), pixels, icon, 1.0)?;
         } else {
             unsafe { target.brush.SetColor(&p.icon) };
-            text(&target.rt, &target.brush, &formats.chevron, "\u{E8D6}", area);
+            let glyph = if view.body.timer_card_icon() {
+                TIMER_GLYPH
+            } else {
+                "\u{E8D6}"
+            };
+            text(&target.rt, &target.brush, &formats.chevron, glyph, area);
         }
     }
     if frame.edge.vertical() {
@@ -1991,6 +1997,9 @@ fn draw_status(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
                 let Some(view) = frame.plugins.view(id) else {
                     continue;
                 };
+                if frame.plugins.attention(id) {
+                    tile(target, frame, left, right, &attention_tile_color(p, 1.0, 1.0));
+                }
                 let card = usize::from(view.body.card.is_some());
                 match (&view.body.card, usize::from(index)) {
                     (Some(card), 0) => draw_plugin_card(target, formats, frame, id, view, card, left, right)?,
@@ -2146,47 +2155,17 @@ fn draw_status(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
                     }
                 }
                 Part::Clock => {
-                    let focus = frame.focus.as_ref();
-                    if focus.is_some_and(|focus| focus.done) {
-                        tile(target, frame, left, right, &attention_tile_color(p, 1.0, 1.0));
-                    }
-                    let shown = focus.filter(|focus| !focus.done);
-                    brush.SetColor(if shown.is_some() { &p.accent } else { &p.text });
-                    let countdown = shown.map(|focus| Short::new(format_args!("{}", focus.left)));
-                    let time = countdown.as_ref().map_or(status.time.as_str(), Short::as_str);
+                    brush.SetColor(&p.text);
                     if frame.edge.vertical()
                         && let Some(side_time) = formats.side_time.get()
                     {
-                        // The side dock keeps only the time, centered in its
-                        // thin band; clicking it opens Notifications instead.
+                        // The side dock keeps only the time, centered in its thin band.
                         let area = rect(left, 14.0 * frame.layout_scale, right, 42.0 * frame.layout_scale);
-                        text(rt, brush, side_time, time, area);
-                    } else if let Some(focus) = shown {
-                        text(rt, brush, &formats.time, time, upper);
-                        // A line under the countdown that shrinks to nothing.
-                        let scale = frame.layout_scale;
-                        let middle = (left + right) / 2.0;
-                        let half = 23.0 * scale;
-                        let thick = frame.snap(2.0 * scale).max(frame.hairline());
-                        let top = frame.snap((lower.top + lower.bottom) / 2.0 - thick / 2.0);
-                        let track = rect(frame.snap(middle - half), top, frame.snap(middle + half), top + thick);
-                        brush.SetColor(&D2D1_COLOR_F { a: 0.16, ..p.text });
-                        rt.FillRoundedRectangle(&rounded(track, thick / 2.0), brush);
-                        let end = track.left + (track.right - track.left) * focus.fraction.clamp(0.0, 1.0);
-                        brush.SetColor(&p.accent);
-                        rt.FillRoundedRectangle(
-                            &rounded(rect(track.left, track.top, end, track.bottom), thick / 2.0),
-                            brush,
-                        );
+                        text(rt, brush, side_time, &status.time, area);
                     } else {
-                        text(rt, brush, &formats.time, time, upper);
+                        text(rt, brush, &formats.time, &status.time, upper);
                         brush.SetColor(&p.subtext);
-                        let date = if focus.is_some() {
-                            "Time's up"
-                        } else {
-                            status.date.as_str()
-                        };
-                        text(rt, brush, &formats.value, date, lower);
+                        text(rt, brush, &formats.value, &status.date, lower);
                     }
                 }
                 Part::Chevron | Part::Tray(_) | Part::Plugin(..) => {}
@@ -2265,8 +2244,6 @@ mod own_width_tests {
     #[test]
     fn short_text_is_formatted_in_place_and_cut_at_a_whole_character() {
         assert_eq!(Short::new(format_args!("{}%", 100)).as_str(), "100%");
-        assert_eq!(Short::new(format_args!("{}", Countdown(3900))).as_str(), "1:05:00");
-        assert_eq!(Short::new(format_args!("{}", Countdown(u64::MAX))).as_str().len(), 22);
         // One lowercase letter can become two capitals.
         for (name, shown) in [("wisp", "W"), ("\u{E9}clair", "\u{C9}"), ("\u{DF}eta", "SS"), ("", "?")] {
             assert_eq!(initial(name).as_str(), shown);

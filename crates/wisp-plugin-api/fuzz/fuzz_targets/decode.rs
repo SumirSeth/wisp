@@ -13,6 +13,11 @@ fuzz_target!(|input: &[u8]| {
         let len = HEADER + input.len();
         frame[HEADER..len].copy_from_slice(input);
         check(&frame[..len]);
+        // Exercise both version tables with the same mutated route and body.
+        for version in [1, 2] {
+            frame[HEADER] = version;
+            check(&frame[..len]);
+        }
     }
 });
 

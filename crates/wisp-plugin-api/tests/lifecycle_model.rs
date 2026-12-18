@@ -40,7 +40,9 @@ impl Packet {
     }
 
     fn from_wire(message: Message) -> Self {
-        let Message::V01(route) = message;
+        let Message::V01(route) = message else {
+            panic!("unexpected fixture version")
+        };
         match route {
             Route::Initialize { id, .. } => Self::Init(id),
             Route::Initialized { id } => Self::InitAck(id),
@@ -267,7 +269,7 @@ impl Model for Scenario {
                     let event = plugin.received(state.now, state.now + 2, ID, packet.wire()).unwrap();
                     state.reply = Some(match event {
                         PluginEvent::Initialize(id) | PluginEvent::Activate { id, .. } => id,
-                        PluginEvent::Settings(_) => return None,
+                        PluginEvent::Settings(_) | PluginEvent::Scroll { .. } => return None,
                     });
                 }
             }
@@ -294,6 +296,7 @@ impl Model for Scenario {
                         HostEvent::View(revision, _) => state.seen = Some(revision),
                         HostEvent::Replied(outcome) => state.terminal(from, outcome),
                         HostEvent::Initialized => {}
+                        HostEvent::Attention(_) => return None,
                     }
                 }
             }

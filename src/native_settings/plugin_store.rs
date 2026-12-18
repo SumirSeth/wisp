@@ -650,9 +650,9 @@ pub(super) fn fixture_index() -> Result<Index, String> {
             Some("https://example.invalid/media"),
         ),
         offer(
-            "focus@wisp",
-            "Focus timer",
-            "Start a focus session from the dock.",
+            "color-picker@wisp",
+            "Color Picker",
+            "Pick a color from the dock.",
             "Wisp",
             Channel::Official,
             true,

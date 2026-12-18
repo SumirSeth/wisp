@@ -1043,7 +1043,13 @@ impl Launcher {
         // A bottom launcher draws the dock inside itself. Down a side it does
         // too, wherever `position` puts the results, so it can grow from there.
         let shared = self.config.position == Position::Bottom || side;
-        if self.dock.as_ref().is_some_and(|d| d.shared() != shared) {
+        let mut plugins = None;
+        if let Some(dock) = &mut self.dock
+            && dock.shared() != shared
+        {
+            if self.config.dock {
+                plugins = Some(dock.take_plugins());
+            }
             self.drop_dock();
         }
         if !self.config.dock {
@@ -1057,7 +1063,12 @@ impl Launcher {
             } else {
                 Dock::new(self.hwnd)
             } {
-                Ok(dock) => self.dock = Some(dock),
+                Ok(mut dock) => {
+                    if let Some(plugins) = plugins {
+                        dock.restore_plugins(plugins);
+                    }
+                    self.dock = Some(dock);
+                }
                 Err(e) => {
                     tray::notify(self.hwnd, "Could not show the dock", &e.message(), true);
                     return;

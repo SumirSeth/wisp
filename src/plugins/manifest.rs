@@ -46,7 +46,7 @@ pub(super) struct Package {
     name: Option<String>,
     description: Option<String>,
     pub(super) contribution: Result<Contribution, String>,
-    compatible: bool,
+    version: Option<wisp_plugin_api::Version>,
 }
 
 fn parse(text: &str, expected: Id) -> Result<Package, String> {
@@ -67,8 +67,8 @@ fn parse(text: &str, expected: Id) -> Result<Package, String> {
     let name = manifest.name.take().filter(|name| !name.trim().is_empty());
     let description = manifest.description.take();
     let settings = settings::validate(std::mem::take(&mut manifest.settings))?;
-    let compatible = manifest.api == wisp_plugin_api::API;
-    let contribution = if compatible {
+    let version = wisp_plugin_api::Version::parse(&manifest.api);
+    let contribution = if version.is_some() {
         parse_contribution(manifest)
     } else {
         Err("unsupported plugin API version".into())
@@ -78,7 +78,7 @@ fn parse(text: &str, expected: Id) -> Result<Package, String> {
         name,
         description,
         contribution,
-        compatible,
+        version,
     })
 }
 
@@ -178,10 +178,20 @@ pub(super) fn package(data: &Path, id: Id) -> Result<Package, String> {
     read(data, id).map(|(_, package)| package)
 }
 
-pub(super) fn executable(plugins: &Path, id: Id) -> Result<(PathBuf, Vec<Setting>), String> {
+pub(super) struct Companion {
+    pub path: PathBuf,
+    pub settings: Vec<Setting>,
+    pub version: wisp_plugin_api::Version,
+}
+
+pub(super) fn executable(plugins: &Path, id: Id) -> Result<Companion, String> {
     let (folder, package) = read_from_plugins_dir(plugins, id)?;
     match package.contribution? {
-        Contribution::DockSection { executable } => Ok((child(&folder, &executable, false)?, package.settings)),
+        Contribution::DockSection { executable } => Ok(Companion {
+            path: child(&folder, &executable, false)?,
+            settings: package.settings,
+            version: package.version.expect("compatible contribution"),
+        }),
         _ => Err("plugin has no executable".into()),
     }
 }
@@ -238,7 +248,7 @@ pub(crate) fn installed(data: &Path) -> BTreeMap<String, InstalledPackage> {
             if package.contribution.is_ok() {
                 row.settings = package.settings;
             }
-            row.status = if !package.compatible {
+            row.status = if package.version.is_none() {
                 Some(Status::Incompatible)
             } else {
                 match package.contribution {

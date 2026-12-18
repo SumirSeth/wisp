@@ -1,3 +1,4 @@
+use core::num::NonZeroI16;
 use proptest::prelude::*;
 use wisp_plugin_api::*;
 
@@ -106,12 +107,14 @@ fn route() -> impl Strategy<Value = Route> {
 proptest! {
     #[test]
     fn versioned_messages_round_trip(route in route()) {
-        let message = Message::V01(route);
-        let mut bytes = [0; HEADER + MAX_FRAME];
-        let len = encode(&message, &mut bytes).unwrap();
-        prop_assert_eq!(&decode(&bytes[..len]).unwrap(), &message);
-        prop_assert!(decode(&bytes[..len - 1]).is_err());
-        prop_assert!(encode(&message, &mut bytes[..len - 1]).is_err());
+        for version in [Version::V01, Version::V02] {
+            let message = version.message(route.clone());
+            let mut bytes = [0; HEADER + MAX_FRAME];
+            let len = encode(&message, &mut bytes).unwrap();
+            prop_assert_eq!(&decode(&bytes[..len]).unwrap(), &message);
+            prop_assert!(decode(&bytes[..len - 1]).is_err());
+            prop_assert!(encode(&message, &mut bytes[..len - 1]).is_err());
+        }
     }
 
     #[test]
@@ -154,11 +157,17 @@ fn exact_frame_limit_includes_a_full_dock_view() {
         art: Some(Art::new(MAX_ART_SIDE, &[7; MAX_ART_SIDE * MAX_ART_SIDE * 3]).unwrap()),
         action: Some(Action::Plugin(u16::MAX)),
     });
-    let message = Message::V01(Route::DockView {
+    let old = Version::V01.message(Route::DockView {
+        revision: Number::MAX,
+        view: Some(view.clone()),
+    });
+    let message = Version::V02.message(Route::DockView {
         revision: Number::MAX,
         view: Some(view),
     });
     let mut frame = [0; HEADER + MAX_FRAME];
+    assert_eq!(encode(&old, &mut frame).unwrap(), frame.len() - 1);
+    assert_eq!(decode(&frame[..frame.len() - 1]), Ok(old));
     assert_eq!(encode(&message, &mut frame).unwrap(), frame.len());
     assert_eq!(decode(&frame).unwrap(), message);
     frame[HEADER] += 1;
@@ -318,4 +327,123 @@ fn companion_accepts_settings_after_initialize_without_changing_its_state() {
         matches!(plugin.received(3, 10, "test@wisp", message), Ok(PluginEvent::Settings(actual)) if actual == settings)
     );
     assert!(plugin.view(None).is_ok());
+}
+
+#[test]
+fn v02_scroll_and_attention_have_their_own_tags() {
+    let mut frame = [0; HEADER + MAX_FRAME];
+    for steps in [i16::MIN, -1, 1, i16::MAX] {
+        let message = Message::V02(Route02::Scroll {
+            id: Number::MIN,
+            revision: Number::MAX,
+            action: 0x1234,
+            notches: NonZeroI16::new(steps).unwrap(),
+        });
+        let len = encode(&message, &mut frame).unwrap();
+        assert_eq!(len, 26);
+        assert_eq!(frame[HEADER..HEADER + 2], [2, 7]);
+        assert_eq!(frame[len - 2..len], steps.to_le_bytes());
+        assert_eq!(decode(&frame[..len]), Ok(message));
+        frame[HEADER] = 1;
+        assert_eq!(decode(&frame[..len]), Err(Error::Tag));
+        frame[HEADER] = 2;
+        frame[len - 2..len].fill(0);
+        assert_eq!(decode(&frame[..len]), Err(Error::Number));
+    }
+    for active in [true, false] {
+        let message = Message::V02(Route02::Attention { active });
+        let len = encode(&message, &mut frame).unwrap();
+        assert_eq!(&frame[..len], &[3, 0, 0, 0, 2, 8, u8::from(active)]);
+        assert_eq!(decode(&frame[..len]), Ok(message));
+        frame[HEADER] = 1;
+        assert_eq!(decode(&frame[..len]), Err(Error::Tag));
+        frame[HEADER] = 2;
+        frame[len - 1] = 2;
+        assert_eq!(decode(&frame[..len]), Err(Error::Tag));
+    }
+}
+
+#[test]
+fn v02_dock_parts_support_timer_glyphs_labels_and_scroll() {
+    let mut frame = [0; HEADER + MAX_FRAME];
+    for icon in [Icon::Timer, Icon::Label(Text::new("179:59").unwrap())] {
+        let mut buttons = Buttons::default();
+        buttons
+            .push(Button {
+                icon,
+                action: Some(Action::Scroll(1)),
+            })
+            .unwrap();
+        let mut view = DockView::new(Text::new("Timer").unwrap(), buttons, Menu::default()).unwrap();
+        let route = Route::DockView {
+            revision: Number::MIN,
+            view: Some(view.clone()),
+        };
+        let message = Version::V02.message(route.clone());
+        let len = encode(&message, &mut frame).unwrap();
+        assert_eq!(decode(&frame[..len]), Ok(message));
+        frame[HEADER] = 1;
+        assert_eq!(decode(&frame[..len]), Err(Error::Tag));
+        assert_eq!(encode(&Version::V01.message(route), &mut frame), Err(Error::Tag));
+        view.card = Some(Card {
+            title: Text::new("Countdown").unwrap(),
+            subtitle: None,
+            app: None,
+            art: None,
+            action: Some(Action::Scroll(2)),
+        });
+        view.set_timer_card_icon(true);
+        let message = Version::V02.message(Route::DockView {
+            revision: Number::MIN,
+            view: Some(view),
+        });
+        let len = encode(&message, &mut frame).unwrap();
+        assert_eq!(decode(&frame[..len]), Ok(message));
+    }
+}
+
+#[test]
+fn v02_scroll_uses_the_pending_request_and_attention_is_independent() {
+    use wisp_plugin_api::lifecycle::{Disposition, Host, HostEvent, Plugin, PluginEvent};
+    let mut host = Host::starting_with(Version::V02, 7, 10);
+    let mut plugin = Plugin::connected_with(Version::V02, 10);
+    let init = host.connected(0, PluginId::parse("test@wisp").unwrap()).unwrap();
+    let PluginEvent::Initialize(id) = plugin.received(1, 10, "test@wisp", init).unwrap() else {
+        panic!("expected initialize");
+    };
+    let reply = plugin.reply(1, id, true).unwrap();
+    assert!(matches!(host.received(7, 2, reply), Ok(HostEvent::Initialized)));
+    let attention = Message::V02(Route02::Attention { active: true });
+    assert!(matches!(host.received(7, 2, attention.clone()), Err(Error::State)));
+    let HostEvent::View(revision, _) = host.received(7, 3, plugin.view(None).unwrap()).unwrap() else {
+        panic!("expected view");
+    };
+    let notches = NonZeroI16::new(-5).unwrap();
+    let scroll = host.scroll(revision, 9, notches, 4, 10).unwrap().unwrap();
+    let PluginEvent::Scroll {
+        id,
+        action: 9,
+        notches: actual,
+        current: true,
+    } = plugin.received(5, 10, "test@wisp", scroll).unwrap()
+    else {
+        panic!("expected scroll");
+    };
+    assert_eq!(actual, notches);
+    assert!(host.activate(revision, 1, 5, 10).unwrap().is_none());
+    assert!(matches!(host.received(6, 5, attention.clone()), Err(Error::Stale)));
+    assert!(matches!(host.received(7, 5, attention), Ok(HostEvent::Attention(true))));
+    assert!(matches!(
+        host.received(7, 6, Message::V01(Route::Activated { id, accepted: true })),
+        Err(Error::Version)
+    ));
+    assert!(matches!(
+        host.received(7, 6, plugin.reply(6, id, true).unwrap()),
+        Ok(HostEvent::Replied(Disposition::Replied(actual))) if actual == id
+    ));
+    assert!(matches!(
+        host.received(7, 7, plugin.attention(false).unwrap()),
+        Ok(HostEvent::Attention(false))
+    ));
+    assert!(host.close(7).is_none());
 }

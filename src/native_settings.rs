@@ -2049,10 +2049,10 @@ mod tests {
                 if id.as_str() == "weather@northwind" {
                     return Err("Download failed.".into());
                 }
-                test_package(data, id, "Focus timer", "Start a focus session from the dock.")
+                test_package(data, id, "Color Picker", "Pick a color from the dock.")
             },
             uninstall: |id, data| {
-                if id.as_str() == "focus@wisp" {
+                if id.as_str() == "color-picker@wisp" {
                     return Err("Package is in use.".into());
                 }
                 std::fs::remove_file(data.join("plugins").join(id.as_str()).join("plugin.toml"))
@@ -2080,8 +2080,8 @@ mod tests {
         wait_for_plugins(&mut s);
         s.focus_to(s.controls.iter().position(|c| c.id == controls::STORE_SEARCH));
         for (query, listing) in [
-            ("Focus timer", "focus@wisp"),
-            ("focus@wisp", "focus@wisp"),
+            ("Color Picker", "color-picker@wisp"),
+            ("color-picker@wisp", "color-picker@wisp"),
             ("active desktop", "workspace@wisp"),
             ("Northwind", "weather@northwind"),
         ] {
@@ -2103,9 +2103,9 @@ mod tests {
         assert_eq!(plugin_control(&s, "store-empty").label, "No plugins match.");
         s.key(VK_ESCAPE.0);
         assert!(s.store_query.text().is_empty());
-        assert!(plugin_control(&s, "store-listing:focus@wisp").official);
+        assert!(plugin_control(&s, "store-listing:color-picker@wisp").official);
 
-        s.active_editor().set_text("Focus timer");
+        s.active_editor().set_text("Color Picker");
         s.text_changed();
         s.focus_to(Some(0));
         s.active_editor().set_text("Media");
@@ -2114,7 +2114,7 @@ mod tests {
         assert!(plugin_control(&s, "plugin:media@wisp").focusable());
         assert!(plugin_control(&s, "store-listing:media@wisp").official);
         s.key(VK_ESCAPE.0);
-        assert_eq!(s.store_query.text(), "Focus timer");
+        assert_eq!(s.store_query.text(), "Color Picker");
         assert!(s.controls.iter().all(|c| c.id != "store-listing:media@wisp"));
     }
 
@@ -2218,7 +2218,7 @@ mod tests {
         let id = PluginId::parse("media@wisp").unwrap();
         test_package(dir.path(), id, "Media", "With controls in the dock.").unwrap();
         let mut s = plugin_fixture(dir.path().join("config.toml"));
-        s.config = s.store.set_plugin("focus@wisp", true).unwrap();
+        s.config = s.store.set_plugin("color-picker@wisp", true).unwrap();
         s.show_page(PLUGINS);
         assert!(matches!(s.plugin_store.browse, plugin_store::Browse::Loading));
         wait_for_plugins(&mut s);
@@ -2241,7 +2241,7 @@ mod tests {
         assert!(
             !s.controls
                 .iter()
-                .any(|c| c.id == "store-listing:workspace@wisp" || c.id == "plugin:focus@wisp")
+                .any(|c| c.id == "store-listing:workspace@wisp" || c.id == "plugin:color-picker@wisp")
         );
         s.show_page(GENERAL);
         s.filter.set_text("Weather");
@@ -2253,22 +2253,22 @@ mod tests {
 
         s.show_page(PLUGINS);
         wait_for_plugins(&mut s);
-        activate(&mut s, "store-install:focus@wisp", 1);
-        assert!(matches!(&plugin_control(&s, "store-listing:focus@wisp").kind,
+        activate(&mut s, "store-install:color-picker@wisp", 1);
+        assert!(matches!(&plugin_control(&s, "store-listing:color-picker@wisp").kind,
             Kind::PluginListing { badge, .. } if *badge == "Installing…"));
         wait_for_plugins(&mut s);
-        assert!(s.store.load().unwrap().plugins["focus@wisp"]);
+        assert!(s.store.load().unwrap().plugins["color-picker@wisp"]);
         assert!(matches!(
-            plugin_control(&s, "plugin:focus@wisp").kind,
+            plugin_control(&s, "plugin:color-picker@wisp").kind,
             Kind::Toggle(true)
         ));
-        assert!(matches!(&plugin_control(&s, "store-listing:focus@wisp").kind,
+        assert!(matches!(&plugin_control(&s, "store-listing:color-picker@wisp").kind,
             Kind::PluginListing { badge, .. } if *badge == "Installed"));
-        activate(&mut s, "store-remove:focus@wisp", 1);
+        activate(&mut s, "store-remove:color-picker@wisp", 1);
         s.key(VK_RETURN.0);
         wait_for_plugins(&mut s);
         assert!(
-            plugin_control(&s, "plugin:focus@wisp")
+            plugin_control(&s, "plugin:color-picker@wisp")
                 .hint
                 .contains("Package is in use.")
         );
@@ -2280,13 +2280,13 @@ mod tests {
         let mut s = plugin_fixture(dir.path().join("config.toml"));
         s.show_page(PLUGINS);
         wait_for_plugins(&mut s);
-        assert!(!s.store.load().unwrap().plugins.contains_key("focus@wisp"));
+        assert!(!s.store.load().unwrap().plugins.contains_key("color-picker@wisp"));
 
-        activate(&mut s, "store-install:focus@wisp", 1);
+        activate(&mut s, "store-install:color-picker@wisp", 1);
         wait_for_plugins(&mut s);
-        assert!(s.store.load().unwrap().plugins["focus@wisp"]);
+        assert!(s.store.load().unwrap().plugins["color-picker@wisp"]);
         assert!(matches!(
-            plugin_control(&s, "plugin:focus@wisp").kind,
+            plugin_control(&s, "plugin:color-picker@wisp").kind,
             Kind::Toggle(true)
         ));
     }
@@ -2392,10 +2392,10 @@ show = true
     #[test]
     fn update_buttons_only_appear_for_outdated_compatible_packages() {
         let dir = tempfile::tempdir().unwrap();
-        let mut s = update_fixture(dir.path(), &["media@wisp", "workspace@wisp"], &["focus@wisp"]);
+        let mut s = update_fixture(dir.path(), &["media@wisp", "workspace@wisp"], &["color-picker@wisp"]);
         assert!(plugin_control(&s, "store-update:media@wisp").focusable());
         assert!(plugin_control(&s, "browse-update:media@wisp").focusable());
-        for id in ["focus@wisp", "workspace@wisp", "weather@northwind"] {
+        for id in ["color-picker@wisp", "workspace@wisp", "weather@northwind"] {
             assert!(
                 !s.controls
                     .iter()
@@ -2424,14 +2424,18 @@ show = true
     #[test]
     fn update_all_runs_in_order_and_pauses_for_an_unofficial_update() {
         let dir = tempfile::tempdir().unwrap();
-        let mut s = update_fixture(dir.path(), &["media@wisp", "focus@wisp", "weather@northwind"], &[]);
+        let mut s = update_fixture(
+            dir.path(),
+            &["media@wisp", "color-picker@wisp", "weather@northwind"],
+            &[],
+        );
         activate(&mut s, "store-update-all", 1);
-        assert_eq!(plugin_control(&s, "plugin:focus@wisp").hint, "Updating…");
+        assert_eq!(plugin_control(&s, "plugin:color-picker@wisp").hint, "Updating…");
         assert!(!plugin_control(&s, "store-update:media@wisp").focusable());
         wait_for_plugins(&mut s);
         assert_eq!(
             std::fs::read_to_string(dir.path().join("update-order.txt")).unwrap(),
-            "focus@wisp\nmedia@wisp\n"
+            "color-picker@wisp\nmedia@wisp\n"
         );
         assert_eq!(
             plugin_control(&s, "store-prompt:weather@northwind").label,
@@ -2474,7 +2478,7 @@ show = true
         assert!(matches!(s.plugin_store.browse, plugin_store::Browse::Failed));
         activate(&mut s, "store-retry", 1);
         wait_for_plugins(&mut s);
-        assert!(plugin_control(&s, "store-install:focus@wisp").focusable());
+        assert!(plugin_control(&s, "store-install:color-picker@wisp").focusable());
         s.show_page(GENERAL);
         s.show_page(PLUGINS);
         assert!(matches!(s.plugin_store.browse, plugin_store::Browse::Loading));

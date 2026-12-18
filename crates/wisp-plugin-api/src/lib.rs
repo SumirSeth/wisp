@@ -9,6 +9,30 @@ mod wire;
 pub use wire::{HEADER, MAX_FRAME, decode, encode, payload_len};
 
 pub const API: &str = "0.1";
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Version {
+    #[default]
+    V01,
+    V02,
+}
+
+impl Version {
+    pub fn parse(api: &str) -> Option<Self> {
+        match api {
+            API => Some(Self::V01),
+            "0.2" => Some(Self::V02),
+            _ => None,
+        }
+    }
+
+    pub fn message(self, route: Route) -> Message {
+        match self {
+            Self::V01 => Message::V01(route),
+            Self::V02 => Message::V02(Route02::Common(route)),
+        }
+    }
+}
 pub const MAX_SETTINGS: usize = 12;
 pub const MAX_SETTING_KEY: usize = 32;
 pub const MAX_SETTING_TEXT: usize = 256;
@@ -222,6 +246,9 @@ pub enum Action {
     #[default]
     OpenNow,
     Plugin(u16),
+    /// API 0.2. Handle wheel input over this part. Keep action IDs stable
+    /// across view revisions so queued wheel input keeps its meaning.
+    Scroll(u16),
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -234,6 +261,10 @@ pub enum Icon {
     App(Text<MAX_APP_ID>),
     Previous,
     Next,
+    /// API 0.2.
+    Timer,
+    /// API 0.2. Short text that fits in a button.
+    Label(Text<8>),
 }
 
 /// A square, opaque image: rows of RGB bytes, top row first.
@@ -324,6 +355,7 @@ pub struct DockView {
     /// Drawn before the buttons.
     pub card: Option<Card>,
     buttons: Buttons,
+    timer_card_icon: bool,
     pub menu: Menu,
 }
 
@@ -336,8 +368,18 @@ impl DockView {
             tooltip,
             card: None,
             buttons,
+            timer_card_icon: false,
             menu,
         })
+    }
+
+    /// Use the timer glyph as the card's fallback image in API 0.2.
+    pub fn set_timer_card_icon(&mut self, enabled: bool) {
+        self.timer_card_icon = enabled;
+    }
+
+    pub fn timer_card_icon(&self) -> bool {
+        self.timer_card_icon
     }
 
     pub fn buttons(&self) -> &[Button] {
@@ -370,6 +412,24 @@ impl DockView {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Message {
     V01(Route),
+    V02(Route02),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)] // Shared payloads still use bounded inline storage.
+pub enum Route02 {
+    Common(Route),
+    /// Scroll over a part with a plugin action. Replied to with Activated.
+    Scroll {
+        id: Number,
+        revision: Number,
+        action: u16,
+        notches: core::num::NonZeroI16,
+    },
+    /// Reveal the dock and highlight this section, or clear the highlight.
+    Attention {
+        active: bool,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
