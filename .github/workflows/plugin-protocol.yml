@@ -34,7 +34,7 @@ jobs:
           - companion_rejects_duplicate_and_expired_requests
           - checked_text_validates_every_two_byte_input
           - lifecycle_generation_and_single_disposition
-          - tile_fields_round_trip
+          - tile_state_round_trip
           - notify_fields_round_trip
     steps:
       - uses: actions/checkout@v4

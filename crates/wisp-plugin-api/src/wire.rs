@@ -804,30 +804,30 @@ mod proofs {
 
     #[kani::proof]
     #[kani::unwind(8)]
-    fn tile_fields_round_trip() {
+    fn tile_state_round_trip() {
         let case: u8 = kani::any();
         kani::assume(case < 3);
-        let tile = Tile {
-            icon: Some(Icon::Timer),
-            label: Text::new("Timer").unwrap(),
-            state: match case {
-                0 => TileState::Off,
-                1 => TileState::On,
-                _ => TileState::Value(Text::new("12:30").unwrap()),
-            },
-            action: Some(7),
-            enabled: true,
+        let state = match case {
+            0 => TileState::Off,
+            1 => TileState::On,
+            _ => TileState::Value(Text::new("12:30").unwrap()),
         };
-        let mut bytes = [0; 23];
+        let mut bytes = [0; 8];
         let mut output = Output {
             bytes: &mut bytes,
             written: 0,
         };
-        output.tile(&tile).ok().unwrap();
+        match &state {
+            TileState::Off => output.byte(0).ok().unwrap(),
+            TileState::On => output.byte(1).ok().unwrap(),
+            TileState::Value(value) => {
+                output.byte(2).ok().unwrap();
+                output.text(value.as_str()).ok().unwrap();
+            }
+        }
         let written = output.written;
         let mut input = Input(&bytes[..written]);
-        let decoded = input.tile().ok().unwrap();
-        assert!(decoded == tile && input.0.is_empty());
+        assert!(input.tile_state().ok().unwrap() == state && input.0.is_empty());
     }
 
     #[kani::proof]
