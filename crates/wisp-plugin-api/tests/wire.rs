@@ -207,6 +207,32 @@ fn tile() -> impl Strategy<Value = Tile> {
         })
 }
 
+// Launcher strategies.
+fn launcher_item() -> impl Strategy<Value = LauncherItem> {
+    (
+        text::<MAX_LAUNCHER_TITLE>(),
+        proptest::option::of(text::<MAX_LAUNCHER_SUBTITLE>()),
+        proptest::option::of(icon()),
+        any::<u16>(),
+    )
+        .prop_map(|(title, subtitle, icon, action)| LauncherItem {
+            title,
+            subtitle,
+            icon,
+            action,
+        })
+}
+
+fn launcher_items() -> impl Strategy<Value = LauncherItems> {
+    proptest::collection::vec(launcher_item(), 0..=MAX_LAUNCHER_ITEMS).prop_map(|items| {
+        let mut list = LauncherItems::default();
+        for item in items {
+            list.push(item).unwrap();
+        }
+        list
+    })
+}
+
 fn icon_image() -> impl Strategy<Value = IconImage> {
     (1..=MAX_ICON_SIDE, any::<bool>()).prop_flat_map(|(side, color)| {
         proptest::collection::vec(any::<[u8; 4]>(), side * side).prop_map(move |pixels| {
@@ -305,6 +331,10 @@ fn route() -> impl Strategy<Value = Route> {
             body,
             action
         }),
+        // Launcher routes.
+        (number(), text::<MAX_QUERY>()).prop_map(|(id, text)| Route::Query { id, text }),
+        (number(), any::<bool>(), launcher_items()).prop_map(|(id, done, items)| Route::Results { id, done, items }),
+        (number(), any::<u16>()).prop_map(|(id, action)| Route::OpenResult { id, action }),
     ]
 }
 
@@ -704,7 +734,7 @@ fn richer_setting_kinds_and_shortcuts_have_bounded_routes() {
         assert_eq!(decode(&frame[..len]), Ok(message));
         frame[HEADER + 2..HEADER + 10].fill(0);
         assert_eq!(decode(&frame[..len]), Err(Error::Number));
-        frame[HEADER + 1] = 17;
+        frame[HEADER + 1] = 20;
         assert_eq!(decode(&frame[..len]), Err(Error::Tag));
     }
 }
@@ -926,6 +956,94 @@ fn icons_and_environment_have_bounded_fields() {
     assert_eq!(decode(&frame[..len]), Ok(message));
     frame[HEADER + 6] = 3;
     assert_eq!(decode(&frame[..len]), Err(Error::Tag));
+}
+
+#[test]
+fn launcher_routes_are_bounded_and_open_reuses_the_query_id() {
+    use wisp_plugin_api::lifecycle::{Plugin, PluginEvent};
+    let mut frame = [0; HEADER + MAX_FRAME];
+    let text = Text::new(&"q".repeat(MAX_QUERY)).unwrap();
+    let message = Message::V01(Route::Query { id: Number::MIN, text });
+    let len = encode(&message, &mut frame).unwrap();
+    assert_eq!(len, HEADER + 2 + 8 + 2 + MAX_QUERY);
+    assert_eq!(decode(&frame[..len]), Ok(message));
+
+    let mut items = LauncherItems::default();
+    for _ in 0..MAX_LAUNCHER_ITEMS {
+        items
+            .push(LauncherItem {
+                title: Text::new(&"t".repeat(MAX_LAUNCHER_TITLE)).unwrap(),
+                subtitle: Some(Text::new(&"s".repeat(MAX_LAUNCHER_SUBTITLE)).unwrap()),
+                icon: Some(Icon::App(Text::new(&"a".repeat(MAX_APP_ID)).unwrap())),
+                action: u16::MAX,
+            })
+            .unwrap();
+    }
+    let results = Message::V01(Route::Results {
+        id: Number::MAX,
+        done: true,
+        items,
+    });
+    let len = encode(&results, &mut frame).unwrap();
+    assert_eq!(decode(&frame[..len]), Ok(results));
+    frame[HEADER + 2 + 8 + 1] = (MAX_LAUNCHER_ITEMS + 1) as u8;
+    assert_eq!(decode(&frame[..len]), Err(Error::Count));
+
+    let mut plugin = Plugin::connected(10);
+    let id = Number::MIN;
+    plugin
+        .received(
+            1,
+            10,
+            "test@wisp",
+            Message::V01(Route::Initialize {
+                id,
+                plugin: PluginId::parse("test@wisp").unwrap(),
+            }),
+        )
+        .unwrap();
+    plugin.reply(2, id, true).unwrap();
+    let query = wisp_plugin_api::Number::new(7).unwrap();
+    assert!(matches!(
+        plugin.received(
+            3,
+            10,
+            "test@wisp",
+            Message::V01(Route::Query {
+                id: query,
+                text: Text::new("cb notes").unwrap(),
+            }),
+        ),
+        Ok(PluginEvent::Query { id, .. }) if id == query
+    ));
+    assert!(matches!(
+        plugin.received(
+            4,
+            10,
+            "test@wisp",
+            Message::V01(Route::Query {
+                id: query,
+                text: Text::new("cb again").unwrap(),
+            }),
+        ),
+        Err(Error::State)
+    ));
+    assert!(matches!(
+        plugin.received(
+            5,
+            10,
+            "test@wisp",
+            Message::V01(Route::OpenResult {
+                id: query,
+                action: 3,
+            }),
+        ),
+        Ok(PluginEvent::OpenResult { id, action }) if id == query && action == 3
+    ));
+    let reply = plugin.reply(6, query, true).unwrap();
+    assert!(
+        matches!(reply, Message::V01(Route::Activated { section: Section::FIRST, id, accepted: true }) if id == query)
+    );
 }
 
 #[test]

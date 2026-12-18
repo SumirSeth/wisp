@@ -64,7 +64,7 @@ fuzz_target!(|input: &[u8]| {
         frame[HEADER] = 1;
         check(&frame[..len]);
         // Exercise each parser even when mutations never generate its route tag.
-        for route in 1..=16 {
+        for route in 1..=19 {
             frame[HEADER + 1] = route;
             check(&frame[..len]);
         }

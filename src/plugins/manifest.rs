@@ -1,5 +1,5 @@
 use super::{
-    Id, Status,
+    Id, LauncherPlugin, Status,
     settings::{self, Declaration, Setting},
     shortcuts::{self, Shortcut},
 };
@@ -29,6 +29,17 @@ struct Manifest {
     sections: Vec<SectionDeclaration>,
     #[serde(default, rename = "tile")]
     tiles: Vec<TileDeclaration>,
+    launcher: Option<LauncherDeclaration>,
+}
+
+/// The optional `[launcher]` table: what a plugin offers to the launcher.
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub(super) struct LauncherDeclaration {
+    name: String,
+    keyword: Option<String>,
+    #[serde(default)]
+    global: bool,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -68,6 +79,7 @@ pub(super) struct Package {
     name: Option<String>,
     description: Option<String>,
     pub(super) contribution: Result<Contribution, String>,
+    pub(super) launcher: Option<LauncherPlugin>,
     compatible: bool,
     sections: Vec<SectionDeclaration>,
     tiles: Vec<TileDeclaration>,
@@ -95,10 +107,16 @@ pub(super) fn parse(text: &str, expected: Id) -> Result<Package, String> {
     let compatible = manifest.api == wisp_plugin_api::API;
     let mut sections = std::mem::take(&mut manifest.sections);
     let mut tiles = std::mem::take(&mut manifest.tiles);
+    let launcher = std::mem::take(&mut manifest.launcher);
+    let mut parsed_launcher = None;
     let contribution = if compatible {
         validate_sections(&mut sections, &manifest, name.as_deref().unwrap_or(expected.as_str()))
             .and_then(|()| validate_tiles(&mut tiles, &manifest))
             .and_then(|()| parse_contribution(manifest))
+            .and_then(|contribution| {
+                parsed_launcher = launcher_of(launcher, &contribution, expected)?;
+                Ok(contribution)
+            })
     } else {
         Err("unsupported plugin API version".into())
     };
@@ -108,6 +126,7 @@ pub(super) fn parse(text: &str, expected: Id) -> Result<Package, String> {
         name,
         description,
         contribution,
+        launcher: parsed_launcher,
         compatible,
         sections,
         tiles,
@@ -135,6 +154,43 @@ fn validate_tiles(tiles: &mut Vec<TileDeclaration>, manifest: &Manifest) -> Resu
         }
     }
     Ok(())
+}
+
+/// Only an executable plugin can answer launcher queries.
+fn launcher_of(
+    launcher: Option<LauncherDeclaration>,
+    contribution: &Contribution,
+    id: Id,
+) -> Result<Option<LauncherPlugin>, String> {
+    let Some(launcher) = launcher else {
+        return Ok(None);
+    };
+    if !matches!(contribution, Contribution::DockSection { .. }) {
+        return Err("only an executable plugin can offer launcher results".into());
+    }
+    let LauncherDeclaration { name, keyword, global } = launcher;
+    if name.trim().is_empty() || !valid_display_text(&name, 40) {
+        return Err("launcher name must be single-line text of at most 40 bytes".into());
+    }
+    if let Some(keyword) = &keyword {
+        let valid = !keyword.is_empty()
+            && keyword.len() <= 16
+            && keyword
+                .bytes()
+                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-');
+        if !valid {
+            return Err("launcher keyword must be lowercase letters, digits or hyphens".into());
+        }
+    }
+    if keyword.is_none() && !global {
+        return Err("launcher needs a keyword or global = true".into());
+    }
+    Ok(Some(LauncherPlugin {
+        id,
+        name,
+        keyword,
+        global,
+    }))
 }
 
 fn validate_sections(sections: &mut Vec<SectionDeclaration>, manifest: &Manifest, name: &str) -> Result<(), String> {
@@ -726,6 +782,56 @@ default = true
                 .and_then(|package| package.contribution)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn launcher_tables_need_a_name_and_a_way_to_be_asked() {
+        let id = Id::parse("clip@wisp").unwrap();
+        let base = "id = 'clip@wisp'\napi = '0.1'\nextension = 'dock-section'\nexecutable = 'clip.exe'";
+        let launcher = |extra: &str| parse(&format!("{base}\n[launcher]\n{extra}"), id).unwrap().launcher;
+        assert_eq!(
+            launcher("name = 'Clipboard'\nkeyword = 'cb'"),
+            Some(LauncherPlugin {
+                id,
+                name: "Clipboard".into(),
+                keyword: Some("cb".into()),
+                global: false,
+            })
+        );
+        assert_eq!(
+            launcher("name = 'Notes'\nglobal = true"),
+            Some(LauncherPlugin {
+                id,
+                name: "Notes".into(),
+                keyword: None,
+                global: true,
+            })
+        );
+        let both = launcher("name = 'Both'\nkeyword = 'b'\nglobal = true").unwrap();
+        assert_eq!((both.keyword.as_deref(), both.global), (Some("b"), true));
+        for invalid in [
+            "name = ''",
+            "name = 'X'",
+            "global = true",
+            "name = 'X'\nkeyword = 'CB'",
+            "name = 'X'\nkeyword = ''",
+            "name = 'X'\nkeyword = 'a b'",
+            "name = 'X'\nkeyword = 'k'\nextra = 1",
+            "name = 'X'\nglobal = true\nglobal = false",
+        ] {
+            let rejected = match parse(&format!("{base}\n[launcher]\n{invalid}"), id) {
+                Err(_) => true,
+                Ok(package) => package.contribution.is_err() && package.launcher.is_none(),
+            };
+            assert!(rejected, "{invalid}");
+        }
+        let tray = "id = 'tray@wisp'\napi = '0.1'\nextension = 'tray-flyout'\npresentation = 'list'";
+        let package = parse(
+            &format!("{tray}\n[launcher]\nname = 'X'\nglobal = true"),
+            Id::parse("tray@wisp").unwrap(),
+        )
+        .unwrap();
+        assert!(package.contribution.is_err() && package.launcher.is_none());
     }
 
     #[test]

@@ -289,9 +289,11 @@ impl Model for Scenario {
                         | PluginEvent::Environment(_)
                         | PluginEvent::Scroll { .. }
                         | PluginEvent::Shortcut { .. }
-                        | PluginEvent::TileActivate { .. } => {
+                        | PluginEvent::TileActivate { .. }
+                        | PluginEvent::Query { .. } => {
                             return None;
                         }
+                        PluginEvent::OpenResult { id, .. } => id,
                     });
                 }
             }

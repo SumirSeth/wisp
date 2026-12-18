@@ -7,7 +7,8 @@ use std::fs::OpenOptions;
 use std::io;
 use std::os::windows::fs::OpenOptionsExt;
 use wisp_plugin_api::{
-    Action, Button, Buttons, DockView, Menu, Text, Tile, TileIndex, TileState,
+    Action, Button, Buttons, DockView, LauncherItem, LauncherItems, Menu, Message, Route, Text, Tile, TileIndex,
+    TileState,
     lifecycle::{Plugin, PluginEvent},
 };
 
@@ -62,7 +63,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => break,
             Err(error) => return Err(error.into()),
         };
-        let (id, action, current) = match protocol.received(0, 100, "fixture@wisp", command)? {
+        let event = protocol.received(0, 100, "fixture@wisp", command)?;
+        let (id, action, current) = match event {
+            // Launcher queries: one item, unless the text asks for a delay or a crash.
+            PluginEvent::Query { id, text } => {
+                match text.as_str() {
+                    "crash" => std::process::exit(5),
+                    "slow" => std::thread::sleep(std::time::Duration::from_millis(250)),
+                    _ => {}
+                }
+                let mut items = LauncherItems::default();
+                items.push(LauncherItem::new(Text::new("Fixture result")?, 1))?;
+                framing::write_message(&Message::V01(Route::Results { id, done: true, items }), &mut pipe)?;
+                continue;
+            }
+            PluginEvent::OpenResult { id, action } => {
+                framing::write_message(&protocol.reply(0, id, action == 1)?, &mut pipe)?;
+                continue;
+            }
             PluginEvent::Activate {
                 id, action, current, ..
             } => (id, action, current),

@@ -30,6 +30,14 @@ pub const MAX_HOVER_ROWS: usize = 8;
 pub const PROGRESS_STEPS: u16 = 1000;
 pub const MAX_APP_ID: usize = 256;
 pub const MAX_TITLE: usize = 128;
+
+// Launcher routes.
+/// Longest launcher query sent to a plugin, in UTF-8 bytes.
+pub const MAX_QUERY: usize = 256;
+/// Most launcher results a plugin sends in one message.
+pub const MAX_LAUNCHER_ITEMS: usize = 8;
+pub const MAX_LAUNCHER_TITLE: usize = 80;
+pub const MAX_LAUNCHER_SUBTITLE: usize = 120;
 /// The longest side of a card's image, in pixels.
 pub const MAX_ART_SIDE: usize = 64;
 const ART_BYTES: usize = MAX_ART_SIDE * MAX_ART_SIDE * 3;
@@ -793,6 +801,54 @@ pub enum Route {
         body: Text<MAX_NOTICE>,
         action: Option<u16>,
     },
+
+    // Launcher routes. Kept together and appended so the existing tags stay put.
+    /// Ask a plugin for launcher results. `id` rises with each keystroke.
+    Query {
+        id: Number,
+        text: Text<MAX_QUERY>,
+    },
+    /// Launcher results for query `id`, sent in pieces until `done`.
+    Results {
+        id: Number,
+        done: bool,
+        items: LauncherItems,
+    },
+    /// Open a launcher result of query `id`. Replied to with Activated.
+    OpenResult {
+        id: Number,
+        action: u16,
+    },
+}
+
+// Launcher types.
+pub type LauncherItems = List<LauncherItem, MAX_LAUNCHER_ITEMS>;
+
+/// One row a plugin offers to the launcher.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LauncherItem {
+    pub title: Text<MAX_LAUNCHER_TITLE>,
+    pub subtitle: Option<Text<MAX_LAUNCHER_SUBTITLE>>,
+    pub icon: Option<Icon>,
+    pub action: u16,
+}
+
+impl LauncherItem {
+    pub fn new(title: Text<MAX_LAUNCHER_TITLE>, action: u16) -> Self {
+        Self {
+            title,
+            subtitle: None,
+            icon: None,
+            action,
+        }
+    }
+}
+
+impl Default for LauncherItem {
+    fn default() -> Self {
+        // Only fills unused list slots; the placeholder is never encoded.
+        Self::new(Text::new("?").expect("valid placeholder"), 0)
+    }
 }
 
 #[cfg(kani)]

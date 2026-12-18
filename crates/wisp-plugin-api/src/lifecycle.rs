@@ -1,8 +1,8 @@
 use core::num::NonZeroI16;
 
 use crate::{
-    DockView, Environment, Error, IconImage, MAX_NOTICE, MAX_SECTIONS, MAX_TILES, MAX_TITLE, Message, Number, PluginId,
-    Route, Section, Settings, Text, Tile, TileIndex,
+    DockView, Environment, Error, IconImage, MAX_NOTICE, MAX_QUERY, MAX_SECTIONS, MAX_TILES, MAX_TITLE, Message,
+    Number, PluginId, Route, Section, Settings, Text, Tile, TileIndex,
 };
 
 pub type Tick = u64;
@@ -64,6 +64,8 @@ pub struct Host {
     phase: HostPhase,
     revisions: [Option<Number>; MAX_SECTIONS],
     tiles: [Option<Number>; MAX_TILES],
+    /// The newest launcher query, whose results and actions are accepted.
+    launcher: Option<Number>,
 }
 
 #[allow(clippy::large_enum_variant)] // The embedded wire view stays on the stack.
@@ -90,7 +92,41 @@ impl Host {
             phase: HostPhase::Starting(until),
             revisions: [None; MAX_SECTIONS],
             tiles: [None; MAX_TILES],
+            launcher: None,
         }
+    }
+
+    /// Sends a launcher query once initialized. IDs must rise; an older query
+    /// gets no message, so its late results are dropped by the host.
+    pub fn query(&mut self, id: Number, text: Text<MAX_QUERY>) -> Result<Option<Message>, Error> {
+        if !matches!(self.phase, HostPhase::Ready { .. }) || self.launcher.is_some_and(|old| id <= old) {
+            return Ok(None);
+        }
+        self.launcher = Some(id);
+        Ok(Some(Message::V01(Route::Query { id, text })))
+    }
+
+    pub fn launcher(&self) -> Option<Number> {
+        self.launcher
+    }
+
+    /// Opens a result of the newest query, as an activation with that query's
+    /// ID. The plugin replies with Activated.
+    pub fn open_result(&mut self, id: Number, action: u16, now: Tick, until: Tick) -> Result<Option<Message>, Error> {
+        if self.launcher != Some(id) || !matches!(self.phase, HostPhase::Ready { pending: None }) {
+            return Ok(None);
+        }
+        if now >= until {
+            return Err(Error::Deadline);
+        }
+        self.phase = HostPhase::Ready {
+            pending: Some(Request {
+                target: Target::Section(Section::FIRST),
+                id,
+                until,
+            }),
+        };
+        Ok(Some(Message::V01(Route::OpenResult { id, action })))
     }
 
     pub fn deadline(&self) -> Option<Tick> {
@@ -371,6 +407,8 @@ pub struct Plugin {
     phase: PluginPhase,
     revisions: [Option<Number>; MAX_SECTIONS],
     tiles: [Option<Number>; MAX_TILES],
+    /// The newest launcher query, kept apart from dock request IDs.
+    launcher_last: Option<Number>,
 }
 
 #[allow(clippy::large_enum_variant)] // Keeps the protocol usable without an allocator.
@@ -404,6 +442,15 @@ pub enum PluginEvent {
         action: u16,
         current: bool,
     },
+    // Launcher events.
+    Query {
+        id: Number,
+        text: Text<MAX_QUERY>,
+    },
+    OpenResult {
+        id: Number,
+        action: u16,
+    },
 }
 
 impl Plugin {
@@ -412,6 +459,7 @@ impl Plugin {
             phase: PluginPhase::Handshake(until),
             revisions: [None; MAX_SECTIONS],
             tiles: [None; MAX_TILES],
+            launcher_last: None,
         }
     }
 
@@ -451,6 +499,30 @@ impl Plugin {
                     until: deadline,
                 });
                 Ok(PluginEvent::Initialize(id))
+            }
+            // Launcher queries have their own rising ID space, so they never
+            // collide with the dock's activate and scroll IDs.
+            (PluginPhase::Ready { .. }, Route::Query { id, text })
+                if self.launcher_last.is_none_or(|last| id > last) =>
+            {
+                self.launcher_last = Some(id);
+                Ok(PluginEvent::Query { id, text })
+            }
+            (PluginPhase::Ready { last, pending: None }, Route::OpenResult { id, action })
+                if self.launcher_last == Some(id) =>
+            {
+                if now >= until {
+                    return Err(Error::Deadline);
+                }
+                self.phase = PluginPhase::Ready {
+                    last,
+                    pending: Some(Request {
+                        target: Target::Section(Section::FIRST),
+                        id,
+                        until,
+                    }),
+                };
+                Ok(PluginEvent::OpenResult { id, action })
             }
             (
                 PluginPhase::Ready { last, pending: None },

@@ -22,6 +22,9 @@ const STARTUP: Duration = Duration::from_secs(5);
 const REQUEST: Duration = Duration::from_secs(2);
 const STABLE: Duration = Duration::from_secs(60);
 const QUEUE: usize = api::MAX_ICONS + api::MAX_SECTIONS + 8;
+/// Most result messages, and rows, one plugin may send for one query.
+const MAX_LAUNCHER_MESSAGES: usize = 4;
+const MAX_LAUNCHER_ITEMS: usize = 32;
 static GENERATION: AtomicU64 = AtomicU64::new(1);
 // A message is about as large as a frame, and debug builds keep several copies on
 // the stack. Windows commits stack pages only as they are touched.
@@ -41,6 +44,9 @@ enum Event {
     Disconnected(u64),
     // --- Now tiles ---
     TileActivate(TileRevision, u16),
+    // Launcher work.
+    Query(api::Number, api::Text<{ api::MAX_QUERY }>),
+    OpenResult(api::Number, u16),
 }
 
 #[derive(Clone, Copy)]
@@ -84,6 +90,14 @@ impl Control {
     fn stop(&self) {
         self.stopping.set();
         let _ = self.events.try_send(Event::Stop);
+    }
+
+    fn query(&self, id: api::Number, text: api::Text<{ api::MAX_QUERY }>) {
+        let _ = self.events.try_send(Event::Query(id, text));
+    }
+
+    fn open_result(&self, id: api::Number, action: u16) {
+        let _ = self.events.try_send(Event::OpenResult(id, action));
     }
 }
 
@@ -300,6 +314,14 @@ impl Worker {
         let _ = self.control.events.try_send(Event::Shortcut(shortcut));
     }
 
+    pub fn query(&self, id: api::Number, text: api::Text<{ api::MAX_QUERY }>) {
+        self.control.query(id, text);
+    }
+
+    pub fn open_result(&self, id: api::Number, action: u16) {
+        self.control.open_result(id, action);
+    }
+
     pub fn finished(&self) -> bool {
         self.mailbox.finished() || self.thread.as_ref().is_none_or(JoinHandle::is_finished)
     }
@@ -464,6 +486,8 @@ impl Connection<'_> {
             // Keep normal section updates bounded separately from one-time icon registrations.
             let mut budget = 16.0_f32;
             let mut last_update = Instant::now();
+            let mut launcher_messages = 0_usize;
+            let mut launcher_items = 0_usize;
             loop {
                 if !self.connected.load(Ordering::Acquire) {
                     return Err(io::ErrorKind::BrokenPipe.into());
@@ -523,6 +547,26 @@ impl Connection<'_> {
                 match receive(self.input, || self.control.stopping.is_set(), deadline)? {
                     Event::Disconnected(epoch) if epoch == self.epoch => return Err(io::ErrorKind::BrokenPipe.into()),
                     Event::Received(epoch, message) if epoch == self.epoch => {
+                        // Launcher results have no lifecycle reply of their own.
+                        // Only the newest query's results count; older ones drop.
+                        let message = match message {
+                            Message::V01(api::Route::Results { id, done, items }) => {
+                                if host.launcher() == Some(id) {
+                                    launcher_messages += 1;
+                                    launcher_items += items.len();
+                                    if launcher_messages > MAX_LAUNCHER_MESSAGES || launcher_items > MAX_LAUNCHER_ITEMS
+                                    {
+                                        return Err(io::Error::new(
+                                            io::ErrorKind::InvalidData,
+                                            "too many launcher results",
+                                        ));
+                                    }
+                                    self.mailbox.launcher(id, done, &items);
+                                }
+                                continue;
+                            }
+                            message => message,
+                        };
                         let event = host.received(epoch, tick(), message).map_err(io::Error::other)?;
                         if matches!(
                             event,
@@ -601,6 +645,20 @@ impl Connection<'_> {
                             .tile_activate(revision, action, now, until)
                             .map_err(io::Error::other)?
                         {
+                            super::write_message(&message, &mut output)?;
+                        }
+                    }
+                    Event::Query(id, text) => {
+                        if let Some(message) = host.query(id, text).map_err(io::Error::other)? {
+                            super::write_message(&message, &mut output)?;
+                            launcher_messages = 0;
+                            launcher_items = 0;
+                        }
+                    }
+                    Event::OpenResult(id, action) => {
+                        let now = tick();
+                        let until = now.saturating_add(REQUEST.as_millis() as u64);
+                        if let Some(message) = host.open_result(id, action, now, until).map_err(io::Error::other)? {
                             super::write_message(&message, &mut output)?;
                         }
                     }

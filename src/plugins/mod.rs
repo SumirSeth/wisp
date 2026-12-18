@@ -125,12 +125,21 @@ impl Bitmap {
     }
 }
 
+/// Launcher rows from one plugin, in the order they arrived.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LauncherUpdate {
+    pub id: wisp_plugin_api::Number,
+    pub done: bool,
+    pub items: Vec<wisp_plugin_api::LauncherItem>,
+}
+
 #[derive(Default)]
 struct Changes {
     views: BTreeMap<wisp_plugin_api::Section, (Revision, Option<Box<DockView>>)>,
     attention: BTreeMap<wisp_plugin_api::Section, bool>,
     icons: BTreeMap<u16, std::sync::Arc<Bitmap>>,
     keys: Option<Box<[SectionKey]>>,
+    launcher: Option<LauncherUpdate>,
     clear: bool,
     // --- Now tiles and notifications ---
     tiles: BTreeMap<TileIndex, (TileRevision, Option<Tile>)>,
@@ -146,6 +155,7 @@ impl Changes {
             || self.keys.is_some()
             || !self.tiles.is_empty()
             || !self.notices.is_empty()
+            || self.launcher.is_some()
     }
 }
 
@@ -220,12 +230,26 @@ pub(crate) fn shortcuts(data: &Path, id: Id) -> Result<Vec<shortcuts::Shortcut>,
     manifest::package(data, id).map(|package| package.shortcuts)
 }
 
+/// A plugin that can answer launcher queries, read from its manifest.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LauncherPlugin {
+    pub id: Id,
+    /// The group label shown on its rows.
+    pub name: String,
+    /// Asked only when a query starts with this word and a space.
+    pub keyword: Option<String>,
+    /// Asked for every non-empty query.
+    pub global: bool,
+}
+
 /// Plugins that change how Wisp draws parts it already has. They run no process.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Presenters {
     pub tray_list: Option<Option<u16>>,
     /// Labelled dock buttons, with the package's widest button if it set one.
     pub labelled_icons: Option<Option<u16>>,
+    /// Plugins that can answer launcher queries.
+    pub launcher: Vec<LauncherPlugin>,
 }
 
 pub(crate) fn disabled() -> bool {
@@ -337,7 +361,11 @@ pub(crate) fn resolve(
             Ok(manifest::Contribution::LabelledIcons { max_width }) => {
                 presenters.labelled_icons = Some(width.or(max_width));
             }
-            Ok(manifest::Contribution::DockSection { .. }) | Err(_) => continue,
+            Ok(manifest::Contribution::DockSection { .. }) => {
+                presenters.launcher.extend(package.launcher);
+                continue;
+            }
+            Err(_) => continue,
         }
         sections.remove(id.as_str());
     }
@@ -481,6 +509,7 @@ impl Mailbox {
                     state.changes.icons.clear();
                     state.changes.tiles.clear();
                     state.changes.notices.clear();
+                    state.changes.launcher = None;
                 }
             },
             notify,
@@ -511,6 +540,28 @@ impl Mailbox {
         self.change(
             |state| {
                 state.changes.icons.insert(id, bitmap);
+            },
+            || self.notify(),
+        );
+    }
+
+    fn launcher(&self, id: wisp_plugin_api::Number, done: bool, items: &wisp_plugin_api::LauncherItems) {
+        self.change(
+            |state| {
+                let update = state.changes.launcher.get_or_insert_with(|| LauncherUpdate {
+                    id,
+                    done: false,
+                    items: Vec::new(),
+                });
+                if update.id != id {
+                    *update = LauncherUpdate {
+                        id,
+                        done: false,
+                        items: Vec::new(),
+                    };
+                }
+                update.items.extend(items.iter().cloned());
+                update.done |= done;
             },
             || self.notify(),
         );
@@ -615,6 +666,8 @@ pub(crate) struct Host {
     notices: Vec<QueuedNotice>,
     /// Tiles for screenshots, shown without a companion.
     still_tiles: Vec<TileEntry>,
+    /// The latest launcher rows from each plugin, waiting for the launcher.
+    launcher: BTreeMap<Id, LauncherUpdate>,
 }
 
 impl Host {
@@ -735,8 +788,14 @@ impl Host {
         let mut changed = false;
         let mut layout = false;
         let mut notices = Vec::new();
+        let mut launcher = Vec::new();
         for (id, worker) in &mut self.workers {
             let changes = worker.mailbox.take_updates();
+            if changes.clear {
+                launcher.push((*id, None));
+            } else if let Some(update) = changes.launcher {
+                launcher.push((*id, Some(update)));
+            }
             if changes.clear {
                 changed |= !worker.views.is_empty()
                     || !worker.attention.is_empty()
@@ -818,6 +877,12 @@ impl Host {
                 self.notices.push(notice);
             }
         }
+        for (id, update) in launcher {
+            match update {
+                Some(update) => self.launcher.insert(id, update),
+                None => self.launcher.remove(&id),
+            };
+        }
         (changed, layout)
     }
 
@@ -884,6 +949,34 @@ impl Host {
     }
 
     // --- end Now tiles and notifications ---
+
+    /// The launcher rows that arrived since the last call.
+    pub(crate) fn take_launcher_results(&mut self) -> Vec<(Id, LauncherUpdate)> {
+        std::mem::take(&mut self.launcher).into_iter().collect()
+    }
+
+    pub(crate) fn has_launcher_results(&self) -> bool {
+        !self.launcher.is_empty()
+    }
+
+    /// Asks `id` for launcher results. A newer query supersedes an older one.
+    pub(crate) fn query(
+        &mut self,
+        id: Id,
+        query: wisp_plugin_api::Number,
+        text: wisp_plugin_api::Text<{ wisp_plugin_api::MAX_QUERY }>,
+    ) {
+        if let Some(worker) = self.workers.get(&id) {
+            worker.query(query, text);
+        }
+    }
+
+    /// Opens a launcher result with the same request and reply as a dock action.
+    pub(crate) fn open_result(&mut self, id: Id, query: wisp_plugin_api::Number, action: u16) {
+        if let Some(worker) = self.workers.get(&id) {
+            worker.open_result(query, action);
+        }
+    }
 
     pub(crate) fn failures(&self) -> BTreeMap<Id, Status> {
         self.failed_starts
@@ -1139,6 +1232,7 @@ mod tests {
             Presenters {
                 tray_list: Some(None),
                 labelled_icons: Some(Some(120)),
+                launcher: Vec::new(),
             }
         );
         assert_eq!(
@@ -1178,6 +1272,32 @@ mod tests {
             data.path(),
         );
         assert_eq!(off, Presenters::default());
+    }
+
+    #[test]
+    fn launcher_providers_come_from_enabled_executable_plugins() {
+        let data = tempfile::tempdir().unwrap();
+        let folder = data.path().join("plugins/clip@wisp");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(
+            folder.join("plugin.toml"),
+            "id = 'clip@wisp'\napi = '0.1'\nextension = 'dock-section'\nexecutable = 'clip.exe'\n[launcher]\nname = 'Clipboard'\nkeyword = 'cb'\nglobal = true",
+        )
+        .unwrap();
+        let id = Id::parse("clip@wisp").unwrap();
+        let config = BTreeMap::from([("clip@wisp".to_string(), true)]);
+        let (_, presenters) = resolve(&config, &BTreeMap::new(), data.path());
+        assert_eq!(
+            presenters.launcher,
+            [LauncherPlugin {
+                id,
+                name: "Clipboard".into(),
+                keyword: Some("cb".into()),
+                global: true,
+            }]
+        );
+        let off = BTreeMap::from([("clip@wisp".to_string(), false)]);
+        assert!(resolve(&off, &BTreeMap::new(), data.path()).1.launcher.is_empty());
     }
 
     #[test]
