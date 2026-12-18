@@ -1564,6 +1564,12 @@ impl Dock {
         });
     }
 
+    /// Delivers a plugin shortcut press to its running companion.
+    pub(crate) fn plugin_shortcut(&self, plugin: crate::plugins::Id, shortcut: u8) -> bool {
+        self.update(Some("plugin-shortcut"), move |s| s.plugins.shortcut(plugin, shortcut))
+            .unwrap_or(false)
+    }
+
     pub fn configure(&mut self, config: &DockConfig) {
         let DockConfig {
             presenter,

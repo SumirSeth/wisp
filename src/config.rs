@@ -126,6 +126,12 @@ pub struct Config {
         deserialize_with = "crate::plugins::settings::read_config"
     )]
     pub plugin_settings: crate::plugins::settings::ConfigValues,
+    #[serde(
+        default,
+        rename = "plugin-shortcuts",
+        deserialize_with = "crate::plugins::shortcuts::read_config"
+    )]
+    pub plugin_shortcuts: crate::plugins::shortcuts::ConfigValues,
     pub dock_status_group: Vec<String>,
     pub dock_status_icons: Vec<String>,
     /// `#RRGGBB` or `#RRGGBBAA`, or empty for the theme's colors.

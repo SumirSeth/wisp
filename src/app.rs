@@ -52,6 +52,14 @@ mod preview;
 const CLASS_NAME: PCWSTR = crate::channel::LAUNCHER_CLASS;
 const HOTKEY_ID: i32 = 1;
 const DOCK_HOTKEY_ID: i32 = 2;
+/// Plugin shortcuts take IDs from here, in registration order.
+const PLUGIN_HOTKEY_ID: i32 = 1000;
+
+struct PluginHotkey {
+    id: i32,
+    plugin: crate::plugins::Id,
+    shortcut: u8,
+}
 /// How far left of a slider's track, in DIPs, a press still grabs it.
 const SLIDER_GRAB: f32 = 8.0;
 /// How far a notch of the wheel scrolls a surface, in DIPs.
@@ -353,6 +361,7 @@ pub fn run() -> Result<()> {
             config_mtime: Config::modified(),
             registered_hotkey: None,
             registered_dock_hotkey: None,
+            plugin_hotkeys: Vec::new(),
             dock_locked: false,
             win_key_hook: None,
             tray_icon: small_icon,
@@ -508,6 +517,8 @@ struct Launcher {
     registered_hotkey: Option<String>,
     /// Registered dock lock shortcut; may differ from `config.dock_hotkey` if registration fails.
     registered_dock_hotkey: Option<String>,
+    /// Registered plugin shortcuts, in `RegisterHotKey` ID order.
+    plugin_hotkeys: Vec<PluginHotkey>,
     /// The dock is locked hidden by its shortcut. Kept here so a rebuilt dock
     /// stays locked, and only while a dock shortcut can unlock it.
     dock_locked: bool,
@@ -875,6 +886,78 @@ impl Launcher {
         tray::set_tip(hwnd, &self.tooltip());
     }
 
+    /// Registers the shortcuts of enabled plugins that have a usable key.
+    /// Rebuilt whole: a disabled plugin, changed key, or new conflict lets go.
+    fn register_plugin_shortcuts(&mut self, report_errors: bool) {
+        for entry in std::mem::take(&mut self.plugin_hotkeys) {
+            unsafe {
+                let _ = UnregisterHotKey(Some(self.hwnd), entry.id);
+            }
+        }
+        if capture::active() || !self.config.dock || crate::plugins::disabled() {
+            return;
+        }
+        let data = crate::util::data_path();
+        let packages: Vec<(crate::plugins::Id, Vec<crate::plugins::shortcuts::Shortcut>)> =
+            crate::plugins::enabled_ids(&self.config.plugins)
+                .filter_map(|id| {
+                    crate::plugins::shortcuts(&data, id)
+                        .ok()
+                        .map(|shortcuts| (id, shortcuts))
+                })
+                .collect();
+        if packages.is_empty() {
+            return;
+        }
+        let declared: Vec<_> = packages
+            .iter()
+            .map(|(id, shortcuts)| (*id, shortcuts.as_slice()))
+            .collect();
+        let assigned = crate::plugins::shortcuts::assign(
+            declared,
+            &self.config.plugins,
+            &self.config.plugin_shortcuts,
+            &[self.config.hotkey.as_str(), self.config.dock_hotkey.as_str()],
+            self.config.win_number_keys,
+        );
+        let mut id = PLUGIN_HOTKEY_ID;
+        for shortcut in assigned
+            .iter()
+            .filter(|shortcut| shortcut.enabled && shortcut.problem.is_none() && !shortcut.spec.is_empty())
+        {
+            let Ok(hotkey) = hotkey::parse(&shortcut.spec) else {
+                continue;
+            };
+            if unsafe { RegisterHotKey(Some(self.hwnd), id, hotkey.modifiers, hotkey.vk).is_ok() } {
+                self.plugin_hotkeys.push(PluginHotkey {
+                    id,
+                    plugin: shortcut.plugin,
+                    shortcut: shortcut.index,
+                });
+                id += 1;
+            } else if report_errors {
+                tray::notify(
+                    self.hwnd,
+                    "Could not register shortcut",
+                    &format!("{} is used by another app.", shortcut.spec),
+                    true,
+                );
+            }
+        }
+    }
+
+    /// Delivers a plugin shortcut press. True even when its plugin is not running,
+    /// so the press never opens the launcher instead.
+    fn activate_plugin_shortcut(&mut self, id: i32) -> bool {
+        let Some(entry) = self.plugin_hotkeys.iter().find(|entry| entry.id == id) else {
+            return false;
+        };
+        if let Some(dock) = &self.dock {
+            dock.plugin_shortcut(entry.plugin, entry.shortcut);
+        }
+        true
+    }
+
     /// Registers the dock lock shortcut. Runs before `register_hotkey`, so a
     /// dock shortcut that now clashes lets go of the launcher's. With no dock
     /// shortcut registered, the dock unlocks, since nothing else could.
@@ -1033,6 +1116,7 @@ impl Launcher {
     /// Hides or restores the Windows taskbar and creates or removes the dock
     /// to match the config.
     fn sync_shell(&mut self) {
+        self.register_plugin_shortcuts(false);
         let side = Edge::parse(&self.config.dock_edge).vertical();
         let needs_minimize_hook = self.config.dock;
         if !needs_minimize_hook && let Some(hook) = self.minimize_hook.take() {
@@ -3958,6 +4042,9 @@ impl Launcher {
         unsafe {
             let _ = UnregisterHotKey(Some(self.hwnd), HOTKEY_ID);
             let _ = UnregisterHotKey(Some(self.hwnd), DOCK_HOTKEY_ID);
+            for entry in self.plugin_hotkeys.drain(..) {
+                let _ = UnregisterHotKey(Some(self.hwnd), entry.id);
+            }
         }
         let _span = util::perf::Span::new("quit_tray_icon");
         tray::remove(self.hwnd);
@@ -4225,11 +4312,14 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
         WM_NCHITTEST => return LRESULT(HTCLIENT as isize),
         WM_HOTKEY => {
             if !crate::native_settings::record_hotkey(lparam) {
-                if wparam.0 as i32 == DOCK_HOTKEY_ID {
-                    with_launcher(Launcher::toggle_dock_lock);
-                } else {
-                    util::perf::input("hotkey_to_content");
-                    with_launcher(Launcher::toggle);
+                let plugin = with_launcher(|l| l.activate_plugin_shortcut(wparam.0 as i32)).unwrap_or(false);
+                if !plugin {
+                    if wparam.0 as i32 == DOCK_HOTKEY_ID {
+                        with_launcher(Launcher::toggle_dock_lock);
+                    } else {
+                        util::perf::input("hotkey_to_content");
+                        with_launcher(Launcher::toggle);
+                    }
                 }
             }
         }
