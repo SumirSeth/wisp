@@ -116,20 +116,6 @@ pub fn clock_face(state: Option<&str>) -> Option<wisp_plugin_api::ClockFace> {
     }
 }
 
-/// A plugin Now tile, as a running companion would show it.
-pub fn now_tile() -> Option<crate::plugins::TileEntry> {
-    use wisp_plugin_api::{Icon, Text, Tile, TileIndex, TileState};
-    let mut tile = Tile::new(Text::new("Focus Timer").ok()?);
-    tile.icon = Some(Icon::Timer);
-    tile.state = TileState::Value(Text::new("24:12").ok()?);
-    tile.action = Some(1);
-    Some(crate::plugins::TileEntry {
-        plugin: crate::plugins::Id::parse("focus-timer@wisp")?,
-        index: TileIndex::FIRST,
-        view: tile,
-    })
-}
-
 /// Launcher rows as keyword plugins would send them, for captures only.
 pub fn launcher() -> Vec<crate::search::ResultItem> {
     use crate::search::{Action, Kind, ResultItem};
@@ -143,12 +129,6 @@ pub fn launcher() -> Vec<crate::search::ResultItem> {
             "Focus Timer \u{00B7} Start a 25 minute timer",
             "\u{E823}",
             1,
-        ),
-        (
-            "Focus Break",
-            "Focus Timer \u{00B7} Start a 5 minute break",
-            "\u{E823}",
-            2,
         ),
         ("Quarterly report", "Clipboard \u{00B7} Copied text", "\u{E8C8}", 3),
         ("wisp.example", "Clipboard \u{00B7} Copied link", "\u{E71B}", 4),

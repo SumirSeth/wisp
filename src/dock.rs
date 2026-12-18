@@ -1720,9 +1720,6 @@ impl Dock {
                     plugins_changed |= s.plugins.show_still(id, view);
                 }
             }
-            if let Some(tile) = mock::now_tile() {
-                s.plugins.show_still_tile(tile);
-            }
             append_plugin_sections(&mut order, s.plugins.sections());
             s.renderer.prune_plugin_assets(&s.plugins);
             if !plugins_changed

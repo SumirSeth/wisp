@@ -682,8 +682,6 @@ pub(crate) struct Host {
     settings: settings::ConfigValues,
     // --- Now tiles and notifications ---
     notices: Vec<QueuedNotice>,
-    /// Tiles for screenshots, shown without a companion.
-    still_tiles: Vec<TileEntry>,
     /// The latest launcher rows from each plugin, waiting for the launcher.
     launcher: BTreeMap<Id, LauncherUpdate>,
 }
@@ -965,30 +963,16 @@ impl Host {
 
     /// Every running plugin's Now tiles, in plugin then tile order.
     pub(crate) fn tiles(&self) -> Vec<TileEntry> {
-        self.still_tiles
+        self.workers
             .iter()
-            .cloned()
-            .chain(self.workers.iter().flat_map(|(plugin, worker)| {
+            .flat_map(|(plugin, worker)| {
                 worker.tiles.iter().map(move |(index, view)| TileEntry {
                     plugin: *plugin,
                     index: *index,
                     view: view.body.clone(),
                 })
-            }))
+            })
             .collect()
-    }
-
-    /// Shows a Now tile without starting a companion. Screenshot runs only.
-    pub(crate) fn show_still_tile(&mut self, entry: TileEntry) {
-        if let Some(existing) = self
-            .still_tiles
-            .iter_mut()
-            .find(|existing| existing.plugin == entry.plugin && existing.index == entry.index)
-        {
-            *existing = entry;
-        } else {
-            self.still_tiles.push(entry);
-        }
     }
 
     /// Sends a tile click only while the tile still shows that action.
