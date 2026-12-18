@@ -54,7 +54,7 @@ pub fn remove(hwnd: HWND) {
 
 thread_local! {
     static UPDATE_BALLOON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    static PLUGIN_BALLOON: std::cell::Cell<Option<(crate::plugins::Id, u16)>> = const { std::cell::Cell::new(None) };
+    static PLUGIN_BALLOON: std::cell::Cell<Option<(crate::plugins::Id, u64, u16)>> = const { std::cell::Cell::new(None) };
 }
 
 /// What a balloon click asked for.
@@ -62,7 +62,11 @@ thread_local! {
 pub enum Click {
     None,
     Update,
-    Plugin { plugin: crate::plugins::Id, action: u16 },
+    Plugin {
+        plugin: crate::plugins::Id,
+        generation: u64,
+        action: u16,
+    },
 }
 
 pub fn notify_update(hwnd: HWND, version: &str) -> bool {
@@ -78,7 +82,7 @@ pub fn notify_update(hwnd: HWND, version: &str) -> bool {
 
 /// Shows a plugin's notification under its own name. A click on one with an
 /// action sends that action back to the plugin.
-pub fn notify_plugin(hwnd: HWND, name: &str, title: &str, body: &str, action: Option<(crate::plugins::Id, u16)>) {
+pub fn notify_plugin(hwnd: HWND, name: &str, title: &str, body: &str, action: Option<(crate::plugins::Id, u64, u16)>) {
     UPDATE_BALLOON.set(false);
     PLUGIN_BALLOON.set(action);
     let message = if title.is_empty() {
@@ -95,7 +99,11 @@ pub fn notification_click(event: u32) -> Click {
             return Click::Update;
         }
         return match PLUGIN_BALLOON.take() {
-            Some((plugin, action)) => Click::Plugin { plugin, action },
+            Some((plugin, generation, action)) => Click::Plugin {
+                plugin,
+                generation,
+                action,
+            },
             None => Click::None,
         };
     }
@@ -168,14 +176,18 @@ mod tests {
     #[test]
     fn a_plugin_balloon_click_names_its_action() {
         let plugin = crate::plugins::Id::parse("test@wisp").unwrap();
-        notify_plugin(HWND::default(), "Test plugin", "Title", "Body", Some((plugin, 7)));
+        notify_plugin(HWND::default(), "Test plugin", "Title", "Body", Some((plugin, 3, 7)));
         assert_eq!(
             notification_click(NIN_BALLOONUSERCLICK),
-            Click::Plugin { plugin, action: 7 }
+            Click::Plugin {
+                plugin,
+                generation: 3,
+                action: 7
+            }
         );
         // A click is delivered once.
         assert_eq!(notification_click(NIN_BALLOONUSERCLICK), Click::None);
-        notify_plugin(HWND::default(), "Test plugin", "Title", "Body", Some((plugin, 7)));
+        notify_plugin(HWND::default(), "Test plugin", "Title", "Body", Some((plugin, 3, 7)));
         assert_eq!(notification_click(NIN_BALLOONTIMEOUT), Click::None);
         assert_eq!(notification_click(NIN_BALLOONUSERCLICK), Click::None);
     }

@@ -1579,10 +1579,15 @@ impl Dock {
             .is_ok_and(|s| s.plugins.activate_tile(plugin, tile, action))
     }
 
-    pub(crate) fn plugin_tile_action(&self, plugin: crate::plugins::Id, action: u16) -> bool {
+    pub(crate) fn plugin_notification_activate(
+        &self,
+        plugin: crate::plugins::Id,
+        generation: u64,
+        action: u16,
+    ) -> bool {
         self.state
             .try_borrow()
-            .is_ok_and(|s| s.plugins.activate_tile_action(plugin, action))
+            .is_ok_and(|s| s.plugins.notification_activate(plugin, generation, action))
     }
 
     /// Call after index or icon batches.
@@ -4118,7 +4123,7 @@ impl State {
                 &notice.name,
                 notice.title.as_str(),
                 notice.body.as_str(),
-                notice.action.map(|action| (notice.plugin, action)),
+                notice.action.map(|action| (notice.plugin, notice.generation, action)),
             );
         }
         if !changed && !layout {
@@ -5520,6 +5525,7 @@ unsafe fn popup_wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
                     card,
                     card_hover,
                     plugins,
+                    icons,
                     ..
                 } = &mut *s;
                 let result = if let Some(pill) = desktop_pill.as_ref().filter(|_| tip) {
@@ -5539,7 +5545,16 @@ unsafe fn popup_wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
                             } else {
                                 paint_now
                             };
-                            tip_renderer.draw_hover(hwnd, *dpi, palette, card, plugins, card_now, animations_enabled)
+                            tip_renderer.draw_hover(
+                                hwnd,
+                                *dpi,
+                                palette,
+                                card,
+                                plugins,
+                                icons,
+                                card_now,
+                                animations_enabled,
+                            )
                         }
                     }
                 } else if tip {

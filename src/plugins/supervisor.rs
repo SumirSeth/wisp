@@ -39,7 +39,7 @@ enum Event {
     ContextChanged,
     Activate(Revision, u16),
     Interact(Revision, Interaction),
-    Shortcut(u8),
+    NotificationActivate(u64, u16),
     Clock(u64, api::ClockInput),
     Received(u64, Message),
     Disconnected(u64),
@@ -74,8 +74,7 @@ pub(super) struct Worker {
     pub attention: BTreeSet<SectionKey>,
     pub icons: BTreeMap<u16, Arc<Bitmap>>,
     pub keys: Box<[SectionKey]>,
-    pub clock_declared: Option<bool>,
-    pub clock: Option<(u64, Option<api::ClockFace>)>,
+    pub clock: Option<(u64, api::ClockFace)>,
     // --- Now tiles ---
     pub tiles: BTreeMap<api::TileIndex, TileView>,
     control: Arc<Control>,
@@ -85,11 +84,21 @@ pub(super) struct Worker {
 struct Control {
     events: SyncSender<Event>,
     stopping: Stop,
+    shortcut: Mutex<Option<u8>>,
     settings: Mutex<Option<Values>>,
     environment: Mutex<Option<api::Environment>>,
 }
 
 impl Control {
+    fn queue_shortcut(&self, shortcut: u8) {
+        *self.shortcut.lock().unwrap() = Some(shortcut);
+        let _ = self.events.try_send(Event::ContextChanged);
+    }
+
+    fn take_shortcut(&self) -> Option<u8> {
+        self.shortcut.lock().unwrap().take()
+    }
+
     fn stop(&self) {
         self.stopping.set();
         let _ = self.events.try_send(Event::Stop);
@@ -213,6 +222,7 @@ impl Worker {
         let control = Arc::new(Control {
             events,
             stopping,
+            shortcut: Mutex::default(),
             settings: Mutex::new(settings),
             environment: Mutex::new(environment),
         });
@@ -235,7 +245,7 @@ impl Worker {
                                 .iter()
                                 .map(|section| SectionKey::new(id, &section.id).expect("validated section ID"))
                                 .collect();
-                            mailbox.sections(keys, package.clock);
+                            mailbox.sections(keys);
                             mailbox.set_name(&package.name);
                             supervise(&package.path, id, &mailbox, &control, &receiver, &package, retry);
                         }
@@ -243,7 +253,7 @@ impl Worker {
                     };
                     if let Err(error) = run() {
                         mailbox.fail(io::ErrorKind::InvalidData);
-                        mailbox.sections(Box::default(), false);
+                        mailbox.sections(Box::default());
                         eprintln!("Plugin {}: {error}", id.as_str());
                     }
                     // A package edit can request a restart as soon as the
@@ -259,7 +269,6 @@ impl Worker {
             attention: BTreeSet::new(),
             icons: BTreeMap::new(),
             keys: Box::default(),
-            clock_declared: None,
             clock: None,
             tiles: BTreeMap::new(),
             control,
@@ -296,6 +305,13 @@ impl Worker {
         let _ = self.control.events.try_send(Event::TileActivate(revision, action));
     }
 
+    pub fn notification_activate(&self, generation: u64, action: u16) {
+        let _ = self
+            .control
+            .events
+            .try_send(Event::NotificationActivate(generation, action));
+    }
+
     pub fn menu(&self, revision: Revision, action: u16) {
         let _ = self
             .control
@@ -311,7 +327,7 @@ impl Worker {
     }
 
     pub fn shortcut(&self, shortcut: u8) {
-        let _ = self.control.events.try_send(Event::Shortcut(shortcut));
+        self.control.queue_shortcut(shortcut);
     }
 
     pub fn query(&self, id: api::Number, text: api::Text<{ api::MAX_QUERY }>) {
@@ -522,6 +538,16 @@ impl Connection<'_> {
                         sent = message;
                     }
                 }
+                if host.deadline().is_none()
+                    && let Some(shortcut) = self.control.take_shortcut()
+                    && usize::from(shortcut) < self.shortcut_count
+                {
+                    let now = tick();
+                    let until = now.saturating_add(REQUEST.as_millis() as u64);
+                    if let Some(message) = host.shortcut(shortcut, now, until).map_err(io::Error::other)? {
+                        super::write_message(&message, &mut output)?;
+                    }
+                }
                 // Serialized like clicks, but keep rapid wheel input and a menu
                 // selection while a previous request is awaiting its reply.
                 if host.deadline().is_none() {
@@ -630,7 +656,9 @@ impl Connection<'_> {
                                 }
                                 self.mailbox.tile(revision, view);
                             }
-                            HostEvent::Notify { title, body, action } => self.mailbox.notice(title, body, action),
+                            HostEvent::Notify { title, body, action } => {
+                                self.mailbox.notice(self.epoch, title, body, action)
+                            }
                         }
                     }
                     Event::Clock(epoch, input) if self.clock_declared && epoch == self.epoch => {
@@ -654,10 +682,13 @@ impl Connection<'_> {
                             super::write_message(&message, &mut output)?;
                         }
                     }
-                    Event::Shortcut(shortcut) if usize::from(shortcut) < self.shortcut_count => {
+                    Event::NotificationActivate(epoch, action) if epoch == self.epoch => {
                         let now = tick();
                         let until = now.saturating_add(REQUEST.as_millis() as u64);
-                        if let Some(message) = host.shortcut(shortcut, now, until).map_err(io::Error::other)? {
+                        if let Some(message) = host
+                            .notification_activate(action, now, until)
+                            .map_err(io::Error::other)?
+                        {
                             super::write_message(&message, &mut output)?;
                         }
                     }
@@ -708,6 +739,136 @@ mod tests {
     }
 
     #[test]
+    fn newest_shortcut_waits_for_the_outstanding_reply() {
+        on_plugin_stack(|| {
+            let (events, input) = mpsc::sync_channel(QUEUE);
+            let control = Control {
+                events,
+                stopping: Stop::new().unwrap(),
+                environment: Mutex::default(),
+                settings: Mutex::default(),
+                shortcut: Mutex::default(),
+            };
+            let mailbox = Mailbox::new(HWND::default());
+            let connection = Connection {
+                mailbox: &mailbox,
+                input: &input,
+                control: &control,
+                settings: &[],
+                section_count: 1,
+                shortcut_count: 3,
+                tile_count: 0,
+                clock_declared: false,
+                connected: &AtomicBool::new(true),
+                epoch: 1,
+            };
+            let received = |route| control.events.send(Event::Received(1, Message::V01(route))).unwrap();
+            received(api::Route::Initialized { id: api::Number::MIN });
+            received(api::Route::DockView {
+                section: api::Section::FIRST,
+                revision: api::Number::MIN,
+                view: None,
+            });
+            control.events.send(Event::NotificationActivate(1, 17)).unwrap();
+
+            struct Output<'a> {
+                control: &'a Control,
+                shortcuts: Vec<u8>,
+            }
+            impl io::Write for Output<'_> {
+                fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                    match api::decode(bytes).unwrap() {
+                        Message::V01(api::Route::NotificationActivate { id, action: 17 }) => {
+                            self.control.queue_shortcut(0);
+                            self.control.queue_shortcut(2);
+                            let reply = Message::V01(api::Route::NotificationActivated { id, accepted: true });
+                            self.control.events.send(Event::Received(1, reply)).unwrap();
+                        }
+                        Message::V01(api::Route::Shortcut { shortcut, .. }) => {
+                            self.shortcuts.push(shortcut);
+                            self.control.events.send(Event::Disconnected(1)).unwrap();
+                        }
+                        Message::V01(api::Route::Initialize { .. }) => {}
+                        _ => panic!("unexpected message"),
+                    }
+                    Ok(bytes.len())
+                }
+
+                fn flush(&mut self) -> io::Result<()> {
+                    Ok(())
+                }
+            }
+            let mut output = Output {
+                control: &control,
+                shortcuts: Vec::new(),
+            };
+            let error = connection
+                .exchange(Id::parse("test@wisp").unwrap(), Instant::now(), STARTUP, &mut output)
+                .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+            assert_eq!(output.shortcuts, [2]);
+        });
+    }
+
+    #[test]
+    fn clock_click_and_scroll_follow_the_displayed_face() {
+        on_plugin_stack(|| {
+            let mut host = super::super::Host::default();
+            let mut inputs = Vec::new();
+            let mut add_clock = |name, generation, text| {
+                let (events, input) = mpsc::sync_channel(QUEUE);
+                let id = Id::parse(name).unwrap();
+                host.workers.insert(
+                    id,
+                    Worker {
+                        mailbox: Arc::new(Mailbox::new(HWND::default())),
+                        views: BTreeMap::new(),
+                        attention: BTreeSet::new(),
+                        icons: BTreeMap::new(),
+                        keys: Box::default(),
+                        clock: Some((
+                            generation,
+                            api::ClockFace {
+                                text: api::Text::optional(text),
+                                ..Default::default()
+                            },
+                        )),
+                        tiles: BTreeMap::new(),
+                        control: Arc::new(Control {
+                            events,
+                            stopping: Stop::new().unwrap(),
+                            settings: Mutex::default(),
+                            environment: Mutex::default(),
+                            shortcut: Mutex::default(),
+                        }),
+                        thread: None,
+                    },
+                );
+                inputs.push(input);
+                id
+            };
+            let second = add_clock("b@wisp", 8, "22:00");
+            let first = add_clock("a@wisp", 7, "21:00");
+            assert_eq!(host.clock_target(), Some((first, 7)));
+            assert_eq!(host.clock_face().unwrap().text.as_ref().unwrap().as_str(), "21:00");
+            assert!(host.clock_activate(api::ClockInput::Click));
+            assert!(matches!(
+                inputs[1].try_recv(),
+                Ok(Event::Clock(7, api::ClockInput::Click))
+            ));
+            assert!(inputs[0].try_recv().is_err());
+
+            host.workers.get_mut(&first).unwrap().clock = None;
+            let scroll = api::ClockInput::Scroll(NonZeroI16::new(-1).unwrap());
+            assert_eq!(host.clock_target(), Some((second, 8)));
+            assert_eq!(host.clock_face().unwrap().text.as_ref().unwrap().as_str(), "22:00");
+            assert!(host.clock_activate(scroll));
+            assert!(matches!(inputs[0].try_recv(), Ok(Event::Clock(8, input)) if input == scroll));
+            assert!(inputs[1].try_recv().is_err());
+        });
+    }
+
+    #[test]
     fn connection_sends_settings_after_handshake_and_only_when_effective_values_change() {
         on_plugin_stack(connection_sends_settings_after_handshake_and_only_when_effective_values_change_body);
     }
@@ -740,6 +901,7 @@ default = true
                 events,
                 stopping: Stop::new().unwrap(),
                 environment: Mutex::default(),
+                shortcut: Mutex::default(),
                 settings: Mutex::new(Some(Values::from([("show".into(), settings::Value::Number(1))]))),
             };
             let connected = AtomicBool::new(true);
@@ -841,6 +1003,7 @@ default = true
             stopping: Stop::new().unwrap(),
             settings: Mutex::default(),
             environment: Mutex::new(Some(initial.clone())),
+            shortcut: Mutex::default(),
         };
         for event in [
             Event::ContextChanged,
@@ -921,6 +1084,7 @@ default = true
             stopping: Stop::new().unwrap(),
             settings: Mutex::default(),
             environment: Mutex::default(),
+            shortcut: Mutex::default(),
         };
         let connected = AtomicBool::new(true);
         let mailbox = Mailbox::new(HWND::default());

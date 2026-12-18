@@ -139,7 +139,7 @@ struct Changes {
     views: BTreeMap<wisp_plugin_api::Section, (Revision, Option<Box<DockView>>)>,
     attention: BTreeMap<wisp_plugin_api::Section, bool>,
     icons: BTreeMap<u16, std::sync::Arc<Bitmap>>,
-    keys: Option<(Box<[SectionKey]>, bool)>,
+    keys: Option<Box<[SectionKey]>>,
     clock: Option<(u64, Option<ClockFace>)>,
     launcher: Option<LauncherUpdate>,
     clear: bool,
@@ -166,6 +166,7 @@ impl Changes {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Notice {
+    generation: u64,
     pub title: wisp_plugin_api::Text<MAX_TITLE>,
     pub body: wisp_plugin_api::Text<MAX_NOTICE>,
     pub action: Option<u16>,
@@ -174,6 +175,7 @@ pub(crate) struct Notice {
 /// A notification from a plugin, ready for the host to show.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct QueuedNotice {
+    pub generation: u64,
     pub plugin: Id,
     pub name: String,
     pub title: wisp_plugin_api::Text<MAX_TITLE>,
@@ -384,7 +386,7 @@ pub(crate) struct Slots {
 }
 
 impl Slots {
-    fn of(id: SectionKey, body: &DockView) -> Self {
+    pub(crate) fn of(id: SectionKey, body: &DockView) -> Self {
         Self {
             id,
             parts: body.parts() as u8,
@@ -573,8 +575,8 @@ impl Mailbox {
         );
     }
 
-    fn sections(&self, keys: Box<[SectionKey]>, clock: bool) {
-        self.change(|state| state.changes.keys = Some((keys, clock)), || self.notify());
+    fn sections(&self, keys: Box<[SectionKey]>) {
+        self.change(|state| state.changes.keys = Some(keys), || self.notify());
     }
 
     fn clock(&self, generation: u64, face: Option<ClockFace>) {
@@ -609,6 +611,7 @@ impl Mailbox {
 
     fn notice(
         &self,
+        generation: u64,
         title: wisp_plugin_api::Text<MAX_TITLE>,
         body: wisp_plugin_api::Text<MAX_NOTICE>,
         action: Option<u16>,
@@ -617,7 +620,12 @@ impl Mailbox {
             |state| {
                 // The rate limit is the real bound; this caps a stalled UI thread.
                 if state.changes.notices.len() < 4 && state.limit.allow(std::time::Instant::now()) {
-                    state.changes.notices.push(Notice { title, body, action });
+                    state.changes.notices.push(Notice {
+                        generation,
+                        title,
+                        body,
+                        action,
+                    });
                 }
             },
             || self.notify(),
@@ -686,14 +694,13 @@ pub(crate) struct Host {
     launcher: BTreeMap<Id, LauncherUpdate>,
 }
 
-/// Workers arrive in plugin ID order. A pending manifest can still take precedence.
-fn clock_owner(plugins: impl IntoIterator<Item = (Id, Option<bool>)>) -> Option<Id> {
-    for (id, clock) in plugins {
-        if clock? {
-            return Some(id);
-        }
-    }
-    None
+/// Workers arrive in plugin ID order. A plugin participates once it publishes a face.
+fn first_clock<'a>(
+    plugins: impl IntoIterator<Item = (Id, Option<&'a (u64, ClockFace)>)>,
+) -> Option<(Id, u64, &'a ClockFace)> {
+    plugins
+        .into_iter()
+        .find_map(|(id, clock)| clock.map(|(generation, face)| (id, *generation, face)))
 }
 
 impl Host {
@@ -835,12 +842,11 @@ impl Host {
                 worker.icons.clear();
                 worker.tiles.clear();
             }
-            if let Some((keys, clock)) = changes.keys {
+            if let Some(keys) = changes.keys {
                 worker.keys = keys;
-                worker.clock_declared = Some(clock);
             }
-            if let Some(clock) = changes.clock {
-                worker.clock = Some(clock);
+            if let Some((generation, face)) = changes.clock {
+                worker.clock = face.map(|face| (generation, face));
             }
             changed |= !changes.icons.is_empty();
             worker.icons.extend(changes.icons);
@@ -894,6 +900,7 @@ impl Host {
                 let name = worker.mailbox.name();
                 notices.extend(changes.notices.into_iter().map(|notice| QueuedNotice {
                     plugin: *id,
+                    generation: notice.generation,
                     name: name.clone(),
                     title: notice.title,
                     body: notice.body,
@@ -932,30 +939,26 @@ impl Host {
         (changed || old_face.as_ref() != self.clock_face(), layout)
     }
 
-    fn clock_worker(&self) -> Option<(Id, &Worker)> {
-        let id = clock_owner(self.workers.iter().map(|(&id, worker)| (id, worker.clock_declared)))?;
-        Some((id, &self.workers[&id]))
+    fn active_clock(&self) -> Option<(Id, u64, &ClockFace)> {
+        first_clock(self.workers.iter().map(|(&id, worker)| (id, worker.clock.as_ref())))
     }
 
     pub(crate) fn clock_face(&self) -> Option<&ClockFace> {
         self.still_clock
             .as_ref()
-            .or_else(|| self.clock_worker()?.1.clock.as_ref()?.1.as_ref())
+            .or_else(|| self.active_clock().map(|(_, _, face)| face))
     }
 
     pub(crate) fn clock_target(&self) -> Option<(Id, u64)> {
-        let (id, worker) = self.clock_worker()?;
-        Some((id, worker.clock.as_ref()?.0))
+        let (id, generation, _) = self.active_clock()?;
+        Some((id, generation))
     }
 
     pub(crate) fn clock_activate(&self, input: ClockInput) -> bool {
-        let Some((_, worker)) = self.clock_worker() else {
+        let Some((id, generation)) = self.clock_target() else {
             return false;
         };
-        let Some((generation, _)) = worker.clock else {
-            return false;
-        };
-        worker.clock_activate(generation, input);
+        self.workers[&id].clock_activate(generation, input);
         true
     }
 
@@ -990,16 +993,11 @@ impl Host {
         true
     }
 
-    /// A notification click names an action, not a tile; use the tile that
-    /// still offers it.
-    pub(crate) fn activate_tile_action(&self, plugin: Id, action: u16) -> bool {
+    pub(crate) fn notification_activate(&self, plugin: Id, generation: u64, action: u16) -> bool {
         let Some(worker) = self.workers.get(&plugin) else {
             return false;
         };
-        let Some(view) = worker.tiles.values().find(|view| view.body.action == Some(action)) else {
-            return false;
-        };
-        worker.tile_activate(view.revision, action);
+        worker.notification_activate(generation, action);
         true
     }
 
@@ -1190,7 +1188,9 @@ pub(crate) fn icon_glyph(icon: &wisp_plugin_api::Icon) -> &'static str {
         Icon::Previous => "\u{F8AC}",
         Icon::Next => "\u{F8AD}",
         Icon::Timer => "\u{E916}",
-        _ => "\u{E8D6}",
+        Icon::Game => "\u{E7FC}",
+        Icon::Note => "\u{E70B}",
+        _ => "\u{ECAA}",
     }
 }
 
@@ -1470,13 +1470,33 @@ mod tests {
     }
 
     #[test]
-    fn clock_owner_uses_the_first_declared_id() {
+    fn clock_owner_uses_the_first_available_face() {
         let a = Id::parse("a@wisp").unwrap();
         let b = Id::parse("b@wisp").unwrap();
-        assert_eq!(clock_owner([(a, Some(true)), (b, Some(true))]), Some(a));
-        assert_eq!(clock_owner([(a, Some(false)), (b, Some(true))]), Some(b));
-        assert_eq!(clock_owner([(a, None), (b, Some(true))]), None);
-        assert_eq!(clock_owner([(a, Some(false))]), None);
+        let face_a = (
+            7,
+            ClockFace {
+                text: None,
+                caption: None,
+                progress: Some(10),
+                attention: false,
+            },
+        );
+        let face_b = (
+            8,
+            ClockFace {
+                text: None,
+                caption: None,
+                progress: None,
+                attention: false,
+            },
+        );
+        assert_eq!(
+            first_clock([(a, Some(&face_a)), (b, Some(&face_b))]),
+            Some((a, 7, &face_a.1))
+        );
+        assert_eq!(first_clock([(a, None), (b, Some(&face_b))]), Some((b, 8, &face_b.1)));
+        assert_eq!(first_clock([(a, None), (b, None)]), None);
     }
 
     #[test]
@@ -1514,7 +1534,7 @@ mod tests {
         let tile = |label: &str| Tile::new(Text::new(label).unwrap());
         mailbox.tile(revision(1), Some(tile("A")));
         mailbox.tile(revision(2), Some(tile("B")));
-        let notice = |title: &str| mailbox.notice(Text::new(title).unwrap(), Text::new("Body").unwrap(), Some(1));
+        let notice = |title: &str| mailbox.notice(1, Text::new(title).unwrap(), Text::new("Body").unwrap(), Some(1));
         notice("First");
         let changes = mailbox.take_updates();
         assert_eq!(changes.tiles[&TileIndex::FIRST].1.as_ref().unwrap().label.as_str(), "B");

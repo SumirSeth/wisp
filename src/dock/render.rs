@@ -801,6 +801,7 @@ impl Renderer {
         palette: &Palette,
         card: &HoverLayout,
         plugins: &crate::plugins::Host,
+        icons: &HashMap<String, Arc<IconPixels>>,
         now: Instant,
         animations_enabled: bool,
     ) -> Result<()> {
@@ -903,6 +904,7 @@ impl Renderer {
                             formats,
                             palette,
                             plugins,
+                            icons,
                             card.key,
                             icon,
                             rect(left, top, left + HOVER_ICON, top + HOVER_ICON),
@@ -1437,7 +1439,7 @@ enum HoverRowLayout {
         value: IDWriteTextLayout,
     },
     IconText {
-        icon: wisp_plugin_api::HoverIcon,
+        icon: wisp_plugin_api::Icon,
         text: IDWriteTextLayout,
     },
     Progress {
@@ -1667,20 +1669,29 @@ fn draw_layout(target: &Target, layout: &IDWriteTextLayout, x: f32, y: f32) {
 }
 
 /// Draws a hover row's icon, using the same icon kinds as a dock button.
+#[allow(clippy::too_many_arguments)]
 fn draw_hover_icon(
     target: &mut Target,
     formats: &Formats,
     palette: &Palette,
     plugins: &crate::plugins::Host,
+    icons: &HashMap<String, Arc<IconPixels>>,
     key: crate::plugins::SectionKey,
-    icon: &wisp_plugin_api::HoverIcon,
+    icon: &wisp_plugin_api::Icon,
     bounds: D2D_RECT_F,
 ) -> Result<()> {
-    use wisp_plugin_api::HoverIcon;
-    if let HoverIcon::Custom(id) | HoverIcon::CustomAccent(id) = icon
+    use wisp_plugin_api::Icon;
+    if let Icon::App(id) = icon
+        && let Some((key, pixels)) = icons
+            .get_key_value(id.as_str())
+            .or_else(|| icons.iter().find(|(key, _)| key.eq_ignore_ascii_case(id.as_str())))
+    {
+        return draw_app_bitmap(target, Some(key), pixels, bounds, 1.0);
+    }
+    if let Icon::Custom(id) | Icon::CustomAccent(id) = icon
         && let Some(source) = plugins.icon(key.plugin(), *id)
     {
-        let accent = matches!(icon, HoverIcon::CustomAccent(_));
+        let accent = matches!(icon, Icon::CustomAccent(_));
         let tint = if accent { palette.accent } else { palette.icon };
         let rgb = if source.mask {
             [tint.r, tint.g, tint.b].map(|channel| (channel * 255.0).round() as u8)
@@ -1715,14 +1726,8 @@ fn draw_hover_icon(
         return Ok(());
     }
     let (label, format, color) = match icon {
-        HoverIcon::Label(label) => (label.as_str(), &formats.value, palette.accent),
-        HoverIcon::Music => ("\u{E8D6}", &formats.chevron, palette.icon),
-        HoverIcon::Play => ("\u{F5B0}", &formats.chevron, palette.icon),
-        HoverIcon::Pause => ("\u{F8AE}", &formats.chevron, palette.icon),
-        HoverIcon::Previous => ("\u{F8AC}", &formats.chevron, palette.icon),
-        HoverIcon::Next => ("\u{F8AD}", &formats.chevron, palette.icon),
-        HoverIcon::Timer => ("\u{E916}", &formats.chevron, palette.icon),
-        HoverIcon::Custom(_) | HoverIcon::CustomAccent(_) => ("\u{E8D6}", &formats.chevron, palette.icon),
+        Icon::Label(label) => (label.as_str(), &formats.value, palette.accent),
+        _ => (crate::plugins::icon_glyph(icon), &formats.chevron, palette.icon),
     };
     unsafe { target.brush.SetColor(&color) };
     text(&target.rt, &target.brush, format, label, bounds);
@@ -2510,13 +2515,8 @@ fn draw_plugin_icon(
 pub(super) fn plugin_glyph(icon: &wisp_plugin_api::Icon) -> &str {
     use wisp_plugin_api::Icon;
     match icon {
-        Icon::Play => "\u{F5B0}",
-        Icon::Pause => "\u{F8AE}",
-        Icon::Previous => "\u{F8AC}",
-        Icon::Next => "\u{F8AD}",
-        Icon::Timer => "\u{E916}",
         Icon::Label(label) => label.as_str(),
-        _ => "\u{E8D6}",
+        _ => crate::plugins::icon_glyph(icon),
     }
 }
 

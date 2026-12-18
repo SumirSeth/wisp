@@ -2511,6 +2511,7 @@ impl Launcher {
             Icon::Next => (None, Some(crate::commands::glyph::NEXT)),
             Icon::Timer => (None, Some(crate::commands::glyph::CLOCK)),
             Icon::Label(_) => (None, Some("\u{E8BD}")),
+            Icon::Game | Icon::Note => (None, Some(crate::plugins::icon_glyph(icon))),
         }
     }
 
@@ -4032,7 +4033,7 @@ impl Launcher {
         icon: Option<&wisp_plugin_api::Icon>,
     ) -> (Option<String>, &'static str) {
         use wisp_plugin_api::Icon;
-        const GENERIC: &str = "\u{E8D6}";
+        const GENERIC: &str = "\u{ECAA}";
         match icon {
             Some(Icon::App(id)) => {
                 let key = self
@@ -4077,10 +4078,9 @@ impl Launcher {
         }
     }
 
-    /// A notification click names a tile action.
-    fn plugin_tile_action(&mut self, plugin: crate::plugins::Id, action: u16) {
+    fn plugin_notification_activate(&mut self, plugin: crate::plugins::Id, generation: u64, action: u16) {
         if let Some(dock) = &self.dock {
-            dock.plugin_tile_action(plugin, action);
+            dock.plugin_notification_activate(plugin, generation, action);
         }
         if self.surface.is_some() {
             self.update_surface();
@@ -5141,8 +5141,12 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                 tray::Click::Update => {
                     let _ = launch::update_settings();
                 }
-                tray::Click::Plugin { plugin, action } => {
-                    with_launcher(|l| l.plugin_tile_action(plugin, action));
+                tray::Click::Plugin {
+                    plugin,
+                    generation,
+                    action,
+                } => {
+                    with_launcher(|l| l.plugin_notification_activate(plugin, generation, action));
                 }
                 tray::Click::None => match event {
                     WM_LBUTTONUP => {

@@ -3196,6 +3196,56 @@ mod tests {
     }
 
     #[test]
+    fn plugin_card_without_buttons_occupies_one_hit_target() {
+        use wisp_plugin_api::{Action, Card, DockView, Menu, Text};
+
+        let key = crate::plugins::SectionKey::parse("plugin:chrono@wisp/main").unwrap();
+        let view = DockView::card_only(
+            Text::new("Chrono").unwrap(),
+            Card {
+                title: Text::new("London").unwrap(),
+                subtitle: None,
+                app: None,
+                art: None,
+                icon: None,
+                action: Some(Action::Plugin(1)),
+                scroll: Some(2),
+            },
+            Menu::default(),
+        );
+        let order = [Section::Clock, Section::Plugin(key)];
+        let plugins = [crate::plugins::Slots::of(key, &view)];
+        let part = Part::Plugin(key, 0);
+        for edge in [Edge::Bottom, Edge::Left, Edge::Right] {
+            let row = RowLayout {
+                launcher: false,
+                button_width: None,
+                icon_only: 0,
+                apps: AppLayout {
+                    count: 0,
+                    pinned: 0,
+                    edge,
+                },
+                order: &order,
+                plugins: &plugins,
+                plugin_budget: f32::INFINITY,
+                tray: None,
+                status: StatusPlacement::default(),
+                percent_width: 28.0,
+                edge,
+            };
+            assert_eq!(
+                row.parts()
+                    .filter(|p| matches!(p, Part::Plugin(..)))
+                    .collect::<Vec<_>>(),
+                [part]
+            );
+            let center = row.part_left(part, 1.0).unwrap() + row.part_along(part, 1.0) / 2.0;
+            assert_eq!(row.part_hit(center, row.cross(1.0) / 2.0, row.parts(), 1.0), Some(part));
+        }
+    }
+
+    #[test]
     fn section_drag_crosses_centers_without_bouncing_back() {
         for source in DEFAULT_ORDER {
             for target in DEFAULT_ORDER {
