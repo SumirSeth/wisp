@@ -97,6 +97,20 @@ pub fn tray() -> Vec<Icon> {
         .collect()
 }
 
+/// A plugin Now tile, as a running companion would show it.
+pub fn now_tile() -> Option<crate::plugins::TileEntry> {
+    use wisp_plugin_api::{Icon, Text, Tile, TileIndex, TileState};
+    let mut tile = Tile::new(Text::new("Focus Timer").ok()?);
+    tile.icon = Some(Icon::Timer);
+    tile.state = TileState::Value(Text::new("24:12").ok()?);
+    tile.action = Some(1);
+    Some(crate::plugins::TileEntry {
+        plugin: crate::plugins::Id::parse("focus-timer@wisp")?,
+        index: TileIndex::FIRST,
+        view: tile,
+    })
+}
+
 /// A playing track in the media plugin's section, as `media@wisp` draws it.
 pub fn media() -> Option<(crate::plugins::SectionKey, wisp_plugin_api::DockView)> {
     use wisp_plugin_api::{Action, Art, Button, Buttons, Card, DockView, Icon, Menu, MenuItem, Text};

@@ -1,5 +1,5 @@
 use super::{
-    Bitmap, Id, Mailbox, Revision, SectionKey, Update, View, manifest,
+    Bitmap, Id, Mailbox, Revision, SectionKey, TileRevision, TileView, Update, View, manifest,
     settings::{self, Setting, Values},
     transport::{Process, Stop},
 };
@@ -35,6 +35,8 @@ enum Event {
     Interact(Revision, Interaction),
     Received(u64, Message),
     Disconnected(u64),
+    // --- Now tiles ---
+    TileActivate(TileRevision, u16),
 }
 
 #[derive(Clone, Copy)]
@@ -61,6 +63,8 @@ pub(super) struct Worker {
     pub attention: BTreeSet<SectionKey>,
     pub icons: BTreeMap<u16, Arc<Bitmap>>,
     pub keys: Box<[SectionKey]>,
+    // --- Now tiles ---
+    pub tiles: BTreeMap<api::TileIndex, TileView>,
     control: Arc<Control>,
     thread: Option<JoinHandle<()>>,
 }
@@ -203,20 +207,23 @@ impl Worker {
                         let root = manifest::plugins_dir(&data)?;
                         registration = Registration::new(root.join(id.as_str()), &control);
                         if registration.is_some() {
-                            let (exe, settings, sections) = manifest::executable(&root, id)?;
-                            let keys: Box<[_]> = sections
+                            let package = manifest::executable(&root, id)?;
+                            let keys: Box<[_]> = package
+                                .sections
                                 .iter()
                                 .map(|section| SectionKey::new(id, &section.id).expect("validated section ID"))
                                 .collect();
                             let section_count = keys.len();
+                            let tile_count = package.tiles.len();
                             mailbox.sections(keys);
+                            mailbox.set_name(&package.name);
                             supervise(
-                                &exe,
+                                &package.path,
                                 id,
                                 &mailbox,
                                 &control,
                                 &receiver,
-                                (&settings, section_count),
+                                (&package.settings, section_count, tile_count),
                                 retry,
                             );
                         }
@@ -239,6 +246,7 @@ impl Worker {
             attention: BTreeSet::new(),
             icons: BTreeMap::new(),
             keys: Box::default(),
+            tiles: BTreeMap::new(),
             control,
             thread: Some(thread),
         })
@@ -263,6 +271,10 @@ impl Worker {
 
     pub fn activate(&self, revision: Revision, action: u16) {
         let _ = self.control.events.try_send(Event::Activate(revision, action));
+    }
+
+    pub fn tile_activate(&self, revision: TileRevision, action: u16) {
+        let _ = self.control.events.try_send(Event::TileActivate(revision, action));
     }
 
     pub fn menu(&self, revision: Revision, action: u16) {
@@ -329,7 +341,7 @@ fn supervise(
     mailbox: &Mailbox,
     control: &Control,
     input: &Receiver<Event>,
-    context: (&[Setting], usize),
+    context: (&[Setting], usize, usize),
     retry: Duration,
 ) {
     let mut delay = retry;
@@ -370,7 +382,7 @@ fn run(
     mailbox: &Mailbox,
     control: &Control,
     input: &Receiver<Event>,
-    context: (&[Setting], usize),
+    context: (&[Setting], usize, usize),
     epoch: u64,
 ) -> io::Result<()> {
     let started = Instant::now();
@@ -401,6 +413,7 @@ fn run(
         control,
         settings: context.0,
         section_count: context.1,
+        tile_count: context.2,
         connected: &connected,
         epoch,
     };
@@ -417,6 +430,7 @@ struct Connection<'a> {
     control: &'a Control,
     settings: &'a [Setting],
     section_count: usize,
+    tile_count: usize,
     connected: &'a AtomicBool,
     epoch: u64,
 }
@@ -498,7 +512,10 @@ impl Connection<'_> {
                     Event::Disconnected(epoch) if epoch == self.epoch => return Err(io::ErrorKind::BrokenPipe.into()),
                     Event::Received(epoch, message) if epoch == self.epoch => {
                         let event = host.received(epoch, tick(), message).map_err(io::Error::other)?;
-                        if matches!(event, HostEvent::View(..) | HostEvent::Attention(..)) {
+                        if matches!(
+                            event,
+                            HostEvent::View(..) | HostEvent::Attention(..) | HostEvent::Tile(..)
+                        ) {
                             let now = Instant::now();
                             budget = (budget + now.duration_since(last_update).as_secs_f32() * 32.0).min(16.0) - 1.0;
                             last_update = now;
@@ -532,6 +549,14 @@ impl Connection<'_> {
                             }
                             HostEvent::Initialized => initialized = true,
                             HostEvent::Replied(_) => {}
+                            // --- Now tiles and notifications ---
+                            HostEvent::Tile(revision, view) => {
+                                if revision.tile.index() >= self.tile_count {
+                                    return Err(io::Error::new(io::ErrorKind::InvalidData, "undeclared Now tile"));
+                                }
+                                self.mailbox.tile(revision, view);
+                            }
+                            HostEvent::Notify { title, body, action } => self.mailbox.notice(title, body, action),
                         }
                     }
                     Event::Interact(revision, interaction) => {
@@ -547,6 +572,16 @@ impl Connection<'_> {
                         let now = tick();
                         let until = now.saturating_add(REQUEST.as_millis() as u64);
                         if let Some(message) = host.activate(revision, action, now, until).map_err(io::Error::other)? {
+                            super::write_message(&message, &mut output)?;
+                        }
+                    }
+                    Event::TileActivate(revision, action) => {
+                        let now = tick();
+                        let until = now.saturating_add(REQUEST.as_millis() as u64);
+                        if let Some(message) = host
+                            .tile_activate(revision, action, now, until)
+                            .map_err(io::Error::other)?
+                        {
                             super::write_message(&message, &mut output)?;
                         }
                     }
@@ -602,6 +637,7 @@ default = true
                 control: &control,
                 settings: declared,
                 section_count: 1,
+                tile_count: 1,
                 connected: &connected,
                 epoch: 1,
             };
@@ -705,6 +741,7 @@ default = true
             control: &control,
             settings: &[],
             section_count: 2,
+            tile_count: 2,
             connected: &connected,
             epoch: 1,
         };
@@ -768,6 +805,7 @@ default = true
             control: &control,
             settings: &[],
             section_count: 1,
+            tile_count: 1,
             connected: &connected,
             epoch: 1,
         };

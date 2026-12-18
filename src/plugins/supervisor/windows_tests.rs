@@ -1,4 +1,5 @@
 use super::*;
+use crate::plugins::Host;
 use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 use windows::Win32::Foundation::{FILETIME, HANDLE};
@@ -22,7 +23,9 @@ fn package(id: &str, executable_var: &str) -> (TempDir, Id) {
     std::fs::copy(exe, package.join("companion.exe")).unwrap();
     std::fs::write(
         package.join("plugin.toml"),
-        format!("id = '{id}'\napi = '0.1'\nextension = 'dock-section'\nexecutable = 'companion.exe'\n"),
+        format!(
+            "id = '{id}'\napi = '0.1'\nextension = 'dock-section'\nexecutable = 'companion.exe'\n[[tile]]\nid = 'fixture-tile'\nname = 'Fixture tile'\n"
+        ),
     )
     .unwrap();
     (root, Id::parse(id).unwrap())
@@ -45,6 +48,22 @@ fn view(worker: &Worker, after: u64) -> (Revision, Option<wisp_plugin_api::DockV
     wait_for(step, STARTUP + Duration::from_secs(5), || match worker.mailbox.take() {
         Some(Update::View(revision, value)) if revision.generation > after => Some((revision, value)),
         _ => None,
+    })
+}
+
+fn tile_view(worker: &Worker, after: Option<TileRevision>) -> (TileRevision, wisp_plugin_api::Tile) {
+    wait_for("tile view", STARTUP + Duration::from_secs(5), || {
+        worker
+            .mailbox
+            .take_updates()
+            .tiles
+            .into_values()
+            .find_map(|(revision, view)| {
+                let view = view?;
+                after
+                    .is_none_or(|after| revision.number > after.number)
+                    .then_some((revision, view))
+            })
     })
 }
 
@@ -166,6 +185,72 @@ fn settled(baseline: &Resources) -> Resources {
         );
         thread::sleep(Duration::from_millis(10));
     }
+}
+
+#[test]
+#[ignore = "requires an isolated APPDATA and the built plugin_test_companion example"]
+fn windows_tile_toggles_and_notifications_are_rate_limited() {
+    use wisp_plugin_api::TileState;
+    let (root, id) = package("fixture@wisp", "WISP_PLUGIN_TEST_FIXTURE");
+    let worker = start(root.path(), id);
+    let (mut tiles, mut notices) = (Vec::new(), Vec::new());
+    wait_for(
+        "a tile and the notification burst",
+        STARTUP + Duration::from_secs(5),
+        || {
+            let changes = worker.mailbox.take_updates();
+            tiles.extend(
+                changes
+                    .tiles
+                    .into_values()
+                    .filter_map(|(revision, view)| Some((revision, view?))),
+            );
+            notices.extend(changes.notices);
+            (!tiles.is_empty() && notices.len() >= 3).then_some(())
+        },
+    );
+    let (revision, tile) = tiles.pop().unwrap();
+    assert_eq!(tile.label.as_str(), "Fixture tile");
+    assert_eq!(tile.state, TileState::Off);
+    assert_eq!(tile.action, Some(5));
+    worker.tile_activate(revision, 5);
+    let (_, tile) = tile_view(&worker, Some(revision));
+    assert_eq!(tile.state, TileState::On);
+    // The companion sent four at once: three accepted, one dropped.
+    thread::sleep(Duration::from_millis(100));
+    notices.extend(worker.mailbox.take_updates().notices);
+    assert_eq!(notices.len(), 3);
+    assert_eq!(notices[0].title.as_str(), "Fixture 1");
+    stop(worker);
+}
+
+#[test]
+#[ignore = "requires an isolated APPDATA and the built plugin_test_companion example"]
+fn windows_stopping_a_plugin_removes_its_tiles() {
+    let (root, id) = package("fixture@wisp", "WISP_PLUGIN_TEST_FIXTURE");
+    let config = BTreeMap::from([(id.as_str().to_owned(), true)]);
+    let mut host = Host::default();
+    host.configure_with(
+        &config,
+        || false,
+        |root, id| Worker::start_with(HWND::default(), root, id, None, None, RETRY),
+        || root.path().to_path_buf(),
+    );
+    wait_for("a tile in the host", STARTUP + Duration::from_secs(5), || {
+        host.take_updates(HWND::default());
+        (!host.tiles().is_empty()).then_some(())
+    });
+    assert_eq!(host.tiles().len(), 1);
+    host.configure_with(
+        &BTreeMap::new(),
+        || false,
+        |_, _| panic!("restarted a disabled plugin"),
+        || root.path().to_path_buf(),
+    );
+    wait_for("the tile to disappear", Duration::from_secs(10), || {
+        host.take_updates(HWND::default());
+        host.tiles().is_empty().then_some(())
+    });
 }
 
 #[test]

@@ -16,7 +16,8 @@ use supervisor::Worker;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 pub(crate) use wisp_plugin_api::PluginId as Id;
-pub(crate) use wisp_plugin_api::lifecycle::Revision;
+pub(crate) use wisp_plugin_api::lifecycle::{Revision, TileRevision};
+use wisp_plugin_api::{MAX_NOTICE, MAX_TITLE, Tile, TileIndex};
 
 const KEY_LEN: usize = "plugin:".len() + wisp_plugin_api::MAX_ID + 1 + wisp_plugin_api::MAX_SECTION_ID;
 
@@ -88,6 +89,24 @@ impl Bitmap {
         }
     }
 
+    /// A content hash, so a launcher icon cache key changes with the image.
+    pub(crate) fn digest(&self) -> u64 {
+        let mut hash = 0xcbf2_9ce4_8422_2325u64 ^ u64::from(self.mask);
+        for byte in &self.pixels {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x100_0000_01b3);
+        }
+        hash
+    }
+
+    pub(crate) fn icon_pixels(&self, tint: [u8; 3]) -> crate::indexer::IconPixels {
+        crate::indexer::IconPixels {
+            width: self.side,
+            height: self.side,
+            bgra: self.bgra(tint).into_owned(),
+        }
+    }
+
     fn decode(image: &wisp_plugin_api::IconImage) -> Self {
         let mask = image.format() == wisp_plugin_api::IconFormat::Mask;
         let mut pixels: Box<[u8]> = Box::from(image.pixels());
@@ -111,6 +130,9 @@ struct Changes {
     icons: BTreeMap<u16, std::sync::Arc<Bitmap>>,
     keys: Option<Box<[SectionKey]>>,
     clear: bool,
+    // --- Now tiles and notifications ---
+    tiles: BTreeMap<TileIndex, (TileRevision, Option<Tile>)>,
+    notices: Vec<Notice>,
 }
 
 impl Changes {
@@ -120,8 +142,68 @@ impl Changes {
             || !self.attention.is_empty()
             || !self.icons.is_empty()
             || self.keys.is_some()
+            || !self.tiles.is_empty()
+            || !self.notices.is_empty()
     }
 }
+
+// --- Now tiles and notifications ---
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Notice {
+    pub title: wisp_plugin_api::Text<MAX_TITLE>,
+    pub body: wisp_plugin_api::Text<MAX_NOTICE>,
+    pub action: Option<u16>,
+}
+
+/// A notification from a plugin, ready for the host to show.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct QueuedNotice {
+    pub plugin: Id,
+    pub name: String,
+    pub title: wisp_plugin_api::Text<MAX_TITLE>,
+    pub body: wisp_plugin_api::Text<MAX_NOTICE>,
+    pub action: Option<u16>,
+}
+
+/// A token bucket: a burst of three, then one notification per ten seconds.
+#[derive(Debug)]
+struct NotifyLimit {
+    tokens: f32,
+    at: std::time::Instant,
+}
+
+impl NotifyLimit {
+    const BURST: f32 = 3.0;
+    const REFILL: f32 = 10.0;
+
+    fn new(now: std::time::Instant) -> Self {
+        Self {
+            tokens: Self::BURST,
+            at: now,
+        }
+    }
+
+    fn allow(&mut self, now: std::time::Instant) -> bool {
+        let elapsed = now.saturating_duration_since(self.at).as_secs_f32();
+        self.tokens = (self.tokens + elapsed / Self::REFILL).min(Self::BURST);
+        self.at = now;
+        if self.tokens >= 1.0 {
+            self.tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+impl Default for NotifyLimit {
+    fn default() -> Self {
+        Self::new(std::time::Instant::now())
+    }
+}
+
+// --- end Now tiles and notifications ---
 
 use wisp_plugin_api::{Action, DockView};
 
@@ -278,6 +360,23 @@ pub(crate) struct View {
     pub body: DockView,
 }
 
+// --- Now tiles ---
+
+pub(crate) struct TileView {
+    pub revision: TileRevision,
+    pub body: Tile,
+}
+
+/// One Now tile from any running plugin, in display order.
+#[derive(Clone)]
+pub(crate) struct TileEntry {
+    pub plugin: Id,
+    pub index: TileIndex,
+    pub view: Tile,
+}
+
+// --- end Now tiles ---
+
 #[allow(clippy::large_enum_variant)] // The mailbox holds exactly one inline view.
 enum Update {
     View(Revision, Option<DockView>),
@@ -298,6 +397,9 @@ struct Pending {
     abandoned: bool,
     ready: bool,
     failure: Option<Status>,
+    // --- Now tiles and notifications ---
+    name: String,
+    limit: NotifyLimit,
 }
 
 impl Mailbox {
@@ -370,6 +472,8 @@ impl Mailbox {
                     state.changes.views.clear();
                     state.changes.attention.clear();
                     state.changes.icons.clear();
+                    state.changes.tiles.clear();
+                    state.changes.notices.clear();
                 }
             },
             notify,
@@ -408,6 +512,44 @@ impl Mailbox {
     fn sections(&self, keys: Box<[SectionKey]>) {
         self.change(|state| state.changes.keys = Some(keys), || self.notify());
     }
+
+    // --- Now tiles and notifications ---
+
+    fn set_name(&self, name: &str) {
+        self.state.lock().unwrap().name = name.to_owned();
+    }
+
+    fn name(&self) -> String {
+        self.state.lock().unwrap().name.clone()
+    }
+
+    fn tile(&self, revision: TileRevision, view: Option<Tile>) {
+        self.change(
+            |state| {
+                state.changes.tiles.insert(revision.tile, (revision, view));
+            },
+            || self.notify(),
+        );
+    }
+
+    fn notice(
+        &self,
+        title: wisp_plugin_api::Text<MAX_TITLE>,
+        body: wisp_plugin_api::Text<MAX_NOTICE>,
+        action: Option<u16>,
+    ) {
+        self.change(
+            |state| {
+                // The rate limit is the real bound; this caps a stalled UI thread.
+                if state.changes.notices.len() < 4 && state.limit.allow(std::time::Instant::now()) {
+                    state.changes.notices.push(Notice { title, body, action });
+                }
+            },
+            || self.notify(),
+        );
+    }
+
+    // --- end Now tiles and notifications ---
 
     fn take_updates(&self) -> Changes {
         let mut state = self.state.lock().unwrap();
@@ -462,6 +604,10 @@ pub(crate) struct Host {
     environment: Option<wisp_plugin_api::Environment>,
     failed_starts: BTreeSet<Id>,
     settings: settings::ConfigValues,
+    // --- Now tiles and notifications ---
+    notices: Vec<QueuedNotice>,
+    /// Tiles for screenshots, shown without a companion.
+    still_tiles: Vec<TileEntry>,
 }
 
 impl Host {
@@ -581,13 +727,18 @@ impl Host {
         });
         let mut changed = false;
         let mut layout = false;
+        let mut notices = Vec::new();
         for (id, worker) in &mut self.workers {
             let changes = worker.mailbox.take_updates();
             if changes.clear {
-                changed |= !worker.views.is_empty() || !worker.attention.is_empty() || !worker.icons.is_empty();
+                changed |= !worker.views.is_empty()
+                    || !worker.attention.is_empty()
+                    || !worker.icons.is_empty()
+                    || !worker.tiles.is_empty();
                 worker.views.clear();
                 worker.attention.clear();
                 worker.icons.clear();
+                worker.tiles.clear();
             }
             if let Some(keys) = changes.keys {
                 worker.keys = keys;
@@ -614,6 +765,30 @@ impl Host {
                     };
                 }
             }
+            // --- Now tiles and notifications ---
+            for (tile, (revision, view)) in changes.tiles {
+                match view {
+                    Some(body) => {
+                        changed |= worker
+                            .tiles
+                            .get(&tile)
+                            .is_none_or(|old| old.revision != revision || old.body != body);
+                        worker.tiles.insert(tile, TileView { revision, body });
+                    }
+                    None => changed |= worker.tiles.remove(&tile).is_some(),
+                }
+            }
+            if !changes.notices.is_empty() {
+                let name = worker.mailbox.name();
+                notices.extend(changes.notices.into_iter().map(|notice| QueuedNotice {
+                    plugin: *id,
+                    name: name.clone(),
+                    title: notice.title,
+                    body: notice.body,
+                    action: notice.action,
+                }));
+            }
+            // --- end Now tiles and notifications ---
             let before = self.sections.len();
             self.sections
                 .retain(|slots| slots.id.plugin() != *id || worker.views.contains_key(&slots.id));
@@ -630,8 +805,78 @@ impl Host {
                 }
             }
         }
+        // A stalled UI thread can let a few accepted notices queue up.
+        for notice in notices {
+            if self.notices.len() < 8 {
+                self.notices.push(notice);
+            }
+        }
         (changed, layout)
     }
+
+    // --- Now tiles and notifications ---
+
+    /// Every running plugin's Now tiles, in plugin then tile order.
+    pub(crate) fn tiles(&self) -> Vec<TileEntry> {
+        self.still_tiles
+            .iter()
+            .cloned()
+            .chain(self.workers.iter().flat_map(|(plugin, worker)| {
+                worker.tiles.iter().map(move |(index, view)| TileEntry {
+                    plugin: *plugin,
+                    index: *index,
+                    view: view.body.clone(),
+                })
+            }))
+            .collect()
+    }
+
+    /// Shows a Now tile without starting a companion. Screenshot runs only.
+    pub(crate) fn show_still_tile(&mut self, entry: TileEntry) {
+        if let Some(existing) = self
+            .still_tiles
+            .iter_mut()
+            .find(|existing| existing.plugin == entry.plugin && existing.index == entry.index)
+        {
+            *existing = entry;
+        } else {
+            self.still_tiles.push(entry);
+        }
+    }
+
+    /// Sends a tile click only while the tile still shows that action.
+    pub(crate) fn activate_tile(&self, plugin: Id, tile: TileIndex, action: u16) -> bool {
+        let Some(worker) = self.workers.get(&plugin) else {
+            return false;
+        };
+        let Some(view) = worker.tiles.get(&tile) else {
+            return false;
+        };
+        if view.body.action != Some(action) {
+            return false;
+        }
+        worker.tile_activate(view.revision, action);
+        true
+    }
+
+    /// A notification click names an action, not a tile; use the tile that
+    /// still offers it.
+    pub(crate) fn activate_tile_action(&self, plugin: Id, action: u16) -> bool {
+        let Some(worker) = self.workers.get(&plugin) else {
+            return false;
+        };
+        let Some(view) = worker.tiles.values().find(|view| view.body.action == Some(action)) else {
+            return false;
+        };
+        worker.tile_activate(view.revision, action);
+        true
+    }
+
+    pub(crate) fn take_notices(&mut self) -> Vec<QueuedNotice> {
+        std::mem::take(&mut self.notices)
+    }
+
+    // --- end Now tiles and notifications ---
 
     pub(crate) fn failures(&self) -> BTreeMap<Id, Status> {
         self.failed_starts
@@ -755,6 +1000,21 @@ impl Host {
                 false
             }
         }
+    }
+}
+
+/// A Segoe Fluent Icons glyph for a built-in plugin icon. Custom and app
+/// icons are drawn from images instead.
+pub(crate) fn icon_glyph(icon: &wisp_plugin_api::Icon) -> &'static str {
+    use wisp_plugin_api::Icon;
+    match icon {
+        Icon::Music => "\u{E8D6}",
+        Icon::Play => "\u{F5B0}",
+        Icon::Pause => "\u{F8AE}",
+        Icon::Previous => "\u{F8AC}",
+        Icon::Next => "\u{F8AD}",
+        Icon::Timer => "\u{E916}",
+        _ => "\u{E8D6}",
     }
 }
 
@@ -993,6 +1253,53 @@ mod tests {
         mailbox.publish(Update::Clear);
         let changes = mailbox.take_updates();
         assert!(changes.clear && changes.icons.is_empty());
+    }
+
+    #[test]
+    fn notices_burst_then_refill_one_per_ten_seconds() {
+        let start = std::time::Instant::now();
+        let mut limit = NotifyLimit::new(start);
+        assert_eq!([0; 3].map(|_| limit.allow(start)), [true; 3]);
+        assert!(!limit.allow(start));
+        assert!(!limit.allow(start + std::time::Duration::from_secs(9)));
+        assert!(limit.allow(start + std::time::Duration::from_secs(10)));
+        assert!(!limit.allow(start + std::time::Duration::from_secs(10)));
+    }
+
+    #[test]
+    fn mailbox_keeps_the_latest_tile_and_bounds_notices() {
+        use wisp_plugin_api::{Number, Text};
+        let mailbox = Mailbox::new(HWND::default());
+        let revision = |n| TileRevision {
+            generation: 1,
+            tile: TileIndex::FIRST,
+            number: Number::new(n).unwrap(),
+        };
+        let tile = |label: &str| Tile::new(Text::new(label).unwrap());
+        mailbox.tile(revision(1), Some(tile("A")));
+        mailbox.tile(revision(2), Some(tile("B")));
+        let notice = |title: &str| mailbox.notice(Text::new(title).unwrap(), Text::new("Body").unwrap(), Some(1));
+        notice("First");
+        let changes = mailbox.take_updates();
+        assert_eq!(changes.tiles[&TileIndex::FIRST].1.as_ref().unwrap().label.as_str(), "B");
+        assert_eq!(changes.notices.len(), 1);
+        // Two tokens remain after the burst; later notices are dropped.
+        for title in ["Second", "Third", "Fourth"] {
+            notice(title);
+        }
+        let changes = mailbox.take_updates();
+        assert_eq!(
+            changes
+                .notices
+                .iter()
+                .map(|notice| notice.title.as_str())
+                .collect::<Vec<_>>(),
+            ["Second", "Third"]
+        );
+        mailbox.tile(revision(3), None);
+        mailbox.publish(Update::Clear);
+        let changes = mailbox.take_updates();
+        assert!(changes.clear && changes.tiles.is_empty() && changes.notices.is_empty());
     }
 
     #[test]

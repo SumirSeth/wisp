@@ -2,7 +2,7 @@ name: Plugin protocol
 
 on:
   push:
-    branches: [main, feat/plugins, feat/focus-plugin, feat/plugin-foundation]
+    branches: [main, feat/plugins, feat/focus-plugin, feat/plugin-foundation, feat/plugins-now]
   pull_request:
   workflow_dispatch:
 
@@ -34,6 +34,8 @@ jobs:
           - companion_rejects_duplicate_and_expired_requests
           - checked_text_validates_every_two_byte_input
           - lifecycle_generation_and_single_disposition
+          - tile_view_round_trip
+          - notify_round_trip
     steps:
       - uses: actions/checkout@v4
       - uses: actions/cache@v4

@@ -85,6 +85,62 @@ fn attention_round_trip() {
     assert!(matches!(decode(&invalid), Err(Error::Tag)));
 }
 
+// --- Now tiles and notifications ---
+
+fn tile_index() -> TileIndex {
+    let index: u8 = kani::any();
+    kani::assume((index as usize) < MAX_TILES);
+    TileIndex::new(index).unwrap()
+}
+
+/// Encodes into a frame larger than needed, then decodes exactly the written
+/// bytes, so field choices can vary the length.
+fn round_trip_written<const N: usize>(message: Message) {
+    let mut output = [0; N];
+    let len = encode(&message, &mut output).ok().unwrap();
+    assert!(decode(&output[..len]).ok().unwrap() == message);
+    assert!(encode(&message, &mut output[..len - 1]).is_err());
+}
+
+#[kani::proof]
+#[kani::unwind(12)]
+fn tile_view_round_trip() {
+    let case: u8 = kani::any();
+    kani::assume(case < 3);
+    let tile = Tile {
+        icon: if kani::any() {
+            Some(Icon::Custom(kani::any()))
+        } else {
+            None
+        },
+        label: Text::new("Timer").unwrap(),
+        state: match case {
+            0 => TileState::Off,
+            1 => TileState::On,
+            _ => TileState::Value(Text::new("12:30").unwrap()),
+        },
+        action: if kani::any() { Some(kani::any()) } else { None },
+        enabled: kani::any(),
+    };
+    round_trip_written::<64>(Message::V01(Route::TileView {
+        tile: tile_index(),
+        revision: number(),
+        view: Some(tile),
+    }));
+}
+
+#[kani::proof]
+#[kani::unwind(12)]
+fn notify_round_trip() {
+    round_trip_written::<256>(Message::V01(Route::Notify {
+        title: Text::new("Timer").unwrap(),
+        body: Text::new("Time is up").unwrap(),
+        action: if kani::any() { Some(kani::any()) } else { None },
+    }));
+}
+
+// --- end Now tiles and notifications ---
+
 #[kani::proof]
 #[kani::unwind(4)]
 fn checked_text_validates_every_two_byte_input() {

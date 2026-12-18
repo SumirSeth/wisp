@@ -31,6 +31,15 @@ pub const MAX_TITLE: usize = 128;
 pub const MAX_ART_SIDE: usize = 64;
 const ART_BYTES: usize = MAX_ART_SIDE * MAX_ART_SIDE * 3;
 
+// --- Now tiles and notifications ---
+/// The most Now tiles one plugin can declare.
+pub const MAX_TILES: usize = 4;
+pub const MAX_TILE_ID: usize = 24;
+/// The longest text a tile shows as its value.
+pub const MAX_TILE_TEXT: usize = 32;
+/// The longest notification body.
+pub const MAX_NOTICE: usize = 160;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
     Length,
@@ -241,7 +250,11 @@ impl Section {
 }
 
 pub fn valid_section_id(id: &str) -> bool {
-    id.len() <= MAX_SECTION_ID
+    valid_slug(id, MAX_SECTION_ID)
+}
+
+fn valid_slug(id: &str, max: usize) -> bool {
+    id.len() <= max
         && id.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
         && id.as_bytes().last().is_some_and(u8::is_ascii_alphanumeric)
         && id
@@ -524,6 +537,67 @@ impl DockView {
     }
 }
 
+// --- Now tiles and notifications ---
+
+/// A zero-based index in the manifest's tile list.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct TileIndex(u8);
+
+impl TileIndex {
+    pub const FIRST: Self = Self(0);
+
+    pub const fn new(index: u8) -> Option<Self> {
+        if (index as usize) < MAX_TILES {
+            Some(Self(index))
+        } else {
+            None
+        }
+    }
+
+    pub const fn index(self) -> usize {
+        self.0 as usize
+    }
+}
+
+pub fn valid_tile_id(id: &str) -> bool {
+    valid_slug(id, MAX_TILE_ID)
+}
+
+/// What a Now tile shows besides its label.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum TileState {
+    #[default]
+    Off,
+    On,
+    /// Short text, such as "12:30" or "42%".
+    Value(Text<MAX_TILE_TEXT>),
+}
+
+/// One Now tile as its plugin describes it. Wisp draws it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Tile {
+    pub icon: Option<Icon>,
+    pub label: Text<MAX_LABEL>,
+    pub state: TileState,
+    /// The plugin action a click sends, if the tile can be used.
+    pub action: Option<u16>,
+    pub enabled: bool,
+}
+
+impl Tile {
+    pub fn new(label: Text<MAX_LABEL>) -> Self {
+        Self {
+            icon: None,
+            label,
+            state: TileState::Off,
+            action: None,
+            enabled: true,
+        }
+    }
+}
+
+// --- end Now tiles and notifications ---
+
 /// A version-specific, closed set of messages.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Message {
@@ -575,6 +649,31 @@ pub enum Route {
     Attention {
         section: Section,
         active: bool,
+    },
+    // --- Now tiles and notifications ---
+    /// One Now tile's content, or None to hide it.
+    TileView {
+        tile: TileIndex,
+        revision: Number,
+        view: Option<Tile>,
+    },
+    /// A click on a Now tile. Replied to with TileActivated.
+    TileActivate {
+        tile: TileIndex,
+        id: Number,
+        revision: Number,
+        action: u16,
+    },
+    TileActivated {
+        tile: TileIndex,
+        id: Number,
+        accepted: bool,
+    },
+    /// A notification, shown by Wisp under the plugin's name.
+    Notify {
+        title: Text<MAX_TITLE>,
+        body: Text<MAX_NOTICE>,
+        action: Option<u16>,
     },
 }
 

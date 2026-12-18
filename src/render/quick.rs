@@ -315,7 +315,7 @@ pub(super) unsafe fn draw(
                     }
                 }
             }
-            Slot::Radio(_) | Slot::Small(_) => {
+            Slot::Radio(_) | Slot::Small(_) | Slot::Plugin(_) => {
                 // One row layout for radios and toggles: icon tile, then label and detail.
                 let disabled = matches!(widget.input, Input::Disabled);
                 // Disabled dims both lines alike, so the detail stays the quieter
