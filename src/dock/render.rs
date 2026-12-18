@@ -852,10 +852,27 @@ impl Renderer {
             if animations_enabled && card.overflow {
                 let offset = marquee_offset(now.saturating_duration_since(card.shown), card.marquee_span());
                 let clip = rect(text_x, title_y, text_x + text_width, title_y + HOVER_TITLE_H);
+                // The title fades out at an edge it has more text beyond.
+                let fade = marquee_fade(target, text_x, text_width, offset, card.marquee_span());
                 unsafe {
-                    target.rt.PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_ALIASED);
+                    match &fade {
+                        Some(mask) => target.rt.PushLayer(
+                            &D2D1_LAYER_PARAMETERS {
+                                contentBounds: clip,
+                                opacity: 1.0,
+                                opacityBrush: std::mem::ManuallyDrop::new(Some(mask.clone().into())),
+                                maskTransform: Matrix3x2::identity(),
+                                ..Default::default()
+                            },
+                            None,
+                        ),
+                        None => target.rt.PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_ALIASED),
+                    }
                     draw_layout(target, &card.title_scroll, text_x - offset, title_y);
-                    target.rt.PopAxisAlignedClip();
+                    match fade {
+                        Some(_) => target.rt.PopLayer(),
+                        None => target.rt.PopAxisAlignedClip(),
+                    }
                 }
             } else {
                 draw_layout(target, &card.title, text_x, title_y);
@@ -1453,6 +1470,49 @@ const HOVER_TIMELINE_KNOB: f32 = 4.0;
 const HOVER_TIMELINE_TRACK_Y: f32 = 6.0;
 const HOVER_TIMELINE_TIME_Y: f32 = 15.0;
 const HOVER_TIMELINE_TIME_H: f32 = 14.0;
+/// How far a marquee title fades out at an edge, in DIPs.
+const MARQUEE_FADE: f32 = 16.0;
+
+/// A horizontal mask over a marquee title of `width` at `x`: opaque, except
+/// where an edge has more title beyond it.
+fn marquee_fade(target: &Target, x: f32, width: f32, offset: f32, span: f32) -> Option<ID2D1LinearGradientBrush> {
+    let edge = (MARQUEE_FADE / width).min(0.5);
+    let left = if offset > 0.5 { 0.0 } else { 1.0 };
+    let right = if offset < span - 0.5 { 0.0 } else { 1.0 };
+    let stop = |position, a| D2D1_GRADIENT_STOP {
+        position,
+        color: D2D1_COLOR_F {
+            r: 0.0,
+            g: 0.0,
+            b: 0.0,
+            a,
+        },
+    };
+    let stops = [
+        stop(0.0, left),
+        stop(edge, 1.0),
+        stop(1.0 - edge, 1.0),
+        stop(1.0, right),
+    ];
+    unsafe {
+        let stops = target
+            .rt
+            .CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
+            .ok()?;
+        target
+            .rt
+            .CreateLinearGradientBrush(
+                &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                    startPoint: Vector2 { X: x, Y: 0.0 },
+                    endPoint: Vector2 { X: x + width, Y: 0.0 },
+                },
+                None,
+                &stops,
+            )
+            .ok()
+    }
+}
+
 /// The marquee waits this long at each end, in milliseconds.
 const MARQUEE_PAUSE_MS: u64 = 1400;
 /// The marquee travels this many DIPs per second.

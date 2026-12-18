@@ -221,6 +221,8 @@ impl State {
             ),
             Some(tray::Tip::Chevron) => ("Show hidden icons".to_string(), self.part_rect(logic::Part::Chevron)),
             Some(tray::Tip::Clock) => return,
+            // A section's buttons are their own label; the section's tooltip names the whole section.
+            Some(tray::Tip::Plugin(_, index)) if index > 0 => return,
             Some(tray::Tip::Plugin(id, index)) => (
                 self.plugins
                     .view(id)
