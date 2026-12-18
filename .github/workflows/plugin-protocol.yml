@@ -34,9 +34,11 @@ jobs:
           - companion_rejects_duplicate_and_expired_requests
           - checked_text_validates_every_two_byte_input
           - lifecycle_generation_and_single_disposition
-          - launcher_query_round_trip
+          - launcher_query_encode
+          - launcher_query_decode
           - launcher_item_round_trip
-          - launcher_item_subtitle_round_trip
+          - launcher_item_subtitle_encode
+          - launcher_item_subtitle_decode
           - launcher_results_round_trip
           - launcher_open_result_round_trip
     steps:

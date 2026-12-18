@@ -716,12 +716,11 @@ mod proofs {
 
     #[kani::proof]
     #[kani::unwind(16)]
-    fn launcher_query_round_trip() {
+    fn launcher_query_encode() {
         let raw: u64 = kani::any();
         kani::assume(raw != 0);
-        let id = Number::new(raw).unwrap();
         let message = Message::V01(Route::Query {
-            id,
+            id: Number::new(raw).unwrap(),
             text: Text::new("ab").unwrap(),
         });
         let mut bytes = [0; 18];
@@ -729,16 +728,19 @@ mod proofs {
         assert!(len == bytes.len());
         assert!(bytes[4] == 1 && bytes[5] == 11);
         assert!(bytes[14] == 2 && bytes[15] == 0 && bytes[16] == b'a' && bytes[17] == b'b');
-        // Decode a literal frame with one concrete ID: CBMC keeps every length
-        // concrete, while the ID codec is proven by the encode above and
-        // `initialized_round_trip`.
+    }
+
+    #[kani::proof]
+    #[kani::unwind(16)]
+    fn launcher_query_decode() {
+        let mut bytes = [0; 18];
         bytes[..6].copy_from_slice(&[14, 0, 0, 0, 1, 11]);
-        bytes[6..14].copy_from_slice(&1u64.to_le_bytes());
+        bytes[6..14].copy_from_slice(&7u64.to_le_bytes());
         bytes[14..].copy_from_slice(&[2, 0, b'a', b'b']);
-        let Message::V01(Route::Query { id: got, text }) = decode(&bytes).ok().unwrap() else {
+        let Message::V01(Route::Query { id, text }) = decode(&bytes).ok().unwrap() else {
             unreachable!()
         };
-        assert!(got.get() == 1);
+        assert!(id.get() == 7);
         assert!(text.as_str() == "ab");
     }
 
@@ -762,7 +764,7 @@ mod proofs {
 
     #[kani::proof]
     #[kani::unwind(16)]
-    fn launcher_item_subtitle_round_trip() {
+    fn launcher_item_subtitle_encode() {
         let action: u16 = kani::any();
         let item = LauncherItem {
             title: Text::new("t").unwrap(),
@@ -777,6 +779,20 @@ mod proofs {
         };
         output.launcher_item(&item).ok().unwrap();
         assert!(output.written == bytes.len());
+        assert!(bytes[0] == 1 && bytes[1] == 0 && bytes[2] == b't');
+        assert!(bytes[3] == 1 && bytes[4] == 1 && bytes[5] == 0 && bytes[6] == b's');
+        assert!(bytes[7] == 0);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(16)]
+    fn launcher_item_subtitle_decode() {
+        let action: u16 = kani::any();
+        let mut bytes = [0; 10];
+        bytes[..3].copy_from_slice(&[1, 0, b't']);
+        bytes[3..7].copy_from_slice(&[1, 1, 0, b's']);
+        bytes[7] = 0;
+        bytes[8..].copy_from_slice(&action.to_le_bytes());
         let mut input = Input(&bytes);
         let decoded = input.launcher_item().ok().unwrap();
         assert!(decoded.title.as_str() == "t");
