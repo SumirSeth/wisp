@@ -22,6 +22,8 @@ use super::{OwnedIcon, Shared, lock};
 
 /// Marks our window so Wisp and its watchdog never mistake it for Explorer's.
 pub const PROXY_PROP: PCWSTR = w!("Wisp.TrayProxy");
+/// Explorer stores the taskband HWND (`MSTaskSwWClass`) here for `ITaskbarList`.
+const TASKBAND_PROP: PCWSTR = w!("TaskbandHWND");
 const CONTROL_CLASS: PCWSTR = w!("Wisp.TrayHost");
 const TRAY_CLASS: PCWSTR = w!("Shell_TrayWnd");
 pub(super) use crate::messages::WM_OUTRANK;
@@ -450,6 +452,7 @@ impl Host {
             .map_err(|e| e.message())?;
             self.proxy = Some(proxy);
             let _ = SetPropW(proxy, PROXY_PROP, Some(HANDLE(1 as _)));
+            sync_taskband_prop(proxy, tray);
             // Explorer's tray accepts these from lower integrity apps, so ours must too.
             let _ = ChangeWindowMessageFilterEx(proxy, WM_COPYDATA, MSGFLT_ALLOW, None);
             // Start and taskbar flyouts lift Explorer's tray into a higher
@@ -583,6 +586,7 @@ impl Host {
         if let Some(proxy) = self.proxy.take() {
             unsafe {
                 let _ = RemovePropW(proxy, PROXY_PROP);
+                let _ = RemovePropW(proxy, TASKBAND_PROP);
                 let _ = DestroyWindow(proxy);
             }
         }
@@ -657,6 +661,9 @@ impl Host {
                 }
                 if lock(&self.shared.model).retain(|icon| owner_alive(icon.hwnd, icon.pid)) {
                     icons_changed(&self.shared);
+                }
+                if let Some(proxy) = self.proxy {
+                    sync_taskband_prop(proxy, explorer.tray);
                 }
                 self.refresh_if_ready();
             }
@@ -735,6 +742,17 @@ fn owner_alive(hwnd: u32, pid: u32) -> bool {
         IsWindow(Some(hwnd)).as_bool()
             && GetWindowThreadProcessId(hwnd, Some(&mut current)) != 0
             && (pid == 0 || current == pid)
+    }
+}
+
+/// Mirrors Explorer's `TaskbandHWND` property onto the proxy so `ITaskbarList`
+/// callers (e.g. WPF apps) resolve the taskband instead of returning `E_NOTIMPL`.
+fn sync_taskband_prop(proxy: HWND, tray: HWND) {
+    unsafe {
+        let taskband = GetPropW(tray, TASKBAND_PROP);
+        if !taskband.is_invalid() && GetPropW(proxy, TASKBAND_PROP) != taskband {
+            let _ = SetPropW(proxy, TASKBAND_PROP, Some(taskband));
+        }
     }
 }
 
