@@ -456,7 +456,7 @@ impl<'a> Input<'a> {
     fn decode_query(&mut self, route: &mut Route) -> Result<(), Error> {
         *route = Route::Query {
             id: self.number()?,
-            text: self.text()?,
+            text: self.query_text()?,
         };
         Ok(())
     }
@@ -587,8 +587,12 @@ impl<'a> Input<'a> {
         core::str::from_utf8(self.take(len)?).map_err(|_| Error::Text)
     }
 
-    fn text<const N: usize, const ALLOW_EMPTY: bool>(&mut self) -> Result<Text<N, ALLOW_EMPTY>, Error> {
-        Text::new(self.string::<N, ALLOW_EMPTY>()?)
+    fn text<const N: usize>(&mut self) -> Result<Text<N>, Error> {
+        Text::new(self.string::<N, false>()?)
+    }
+
+    fn query_text(&mut self) -> Result<QueryText, Error> {
+        QueryText::new(self.string::<MAX_QUERY, true>()?)
     }
 
     fn setting_value(&mut self) -> Result<SettingValue, Error> {
@@ -1452,7 +1456,7 @@ mod proofs {
         let bytes = [7, 0, 0, 0, 0, 0, 0, 0, 2, 0, b'a', b'b'];
         let mut input = Input(&bytes);
         assert!(input.number().ok().unwrap().get() == 7);
-        let text: QueryText = input.text().ok().unwrap();
+        let text = input.query_text().ok().unwrap();
         assert!(text.as_str() == "ab" && input.0.is_empty());
     }
 
@@ -1473,7 +1477,7 @@ mod proofs {
         assert!(payload[0] == 17 && payload[9] == 0 && payload[10] == 0);
         let mut input = Input(&payload[1..]);
         assert!(input.number() == Ok(id));
-        let decoded: QueryText = input.text().ok().unwrap();
+        let decoded = input.query_text().ok().unwrap();
         assert!(decoded.as_str().is_empty() && input.0.is_empty());
     }
 
