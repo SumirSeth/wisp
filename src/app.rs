@@ -2350,6 +2350,26 @@ impl Launcher {
     /// The bytes of `keyword ` shown as the chip while a plugin is addressed.
     /// The editor keeps them, but the caret never enters them, so Backspace
     /// at the start of the shown text removes the chip.
+    /// Starts a plugin's keyword mode, as if its keyword
+    /// and a space had been typed.
+    fn type_keyword(&mut self, id: crate::plugins::Id) {
+        self.sync_launcher_plugins();
+        let Some(keyword) = self
+            .launcher_plugins
+            .iter()
+            .find(|plugin| plugin.id == id)
+            .and_then(|plugin| plugin.keyword.clone())
+        else {
+            return;
+        };
+        self.editor.set_text(&format!("{keyword} "));
+        self.editor.keep_after(self.keyword_prefix());
+        self.armed = None;
+        self.leave_preview(true);
+        self.update_results();
+        self.restart_caret();
+    }
+
     fn keyword_prefix(&self) -> usize {
         if self.scope.is_some() || self.surface.is_some() {
             return 0;
@@ -5259,7 +5279,14 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             });
         }
         dock::WM_SHOW_LAUNCHER => {
-            with_launcher(Launcher::show);
+            with_launcher(|l| {
+                l.show();
+                if wparam.0 == 1
+                    && let Some(id) = crate::plugins::take_launcher_request()
+                {
+                    l.type_keyword(id);
+                }
+            });
         }
         dock::WM_DOCK_SHOW_TASKBAR => {
             with_launcher(Launcher::peek_taskbar);

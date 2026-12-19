@@ -788,9 +788,11 @@ impl StateCell {
         self.run(None, move |s| {
             match &after {
                 Some(AfterMenu::TogglePin(id)) => s.toggle_pin(id),
-                Some(AfterMenu::Plugin(id, revision, action)) if s.plugins.menu(*id, *revision, *action) => unsafe {
-                    let _ = PostMessageW(Some(s.owner), WM_SHOW_NOW, WPARAM(0), LPARAM(0));
-                },
+                Some(AfterMenu::Plugin(id, revision, action)) => {
+                    if let Some(host) = s.plugins.menu(*id, *revision, *action) {
+                        s.host_action(*id, host);
+                    }
+                }
                 _ => {}
             }
             if refresh {
@@ -4024,10 +4026,22 @@ impl State {
         revision: crate::plugins::Revision,
         action: wisp_plugin_api::Action,
     ) {
-        if self.plugins.activate(id, revision, action) {
-            unsafe {
-                let _ = PostMessageW(Some(self.owner), WM_SHOW_NOW, WPARAM(0), LPARAM(0));
+        if let Some(host) = self.plugins.activate(id, revision, action) {
+            self.host_action(id, host);
+        }
+    }
+
+    /// Asks the launcher window for what a plugin action opens.
+    fn host_action(&self, id: crate::plugins::SectionKey, host: crate::plugins::HostAction) {
+        let (message, wparam) = match host {
+            crate::plugins::HostAction::OpenNow => (WM_SHOW_NOW, 0),
+            crate::plugins::HostAction::OpenLauncher => {
+                crate::plugins::ask_for_launcher(id.plugin());
+                (WM_SHOW_LAUNCHER, 1)
             }
+        };
+        unsafe {
+            let _ = PostMessageW(Some(self.owner), message, WPARAM(wparam), LPARAM(0));
         }
     }
 

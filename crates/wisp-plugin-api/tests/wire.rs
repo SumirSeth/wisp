@@ -16,7 +16,11 @@ fn text<const N: usize>() -> impl Strategy<Value = Text<N>> {
 }
 
 fn action() -> impl Strategy<Value = Action> {
-    prop_oneof![Just(Action::OpenNow), any::<u16>().prop_map(Action::Plugin)]
+    prop_oneof![
+        Just(Action::OpenNow),
+        Just(Action::OpenLauncher),
+        any::<u16>().prop_map(Action::Plugin)
+    ]
 }
 
 fn art() -> impl Strategy<Value = Art> {

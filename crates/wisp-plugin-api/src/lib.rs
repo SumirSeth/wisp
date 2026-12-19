@@ -419,6 +419,9 @@ pub enum Action {
     #[default]
     OpenNow,
     Plugin(u16),
+    /// Opens the launcher in this plugin's keyword mode, ready for typing.
+    /// Without a keyword it opens the launcher as is.
+    OpenLauncher,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

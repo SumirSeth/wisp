@@ -620,6 +620,7 @@ impl<'a> Input<'a> {
             0 => Ok(None),
             1 => Ok(Some(Action::OpenNow)),
             2 => Ok(Some(Action::Plugin(self.short()?))),
+            3 => Ok(Some(Action::OpenLauncher)),
             _ => Err(Error::Tag),
         }
     }
@@ -953,6 +954,7 @@ impl Output<'_> {
                 self.byte(2)?;
                 self.put(&id.to_le_bytes())
             }
+            Some(Action::OpenLauncher) => self.byte(3),
         }
     }
 

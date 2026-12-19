@@ -24,6 +24,31 @@ use wisp_plugin_api::{ClockFace, ClockInput, MAX_NOTICE, MAX_TITLE, Tile, TileIn
 
 const KEY_LEN: usize = "plugin:".len() + wisp_plugin_api::MAX_ID + 1 + wisp_plugin_api::MAX_SECTION_ID;
 
+/// The plugin whose card asked for its launcher keyword mode, waiting for
+/// the launcher window to pick it up.
+static LAUNCHER_REQUEST: std::sync::Mutex<Option<Id>> = std::sync::Mutex::new(None);
+
+pub(crate) fn ask_for_launcher(id: Id) {
+    *LAUNCHER_REQUEST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(id);
+}
+
+pub(crate) fn take_launcher_request() -> Option<Id> {
+    LAUNCHER_REQUEST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take()
+}
+
+/// What the host does for a plugin action it handles itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HostAction {
+    OpenNow,
+    /// Opens the launcher in the plugin's keyword mode.
+    OpenLauncher,
+}
+
 /// The saved dock order key, kept inline for hit testing and dragging.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct SectionKey {
@@ -1152,41 +1177,39 @@ impl Host {
         true
     }
 
-    pub(crate) fn menu(&self, id: SectionKey, revision: Revision, action: Action) -> bool {
-        let Some(worker) = self.workers.get(&id.plugin()) else {
-            return false;
-        };
+    pub(crate) fn menu(&self, id: SectionKey, revision: Revision, action: Action) -> Option<HostAction> {
+        let worker = self.workers.get(&id.plugin())?;
         if !worker.views.get(&id).is_some_and(|view| {
             view.revision.generation == revision.generation
                 && view.body.menu.iter().any(|item| item.action() == Some(action))
         }) {
-            return false;
+            return None;
         }
         match action {
-            Action::OpenNow => true,
+            Action::OpenNow => Some(HostAction::OpenNow),
+            Action::OpenLauncher => Some(HostAction::OpenLauncher),
             Action::Plugin(action) => {
                 worker.menu(revision, action);
-                false
+                None
             }
         }
     }
 
-    pub(crate) fn activate(&self, id: SectionKey, revision: Revision, action: Action) -> bool {
-        let Some(worker) = self.workers.get(&id.plugin()) else {
-            return false;
-        };
+    pub(crate) fn activate(&self, id: SectionKey, revision: Revision, action: Action) -> Option<HostAction> {
+        let worker = self.workers.get(&id.plugin())?;
         if !worker
             .views
             .get(&id)
             .is_some_and(|view| view.revision == revision && view.body.has_action(action))
         {
-            return false;
+            return None;
         }
         match action {
-            Action::OpenNow => true,
+            Action::OpenNow => Some(HostAction::OpenNow),
+            Action::OpenLauncher => Some(HostAction::OpenLauncher),
             Action::Plugin(action) => {
                 worker.activate(revision, action);
-                false
+                None
             }
         }
     }
