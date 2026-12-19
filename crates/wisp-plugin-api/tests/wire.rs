@@ -29,6 +29,10 @@ fn art() -> impl Strategy<Value = Art> {
     })
 }
 
+fn graph() -> impl Strategy<Value = Graph> {
+    proptest::collection::vec(0..=100_u8, 0..=MAX_GRAPH_SAMPLES).prop_map(|samples| Graph::new(&samples).unwrap())
+}
+
 fn card() -> impl Strategy<Value = Card> {
     (
         text(),
@@ -38,8 +42,9 @@ fn card() -> impl Strategy<Value = Card> {
         proptest::option::of(icon()),
         proptest::option::of(action()),
         proptest::option::of(any::<u16>()),
+        proptest::option::of(graph()),
     )
-        .prop_map(|(title, subtitle, app, art, icon, action, scroll)| Card {
+        .prop_map(|(title, subtitle, app, art, icon, action, scroll, graph)| Card {
             title,
             subtitle,
             app,
@@ -47,6 +52,7 @@ fn card() -> impl Strategy<Value = Card> {
             icon,
             action,
             scroll,
+            graph,
         })
 }
 
@@ -88,6 +94,7 @@ fn hover_row() -> impl Strategy<Value = HoverRow> {
             duration_ms,
             playing,
         }),
+        (text(), text(), graph()).prop_map(|(label, value, graph)| HoverRow::Graph { label, value, graph }),
     ]
 }
 
@@ -434,6 +441,7 @@ fn full_dock_view() -> DockView {
         icon: Some(Icon::App(Text::new(&"i".repeat(MAX_APP_ID)).unwrap())),
         action: Some(Action::Plugin(u16::MAX)),
         scroll: Some(u16::MAX),
+        graph: Some(Graph::new(&[100; MAX_GRAPH_SAMPLES]).unwrap()),
     });
     let mut hover = HoverCard::new(Text::new(&"h".repeat(MAX_LABEL)).unwrap());
     for _ in 0..MAX_HOVER_ROWS {
@@ -490,7 +498,7 @@ fn every_route_fits_on_a_one_megabyte_stack() {
         .stack_size(1 << 20)
         .spawn(|| {
             let id = PluginId::parse(&format!("{}@b", "a".repeat(MAX_ID - 2))).unwrap();
-            let mut host = Host::starting(GENERATION, UNTIL);
+            let mut host = Host::starting(GENERATION, UNTIL, true);
             let mut plugin = Plugin::connected(UNTIL);
 
             let init = host.connected(0, id).unwrap();
@@ -788,6 +796,7 @@ fn card_parts_come_before_the_buttons() {
         icon: None,
         action: Some(Action::OpenNow),
         scroll: Some(8),
+        graph: None,
     });
     assert_eq!(view.parts(), 2);
     assert_eq!(view.action_at(0), Some(Action::OpenNow));
@@ -1079,7 +1088,7 @@ fn richer_setting_kinds_and_shortcuts_have_bounded_routes() {
 #[test]
 fn shortcut_uses_the_pending_request() {
     use wisp_plugin_api::lifecycle::{Disposition, Host, HostEvent, Plugin, PluginEvent};
-    let mut host = Host::starting(7, 10);
+    let mut host = Host::starting(7, 10, true);
     let mut plugin = Plugin::connected(10);
     let init = host.connected(0, PluginId::parse("test@wisp").unwrap()).unwrap();
     let PluginEvent::Initialize(id) = plugin.received(1, 10, "test@wisp", init).unwrap() else {
@@ -1180,7 +1189,7 @@ fn tiles_and_notices_have_bounded_routes() {
 #[test]
 fn scroll_uses_the_pending_request_and_attention_is_independent() {
     use wisp_plugin_api::lifecycle::{Disposition, Host, HostEvent, Plugin, PluginEvent};
-    let mut host = Host::starting(7, 10);
+    let mut host = Host::starting(7, 10, true);
     let mut plugin = Plugin::connected(10);
     let init = host.connected(0, PluginId::parse("test@wisp").unwrap()).unwrap();
     let PluginEvent::Initialize(id) = plugin.received(1, 10, "test@wisp", init).unwrap() else {
@@ -1229,7 +1238,7 @@ fn scroll_uses_the_pending_request_and_attention_is_independent() {
 #[test]
 fn tile_activation_uses_the_pending_request() {
     use wisp_plugin_api::lifecycle::{Disposition, Host, HostEvent, Plugin, PluginEvent};
-    let mut host = Host::starting(7, 10);
+    let mut host = Host::starting(7, 10, true);
     let mut plugin = Plugin::connected(10);
     let init = host.connected(0, PluginId::parse("test@wisp").unwrap()).unwrap();
     let PluginEvent::Initialize(id) = plugin.received(1, 10, "test@wisp", init).unwrap() else {
@@ -1473,6 +1482,7 @@ fn card_only_view_round_trips() {
             icon: Some(Icon::Note),
             action: Some(Action::Plugin(3)),
             scroll: Some(4),
+            graph: None,
         },
         Menu::default(),
     );
@@ -1499,7 +1509,7 @@ fn card_only_view_round_trips() {
 fn attention_requested_early_follows_the_first_section_view() {
     use wisp_plugin_api::lifecycle::{Host, HostEvent, Plugin};
     let id = PluginId::parse("test@wisp").unwrap();
-    let mut host = Host::starting(1, 100);
+    let mut host = Host::starting(1, 100, true);
     let mut plugin = Plugin::connected(100);
     assert_eq!(plugin.attention(false), Ok(None));
     let initialize = host.connected(0, id).unwrap();
@@ -1515,4 +1525,37 @@ fn attention_requested_early_follows_the_first_section_view() {
         Ok(HostEvent::Attention(Section::FIRST, true))
     ));
     assert!(plugin.take_attention(Section::FIRST).is_none());
+}
+
+#[test]
+fn a_launcher_only_host_reaches_ready_without_a_first_view() {
+    use wisp_plugin_api::lifecycle::{Host, HostEvent, Plugin, PluginEvent};
+    let id = PluginId::parse("clip@wisp").unwrap();
+    let query = Number::new(9).unwrap();
+    let text = QueryText::new("milk").unwrap();
+    for expects_view in [true, false] {
+        let mut host = Host::starting(1, 100, expects_view);
+        let mut plugin = Plugin::connected(100);
+        let initialize = host.connected(0, id).unwrap();
+        let PluginEvent::Initialize(number) = plugin.received(0, 100, id.as_str(), initialize).unwrap() else {
+            panic!("expected initialize");
+        };
+        assert!(matches!(
+            host.received(1, 0, plugin.reply(0, number, true).unwrap()),
+            Ok(HostEvent::Initialized)
+        ));
+        let sent = if expects_view {
+            // A visual contribution keeps the first-view deadline.
+            assert!(!host.ready());
+            assert!(host.query(query, text.clone()).unwrap().is_none());
+            host.received(1, 0, plugin.view(None).unwrap()).unwrap();
+            assert!(host.ready());
+            host.query(query, text.clone()).unwrap()
+        } else {
+            // No visual contribution: the handshake alone makes it ready.
+            assert!(host.ready());
+            host.query(query, text.clone()).unwrap()
+        };
+        assert!(matches!(sent, Some(Message::V01(Route::Query { id, .. })) if id == query));
+    }
 }

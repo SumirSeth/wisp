@@ -3210,6 +3210,7 @@ mod tests {
                 icon: None,
                 action: Some(Action::Plugin(1)),
                 scroll: Some(2),
+                graph: None,
             },
             Menu::default(),
         );

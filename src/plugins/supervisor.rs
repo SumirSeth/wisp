@@ -541,6 +541,7 @@ fn run(
         shortcut_count: package.shortcuts.len(),
         tile_count: package.tiles.len(),
         clock_declared: package.clock,
+        expects_view: package.expects_view,
         connected: &connected,
         epoch,
     };
@@ -560,6 +561,7 @@ struct Connection<'a> {
     shortcut_count: usize,
     tile_count: usize,
     clock_declared: bool,
+    expects_view: bool,
     connected: &'a AtomicBool,
     epoch: u64,
 }
@@ -567,7 +569,7 @@ struct Connection<'a> {
 impl Connection<'_> {
     fn exchange(&self, id: Id, started: Instant, startup: Duration, mut output: impl io::Write) -> io::Result<()> {
         let tick = || started.elapsed().as_millis().try_into().unwrap_or(u64::MAX);
-        let mut host = Host::starting(self.epoch, startup.as_millis() as u64);
+        let mut host = Host::starting(self.epoch, startup.as_millis() as u64, self.expects_view);
         let result = (|| {
             let init = host.connected(tick(), id).map_err(io::Error::other)?;
             super::write_message(&init, &mut output)?;
@@ -845,6 +847,7 @@ mod tests {
                 shortcut_count: 3,
                 tile_count: 0,
                 clock_declared: false,
+                expects_view: true,
                 connected: &AtomicBool::new(true),
                 epoch: 1,
             };
@@ -918,6 +921,7 @@ mod tests {
                 shortcut_count: 0,
                 tile_count: 0,
                 clock_declared: false,
+                expects_view: true,
                 connected: &AtomicBool::new(true),
                 epoch: 1,
             };
@@ -986,6 +990,91 @@ mod tests {
             // A restarted companion is asked the same query again.
             assert_eq!(control.query_after(None, None).map(|(id, _)| id), Some(newest));
             assert_eq!(control.query_after(Some(newest), None), None);
+        });
+    }
+
+    #[test]
+    fn a_launcher_only_companion_gets_queries_and_its_rows_reach_the_launcher() {
+        on_plugin_stack(|| {
+            let (events, input) = mpsc::sync_channel(QUEUE);
+            let control = Control {
+                events,
+                stopping: Stop::new().unwrap(),
+                environment: Mutex::default(),
+                settings: Mutex::default(),
+                shortcut: Mutex::default(),
+                launcher: Mutex::default(),
+            };
+            let mailbox = Mailbox::new(HWND::default());
+            let connection = Connection {
+                mailbox: &mailbox,
+                input: &input,
+                control: &control,
+                settings: &[],
+                section_count: 1,
+                shortcut_count: 0,
+                tile_count: 0,
+                clock_declared: false,
+                expects_view: false,
+                connected: &AtomicBool::new(true),
+                epoch: 1,
+            };
+            // No dock section, tile or clock was declared, so the companion
+            // only replies to the handshake and never publishes a view.
+            control
+                .events
+                .send(Event::Received(
+                    1,
+                    Message::V01(api::Route::Initialized { id: api::Number::MIN }),
+                ))
+                .unwrap();
+            let query = api::Number::new(7).unwrap();
+            control.query(query, api::QueryText::new("milk").unwrap());
+
+            struct Output<'a> {
+                control: &'a Control,
+                query: api::Number,
+            }
+            impl io::Write for Output<'_> {
+                fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                    match api::decode(bytes).unwrap() {
+                        Message::V01(api::Route::Query { id, .. }) => {
+                            assert_eq!(id, self.query);
+                            let mut items = api::LauncherItems::default();
+                            items
+                                .push(api::LauncherItem::new(api::Text::new("Milk").unwrap(), 1))
+                                .unwrap();
+                            self.control
+                                .events
+                                .send(Event::Received(
+                                    1,
+                                    Message::V01(api::Route::Results { id, done: true, items }),
+                                ))
+                                .unwrap();
+                            self.control.events.send(Event::Disconnected(1)).unwrap();
+                        }
+                        Message::V01(api::Route::Initialize { .. }) => {}
+                        other => panic!("unexpected message {other:?}"),
+                    }
+                    Ok(bytes.len())
+                }
+
+                fn flush(&mut self) -> io::Result<()> {
+                    Ok(())
+                }
+            }
+            let mut output = Output {
+                control: &control,
+                query,
+            };
+            let error = connection
+                .exchange(Id::parse("clip@wisp").unwrap(), Instant::now(), STARTUP, &mut output)
+                .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+            let update = mailbox.take_updates().launcher.unwrap();
+            assert_eq!((update.id, update.done), (query, true));
+            assert_eq!(update.items.len(), 1);
+            assert_eq!(update.items[0].title.as_str(), "Milk");
         });
     }
 
@@ -1063,6 +1152,7 @@ mod tests {
                 shortcut_count: 0,
                 tile_count: 0,
                 clock_declared: false,
+                expects_view: true,
                 connected: &AtomicBool::new(true),
                 epoch: 1,
             };
@@ -1258,6 +1348,7 @@ default = true
                 shortcut_count: 1,
                 tile_count: 1,
                 clock_declared: false,
+                expects_view: true,
                 connected: &connected,
                 epoch: 1,
             };
@@ -1370,6 +1461,7 @@ default = true
             shortcut_count: 0,
             tile_count: 2,
             clock_declared: false,
+            expects_view: true,
             connected: &connected,
             epoch: 1,
         };
@@ -1442,6 +1534,7 @@ default = true
             shortcut_count: 0,
             tile_count: 1,
             clock_declared: false,
+            expects_view: true,
             connected: &connected,
             epoch: 1,
         };

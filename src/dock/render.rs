@@ -38,6 +38,7 @@ pub enum WindowRows<'a> {
 
 struct Target {
     rt: ID2D1HwndRenderTarget,
+    factory: ID2D1Factory,
     brush: ID2D1SolidColorBrush,
     /// The rim's brush, kept from one frame to the next.
     rim: crate::theme::Rim,
@@ -48,7 +49,17 @@ struct Target {
     /// Card images, by plugin and view revision.
     art: HashMap<crate::plugins::SectionKey, (crate::plugins::Revision, ID2D1BitmapBrush)>,
     plugin_icons: HashMap<(crate::plugins::Id, u16, bool), PluginBitmap>,
+    /// A card's graph geometry, rebuilt only when its view or layout changes.
+    card_graphs: HashMap<crate::plugins::SectionKey, CardGraph>,
     size: D2D_SIZE_U,
+}
+
+struct CardGraph {
+    revision: crate::plugins::Revision,
+    bounds: [f32; 4],
+    scale: f32,
+    line: ID2D1PathGeometry,
+    area: ID2D1PathGeometry,
 }
 
 struct PluginBitmap {
@@ -435,6 +446,9 @@ impl Renderer {
                     .icon(plugin, id)
                     .is_some_and(|bitmap| cached.source.as_ptr() == Arc::as_ptr(bitmap))
             });
+            target
+                .card_graphs
+                .retain(|key, cached| plugins.view(*key).is_some_and(|view| view.revision == cached.revision));
         }
     }
 
@@ -452,6 +466,7 @@ impl Renderer {
         if self.shared_target.as_ref().is_none_or(|t| t.rt != *rt) {
             self.shared_target = Some(Target {
                 rt: rt.clone(),
+                factory: self.shared.factory.clone(),
                 brush: unsafe { rt.CreateSolidColorBrush(&frame.palette.text, None)? },
                 rim: crate::theme::Rim::default(),
                 bitmaps: HashMap::new(),
@@ -459,6 +474,7 @@ impl Renderer {
                 tray: HashMap::new(),
                 art: HashMap::new(),
                 plugin_icons: HashMap::new(),
+                card_graphs: HashMap::new(),
                 size: D2D_SIZE_U::default(),
             });
         }
@@ -748,6 +764,23 @@ impl Renderer {
                         fraction: *fraction,
                     }
                 }
+                HoverRow::Graph { label, value, graph } => {
+                    row_height += HOVER_GRAPH;
+                    let label = self.layout(&formats.plugin_subtitle, label.as_str(), HOVER_WIDTH * 0.55, 14.0)?;
+                    let value = self.layout(&formats.plugin_subtitle, value.as_str(), HOVER_WIDTH, 14.0)?;
+                    unsafe { value.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING)? };
+                    let (line, area) = graph_geometry(
+                        &self.shared.factory,
+                        graph,
+                        rect(0.0, 0.0, HOVER_WIDTH, HOVER_GRAPH_PLOT),
+                    )?;
+                    HoverRowLayout::Graph {
+                        label,
+                        value,
+                        line,
+                        area,
+                    }
+                }
                 HoverRow::Timeline {
                     position_ms,
                     duration_ms,
@@ -934,6 +967,24 @@ impl Renderer {
                             }
                         }
                     }
+                    HoverRowLayout::Graph {
+                        label,
+                        value,
+                        line,
+                        area,
+                    } => {
+                        unsafe { target.brush.SetColor(&palette.text) };
+                        draw_layout(target, label, left, y);
+                        unsafe { target.brush.SetColor(&palette.subtext) };
+                        draw_layout(target, value, left, y);
+                        unsafe {
+                            target
+                                .rt
+                                .SetTransform(&Matrix3x2::translation(left, y + HOVER_GRAPH_TOP));
+                        }
+                        draw_graph(target, palette, line, area, dpi as f32 / 96.0, 0.16, 0.9);
+                        unsafe { target.rt.SetTransform(&Matrix3x2::identity()) };
+                    }
                     HoverRowLayout::Timeline {
                         position_ms,
                         duration_ms,
@@ -956,6 +1007,7 @@ impl Renderer {
                 y += match row {
                     HoverRowLayout::Line { .. } => HOVER_LINE_ROW,
                     HoverRowLayout::Progress { .. } => HOVER_PROGRESS,
+                    HoverRowLayout::Graph { .. } => HOVER_GRAPH,
                     HoverRowLayout::Timeline { .. } => HOVER_TIMELINE_ROW,
                     _ => HOVER_ROW,
                 };
@@ -1303,6 +1355,7 @@ impl Renderer {
                 rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
                 self.target = Some(Target {
                     brush: rt.CreateSolidColorBrush(&palette.text, None)?,
+                    factory: self.shared.factory.clone(),
                     rt,
                     rim: crate::theme::Rim::default(),
                     bitmaps: HashMap::new(),
@@ -1310,6 +1363,7 @@ impl Renderer {
                     tray: HashMap::new(),
                     art: HashMap::new(),
                     plugin_icons: HashMap::new(),
+                    card_graphs: HashMap::new(),
                     size,
                 });
             }
@@ -1451,6 +1505,12 @@ enum HoverRowLayout {
         label: IDWriteTextLayout,
         fraction: u16,
     },
+    Graph {
+        label: IDWriteTextLayout,
+        value: IDWriteTextLayout,
+        line: ID2D1PathGeometry,
+        area: ID2D1PathGeometry,
+    },
     Timeline {
         position_ms: u32,
         duration_ms: u32,
@@ -1462,6 +1522,9 @@ const HOVER_WIDTH: f32 = 248.0;
 const HOVER_ROW: f32 = 20.0;
 const HOVER_LINE_ROW: f32 = 18.0;
 const HOVER_PROGRESS: f32 = 26.0;
+const HOVER_GRAPH: f32 = 42.0;
+const HOVER_GRAPH_TOP: f32 = 17.0;
+const HOVER_GRAPH_PLOT: f32 = 20.0;
 const HOVER_TIMELINE_ROW: f32 = 30.0;
 const HOVER_ICON: f32 = 14.0;
 const HOVER_GAP: f32 = 6.0;
@@ -2546,6 +2609,138 @@ fn plugin_bitmap(rt: &ID2D1HwndRenderTarget, side: u32, bgra: &[u8]) -> Result<I
     }
 }
 
+/// Builds a graph's open line and closed area inside `bounds`. Samples run
+/// oldest to newest, left to right, each a percentage of the height.
+fn graph_geometry(
+    factory: &ID2D1Factory,
+    graph: &wisp_plugin_api::Graph,
+    bounds: D2D_RECT_F,
+) -> Result<(ID2D1PathGeometry, ID2D1PathGeometry)> {
+    let samples = graph.samples();
+    let (left, top, right, bottom) = (bounds.left, bounds.top, bounds.right, bounds.bottom);
+    let (width, height) = ((right - left).max(0.0), (bottom - top).max(0.0));
+    let point = |index: usize| {
+        let x = if samples.len() <= 1 {
+            left
+        } else {
+            left + width * index as f32 / (samples.len() - 1) as f32
+        };
+        Vector2 {
+            X: x,
+            Y: bottom - height * f32::from(samples[index]) / 100.0,
+        }
+    };
+    unsafe {
+        let line = factory.CreatePathGeometry()?;
+        let area = factory.CreatePathGeometry()?;
+        let line_sink = line.Open()?;
+        let area_sink = area.Open()?;
+        match samples.len() {
+            0 => {}
+            1 => {
+                let y = point(0).Y;
+                line_sink.BeginFigure(Vector2 { X: left, Y: y }, D2D1_FIGURE_BEGIN_HOLLOW);
+                line_sink.AddLine(Vector2 { X: right, Y: y });
+                line_sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                area_sink.BeginFigure(Vector2 { X: left, Y: bottom }, D2D1_FIGURE_BEGIN_FILLED);
+                area_sink.AddLine(Vector2 { X: left, Y: y });
+                area_sink.AddLine(Vector2 { X: right, Y: y });
+                area_sink.AddLine(Vector2 { X: right, Y: bottom });
+                area_sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            }
+            _ => {
+                line_sink.BeginFigure(point(0), D2D1_FIGURE_BEGIN_HOLLOW);
+                area_sink.BeginFigure(Vector2 { X: left, Y: bottom }, D2D1_FIGURE_BEGIN_FILLED);
+                for index in 0..samples.len() {
+                    let point = point(index);
+                    area_sink.AddLine(point);
+                    if index > 0 {
+                        line_sink.AddLine(point);
+                    }
+                }
+                line_sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                area_sink.AddLine(Vector2 { X: right, Y: bottom });
+                area_sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            }
+        }
+        line_sink.Close()?;
+        area_sink.Close()?;
+        Ok((line, area))
+    }
+}
+
+/// A graph's accent line and soft fill.
+fn draw_graph(
+    target: &mut Target,
+    palette: &Palette,
+    line: &ID2D1PathGeometry,
+    area: &ID2D1PathGeometry,
+    scale: f32,
+    fill: f32,
+    stroke: f32,
+) {
+    unsafe {
+        target.brush.SetColor(&D2D1_COLOR_F {
+            a: fill,
+            ..palette.accent
+        });
+        target.rt.FillGeometry(area, &target.brush, None);
+        target.brush.SetColor(&D2D1_COLOR_F {
+            a: stroke,
+            ..palette.accent
+        });
+        target.rt.DrawGeometry(line, &target.brush, 1.5 * scale, None);
+    }
+}
+
+/// Draws a card's graph, keeping its geometry between frames.
+#[allow(clippy::too_many_arguments)]
+fn draw_card_graph(
+    target: &mut Target,
+    palette: &Palette,
+    id: crate::plugins::SectionKey,
+    revision: crate::plugins::Revision,
+    graph: &wisp_plugin_api::Graph,
+    bounds: D2D_RECT_F,
+    scale: f32,
+) -> Result<()> {
+    let edges = [bounds.left, bounds.top, bounds.right, bounds.bottom];
+    let stale = target
+        .card_graphs
+        .get(&id)
+        .is_none_or(|cached| cached.revision != revision || cached.bounds != edges || cached.scale != scale);
+    if stale {
+        let (line, area) = graph_geometry(&target.factory, graph, bounds)?;
+        target.card_graphs.insert(
+            id,
+            CardGraph {
+                revision,
+                bounds: edges,
+                scale,
+                line,
+                area,
+            },
+        );
+    }
+    let Target {
+        rt, brush, card_graphs, ..
+    } = target;
+    let cached = &card_graphs[&id];
+    unsafe {
+        brush.SetColor(&D2D1_COLOR_F {
+            a: 0.12,
+            ..palette.accent
+        });
+        rt.FillGeometry(&cached.area, &*brush, None);
+        brush.SetColor(&D2D1_COLOR_F {
+            a: 0.45,
+            ..palette.accent
+        });
+        rt.DrawGeometry(&cached.line, &*brush, 1.5 * scale, None);
+    }
+    Ok(())
+}
+
 /// A plugin's card: its image, then a title over a quieter second line. Down
 /// a side only the image fits.
 #[allow(clippy::too_many_arguments)]
@@ -2601,6 +2796,17 @@ fn draw_plugin_card(
     }
     let start = x + side + 9.0 * scale;
     let end = right - 6.0 * scale;
+    if let Some(graph) = &card.graph {
+        draw_card_graph(
+            target,
+            p,
+            id,
+            view.revision,
+            graph,
+            rect(start, y + scale, end, y + side - scale),
+            scale,
+        )?;
+    }
     let (rt, brush) = (&target.rt, &target.brush);
     unsafe { brush.SetColor(&p.text) };
     match &card.subtitle {
