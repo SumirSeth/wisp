@@ -49,8 +49,9 @@ struct Target {
     /// Card images, by plugin and view revision.
     art: HashMap<crate::plugins::SectionKey, (crate::plugins::Revision, ID2D1BitmapBrush)>,
     plugin_icons: HashMap<(crate::plugins::Id, u16, bool), PluginBitmap>,
-    /// A card's graph geometry, rebuilt only when its view or layout changes.
-    card_graphs: HashMap<crate::plugins::SectionKey, CardGraph>,
+    /// A card's or button's graph geometry, by section and part, rebuilt only
+    /// when its view or layout changes.
+    card_graphs: HashMap<(crate::plugins::SectionKey, u8), CardGraph>,
     size: D2D_SIZE_U,
 }
 
@@ -448,7 +449,7 @@ impl Renderer {
             });
             target
                 .card_graphs
-                .retain(|key, cached| plugins.view(*key).is_some_and(|view| view.revision == cached.revision));
+                .retain(|(key, _), cached| plugins.view(*key).is_some_and(|view| view.revision == cached.revision));
         }
     }
 
@@ -2406,16 +2407,43 @@ fn battery_glyph(percent: u32, charging: bool) -> Option<char> {
     char::from_u32(first + (percent.min(100) + 5) / 10)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_plugin_button(
     target: &mut Target,
     formats: &Formats,
     frame: &Frame,
     key: crate::plugins::SectionKey,
+    part: u8,
+    revision: crate::plugins::Revision,
     button: &wisp_plugin_api::Button,
     bounds: (f32, f32),
 ) -> Result<()> {
     let (left, right) = bounds;
     let scale = frame.layout_scale;
+    if let Some(graph) = &button.graph {
+        // Inset the plot from every edge. Across the bottom the chip is twice
+        // as wide, so the sparkline keeps a comfortable height. Down a side it
+        // stays a square inside the normal button.
+        let plot = if frame.edge.vertical() {
+            let centre = (left + right) / 2.0;
+            let middle = (TILE_TOP + TILE_BOTTOM) / 2.0 * scale;
+            let half = 12.0 * scale;
+            rect(centre - half, middle - half, centre + half, middle + half)
+        } else {
+            rect(left + 5.0 * scale, 13.0 * scale, right - 5.0 * scale, 43.0 * scale)
+        };
+        return draw_graph_cached(
+            target,
+            frame.palette,
+            (key, part),
+            revision,
+            graph,
+            plot,
+            scale,
+            0.10,
+            0.8,
+        );
+    }
     let opacity = if button.action.is_some() || button.scroll.is_some() {
         1.0
     } else {
@@ -2695,14 +2723,16 @@ fn draw_graph(
 
 /// Draws a card's graph, keeping its geometry between frames.
 #[allow(clippy::too_many_arguments)]
-fn draw_card_graph(
+fn draw_graph_cached(
     target: &mut Target,
     palette: &Palette,
-    id: crate::plugins::SectionKey,
+    id: (crate::plugins::SectionKey, u8),
     revision: crate::plugins::Revision,
     graph: &wisp_plugin_api::Graph,
     bounds: D2D_RECT_F,
     scale: f32,
+    fill: f32,
+    stroke: f32,
 ) -> Result<()> {
     let edges = [bounds.left, bounds.top, bounds.right, bounds.bottom];
     let stale = target
@@ -2728,12 +2758,12 @@ fn draw_card_graph(
     let cached = &card_graphs[&id];
     unsafe {
         brush.SetColor(&D2D1_COLOR_F {
-            a: 0.12,
+            a: fill,
             ..palette.accent
         });
         rt.FillGeometry(&cached.area, &*brush, None);
         brush.SetColor(&D2D1_COLOR_F {
-            a: 0.45,
+            a: stroke,
             ..palette.accent
         });
         rt.DrawGeometry(&cached.line, &*brush, 1.5 * scale, None);
@@ -2797,14 +2827,16 @@ fn draw_plugin_card(
     let start = x + side + 9.0 * scale;
     let end = right - 6.0 * scale;
     if let Some(graph) = &card.graph {
-        draw_card_graph(
+        draw_graph_cached(
             target,
             p,
-            id,
+            (id, 0),
             view.revision,
             graph,
             rect(start, y + scale, end, y + side - scale),
             scale,
+            0.12,
+            0.45,
         )?;
     }
     let (rt, brush) = (&target.rt, &target.brush);
@@ -3027,7 +3059,16 @@ fn draw_status(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
                     (Some(card), 0) => draw_plugin_card(target, formats, frame, id, view, card, left, right)?,
                     (_, index) => {
                         if let Some(button) = view.body.buttons().get(index - card) {
-                            draw_plugin_button(target, formats, frame, id, button, (left, right))?;
+                            draw_plugin_button(
+                                target,
+                                formats,
+                                frame,
+                                id,
+                                index as u8,
+                                view.revision,
+                                button,
+                                (left, right),
+                            )?;
                         }
                     }
                 }

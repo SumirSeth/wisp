@@ -71,6 +71,8 @@ pub(super) struct Worker {
     pub attention: BTreeSet<SectionKey>,
     pub icons: BTreeMap<u16, Arc<Bitmap>>,
     pub keys: Box<[SectionKey]>,
+    /// Resolved targets from the manifest's `[[open]]` list, by index.
+    pub open: Vec<String>,
     pub clock: Option<(u64, api::ClockFace)>,
     // --- Now tiles ---
     pub tiles: BTreeMap<api::TileIndex, TileView>,
@@ -287,6 +289,11 @@ impl Worker {
         retry: Duration,
     ) -> Option<Self> {
         let mailbox = Arc::new(Mailbox::new(hwnd));
+        // Read once for the host's action lookup. The supervising thread reads
+        // the manifest again for its own validation.
+        let open = manifest::package(data, id)
+            .map(|package| package.open.into_iter().map(|app| app.target).collect())
+            .unwrap_or_default();
         let stopping = Stop::new().ok()?;
         let (events, receiver) = mpsc::sync_channel(QUEUE);
         let control = Arc::new(Control {
@@ -342,6 +349,7 @@ impl Worker {
             attention: BTreeSet::new(),
             icons: BTreeMap::new(),
             keys: Box::default(),
+            open,
             clock: None,
             tiles: BTreeMap::new(),
             control,
@@ -1093,6 +1101,7 @@ mod tests {
                     attention: BTreeSet::new(),
                     icons: BTreeMap::new(),
                     keys: Box::default(),
+                    open: Vec::new(),
                     clock: None,
                     tiles: BTreeMap::new(),
                     control: Arc::new(Control {
@@ -1257,6 +1266,7 @@ mod tests {
                         attention: BTreeSet::new(),
                         icons: BTreeMap::new(),
                         keys: Box::default(),
+                        open: Vec::new(),
                         clock: Some((
                             generation,
                             api::ClockFace {

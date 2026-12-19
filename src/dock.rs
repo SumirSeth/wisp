@@ -4031,13 +4031,18 @@ impl State {
         }
     }
 
-    /// Asks the launcher window for what a plugin action opens.
+    /// Asks the launcher window for what a plugin action opens, or opens an
+    /// app the plugin's manifest declares.
     fn host_action(&self, id: crate::plugins::SectionKey, host: crate::plugins::HostAction) {
         let (message, wparam) = match host {
             crate::plugins::HostAction::OpenNow => (WM_SHOW_NOW, 0),
             crate::plugins::HostAction::OpenLauncher => {
                 crate::plugins::ask_for_launcher(id.plugin());
                 (WM_SHOW_LAUNCHER, 1)
+            }
+            crate::plugins::HostAction::OpenApp(target) => {
+                let _ = crate::launch::open(&target);
+                return;
             }
         };
         unsafe {

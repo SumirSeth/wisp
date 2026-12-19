@@ -2,8 +2,8 @@
 
 use libfuzzer_sys::fuzz_target;
 use wisp_plugin_api::{
-    Action, Badge, Button, Buttons, DockView, Error, HEADER, HoverCard, HoverRow, Icon, MAX_FRAME, Menu, Message,
-    Number, PROGRESS_STEPS, Route, Section, Text, decode, encode,
+    Action, Badge, Button, Buttons, DockView, Error, Graph, HEADER, HoverCard, HoverRow, Icon, MAX_FRAME, Menu,
+    Message, Number, PROGRESS_STEPS, Route, Section, Text, decode, encode,
 };
 
 fuzz_target!(|input: &[u8]| {
@@ -19,9 +19,10 @@ fuzz_target!(|input: &[u8]| {
         buttons
             .push(Button {
                 icon: Icon::Label(Text::new("4:58").unwrap()),
-                action: Some(Action::Plugin(count)),
+                action: Some(Action::OpenApp(input[0])),
                 scroll: Some(count),
                 badge: Some(Badge::Count(count)),
+                graph: Some(Graph::new(&[input[0] % 101, count as u8 % 101]).unwrap()),
             })
             .unwrap();
         let mut hover = HoverCard::new(Text::new("Ends at 16:36").unwrap());

@@ -1785,7 +1785,21 @@ impl RowLayout<'_> {
     pub fn part_width(self, part: Part, scale: f32) -> f32 {
         match part {
             Part::Icon(item) => own_icon_width(item, self.percent_width, self.edge) * scale,
-            Part::Plugin(id, 0) if !self.edge.vertical() && self.has_card(id) => CARD_W * scale,
+            Part::Plugin(id, index) => {
+                let width = if !self.edge.vertical() && index == 0 && self.has_card(id) {
+                    CARD_W
+                } else {
+                    Part::Plugin(id, index).width(self.edge)
+                };
+                // A graph chip is twice a normal button across the bottom dock,
+                // so its sparkline has room. Down a side it keeps the square.
+                let graphed = !self.edge.vertical()
+                    && self
+                        .plugins
+                        .iter()
+                        .any(|slots| slots.id == id && slots.graph == Some(index));
+                (if graphed { 2.0 * width } else { width }) * scale
+            }
             _ => part.width(self.edge) * scale,
         }
     }
@@ -3165,6 +3179,7 @@ mod tests {
                         id: media,
                         parts: 2,
                         card: false,
+                        graph: None,
                     }],
                     plugin_budget: f32::INFINITY,
                     tray: None,
@@ -3193,6 +3208,50 @@ mod tests {
         move_section(&mut order, section, Section::Launcher);
         assert_eq!(order[0].name(), "plugin:media@wisp/main");
         assert_eq!(section_order(order.iter().map(Section::name)), order);
+    }
+
+    #[test]
+    fn a_graph_button_takes_two_slots_across_the_bottom_only() {
+        let media = crate::plugins::SectionKey::parse("plugin:media@wisp/main").unwrap();
+        let order = section_order(["apps", "plugin:media@wisp/main"]);
+        for edge in [Edge::Bottom, Edge::Left, Edge::Right] {
+            let row = RowLayout {
+                launcher: true,
+                button_width: None,
+                icon_only: 0,
+                apps: AppLayout {
+                    count: 2,
+                    pinned: 1,
+                    edge,
+                },
+                order: &order,
+                plugins: &[crate::plugins::Slots {
+                    id: media,
+                    parts: 2,
+                    card: false,
+                    graph: Some(1),
+                }],
+                plugin_budget: f32::INFINITY,
+                tray: None,
+                status: StatusPlacement::default(),
+                percent_width: 28.0,
+                edge,
+            };
+            let part = Part::Plugin(media, 1);
+            let plain = Part::Plugin(media, 1).width(edge);
+            let expected = if edge.vertical() { plain } else { 2.0 * plain };
+            assert_eq!(row.part_width(part, 1.0), expected, "{edge:?}");
+            let (_, start, width) = row
+                .sections(1.0)
+                .find(|&(item, _, _)| item == Section::Plugin(media))
+                .unwrap();
+            let first = row.part_along(Part::Plugin(media, 0), 1.0);
+            let second = row.part_along(part, 1.0);
+            assert_eq!(width, first + second);
+            assert_eq!(row.part_left(part, 1.0), Some(start + first));
+            let middle = start + first + second / 2.0;
+            assert_eq!(row.part_hit(middle, row.cross(1.0) / 2.0, row.parts(), 1.0), Some(part));
+        }
     }
 
     #[test]

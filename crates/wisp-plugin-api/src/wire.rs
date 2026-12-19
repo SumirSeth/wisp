@@ -10,7 +10,9 @@ pub const MAX_FRAME: usize = 2
     + MAX_TOOLTIP
     + CARD
     + 1
-    + MAX_BUTTONS * (ICON + 3 + 3 + BADGE)
+    // Each button has a graph flag; at most one carries the graph itself.
+    + MAX_BUTTONS * (ICON + 3 + 3 + BADGE + 1)
+    + GRAPH
     + 1
     + MAX_MENU * (1 + 2 + MAX_LABEL + 1 + ICON + 3 + 2)
     + 1
@@ -632,6 +634,7 @@ impl<'a> Input<'a> {
             1 => Ok(Some(Action::OpenNow)),
             2 => Ok(Some(Action::Plugin(self.short()?))),
             3 => Ok(Some(Action::OpenLauncher)),
+            4 => Ok(Some(Action::OpenApp(self.byte()?))),
             _ => Err(Error::Tag),
         }
     }
@@ -645,6 +648,16 @@ impl<'a> Input<'a> {
             1 => Badge::Count(self.short()?),
             _ => return Err(Error::Tag),
         }))
+    }
+
+    fn button(&mut self) -> Result<Button, Error> {
+        Ok(Button {
+            icon: self.icon()?,
+            action: self.action()?,
+            scroll: self.scroll()?,
+            badge: self.badge()?,
+            graph: self.optional_graph()?,
+        })
     }
 
     fn hover_row(&mut self) -> Result<HoverRow, Error> {
@@ -882,14 +895,14 @@ impl<'a> Input<'a> {
         if count > MAX_BUTTONS || (count == 0 && view.card.is_none()) {
             return Err(Error::Count);
         }
+        let mut graphs = 0;
         for _ in 0..count {
-            let icon = self.icon()?;
-            view.buttons.push(Button {
-                icon,
-                action: self.action()?,
-                scroll: self.scroll()?,
-                badge: self.badge()?,
-            })?;
+            let button = self.button()?;
+            graphs += usize::from(button.graph.is_some());
+            view.buttons.push(button)?;
+        }
+        if graphs > 1 {
+            return Err(Error::Count);
         }
         let count = usize::from(self.byte()?);
         if count > MAX_MENU {
@@ -993,6 +1006,10 @@ impl Output<'_> {
                 self.put(&id.to_le_bytes())
             }
             Some(Action::OpenLauncher) => self.byte(3),
+            Some(Action::OpenApp(index)) => {
+                self.byte(4)?;
+                self.byte(index)
+            }
         }
     }
 
@@ -1006,6 +1023,14 @@ impl Output<'_> {
             }
             None => Ok(()),
         }
+    }
+
+    fn button(&mut self, button: &Button) -> Result<(), Error> {
+        self.icon(&button.icon)?;
+        self.action(button.action)?;
+        self.scroll(button.scroll)?;
+        self.badge(button.badge)?;
+        self.optional_graph(button.graph.as_ref())
     }
 
     fn hover_row(&mut self, row: &HoverRow) -> Result<(), Error> {
@@ -1220,12 +1245,10 @@ impl Output<'_> {
         if let Some(card) = &view.card {
             self.card(card)?;
         }
+        valid_button_graphs(view.buttons())?;
         self.byte(view.buttons().len() as u8)?;
         for button in view.buttons() {
-            self.icon(&button.icon)?;
-            self.action(button.action)?;
-            self.scroll(button.scroll)?;
-            self.badge(button.badge)?;
+            self.button(button)?;
         }
         self.byte(view.menu.len() as u8)?;
         for item in &*view.menu {
@@ -1835,4 +1858,111 @@ mod proofs {
     }
 
     // --- end Now tiles and notifications ---
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn button_graph_round_trip() {
+        let middle: u8 = kani::any();
+        kani::assume(middle <= 100);
+        let button = Button {
+            icon: Icon::Music,
+            action: None,
+            scroll: None,
+            badge: None,
+            graph: Some(Graph::new(&[0, middle, 100]).unwrap()),
+        };
+        let mut bytes = [0; 16];
+        let mut output = Output {
+            bytes: &mut bytes,
+            written: 0,
+        };
+        output.button(&button).ok().unwrap();
+        let written = output.written;
+        let mut input = Input(&bytes[..written]);
+        let decoded = input.button().ok().unwrap();
+        let graph = decoded.graph.ok().unwrap();
+        assert!(graph.samples().len() == 3 && graph.samples()[1] == middle);
+        assert!(matches!(decoded.icon, Icon::Music) && decoded.action.is_none() && input.0.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn graph(samples: &[u8]) -> Option<Graph> {
+        Some(Graph::new(samples).unwrap())
+    }
+
+    #[test]
+    fn a_view_allows_one_button_graph() {
+        let mut buttons = Buttons::default();
+        buttons
+            .push(Button {
+                graph: graph(&[10, 20]),
+                ..Button::default()
+            })
+            .unwrap();
+        buttons.push(Button::default()).unwrap();
+        let view = DockView::new(Text::new("Tooltip").unwrap(), buttons, Menu::default()).unwrap();
+        let message = Message::V01(Route::DockView {
+            section: Section::FIRST,
+            revision: Number::MIN,
+            view: Some(view),
+        });
+        let mut frame = [0; HEADER + MAX_FRAME];
+        let len = encode(&message, &mut frame).unwrap();
+        assert_eq!(decode(&frame[..len]), Ok(message));
+    }
+
+    #[test]
+    fn a_view_rejects_two_button_graphs() {
+        let mut buttons = Buttons::default();
+        buttons
+            .push(Button {
+                graph: graph(&[1]),
+                ..Button::default()
+            })
+            .unwrap();
+        buttons
+            .push(Button {
+                graph: graph(&[2]),
+                ..Button::default()
+            })
+            .unwrap();
+        assert_eq!(
+            DockView::new(Text::new("Tooltip").unwrap(), buttons, Menu::default()).unwrap_err(),
+            Error::Count
+        );
+    }
+
+    #[test]
+    fn decoding_rejects_two_button_graphs() {
+        // Build a valid one-graph frame, then give the second button an empty graph.
+        let mut buttons = Buttons::default();
+        buttons
+            .push(Button {
+                graph: graph(&[1, 2]),
+                ..Button::default()
+            })
+            .unwrap();
+        buttons.push(Button::default()).unwrap();
+        let view = DockView::new(Text::new("T").unwrap(), buttons, Menu::default()).unwrap();
+        let message = Message::V01(Route::DockView {
+            section: Section::FIRST,
+            revision: Number::MIN,
+            view: Some(view),
+        });
+        let mut frame = [0; HEADER + MAX_FRAME];
+        let len = encode(&message, &mut frame).unwrap();
+        // The second button's graph flag sits before the menu, hover and badge fields.
+        let flag = len - 4;
+        assert_eq!(frame[flag], 0);
+        frame[flag] = 1;
+        frame.copy_within(len - 3..len, len - 2);
+        frame[len - 3] = 0;
+        let len = len + 1;
+        frame[..HEADER].copy_from_slice(&((len - HEADER) as u32).to_le_bytes());
+        assert_eq!(decode(&frame[..len]), Err(Error::Count));
+    }
 }

@@ -42,11 +42,15 @@ pub(crate) fn take_launcher_request() -> Option<Id> {
 }
 
 /// What the host does for a plugin action it handles itself.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(clippy::enum_variant_names)] // Each variant names what it opens.
 pub(crate) enum HostAction {
     OpenNow,
     /// Opens the launcher in the plugin's keyword mode.
     OpenLauncher,
+    /// Opens this resolved target: a System32 executable's full path or an
+    /// `ms-settings:` URI.
+    OpenApp(String),
 }
 
 /// The saved dock order key, kept inline for hit testing and dragging.
@@ -413,6 +417,8 @@ pub(crate) struct Slots {
     pub id: SectionKey,
     pub parts: u8,
     pub card: bool,
+    /// The part index of the one button drawing a graph, if any.
+    pub graph: Option<u8>,
 }
 
 impl Slots {
@@ -421,6 +427,11 @@ impl Slots {
             id,
             parts: body.parts() as u8,
             card: body.card.is_some(),
+            graph: body
+                .buttons()
+                .iter()
+                .position(|button| button.graph.is_some())
+                .map(|index| (index + usize::from(body.card.is_some())) as u8),
         }
     }
 }
@@ -1188,6 +1199,7 @@ impl Host {
         match action {
             Action::OpenNow => Some(HostAction::OpenNow),
             Action::OpenLauncher => Some(HostAction::OpenLauncher),
+            Action::OpenApp(index) => worker.open.get(usize::from(index)).cloned().map(HostAction::OpenApp),
             Action::Plugin(action) => {
                 worker.menu(revision, action);
                 None
@@ -1207,6 +1219,7 @@ impl Host {
         match action {
             Action::OpenNow => Some(HostAction::OpenNow),
             Action::OpenLauncher => Some(HostAction::OpenLauncher),
+            Action::OpenApp(index) => worker.open.get(usize::from(index)).cloned().map(HostAction::OpenApp),
             Action::Plugin(action) => {
                 worker.activate(revision, action);
                 None

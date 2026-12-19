@@ -155,6 +155,7 @@ pub fn media() -> Option<(crate::plugins::SectionKey, wisp_plugin_api::DockView)
                 action: Some(Action::Plugin(action)),
                 scroll: None,
                 badge: None,
+                graph: None,
             })
             .ok()?;
     }
@@ -220,6 +221,7 @@ pub fn media_status() -> Option<(
             action: Some(Action::Plugin(1)),
             scroll: None,
             badge: Some(Badge::Dot),
+            graph: None,
         })
         .ok()?;
     let mut menu = Menu::default();

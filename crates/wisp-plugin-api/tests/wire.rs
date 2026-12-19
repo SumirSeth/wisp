@@ -19,7 +19,8 @@ fn action() -> impl Strategy<Value = Action> {
     prop_oneof![
         Just(Action::OpenNow),
         Just(Action::OpenLauncher),
-        any::<u16>().prop_map(Action::Plugin)
+        any::<u16>().prop_map(Action::Plugin),
+        any::<u8>().prop_map(Action::OpenApp),
     ]
 }
 
@@ -120,6 +121,7 @@ fn view() -> impl Strategy<Value = DockView> {
             action,
             scroll,
             badge,
+            graph: None,
         });
     let item = prop_oneof![
         Just(MenuItem::Separator),
@@ -145,10 +147,16 @@ fn view() -> impl Strategy<Value = DockView> {
         proptest::collection::vec(item, 0..=MAX_MENU),
         proptest::option::of(hover()),
         proptest::option::of(badge()),
+        // A view may carry one graph, on any one of its buttons.
+        proptest::option::of((0..MAX_BUTTONS, graph())),
     )
-        .prop_map(|(tooltip, card, buttons, menu, hover, badge)| {
+        .prop_map(|(tooltip, card, mut buttons, menu, hover, badge, button_graph)| {
             let mut buttons_list = Buttons::default();
             let mut menu_list = Menu::default();
+            if let Some((index, graph)) = button_graph {
+                let slot = index % buttons.len();
+                buttons[slot].graph = Some(graph);
+            }
             for button in buttons {
                 buttons_list.push(button).unwrap();
             }
@@ -411,13 +419,15 @@ proptest! {
 fn full_dock_view() -> DockView {
     let mut buttons = Buttons::default();
     let mut menu = Menu::default();
-    for _ in 0..MAX_BUTTONS {
+    for index in 0..MAX_BUTTONS {
         buttons
             .push(Button {
                 icon: Icon::App(Text::new(&"a".repeat(MAX_APP_ID)).unwrap()),
                 action: Some(Action::Plugin(u16::MAX)),
                 scroll: Some(u16::MAX),
                 badge: Some(Badge::Count(u16::MAX)),
+                // Only one button may carry a graph.
+                graph: (index == 0).then(|| Graph::new(&[100; MAX_GRAPH_SAMPLES]).unwrap()),
             })
             .unwrap();
     }
@@ -433,11 +443,14 @@ fn full_dock_view() -> DockView {
     }
     let mut view = DockView::new(Text::new(&"c".repeat(MAX_TOOLTIP)).unwrap(), buttons, menu).unwrap();
     let title = || Text::new(&"d".repeat(MAX_TITLE)).unwrap();
+    // Build the image bytes on the heap: the fixed-size temporary would cost
+    // more stack than the routes need.
+    let rgb = vec![7; MAX_ART_SIDE * MAX_ART_SIDE * 3];
     view.card = Some(Card {
         title: title(),
         subtitle: Some(title()),
         app: Some(Text::new(&"e".repeat(MAX_APP_ID)).unwrap()),
-        art: Some(Art::new(MAX_ART_SIDE, &[7; MAX_ART_SIDE * MAX_ART_SIDE * 3]).unwrap()),
+        art: Some(Art::new(MAX_ART_SIDE, &rgb).unwrap()),
         icon: Some(Icon::App(Text::new(&"i".repeat(MAX_APP_ID)).unwrap())),
         action: Some(Action::Plugin(u16::MAX)),
         scroll: Some(u16::MAX),
@@ -479,7 +492,9 @@ fn every_route_fits_on_a_one_megabyte_stack() {
     const UNTIL: u64 = 100;
 
     fn round_trip(message: &Message) -> Message {
-        let mut frame = [0; HEADER + MAX_FRAME];
+        // The frame buffer is a fixed caller buffer, not part of a route. Keep
+        // it off the stack so this measures route handling.
+        let mut frame = vec![0; HEADER + MAX_FRAME];
         let len = encode(message, &mut frame).unwrap();
         let decoded = decode(&frame[..len]).unwrap();
         assert_eq!(&decoded, message);
@@ -723,6 +738,7 @@ fn wire_cost() {
             action: Some(Action::OpenNow),
             scroll: None,
             badge: None,
+            graph: None,
         })
         .unwrap();
     buttons
@@ -731,6 +747,7 @@ fn wire_cost() {
             action: Some(Action::Plugin(2)),
             scroll: Some(7),
             badge: None,
+            graph: None,
         })
         .unwrap();
     let mut menu = Menu::default();
@@ -784,6 +801,7 @@ fn card_parts_come_before_the_buttons() {
             action: Some(Action::Plugin(2)),
             scroll: Some(7),
             badge: None,
+            graph: None,
         })
         .unwrap();
     let mut view = DockView::new(Text::new("Track").unwrap(), buttons, Menu::default()).unwrap();
@@ -884,6 +902,7 @@ fn hover_cards_and_badges_are_bounded() {
             action: None,
             scroll: Some(1),
             badge: Some(Badge::Count(150)),
+            graph: None,
         })
         .unwrap();
     let mut view = DockView::new(Text::new("Focus Timer").unwrap(), buttons, Menu::default()).unwrap();
@@ -974,6 +993,7 @@ fn line_and_timeline_rows_round_trip_and_reject_invalid_times() {
             action: None,
             scroll: None,
             badge: None,
+            graph: None,
         })
         .unwrap();
     let mut view = DockView::new(Text::new("Playing").unwrap(), buttons, Menu::default()).unwrap();

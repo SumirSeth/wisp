@@ -424,6 +424,9 @@ pub enum Action {
     /// Opens the launcher in this plugin's keyword mode, ready for typing.
     /// Without a keyword it opens the launcher as is.
     OpenLauncher,
+    /// Opens an app declared by the plugin's manifest `[[open]]` list, by its
+    /// zero-based index. Wisp ignores an index the manifest does not declare.
+    OpenApp(u8),
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -506,6 +509,9 @@ pub struct Button {
     pub action: Option<Action>,
     pub scroll: Option<u16>,
     pub badge: Option<Badge>,
+    /// A sparkline drawn in place of the icon. At most one button in a view
+    /// may carry one, so the frame stays small.
+    pub graph: Option<Graph>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -671,11 +677,20 @@ pub struct DockView {
     pub badge: Option<Badge>,
 }
 
+/// At most one button may draw a graph, which bounds a view's frame.
+fn valid_button_graphs(buttons: &[Button]) -> Result<(), Error> {
+    if buttons.iter().filter(|button| button.graph.is_some()).count() > 1 {
+        return Err(Error::Count);
+    }
+    Ok(())
+}
+
 impl DockView {
     pub fn new(tooltip: Text<MAX_TOOLTIP>, buttons: Buttons, menu: Menu) -> Result<Self, Error> {
         if buttons.is_empty() {
             return Err(Error::Count);
         }
+        valid_button_graphs(&buttons)?;
         Ok(Self {
             tooltip,
             card: None,

@@ -10,6 +10,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 const MAX_MANIFEST: u64 = 32 * 1024;
+/// The most apps one plugin may open.
+pub(super) const MAX_OPEN: usize = 4;
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
@@ -32,8 +34,26 @@ struct Manifest {
     sections: Vec<SectionDeclaration>,
     #[serde(default, rename = "tile")]
     tiles: Vec<TileDeclaration>,
+    #[serde(default, rename = "open")]
+    open: Vec<OpenDeclaration>,
     launcher: Option<LauncherDeclaration>,
     clock: Option<ClockDeclaration>,
+}
+
+/// An app a plugin may ask Wisp to open: a name for menus and a target.
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OpenDeclaration {
+    name: String,
+    target: String,
+}
+
+/// A validated open app. `target` is ready to launch: a full System32 path or
+/// an `ms-settings:` URI.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct OpenApp {
+    pub(crate) name: String,
+    pub(crate) target: String,
 }
 
 #[derive(serde::Deserialize)]
@@ -97,6 +117,8 @@ pub(super) struct Package {
     compatible: bool,
     sections: Vec<SectionDeclaration>,
     tiles: Vec<TileDeclaration>,
+    /// Apps this plugin may ask the host to open, by declaration index.
+    pub(super) open: Vec<OpenApp>,
 }
 
 pub(super) fn parse(text: &str, expected: Id) -> Result<Package, String> {
@@ -130,6 +152,7 @@ pub(super) fn parse(text: &str, expected: Id) -> Result<Package, String> {
     let compatible = manifest.api == wisp_plugin_api::API;
     let mut sections = std::mem::take(&mut manifest.sections);
     let mut tiles = std::mem::take(&mut manifest.tiles);
+    let open = validate_open(std::mem::take(&mut manifest.open))?;
     let launcher = std::mem::take(&mut manifest.launcher);
     let mut parsed_launcher = None;
     let clock = manifest.clock.is_some();
@@ -166,7 +189,57 @@ pub(super) fn parse(text: &str, expected: Id) -> Result<Package, String> {
         compatible,
         sections,
         tiles,
+        open,
     })
+}
+
+/// Validates the `[[open]]` table. A target is a bare System32 executable name
+/// or an `ms-settings:` URI, never a path, arguments or another scheme.
+fn validate_open(open: Vec<OpenDeclaration>) -> Result<Vec<OpenApp>, String> {
+    if open.len() > MAX_OPEN {
+        return Err(format!("a plugin can declare at most {MAX_OPEN} open apps"));
+    }
+    open.into_iter()
+        .map(|declaration| {
+            if declaration.name.trim().is_empty() || !valid_display_text(&declaration.name, 40) {
+                return Err("open app names must be single-line text of at most 40 bytes".into());
+            }
+            Ok(OpenApp {
+                name: declaration.name,
+                target: open_target(&declaration.target)?,
+            })
+        })
+        .collect()
+}
+
+fn open_target(target: &str) -> Result<String, String> {
+    if let Some(uri) = target.strip_prefix("ms-settings:") {
+        let valid = !uri.is_empty() && target.len() <= 256 && target.bytes().all(|byte| byte.is_ascii_graphic());
+        return if valid {
+            Ok(target.to_owned())
+        } else {
+            Err("open target must be an ms-settings: URI without spaces or control characters".into())
+        };
+    }
+    let stem = target
+        .get(..target.len().saturating_sub(4))
+        .filter(|_| target.to_ascii_lowercase().ends_with(".exe"))
+        .filter(|stem| !stem.is_empty());
+    let Some(stem) = stem else {
+        return Err("open target must be a bare .exe name in System32 or an ms-settings: URI".into());
+    };
+    let bare = target.len() <= 64
+        && stem
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'));
+    if !bare {
+        return Err("open target must be a bare .exe name without a path or arguments".into());
+    }
+    let path = crate::launch::system_tool(&format!("System32\\{target}"));
+    if !Path::new(&path).is_file() {
+        return Err(format!("open target {target} does not exist in System32"));
+    }
+    Ok(path)
 }
 
 fn validate_tiles(tiles: &mut Vec<TileDeclaration>, manifest: &Manifest) -> Result<(), String> {
@@ -683,6 +756,39 @@ max-length = 32
         assert!(parse(&declarative, id).unwrap().contribution.is_err());
         let missing_executable = format!("{base}extension = 'dock-section'\n[clock]");
         assert!(parse(&missing_executable, id).unwrap().contribution.is_err());
+    }
+
+    #[test]
+    fn open_apps_are_bounded_and_resolve_to_safe_targets() {
+        let id = Id::parse("sys@wisp").unwrap();
+        let base = "id = 'sys@wisp'\napi = '0.1'\nextension = 'dock-section'\nexecutable = 'sys.exe'";
+        let open = |entries: &str| parse(&format!("{base}\n{entries}"), id);
+
+        let package = open("[[open]]\nname = 'Task Manager'\ntarget = 'taskmgr.exe'").unwrap();
+        assert_eq!(package.open.len(), 1);
+        assert_eq!(package.open[0].name, "Task Manager");
+        assert!(package.open[0].target.ends_with(r"\System32\taskmgr.exe"));
+        assert!(Path::new(&package.open[0].target).is_file());
+
+        let settings = open("[[open]]\nname = 'Microphone'\ntarget = 'ms-settings:privacy-microphone'").unwrap();
+        assert_eq!(settings.open[0].target, "ms-settings:privacy-microphone");
+
+        for invalid in [
+            "[[open]]\nname = ''\ntarget = 'taskmgr.exe'",
+            "[[open]]\nname = 'X'\ntarget = 'missing.exe'",
+            "[[open]]\nname = 'X'\ntarget = 'C:\\Windows\\System32\\taskmgr.exe'",
+            "[[open]]\nname = 'X'\ntarget = 'System32\\taskmgr.exe'",
+            "[[open]]\nname = 'X'\ntarget = 'taskmgr.exe /x'",
+            "[[open]]\nname = 'X'\ntarget = 'taskmgr'",
+            "[[open]]\nname = 'X'\ntarget = 'cmd.com'",
+            "[[open]]\nname = 'X'\ntarget = 'ms-settings:'",
+            "[[open]]\nname = 'X'\ntarget = 'https://example.com'",
+            "[[open]]\nname = 'X'\ntarget = 'ms-settings:privacy microphone'",
+        ] {
+            assert!(open(invalid).is_err(), "{invalid}");
+        }
+        let five = "[[open]]\nname = 'X'\ntarget = 'ms-settings:a'\n".repeat(MAX_OPEN + 1);
+        assert!(open(&five).is_err());
     }
 
     #[test]
