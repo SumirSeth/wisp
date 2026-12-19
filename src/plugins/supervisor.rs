@@ -142,6 +142,15 @@ impl Control {
         Some((query.id, query.text.clone()))
     }
 
+    /// Forgets a query a companion had when it died. It may be what killed
+    /// it, and replaying it would crash the restarted companion the same way.
+    fn drop_delivered_query(&self) {
+        let mut work = self.launcher.lock().unwrap();
+        if work.query.as_ref().is_some_and(|query| query.delivered) {
+            work.query = None;
+        }
+    }
+
     /// Waits for any outstanding request instead of being dropped by it.
     fn open_result(&self, id: api::Number, action: u16) {
         self.launcher.lock().unwrap().open = Some((id, action));
@@ -554,6 +563,9 @@ fn run(
         epoch,
     };
     let result = connection.exchange(id, started, STARTUP, pipe.clone());
+    if result.is_err() {
+        control.drop_delivered_query();
+    }
     pipe.stop();
     drop(process);
     let _ = reader.join();
@@ -995,9 +1007,10 @@ mod tests {
             assert_eq!(error.kind(), io::ErrorKind::BrokenPipe, "{:?}", output.log);
             assert_eq!(output.queries, [newest]);
             assert_eq!(output.log, ["query", "notice", "open"]);
-            // A restarted companion is asked the same query again.
-            assert_eq!(control.query_after(None, None).map(|(id, _)| id), Some(newest));
-            assert_eq!(control.query_after(Some(newest), None), None);
+            // A query the companion died with is never replayed: it may be
+            // what killed it.
+            control.drop_delivered_query();
+            assert_eq!(control.query_after(None, None), None);
         });
     }
 

@@ -560,9 +560,22 @@ impl Default for MenuItem {
 
 /// A short history for a sparkline, oldest sample first. Each sample is a
 /// percentage from 0 to 100, so the host can scale it without more context.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Graph {
     samples: List<u8, MAX_GRAPH_SAMPLES>,
+}
+
+impl Default for Graph {
+    /// Zeroed storage, not one default per slot: no loop for the proofs to
+    /// unwind.
+    fn default() -> Self {
+        Self {
+            samples: List {
+                items: [0; MAX_GRAPH_SAMPLES],
+                len: 0,
+            },
+        }
+    }
 }
 
 impl Graph {
