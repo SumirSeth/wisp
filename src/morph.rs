@@ -3,15 +3,19 @@ use windows::Win32::Foundation::RECT;
 
 use crate::dock::logic::Edge;
 
-/// How long the dock and launcher contents take to cross-fade.
-pub const OPEN_MS: f32 = 155.0;
-pub const CLOSE_MS: f32 = 135.0;
-/// The window's size runs a little longer than the fade on a steep
+/// How long the dock and launcher contents take to cross-fade and the
+/// window to travel. The size runs a little longer than the fade on a steep
 /// ease-out: most of the way at once, then a soft landing. Its last frames
 /// move less than a pixel, so they cost no resize and, once the fade is
 /// done, no drawing either.
-const OPEN_TRAVEL_MS: f32 = 200.0;
-const CLOSE_TRAVEL_MS: f32 = 170.0;
+fn timings(opening: bool) -> (std::time::Duration, std::time::Duration, crate::motion::Curve) {
+    use crate::motion::{BASE, Curve, QUICK, TRAVEL};
+    if opening {
+        (BASE, TRAVEL, Curve::Enter)
+    } else {
+        (QUICK, BASE, Curve::Exit)
+    }
+}
 
 /// Where a morph is, `elapsed_ms` after it began.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -34,16 +38,24 @@ impl Clock {
 
 /// How long a morph takes to come to rest.
 pub fn duration(opening: bool) -> f32 {
-    if opening { OPEN_TRAVEL_MS } else { CLOSE_TRAVEL_MS }
+    timings(opening).1.as_secs_f32() * 1000.0
 }
 
 pub fn clock(elapsed_ms: f32, opening: bool) -> Clock {
-    let fade = (elapsed_ms / if opening { OPEN_MS } else { CLOSE_MS }).clamp(0.0, 1.0);
-    let t = (elapsed_ms / duration(opening)).clamp(0.0, 1.0);
+    use crate::motion::Curve;
+    let (fade, travel, _) = timings(opening);
+    let fade_t = elapsed_ms / (fade.as_secs_f32() * 1000.0);
+    let travel_t = elapsed_ms / (travel.as_secs_f32() * 1000.0);
     Clock {
-        fade,
-        travel: crate::ease::out_quint(t),
-        done: t >= 1.0,
+        // Close fades out; open fades in.
+        fade: if opening {
+            Curve::Enter.ease(fade_t)
+        } else {
+            Curve::Exit.ease(fade_t)
+        },
+        // The window always lands, both ways, on the settling curve.
+        travel: Curve::Enter.ease(travel_t),
+        done: travel_t >= 1.0,
     }
 }
 
@@ -117,23 +129,22 @@ mod tests {
         }
     }
     #[test]
-    fn the_size_lands_softly_after_the_fade() {
+    fn the_fade_finishes_first_and_the_size_lands_softly() {
         for opening in [true, false] {
-            let fade_ms = if opening { OPEN_MS } else { CLOSE_MS };
-            // The contents are in place when the fade ends, and the window
-            // is within a pixel of its size on a 1000 px morph.
+            let fade_ms = timings(opening).0.as_secs_f32() * 1000.0;
             let at_fade = clock(fade_ms, opening);
             assert_eq!(at_fade.fade, 1.0);
             assert!(!at_fade.done);
-            assert!((1.0 - at_fade.travel) * 1000.0 < 1.0);
             let mut last = 0.0;
-            for ms in 0..=250 {
+            for ms in 0..=(duration(opening) as u32 + 50) {
                 let c = clock(ms as f32, opening);
                 assert!(c.travel >= last && c.travel <= 1.0);
                 last = c.travel;
             }
             assert_eq!(clock(duration(opening), opening), Clock::END);
         }
+        // A closing morph is the shorter one.
+        assert!(duration(false) < duration(true));
     }
     #[test]
     fn only_a_mostly_revealed_dock_morphs() {

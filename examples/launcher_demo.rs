@@ -30,8 +30,6 @@ mod dock;
 mod download;
 #[path = "../src/drag.rs"]
 mod drag;
-#[path = "../src/ease.rs"]
-mod ease;
 #[path = "../src/editor.rs"]
 mod editor;
 #[path = "../src/files.rs"]
@@ -54,6 +52,8 @@ mod migration;
 mod minimize;
 #[path = "../src/morph.rs"]
 mod morph;
+#[path = "../src/motion.rs"]
+mod motion;
 #[path = "../src/plugins/mod.rs"]
 mod plugins;
 #[path = "../src/render.rs"]

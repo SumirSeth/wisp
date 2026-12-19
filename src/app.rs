@@ -429,7 +429,7 @@ pub fn run() -> Result<()> {
             dock: None,
             morph: None,
             morphed: false,
-            animations_enabled: crate::theme::animations_enabled(),
+            animations_enabled: !crate::motion::reduced(),
             outline: None,
             previous_foreground: HWND::default(),
             previous_target: None,
@@ -691,7 +691,7 @@ impl Morph {
     fn clock(&self, animated: bool) -> crate::morph::Clock {
         let elapsed = match capture::fixed_morph() {
             Some(value) => value * crate::morph::duration(self.opening),
-            None if animated => self.start.elapsed().as_secs_f32() * 1000.0 / crate::util::perf::slowdown(),
+            None if animated => crate::motion::elapsed_ms(self.start, Instant::now()),
             None => return crate::morph::Clock::END,
         };
         crate::morph::clock(elapsed, self.opening)
@@ -720,7 +720,6 @@ struct OpenSurface {
 }
 
 const NOW_SLIDERS: [Slot; 2] = [Slot::Volume, Slot::Brightness];
-const SLIDE_TIME: Duration = Duration::from_millis(90);
 const BRIGHTNESS_GUID: windows::core::GUID = windows::core::GUID::from_u128(0x8ffee2c6_2d01_46be_adb9_398addc5b4ff);
 
 struct NowNotifications(Option<HPOWERNOTIFY>);
@@ -735,21 +734,26 @@ impl Drop for NowNotifications {
 }
 
 #[derive(Clone, Copy)]
-struct Slide {
-    from: f32,
-    to: u32,
-    started: Instant,
-}
+struct Slide(crate::motion::Tween);
 
 impl Slide {
     fn position(self, now: Instant) -> f32 {
-        let t = now.duration_since(self.started).as_secs_f32() / SLIDE_TIME.as_secs_f32();
-        self.from + (self.to as f32 - self.from) * crate::ease::out_cubic(t)
+        self.0.value(now)
+    }
+
+    fn done(self, now: Instant) -> bool {
+        self.0.done(now)
     }
 
     fn retarget(active: Option<Self>, from: u32, to: u32, now: Instant) -> Self {
         let from = active.map_or(from as f32, |slide| slide.position(now));
-        Self { from, to, started: now }
+        Self(crate::motion::Tween::new(
+            now,
+            from,
+            to as f32,
+            crate::motion::QUICK,
+            crate::motion::Curve::Enter,
+        ))
     }
 }
 
@@ -1555,7 +1559,7 @@ impl Launcher {
             self.register_hotkey(false);
         }
         self.commands.refresh();
-        self.animations_enabled = crate::theme::animations_enabled() && !util::perf::hook_on("WISP_REDUCED_MOTION");
+        self.animations_enabled = !crate::motion::reduced();
         self.armed = None;
         self.leave_scope();
         self.radios.close();
@@ -3869,7 +3873,10 @@ impl Launcher {
             icons: &self.icons,
             surface: self.surface.as_ref().map(|open| SurfaceFrame {
                 widgets: &open.widgets,
-                slider_positions: open.slides.map(|s| s.map(|s| s.position(Instant::now()))),
+                slider_positions: {
+                    let now = Instant::now();
+                    open.slides.map(|s| s.map(|s| s.position(now)))
+                },
                 rects: &open.rects,
                 focus: open.focus,
                 stop: open.stop,
@@ -5076,8 +5083,8 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                 if let Some(open) = &mut l.surface
                     && open.slides.iter().any(Option::is_some)
                 {
-                    let ongoing = |slide: &Slide| slide.started.elapsed() < SLIDE_TIME;
-                    open.slides = open.slides.map(|slide| slide.filter(ongoing));
+                    let now = Instant::now();
+                    open.slides = open.slides.map(|slide| slide.filter(|slide| !slide.done(now)));
                     l.invalidate();
                 }
                 if let Some(dock) = &mut l.dock {
@@ -5519,7 +5526,7 @@ fn group_by_section(results: &mut [ResultItem]) {
 #[cfg(test)]
 mod tests {
     use super::{
-        Duration, FileQuery, Instant, SLIDE_TIME, Slide, Wheel, bang_beats_window_prefix, duplicates_app, fit_rows,
+        Duration, FileQuery, Instant, Slide, Wheel, bang_beats_window_prefix, duplicates_app, fit_rows,
         group_by_section, merge_plugin_rows, mouse_moved, outside_updates, plugin_early, plugin_text, result_selection,
         same_result, side_launcher_rect,
     };
@@ -5608,7 +5615,7 @@ mod tests {
         assert_eq!(morph.from, dock);
         assert_eq!(morph.to, tall);
         assert_eq!(morph.opacity(), 0.625);
-        morph.progress = crate::morph::clock(crate::morph::OPEN_MS, true).fade;
+        morph.progress = crate::morph::clock(crate::morph::duration(true), true).fade;
         assert_eq!(morph.opacity(), 1.0);
     }
 
@@ -5639,11 +5646,14 @@ mod tests {
     fn slide_eases_and_retargets_from_its_current_position() {
         let start = Instant::now();
         let slide = Slide::retarget(None, 20, 100, start);
-        let halfway = start + SLIDE_TIME / 2;
-        assert_eq!(slide.position(halfway), 90.0);
+        assert_eq!(slide.position(start), 20.0);
+        assert_eq!(slide.position(start + crate::motion::QUICK), 100.0);
+        let halfway = start + crate::motion::QUICK / 2;
+        let shown = slide.position(halfway);
+        assert!(shown > 20.0 && shown < 100.0);
         let next = Slide::retarget(Some(slide), 100, 40, halfway);
-        assert_eq!(next.position(halfway), 90.0);
-        assert_eq!(next.position(halfway + SLIDE_TIME * 2), 40.0);
+        assert_eq!(next.position(halfway), shown);
+        assert_eq!(next.position(halfway + crate::motion::QUICK), 40.0);
     }
 
     #[test]
