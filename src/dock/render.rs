@@ -717,9 +717,14 @@ impl Renderer {
                 }
                 HoverRow::Text { label, value } => {
                     row_height += HOVER_ROW;
-                    let label = self.layout(&formats.plugin_subtitle, label.as_str(), HOVER_WIDTH * 0.55, HOVER_ROW)?;
                     let value = self.layout(&formats.plugin_subtitle, value.as_str(), HOVER_WIDTH, HOVER_ROW)?;
                     unsafe { value.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING)? };
+                    // The label takes whatever the value leaves, and never
+                    // less than half the row.
+                    let mut metrics = DWRITE_TEXT_METRICS::default();
+                    unsafe { value.GetMetrics(&mut metrics)? };
+                    let room = (HOVER_WIDTH - metrics.width.ceil() - 2.0 * HOVER_GAP).max(HOVER_WIDTH * 0.5);
+                    let label = self.layout(&formats.plugin_subtitle, label.as_str(), room, HOVER_ROW)?;
                     HoverRowLayout::Text { label, value }
                 }
                 HoverRow::IconText { icon, text } => {
