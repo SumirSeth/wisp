@@ -143,6 +143,9 @@ fuzz_target!(|input: &[u8]| {
             frame[HEADER..HEADER + payload.len()].copy_from_slice(payload);
             check(&frame[..HEADER + payload.len()]);
         }
+        // Seed a bare-keyword query and vary its ID.
+        let query = [12, 0, 0, 0, 1, 17, input[0] | 1, input[1], 0, 0, 0, 0, 0, 0, 0, 0];
+        check(&query);
         // Supply valid framing and a bounded side to reach the icon pixel checks.
         for (tag, channels) in [(0, 1), (1, 4)] {
             let side = input[0] as usize % wisp_plugin_api::MAX_ICON_SIDE + 1;

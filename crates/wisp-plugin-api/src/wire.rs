@@ -277,7 +277,7 @@ impl<'a> Input<'a> {
     fn decode_initialize(&mut self, route: &mut Route) -> Result<(), Error> {
         *route = Route::Initialize {
             id: self.number()?,
-            plugin: PluginId::parse(self.string::<MAX_ID>()?).ok_or(Error::Text)?,
+            plugin: PluginId::parse(self.string::<MAX_ID, false>()?).ok_or(Error::Text)?,
         };
         Ok(())
     }
@@ -334,7 +334,7 @@ impl<'a> Input<'a> {
         }
         let mut settings = Settings::default();
         for _ in 0..count {
-            let key = self.string::<MAX_SETTING_KEY>()?;
+            let key = self.string::<MAX_SETTING_KEY, false>()?;
             let value = self.setting_value()?;
             settings.push(key, value)?;
         }
@@ -456,7 +456,7 @@ impl<'a> Input<'a> {
     fn decode_query(&mut self, route: &mut Route) -> Result<(), Error> {
         *route = Route::Query {
             id: self.number()?,
-            text: self.text()?,
+            text: QueryText::new(self.string::<MAX_QUERY, true>()?)?,
         };
         Ok(())
     }
@@ -579,16 +579,16 @@ impl<'a> Input<'a> {
         Number::new(u64::from_le_bytes(self.fixed()?)).ok_or(Error::Number)
     }
 
-    fn string<const N: usize>(&mut self) -> Result<&'a str, Error> {
+    fn string<const N: usize, const ALLOW_EMPTY: bool>(&mut self) -> Result<&'a str, Error> {
         let len = usize::from(self.short()?);
-        if len == 0 || len > N {
+        if (!ALLOW_EMPTY && len == 0) || len > N {
             return Err(Error::Text);
         }
         core::str::from_utf8(self.take(len)?).map_err(|_| Error::Text)
     }
 
     fn text<const N: usize>(&mut self) -> Result<Text<N>, Error> {
-        Text::new(self.string::<N>()?)
+        Text::new(self.string::<N, false>()?)
     }
 
     fn setting_value(&mut self) -> Result<SettingValue, Error> {
@@ -1456,6 +1456,26 @@ mod proofs {
         };
         assert!(id.get() == 7);
         assert!(text.as_str() == "ab");
+    }
+
+    #[kani::proof]
+    #[kani::unwind(16)]
+    fn launcher_empty_query_round_trip() {
+        let bytes = [12, 0, 0, 0, 1, 17, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let Message::V01(Route::Query { id, text }) = decode(&bytes).ok().unwrap() else {
+            unreachable!()
+        };
+        assert!(id.get() == 7 && text.as_str().is_empty());
+        let mut payload = [0; 11];
+        let mut output = Output {
+            bytes: &mut payload,
+            written: 0,
+        };
+        output.byte(17).ok().unwrap();
+        output.number(id).ok().unwrap();
+        output.text(text.as_str()).ok().unwrap();
+        assert!(output.written == payload.len());
+        assert!(payload == bytes[5..]);
     }
 
     #[kani::proof]

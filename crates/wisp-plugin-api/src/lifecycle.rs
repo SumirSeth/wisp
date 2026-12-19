@@ -1,8 +1,8 @@
 use core::num::NonZeroI16;
 
 use crate::{
-    ClockFace, ClockInput, DockView, Environment, Error, IconImage, MAX_NOTICE, MAX_QUERY, MAX_SECTIONS, MAX_TILES,
-    MAX_TITLE, Message, Number, PluginId, Route, Section, Settings, Text, Tile, TileIndex,
+    ClockFace, ClockInput, DockView, Environment, Error, IconImage, MAX_NOTICE, MAX_SECTIONS, MAX_TILES, MAX_TITLE,
+    Message, Number, PluginId, QueryText, Route, Section, Settings, Text, Tile, TileIndex,
 };
 
 pub type Tick = u64;
@@ -104,7 +104,7 @@ impl Host {
 
     /// Sends a launcher query once initialized. IDs must rise; an older query
     /// gets no message, so its late results are dropped by the host.
-    pub fn query(&mut self, id: Number, text: Text<MAX_QUERY>) -> Result<Option<Message>, Error> {
+    pub fn query(&mut self, id: Number, text: QueryText) -> Result<Option<Message>, Error> {
         if !matches!(self.phase, HostPhase::Ready { .. }) || self.launcher.is_some_and(|old| id <= old) {
             return Ok(None);
         }
@@ -487,7 +487,7 @@ pub enum PluginEvent {
     // Launcher events.
     Query {
         id: Number,
-        text: Text<MAX_QUERY>,
+        text: QueryText,
     },
     OpenResult {
         id: Number,

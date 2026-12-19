@@ -46,7 +46,7 @@ enum Event {
     // --- Now tiles ---
     TileActivate(TileRevision, u16),
     // Launcher work.
-    Query(api::Number, api::Text<{ api::MAX_QUERY }>),
+    Query(api::Number, api::QueryText),
     OpenResult(api::Number, u16),
 }
 
@@ -104,7 +104,7 @@ impl Control {
         let _ = self.events.try_send(Event::Stop);
     }
 
-    fn query(&self, id: api::Number, text: api::Text<{ api::MAX_QUERY }>) {
+    fn query(&self, id: api::Number, text: api::QueryText) {
         let _ = self.events.try_send(Event::Query(id, text));
     }
 
@@ -332,7 +332,7 @@ impl Worker {
         self.control.queue_shortcut(shortcut);
     }
 
-    pub fn query(&self, id: api::Number, text: api::Text<{ api::MAX_QUERY }>) {
+    pub fn query(&self, id: api::Number, text: api::QueryText) {
         self.control.query(id, text);
     }
 
@@ -510,6 +510,8 @@ impl Connection<'_> {
             // Keep normal section updates bounded separately from one-time icon registrations.
             let mut budget = 16.0_f32;
             let mut last_update = Instant::now();
+            let mut launcher_ready = false;
+            let mut pending_query = None;
             let mut launcher_messages = 0_usize;
             let mut launcher_items = 0_usize;
             loop {
@@ -586,6 +588,14 @@ impl Connection<'_> {
                         super::write_message(&message, &mut output)?;
                     }
                 }
+                if launcher_ready
+                    && let Some((id, text)) = pending_query.take()
+                    && let Some(message) = host.query(id, text).map_err(io::Error::other)?
+                {
+                    super::write_message(&message, &mut output)?;
+                    launcher_messages = 0;
+                    launcher_items = 0;
+                }
                 let deadline = host.deadline().map(|until| started + Duration::from_millis(until));
                 match receive(self.input, || self.control.stopping.is_set(), deadline)? {
                     Event::Disconnected(epoch) if epoch == self.epoch => return Err(io::ErrorKind::BrokenPipe.into()),
@@ -624,6 +634,7 @@ impl Connection<'_> {
                         }
                         match event {
                             HostEvent::View(revision, view) => {
+                                launcher_ready = true;
                                 if revision.section.index() >= self.section_count {
                                     return Err(io::Error::new(io::ErrorKind::InvalidData, "undeclared dock section"));
                                 }
@@ -647,6 +658,7 @@ impl Connection<'_> {
                                 self.mailbox.icon(id, &image);
                             }
                             HostEvent::Clock(face) => {
+                                launcher_ready = true;
                                 if !self.clock_declared {
                                     return Err(io::Error::new(io::ErrorKind::InvalidData, "undeclared clock"));
                                 }
@@ -656,6 +668,7 @@ impl Connection<'_> {
                             HostEvent::Replied(_) => {}
                             // --- Now tiles and notifications ---
                             HostEvent::Tile(revision, view) => {
+                                launcher_ready = true;
                                 if revision.tile.index() >= self.tile_count {
                                     return Err(io::Error::new(io::ErrorKind::InvalidData, "undeclared Now tile"));
                                 }
@@ -708,10 +721,9 @@ impl Connection<'_> {
                         }
                     }
                     Event::Query(id, text) => {
-                        if let Some(message) = host.query(id, text).map_err(io::Error::other)? {
-                            super::write_message(&message, &mut output)?;
-                            launcher_messages = 0;
-                            launcher_items = 0;
+                        // A query typed during startup is sent after the first view.
+                        if pending_query.as_ref().is_none_or(|(current, _)| id > *current) {
+                            pending_query = Some((id, text));
                         }
                     }
                     Event::OpenResult(id, action) => {

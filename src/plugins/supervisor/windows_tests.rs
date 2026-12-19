@@ -429,23 +429,30 @@ fn windows_plugin_soak() {
 fn windows_launcher_queries_supersede_and_recover_from_a_crash() {
     let (root, id) = package("fixture@wisp", "WISP_PLUGIN_TEST_FIXTURE");
     let worker = start(root.path(), id);
-    let (first_view, _) = view(&worker, 0);
-    let text = |text: &str| wisp_plugin_api::Text::new(text).unwrap();
+    let text = |text: &str| wisp_plugin_api::QueryText::new(text).unwrap();
     let number = |value: u64| wisp_plugin_api::Number::new(value).unwrap();
-    // The slow first query is superseded: its late rows never reach the mailbox.
-    worker.query(number(1), text("slow"));
-    worker.query(number(2), text("two"));
+    worker.query(number(1), text(""));
+    let (mut initial_view, mut answered) = (None, false);
+    let first_view = wait_for("first view and empty startup query", Duration::from_secs(10), || {
+        let changes = worker.mailbox.take_updates();
+        initial_view = initial_view.or_else(|| changes.views.into_values().next().map(|(revision, _)| revision));
+        answered |= changes.launcher.is_some_and(|update| update.id == number(1));
+        initial_view.filter(|_| answered)
+    });
+    // A slow query is superseded before its late rows reach the mailbox.
+    worker.query(number(2), text("slow"));
+    worker.query(number(3), text("three"));
     let update = wait_for("superseding launcher query", Duration::from_secs(10), || {
         worker
             .mailbox
             .take_updates()
             .launcher
-            .filter(|update| update.id == number(2))
+            .filter(|update| update.id == number(3))
     });
     assert_eq!(update.items.len(), 1);
     assert_eq!(update.items[0].title.as_str(), "Fixture result");
     // Opening a row reuses the query ID and gets an Activate-style reply.
-    worker.open_result(number(2), 1);
+    worker.open_result(number(3), 1);
     worker.query(number(5), text("five"));
     let update = wait_for("query after opening a row", Duration::from_secs(10), || {
         worker

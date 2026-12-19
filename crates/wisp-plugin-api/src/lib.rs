@@ -1,3 +1,10 @@
+//! Wisp companion protocol for the local named pipe.
+//!
+//! Wisp starts executable plugins with `--pipe "<name>" --data "<absolute path>"`.
+//! Store plugin-owned files in the data folder. It survives disable and update.
+//! Uninstall attempts to delete it. User settings are read-only to the plugin.
+//! Phase 3 AppContainer sandboxing will grant the plugin this folder for storage.
+
 #![no_std]
 #![forbid(unsafe_code)]
 
@@ -34,6 +41,8 @@ pub const MAX_TITLE: usize = 128;
 // Launcher routes.
 /// Longest launcher query sent to a plugin, in UTF-8 bytes.
 pub const MAX_QUERY: usize = 256;
+/// Launcher query text, which can be empty when the keyword has no argument.
+pub type QueryText = Text<MAX_QUERY, true>;
 /// Most launcher results a plugin sends in one message.
 pub const MAX_LAUNCHER_ITEMS: usize = 8;
 pub const MAX_LAUNCHER_TITLE: usize = 80;
@@ -88,14 +97,14 @@ impl fmt::Display for Error {
 impl core::error::Error for Error {}
 
 #[derive(Clone, PartialEq, Eq)]
-pub struct Text<const N: usize> {
+pub struct Text<const N: usize, const ALLOW_EMPTY: bool = false> {
     bytes: [u8; N],
     len: usize,
 }
 
-impl<const N: usize> Text<N> {
+impl<const N: usize, const ALLOW_EMPTY: bool> Text<N, ALLOW_EMPTY> {
     pub fn new(text: &str) -> Result<Self, Error> {
-        if text.is_empty() || text.len() > N || text.chars().any(char::is_control) {
+        if (!ALLOW_EMPTY && text.is_empty()) || text.len() > N || text.chars().any(char::is_control) {
             return Err(Error::Text);
         }
         let mut bytes = [0; N];
@@ -103,7 +112,7 @@ impl<const N: usize> Text<N> {
         Ok(Self { bytes, len: text.len() })
     }
 
-    /// Converts nonempty, valid text to a value.
+    /// Converts valid text to a value.
     pub fn optional(text: &str) -> Option<Self> {
         Self::new(text).ok()
     }
@@ -113,7 +122,7 @@ impl<const N: usize> Text<N> {
     }
 }
 
-impl<const N: usize> fmt::Debug for Text<N> {
+impl<const N: usize, const ALLOW_EMPTY: bool> fmt::Debug for Text<N, ALLOW_EMPTY> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.as_str().fmt(f)
     }
@@ -851,11 +860,13 @@ pub enum Route {
 
     // Launcher routes. Kept together and appended so the existing tags stay put.
     /// Ask a plugin for launcher results. `id` rises with each keystroke.
-    /// For a keyword plugin, `text` follows the keyword; the keyword alone is
-    /// sent as itself.
+    /// A bare keyword sends empty text while normal search continues. A keyword
+    /// followed by a space opens keyword mode and sends only the text after that
+    /// first space, including empty text. Keyword mode shows only results from
+    /// that plugin and caps the argument at `MAX_QUERY` UTF-8 bytes.
     Query {
         id: Number,
-        text: Text<MAX_QUERY>,
+        text: QueryText,
     },
     /// Launcher results for query `id`, sent in pieces until `done`.
     Results {

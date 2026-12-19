@@ -332,7 +332,14 @@ fn route() -> impl Strategy<Value = Route> {
             action
         }),
         // Launcher routes.
-        (number(), text::<MAX_QUERY>()).prop_map(|(id, text)| Route::Query { id, text }),
+        (
+            number(),
+            prop_oneof![
+                Just(QueryText::new("").unwrap()),
+                text::<MAX_QUERY>().prop_map(|text| QueryText::new(text.as_str()).unwrap()),
+            ]
+        )
+            .prop_map(|(id, text)| Route::Query { id, text }),
         (number(), any::<bool>(), launcher_items()).prop_map(|(id, done, items)| Route::Results { id, done, items }),
         (number(), any::<u16>()).prop_map(|(id, action)| Route::OpenResult { id, action }),
         (
@@ -1282,6 +1289,20 @@ fn icons_and_environment_have_bounded_fields() {
     assert_eq!(decode(&frame[..len]), Ok(message));
     frame[HEADER + 6] = 3;
     assert_eq!(decode(&frame[..len]), Err(Error::Tag));
+}
+
+#[test]
+fn only_query_text_allows_empty() {
+    let text = QueryText::new("").unwrap();
+    assert_eq!(Text::<MAX_APP_ID>::new(""), Err(Error::Text));
+    assert_eq!(QueryText::new("\n"), Err(Error::Text));
+    assert_eq!(QueryText::new(&"q".repeat(MAX_QUERY + 1)), Err(Error::Text));
+    let query = Message::V01(Route::Query { id: Number::MIN, text });
+    let mut frame = [0; HEADER + MAX_FRAME];
+    let len = encode(&query, &mut frame).unwrap();
+    assert_eq!(len, HEADER + 12);
+    assert_eq!(&frame[len - 2..len], &[0, 0]);
+    assert_eq!(decode(&frame[..len]), Ok(query));
 }
 
 #[test]

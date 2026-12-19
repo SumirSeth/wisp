@@ -130,6 +130,8 @@ impl Bitmap {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct LauncherUpdate {
     pub id: wisp_plugin_api::Number,
+    /// An empty initial batch stays distinguishable when later batches coalesce.
+    pub first_has_items: bool,
     pub done: bool,
     pub items: Vec<wisp_plugin_api::LauncherItem>,
 }
@@ -241,9 +243,9 @@ pub(crate) struct LauncherPlugin {
     pub id: Id,
     /// The group label shown on its rows.
     pub name: String,
-    /// Asked only when a query starts with this word and a space.
+    /// Asked for this word alone or followed by a space.
     pub keyword: Option<String>,
-    /// Asked for every non-empty query.
+    /// Asked for non-empty queries outside keyword mode.
     pub global: bool,
 }
 
@@ -555,21 +557,19 @@ impl Mailbox {
 
     fn launcher(&self, id: wisp_plugin_api::Number, done: bool, items: &wisp_plugin_api::LauncherItems) {
         self.change(
-            |state| {
-                let update = state.changes.launcher.get_or_insert_with(|| LauncherUpdate {
-                    id,
-                    done: false,
-                    items: Vec::new(),
-                });
-                if update.id != id {
-                    *update = LauncherUpdate {
-                        id,
-                        done: false,
-                        items: Vec::new(),
-                    };
+            |state| match &mut state.changes.launcher {
+                Some(update) if update.id == id => {
+                    update.items.extend(items.iter().cloned());
+                    update.done |= done;
                 }
-                update.items.extend(items.iter().cloned());
-                update.done |= done;
+                current => {
+                    *current = Some(LauncherUpdate {
+                        id,
+                        first_has_items: !items.is_empty(),
+                        done,
+                        items: items.to_vec(),
+                    });
+                }
             },
             || self.notify(),
         );
@@ -931,10 +931,21 @@ impl Host {
             }
         }
         for (id, update) in launcher {
-            match update {
-                Some(update) => self.launcher.insert(id, update),
-                None => self.launcher.remove(&id),
-            };
+            use std::collections::btree_map::Entry;
+            match (self.launcher.entry(id), update) {
+                (Entry::Occupied(mut entry), Some(update)) if entry.get().id == update.id => {
+                    let current = entry.get_mut();
+                    current.items.extend(update.items);
+                    current.done |= update.done;
+                }
+                (entry, Some(update)) => {
+                    entry.insert_entry(update);
+                }
+                (Entry::Occupied(entry), None) => {
+                    entry.remove();
+                }
+                (Entry::Vacant(_), None) => {}
+            }
         }
         (changed || old_face.as_ref() != self.clock_face(), layout)
     }
@@ -1017,12 +1028,7 @@ impl Host {
     }
 
     /// Asks `id` for launcher results. A newer query supersedes an older one.
-    pub(crate) fn query(
-        &mut self,
-        id: Id,
-        query: wisp_plugin_api::Number,
-        text: wisp_plugin_api::Text<{ wisp_plugin_api::MAX_QUERY }>,
-    ) {
+    pub(crate) fn query(&mut self, id: Id, query: wisp_plugin_api::Number, text: wisp_plugin_api::QueryText) {
         if let Some(worker) = self.workers.get(&id) {
             worker.query(query, text);
         }

@@ -1637,7 +1637,7 @@ impl Dock {
         &mut self,
         plugin: crate::plugins::Id,
         id: wisp_plugin_api::Number,
-        text: wisp_plugin_api::Text<{ wisp_plugin_api::MAX_QUERY }>,
+        text: wisp_plugin_api::QueryText,
     ) {
         // A reentrant call drops the query; the next keystroke asks again.
         if let Ok(mut state) = self.state.try_borrow_mut() {

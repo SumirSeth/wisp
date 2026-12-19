@@ -47,6 +47,8 @@ use crate::messages::{
 /// Drives the scripted capture of the dock and the launcher.
 #[path = "app/capture.rs"]
 mod capture;
+#[path = "app/keyword.rs"]
+mod keyword;
 #[path = "app/preview.rs"]
 mod preview;
 const CLASS_NAME: PCWSTR = crate::channel::LAUNCHER_CLASS;
@@ -790,6 +792,7 @@ const PLUGIN_EARLY: Duration = Duration::from_millis(100);
 /// Global plugins are asked once typing pauses for this long.
 const PLUGIN_STABLE_MS: u32 = 30;
 const PLUGIN_QUERY_TIMER: usize = 8;
+const PLUGIN_OPEN_TIMER: usize = 9;
 
 /// The launcher query plugins are answering.
 struct PluginQuery {
@@ -797,10 +800,16 @@ struct PluginQuery {
     /// The full query text, before any keyword.
     text: String,
     started: Instant,
+    keyword: Option<KeywordMode>,
     /// Plugins already asked for this query.
     asked: std::collections::BTreeSet<crate::plugins::Id>,
     /// Plugins that said they have no more results.
     done: std::collections::BTreeSet<crate::plugins::Id>,
+}
+
+struct KeywordMode {
+    plugin: crate::plugins::Id,
+    first_batch: keyword::FirstBatch,
 }
 
 /// One plugin row and whether it made the early deadline.
@@ -817,6 +826,7 @@ fn plugin_early(started: Instant, now: Instant) -> bool {
 struct ResultPress {
     point: (i32, i32),
     item: ResultItem,
+    waiting_query: Option<wisp_plugin_api::Number>,
     drag: Option<Payload>,
 }
 
@@ -1816,7 +1826,7 @@ impl Launcher {
     /// The section of each of `rows` results from `from`, for their headers.
     /// A scoped list, such as Wi-Fi networks, is one list without sections.
     fn sections(&self, from: usize, rows: usize) -> impl Iterator<Item = u8> {
-        let scoped = self.scope.is_some();
+        let scoped = self.scope.is_some() || self.keyword_mode().is_some();
         self.results
             .iter()
             .skip(from)
@@ -2085,6 +2095,7 @@ impl Launcher {
     fn rebuild_results(&mut self, height_before: f32) {
         let _span = util::perf::Span::new("search");
         if self.surface.is_some() {
+            self.clear_plugin_query();
             self.update_surface();
             if self.window_h() != height_before {
                 self.apply_size();
@@ -2108,6 +2119,15 @@ impl Launcher {
                 .filter(|item| filter.is_empty() || item.title.to_lowercase().contains(&filter))
                 .cloned()
                 .collect();
+            self.clear_file_query();
+            self.clear_plugin_query();
+            self.finish_results_update(anchor.as_ref(), height_before);
+            return;
+        }
+        keyword::normalize(&mut self.editor, &self.launcher_plugins);
+        self.update_plugin_query();
+        if self.keyword_mode().is_some() {
+            self.base_results.clear();
             self.clear_file_query();
             self.finish_results_update(anchor.as_ref(), height_before);
             return;
@@ -2211,7 +2231,6 @@ impl Launcher {
             Some(_) => {}
         }
 
-        self.update_plugin_query();
         if crate::dock::mock::on() && !self.editor.text().trim().is_empty() {
             self.plugin_rows = crate::dock::mock::launcher()
                 .into_iter()
@@ -2251,6 +2270,17 @@ impl Launcher {
     /// Rebuilds `results` from `base_results`, `file_results` and plugin rows.
     fn merge_results(&mut self) {
         let _span = util::perf::Span::new("merge_results");
+        if let Some(mode) = self.keyword_mode() {
+            let waiting = mode.first_batch.waiting();
+            self.results.clear();
+            self.results.extend(self.plugin_rows.iter().map(|row| row.item.clone()));
+            if waiting {
+                self.results
+                    .push(ResultItem::new(Kind::Plugin, "Waiting for results…", "", Action::None));
+            }
+            capture::limit_rows(&mut self.results);
+            return;
+        }
         {
             let base = &self.base_results;
             let web = base.iter().position(|r| r.kind == Kind::Web).unwrap_or(base.len());
@@ -2324,8 +2354,16 @@ impl Launcher {
         self.finish_results_update(anchor.as_ref(), height_before);
     }
 
-    /// Starts or supersedes the plugin launcher query when the text or the
-    /// available plugins change. With no launcher plugin this does nothing.
+    fn keyword_mode(&self) -> Option<&KeywordMode> {
+        self.plugin_query.as_ref()?.keyword.as_ref()
+    }
+
+    fn waiting_keyword_query(&self) -> Option<wisp_plugin_api::Number> {
+        let query = self.plugin_query.as_ref()?;
+        query.keyword.as_ref()?.first_batch.waiting().then_some(query.id)
+    }
+
+    /// Starts or supersedes the plugin launcher query when the text or providers change.
     fn update_plugin_query(&mut self) {
         if self.launcher_plugins.is_empty() {
             if self.plugin_query.is_some() {
@@ -2333,41 +2371,46 @@ impl Launcher {
             }
             return;
         }
-        let query = self.editor.text().to_owned();
-        if self.plugin_query.as_ref().is_some_and(|current| current.text == query) {
+        let text = self.editor.text();
+        if self.plugin_query.as_ref().is_some_and(|current| current.text == text) {
             return;
         }
+        let text = text.to_owned();
+        let matched = keyword::find(&text, &self.launcher_plugins);
+        let mode = matched.and_then(|(provider, matched)| match matched {
+            keyword::Query::Bare => None,
+            keyword::Query::Scoped(_) => Some(KeywordMode {
+                plugin: provider.id,
+                first_batch: keyword::FirstBatch::default(),
+            }),
+        });
+        let asks_global = mode.is_none() && !text.trim().is_empty() && self.launcher_plugins.iter().any(|p| p.global);
+        let keyword_ask = matched.map(|(provider, matched)| {
+            (
+                provider.id,
+                wisp_plugin_api::QueryText::new(matched.text()).expect("bounded editor text"),
+            )
+        });
+        self.clear_plugin_query();
         self.plugin_next_id = self.plugin_next_id.wrapping_add(1).max(1);
         let Some(id) = wisp_plugin_api::Number::new(self.plugin_next_id) else {
             return;
         };
         self.plugin_query = Some(PluginQuery {
             id,
-            text: query.clone(),
+            text,
             started: Instant::now(),
+            keyword: mode,
             asked: std::collections::BTreeSet::new(),
             done: std::collections::BTreeSet::new(),
         });
-        self.plugin_rows.clear();
-        self.plugin_global = None;
-        let keyword_asks: Vec<_> = self
-            .launcher_plugins
-            .iter()
-            .filter_map(|provider| {
-                let keyword = provider.keyword.as_ref()?;
-                Some((provider.id, plugin_text(keyword_query(&query, keyword)?)?))
-            })
-            .collect();
-        for (plugin, text) in keyword_asks {
+        if let Some((plugin, text)) = keyword_ask {
             self.ask_plugin(plugin, id, text);
         }
-        let asks_global = !query.trim().is_empty() && self.launcher_plugins.iter().any(|provider| provider.global);
-        unsafe {
-            if asks_global {
-                self.plugin_global = Some(id);
+        if asks_global {
+            self.plugin_global = Some(id);
+            unsafe {
                 SetTimer(Some(self.hwnd), PLUGIN_QUERY_TIMER, PLUGIN_STABLE_MS, None);
-            } else {
-                let _ = KillTimer(Some(self.hwnd), PLUGIN_QUERY_TIMER);
             }
         }
     }
@@ -2401,7 +2444,7 @@ impl Launcher {
         &mut self,
         plugin: crate::plugins::Id,
         id: wisp_plugin_api::Number,
-        text: wisp_plugin_api::Text<{ wisp_plugin_api::MAX_QUERY }>,
+        text: wisp_plugin_api::QueryText,
     ) {
         let newly_asked = self
             .plugin_query
@@ -2418,6 +2461,18 @@ impl Launcher {
         self.plugin_global = None;
         unsafe {
             let _ = KillTimer(Some(self.hwnd), PLUGIN_QUERY_TIMER);
+            let _ = KillTimer(Some(self.hwnd), PLUGIN_OPEN_TIMER);
+        }
+    }
+
+    fn expire_plugin_open(&mut self) {
+        if let Some(mode) = self.plugin_query.as_mut().and_then(|query| query.keyword.as_mut())
+            && !mode.first_batch.expire(Instant::now())
+        {
+            return;
+        }
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), PLUGIN_OPEN_TIMER);
         }
     }
 
@@ -2431,28 +2486,31 @@ impl Launcher {
             return;
         };
         let id = query.id;
-        let early = plugin_early(query.started, Instant::now());
+        let now = Instant::now();
+        let early = plugin_early(query.started, now);
         let mut changed = false;
+        let mut open_first = false;
         for (plugin, update) in updates {
             // Rows from an older keystroke are stale.
-            if update.id != id {
+            let query = self.plugin_query.as_mut().expect("current query");
+            if update.id != id || !query.asked.contains(&plugin) || query.done.contains(&plugin) {
                 continue;
             }
-            if self
-                .plugin_query
-                .as_ref()
-                .is_some_and(|query| query.done.contains(&plugin))
+            if let Some(mode) = &mut query.keyword
+                && mode.plugin == plugin
+                && mode.first_batch.waiting()
             {
-                continue;
+                open_first = mode.first_batch.receive(update.first_has_items, now);
+                unsafe {
+                    let _ = KillTimer(Some(self.hwnd), PLUGIN_OPEN_TIMER);
+                }
+            }
+            if update.done {
+                query.done.insert(plugin);
             }
             for item in update.items {
                 let item = self.plugin_result(plugin, id, item);
                 self.plugin_rows.push(PluginRow { item, early });
-            }
-            if update.done
-                && let Some(query) = &mut self.plugin_query
-            {
-                query.done.insert(plugin);
             }
             changed = true;
         }
@@ -2460,6 +2518,9 @@ impl Launcher {
             let height_before = self.window_h();
             let anchor = self.selection_anchor();
             self.finish_results_update(anchor.as_ref(), height_before);
+        }
+        if open_first && let Some(result) = self.results.first().cloned() {
+            self.perform(&result.action, &result.title, result.kind, false);
         }
     }
 
@@ -2469,15 +2530,18 @@ impl Launcher {
         query: wisp_plugin_api::Number,
         item: wisp_plugin_api::LauncherItem,
     ) -> ResultItem {
-        let name = self
-            .launcher_plugins
-            .iter()
-            .find(|provider| provider.id == plugin)
-            .map(|provider| provider.name.clone())
-            .unwrap_or_else(|| plugin.as_str().to_string());
-        let subtitle = match &item.subtitle {
-            Some(subtitle) => format!("{name} \u{00B7} {}", subtitle.as_str()),
-            None => name,
+        let subtitle = if self.keyword_mode().is_some() {
+            item.subtitle.as_ref().map_or("", |text| text.as_str()).to_owned()
+        } else {
+            let name = self
+                .launcher_plugins
+                .iter()
+                .find(|provider| provider.id == plugin)
+                .map_or(plugin.as_str(), |provider| provider.name.as_str());
+            match &item.subtitle {
+                Some(subtitle) => format!("{name} \u{00B7} {}", subtitle.as_str()),
+                None => name.to_owned(),
+            }
         };
         let action = Action::Plugin {
             plugin,
@@ -2586,6 +2650,16 @@ impl Launcher {
     }
 
     fn activate(&mut self, admin: bool) {
+        if let Some(mode) = self.plugin_query.as_mut().and_then(|query| query.keyword.as_mut())
+            && mode.first_batch.waiting()
+        {
+            if mode.first_batch.request_open(Instant::now()) {
+                unsafe {
+                    SetTimer(Some(self.hwnd), PLUGIN_OPEN_TIMER, keyword::OPEN_WAIT_MS, None);
+                }
+            }
+            return;
+        }
         let Some(result) = self.results.get(self.selected).cloned() else {
             return;
         };
@@ -3361,6 +3435,7 @@ impl Launcher {
                 }
                 return true;
             }
+            VK_RETURN if repeated && self.keyword_mode().is_some() => return true,
             VK_RETURN => {
                 self.activate(ctrl && shift);
                 return true;
@@ -3392,8 +3467,7 @@ impl Launcher {
             }
             VK_V if ctrl => {
                 if let Some(text) = system::get_clipboard(self.hwnd) {
-                    self.editor.insert(&text.replace(['\r', '\n'], " "));
-                    edited = true;
+                    edited = self.insert_query_text(&text.replace(['\r', '\n'], " "));
                 }
             }
             VK_E if ctrl && shift => {
@@ -3436,6 +3510,15 @@ impl Launcher {
         }
     }
 
+    fn insert_query_text(&mut self, text: &str) -> bool {
+        if self.scope.is_some() || self.surface.is_some() {
+            self.editor.insert(text);
+            true
+        } else {
+            keyword::insert(&mut self.editor, text, &self.launcher_plugins)
+        }
+    }
+
     fn on_char(&mut self, unit: u16) {
         if matches!(self.radios.phase, surface::radios::Phase::Password(_)) {
             if unit >= 32 && unit != 127 && self.radios.password.len() < 128 {
@@ -3449,7 +3532,9 @@ impl Launcher {
             self.activate_surface();
             return;
         }
-        if self.editor.push_utf16(unit) {
+        if let Some(ch) = self.editor.decode_utf16(unit)
+            && self.insert_query_text(ch.encode_utf8(&mut [0; 4]))
+        {
             self.armed = None;
             self.leave_preview(true);
             self.update_results();
@@ -3514,7 +3599,7 @@ impl Launcher {
         }
     }
 
-    fn on_click(&mut self, x: i32, y: i32, pressed: Option<&ResultItem>) {
+    fn on_click(&mut self, x: i32, y: i32, pressed: Option<&ResultPress>) {
         // The second click of a double-click lands on a launcher that the
         // first one closed, while it still shrinks back into the dock.
         if !self.visible {
@@ -3524,10 +3609,16 @@ impl Launcher {
             self.on_surface_click(x, y);
             return;
         }
-        if let Some(row) = self.row_at(y)
-            && let (Some(item), Some(pressed)) = (self.results.get(row), pressed)
-            && same_result(item, pressed)
-        {
+        let Some((row, item)) = self.row_at(y).and_then(|row| Some((row, self.results.get(row)?))) else {
+            return;
+        };
+        let Some(pressed) = pressed else { return };
+        // A reply may replace the loading row between mouse down and mouse up.
+        let same_target = match pressed.waiting_query {
+            Some(id) => row == 0 && self.plugin_query.as_ref().is_some_and(|query| query.id == id),
+            None => same_result(item, &pressed.item),
+        };
+        if same_target {
             self.selection_moved = true;
             self.set_selection(row);
             self.activate(false);
@@ -3603,7 +3694,10 @@ impl Launcher {
             chip: match (&self.scope, &self.surface) {
                 (_, Some(open)) => self.surfaces.specs.get(open.index).map(|spec| spec.title.as_str()),
                 (Some(scope), None) => Some(scope.title.as_str()),
-                (None, None) => None,
+                (None, None) => keyword::find(text, &self.launcher_plugins).and_then(|(provider, query)| match query {
+                    keyword::Query::Bare => None,
+                    keyword::Query::Scoped(_) => Some(provider.name.as_str()),
+                }),
             },
             results: &self.results,
             selected: self.selected,
@@ -4838,6 +4932,9 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
         WM_TIMER if wparam.0 == PLUGIN_QUERY_TIMER => {
             with_launcher(Launcher::plugin_query_stable);
         }
+        WM_TIMER if wparam.0 == PLUGIN_OPEN_TIMER => {
+            with_launcher(Launcher::expire_plugin_open);
+        }
         WM_APP_COMMANDS => with_launcher_or_requeue(hwnd, msg, wparam, lparam, Launcher::drain_command_events),
         WM_APP_NOW_LEVEL => {
             with_launcher(|l| match wparam.0 {
@@ -4929,6 +5026,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                     l.row_at(y).and_then(|row| l.results.get(row)).map(|item| ResultPress {
                         point,
                         item: item.clone(),
+                        waiting_query: l.waiting_keyword_query(),
                         drag: if l.morph.is_none() {
                             Payload::from_result(item)
                         } else {
@@ -5020,7 +5118,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                     || unsafe { GetClientRect(hwnd, &mut rect).is_ok() && PtInRect(&rect, POINT { x, y }).as_bool() };
                 if !consumed && inside {
                     let (x, y) = l.content_point(x, y);
-                    l.on_click(x, y, pressed.as_ref().map(|press| &press.item));
+                    l.on_click(x, y, pressed.as_ref());
                 }
             });
         }
@@ -5198,24 +5296,8 @@ fn merge_plugin_rows(results: &mut Vec<ResultItem>, early: Vec<ResultItem>, late
     results.extend(late);
 }
 
-/// The query after `keyword `, matched without case.
-/// What a keyword plugin is asked: the text after its keyword, or the keyword
-/// itself when nothing follows, so it can offer defaults.
-fn keyword_query<'a>(query: &'a str, keyword: &'a str) -> Option<&'a str> {
-    if query.trim().eq_ignore_ascii_case(keyword) {
-        return Some(keyword);
-    }
-    strip_keyword(query, keyword).map(str::trim_start)
-}
-
-fn strip_keyword<'a>(query: &'a str, keyword: &str) -> Option<&'a str> {
-    let head = query.get(..keyword.len())?;
-    (head.eq_ignore_ascii_case(keyword) && query.as_bytes().get(keyword.len()) == Some(&b' '))
-        .then(|| &query[keyword.len() + 1..])
-}
-
 /// A bounded query for the wire, cut on a character boundary.
-fn plugin_text(text: &str) -> Option<wisp_plugin_api::Text<{ wisp_plugin_api::MAX_QUERY }>> {
+fn plugin_text(text: &str) -> Option<wisp_plugin_api::QueryText> {
     if text.is_empty() {
         return None;
     }
@@ -5223,7 +5305,7 @@ fn plugin_text(text: &str) -> Option<wisp_plugin_api::Text<{ wisp_plugin_api::MA
     while !text.is_char_boundary(end) {
         end -= 1;
     }
-    wisp_plugin_api::Text::new(&text[..end]).ok()
+    wisp_plugin_api::QueryText::new(&text[..end]).ok()
 }
 
 fn duplicates_app(file: &ResultItem, base: &[ResultItem]) -> bool {
@@ -5265,8 +5347,8 @@ fn group_by_section(results: &mut [ResultItem]) {
 mod tests {
     use super::{
         Duration, FileQuery, Instant, SLIDE_TIME, Slide, Wheel, bang_beats_window_prefix, duplicates_app, fit_rows,
-        group_by_section, keyword_query, merge_plugin_rows, mouse_moved, outside_updates, plugin_early, plugin_text,
-        result_selection, same_result, side_launcher_rect, strip_keyword,
+        group_by_section, merge_plugin_rows, mouse_moved, outside_updates, plugin_early, plugin_text, result_selection,
+        same_result, side_launcher_rect,
     };
     use crate::dock::logic::Edge;
     use crate::render::layout;
@@ -5536,15 +5618,7 @@ mod tests {
     }
 
     #[test]
-    fn plugin_keywords_need_a_whole_word_and_queries_stay_bounded() {
-        assert_eq!(strip_keyword("CB notes", "cb"), Some("notes"));
-        assert_eq!(strip_keyword("cb", "cb"), None);
-        assert_eq!(strip_keyword("cbb notes", "cb"), None);
-        assert_eq!(strip_keyword("notes cb", "cb"), None);
-        assert_eq!(keyword_query("cb", "cb"), Some("cb"));
-        assert_eq!(keyword_query(" CB ", "cb"), Some("cb"));
-        assert_eq!(keyword_query("cb  notes", "cb"), Some("notes"));
-        assert_eq!(keyword_query("cbb", "cb"), None);
+    fn normal_plugin_queries_stay_bounded() {
         let long = "\u{e9}".repeat(200);
         let text = plugin_text(&long).unwrap();
         assert!(text.as_str().len() <= 256);

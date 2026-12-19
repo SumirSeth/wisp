@@ -61,6 +61,7 @@ jobs:
           - notification_activated_round_trip
           - launcher_query_encode
           - launcher_query_decode
+          - launcher_empty_query_round_trip
           - launcher_item_round_trip
           - launcher_item_subtitle_encode
           - launcher_item_subtitle_decode
