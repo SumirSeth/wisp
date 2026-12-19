@@ -3010,7 +3010,7 @@ impl Launcher {
     }
 
     /// Opens the selected result's list: a command's items or the result's actions.
-    fn enter_scope(&mut self) {
+    pub(super) fn enter_scope(&mut self) {
         if self.scope.is_some() {
             return;
         }
@@ -3815,6 +3815,7 @@ impl Launcher {
                 }
                 (None, None) => None,
             },
+            scoped: self.scope.is_some() || self.surface.is_some(),
             results: &self.results,
             selected: self.selected,
             scroll: self.scroll,

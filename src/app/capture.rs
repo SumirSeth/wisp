@@ -20,6 +20,8 @@ const SCENARIO_TIMER: usize = 98;
 const END_TIMER: usize = 99;
 /// Steps the dock-to-launcher reel.
 const REEL_TIMER: usize = 96;
+/// Presses Tab once a capture's results are in, to show a row's actions.
+const TAB_TIMER: usize = 95;
 const REEL_MS: u32 = 50;
 
 /// Whether this run is scripted.
@@ -65,6 +67,9 @@ pub(super) fn start(l: &mut Launcher) {
             set_timer(l.hwnd, PERF_TIMER, 250);
         }
     }
+    if let Some(ms) = util::perf::hook("WISP_CAPTURE_TAB_MS").and_then(|s| s.parse().ok()) {
+        set_timer(l.hwnd, TAB_TIMER, ms);
+    }
     match scenario {
         // The app icons load during the first 4 s.
         Some("reel") => set_timer(l.hwnd, REEL_TIMER, 4000),
@@ -81,7 +86,7 @@ fn set_timer(hwnd: HWND, id: usize, ms: u32) {
 }
 
 pub(super) fn owns_timer(id: usize) -> bool {
-    active() && matches!(id, PERF_TIMER | SCENARIO_TIMER | END_TIMER | REEL_TIMER)
+    active() && matches!(id, PERF_TIMER | SCENARIO_TIMER | END_TIMER | REEL_TIMER | TAB_TIMER)
 }
 
 pub(super) fn on_timer(hwnd: HWND, id: usize) {
@@ -89,6 +94,14 @@ pub(super) fn on_timer(hwnd: HWND, id: usize) {
         PERF_TIMER => perf_step(),
         SCENARIO_TIMER => scenario_end(),
         REEL_TIMER => reel_step(hwnd),
+        TAB_TIMER => {
+            with_launcher(|l| {
+                unsafe {
+                    let _ = KillTimer(Some(l.hwnd), TAB_TIMER);
+                }
+                l.enter_scope();
+            });
+        }
         END_TIMER => unsafe {
             let _ = DestroyWindow(hwnd);
         },

@@ -260,6 +260,8 @@ pub struct Frame<'a> {
     pub placeholder: &'a str,
     /// The open list's name, shown before the query, as in "Wi-Fi ›".
     pub chip: Option<&'a str>,
+    /// A list or surface is open, so rows offer no Tab list of their own.
+    pub scoped: bool,
     pub results: &'a [ResultItem],
     pub selected: usize,
     pub scroll: usize,
@@ -1182,7 +1184,7 @@ unsafe fn draw_frame(
                     }
                 }
 
-                let more = f.chip.is_none() && item.has_more();
+                let more = !f.scoped && item.has_more();
                 let hint_w = if selected && more {
                     HINT_W + 44.0 + search.actions.width
                 } else {
