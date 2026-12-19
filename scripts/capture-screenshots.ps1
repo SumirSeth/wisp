@@ -9,8 +9,9 @@
 # -Mock fills the dock with common Windows apps and tray icons and puts the
 # clock first, instead of showing the apps running on this PC.
 # -Plugins enables packages staged under target/capture-data/wisp-demo/plugins.
+# -PluginSettings appends plugin settings TOML, such as a [plugin-settings] table.
 # The 'now' state opens the Now surface.
-param([string]$Prefix = 'shot', [string]$Demo = 'target\release\examples\launcher_demo.exe', [string]$Phase = 'now', [string[]]$Themes = @('dark','light'), [int[]]$Dpis = @(96,120), [string[]]$States = @('dock','launcher'), [ValidateSet('pattern','wallpaper','image')][string]$Backdrop = 'pattern', [string]$Image = '', [switch]$Mock, [string]$Query = '', [int]$WaitSeconds = 3, [int]$Slowdown = 4, [int]$Transparency = -1, [string]$DockPart = '', [string[]]$Plugins = @())
+param([string]$Prefix = 'shot', [string]$Demo = 'target\release\examples\launcher_demo.exe', [string]$Phase = 'now', [string[]]$Themes = @('dark','light'), [int[]]$Dpis = @(96,120), [string[]]$States = @('dock','launcher'), [ValidateSet('pattern','wallpaper','image')][string]$Backdrop = 'pattern', [string]$Image = '', [switch]$Mock, [string]$Query = '', [int]$WaitSeconds = 3, [int]$Slowdown = 4, [int]$Transparency = -1, [string]$DockPart = '', [string[]]$Plugins = @(), [string]$PluginSettings = '')
 $ErrorActionPreference = 'Stop'
 New-Item -ItemType Directory -Force 'target\shots' | Out-Null
 Add-Type -AssemblyName System.Windows.Forms,System.Drawing
@@ -94,7 +95,7 @@ try {
  foreach($theme in $Themes) { foreach($dpi in $Dpis) { foreach($state in $States) {
   $env:APPDATA=Join-Path $PWD 'target\capture-data'
   New-Item -ItemType Directory -Force "$env:APPDATA\wisp-demo" | Out-Null
-  "theme = `"$theme`"`nposition = `"bottom`"`ndock = true`ndock_autohide = $(if($state -eq 'reel') {'true'} else {'false'})`nhide_taskbar = false`nfile_search = false`ncheck_for_updates = false$(if($Transparency -ge 0) {"`ntransparency = $Transparency"})$order$pluginConfig" | Set-Content "$env:APPDATA\wisp-demo\config.toml"
+  "theme = `"$theme`"`nposition = `"bottom`"`ndock = true`ndock_autohide = $(if($state -eq 'reel') {'true'} else {'false'})`nhide_taskbar = false`nfile_search = false`ncheck_for_updates = false$(if($Transparency -ge 0) {"`ntransparency = $Transparency"})$order$pluginConfig$(if ($PluginSettings) { "`n$PluginSettings" })" | Set-Content "$env:APPDATA\wisp-demo\config.toml"
   $env:WISP_CAPTURE='1'; if ($Mock) { $env:WISP_CAPTURE_MOCK='1' }; $env:DOCK_DEMO_DPI="$dpi"; $env:WISP_CAPTURE_QUERY=if($Query) {$Query} elseif($state -eq 'results8') {'e'} elseif($state -eq 'results1') {'zzzzzzzz'} else {'time'}; $env:WISP_FRAME_TIMING='1'; $env:WISP_CAPTURE_ROWS=if($state.StartsWith('results')) {$state.Substring(7)} else {'3'}
   if ($DockPart) { $env:WISP_CAPTURE_DOCK_PART=$DockPart } else { Remove-Item Env:\WISP_CAPTURE_DOCK_PART -ErrorAction SilentlyContinue }
   if ($state.StartsWith('morph')) { $env:WISP_CAPTURE_MORPH=([int]$state.Substring(5)/100.0).ToString([Globalization.CultureInfo]::InvariantCulture) } else { Remove-Item Env:\WISP_CAPTURE_MORPH -ErrorAction SilentlyContinue }
