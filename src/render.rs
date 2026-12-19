@@ -17,6 +17,25 @@ use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 use windows::core::{Interface, PCWSTR, Result, w};
 use windows_numerics::{Matrix3x2, Vector2};
 
+/// Draws an icon bitmap with high-quality cubic filtering, so a large source
+/// scaled down to a small icon stays sharp instead of aliasing. Falls back to
+/// linear filtering where the target has no device context.
+pub(crate) fn draw_icon(rt: &ID2D1RenderTarget, bitmap: &ID2D1Bitmap, area: &D2D_RECT_F, opacity: f32) {
+    unsafe {
+        match rt.cast::<ID2D1DeviceContext>() {
+            Ok(context) => context.DrawBitmap(
+                bitmap,
+                Some(area),
+                opacity,
+                D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+                None,
+                None,
+            ),
+            Err(_) => rt.DrawBitmap(bitmap, Some(area), opacity, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None),
+        }
+    }
+}
+
 use crate::dock::logic::Edge;
 use crate::indexer::IconPixels;
 use crate::search::{Kind, ResultItem};
@@ -1114,13 +1133,7 @@ unsafe fn draw_frame(
                     .as_ref()
                     .and_then(|key| f.icons.get(key).and_then(|px| bitmap(&mut t.bitmaps, rt, key, px)));
                 if let Some(icon) = icon {
-                    rt.DrawBitmap(
-                        &icon,
-                        Some(&icon_rect),
-                        1.0,
-                        D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-                        None,
-                    );
+                    draw_icon(rt, &icon, &icon_rect, 1.0);
                 } else {
                     brush.SetColor(&p.tile);
                     rt.FillRoundedRectangle(&rounded(icon_rect, 8.0), brush);
@@ -1610,13 +1623,7 @@ unsafe fn draw_surface(
                 _ => true,
             };
             if let Some(icon) = icon {
-                rt.DrawBitmap(
-                    &icon,
-                    Some(&icon_rect),
-                    1.0,
-                    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-                    None,
-                );
+                draw_icon(rt, &icon, &icon_rect, 1.0);
             } else {
                 // A quiet 32 px tile, as for the launcher's results.
                 brush.SetColor(&p.tile);

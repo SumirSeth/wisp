@@ -1783,15 +1783,12 @@ fn draw_hover_icon(
                 },
             );
         }
-        unsafe {
-            target.rt.DrawBitmap(
-                &target.plugin_icons[&cache_key].bitmap,
-                Some(&bounds),
-                if source.mask { tint.a } else { 1.0 },
-                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-                None,
-            );
-        }
+        crate::render::draw_icon(
+            &target.rt,
+            &target.plugin_icons[&cache_key].bitmap,
+            &bounds,
+            if source.mask { tint.a } else { 1.0 },
+        );
         return Ok(());
     }
     let (label, format, color) = match icon {
@@ -1949,15 +1946,7 @@ fn draw_app_bitmap(
         }
         &target.shield_bitmap.as_ref().unwrap().1
     };
-    unsafe {
-        target.rt.DrawBitmap(
-            bitmap,
-            Some(&area),
-            opacity,
-            D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-            None,
-        );
-    }
+    crate::render::draw_icon(&target.rt, bitmap, &area, opacity);
     Ok(())
 }
 
@@ -2602,15 +2591,12 @@ fn draw_plugin_icon(
                 },
             );
         }
-        unsafe {
-            target.rt.DrawBitmap(
-                &target.plugin_icons[&cache_key].bitmap,
-                Some(&icon_rect),
-                opacity * if source.mask { tint.a } else { 1.0 },
-                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-                None,
-            );
-        }
+        crate::render::draw_icon(
+            &target.rt,
+            &target.plugin_icons[&cache_key].bitmap,
+            &icon_rect,
+            opacity * if source.mask { tint.a } else { 1.0 },
+        );
         return Ok(());
     }
     let (label, format, color) = match icon {
