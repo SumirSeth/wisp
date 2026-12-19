@@ -2815,36 +2815,47 @@ fn draw_plugin_card(
     let y = frame.snap(middle - side / 2.0);
     let area = rect(x, y, x + side, y + side);
     let corner = rounded(area, 6.0 * scale);
-    if let Some(art) = &card.art {
-        let brush = art_brush(target, id, view.revision, art)?.clone();
-        let zoom = side / art.side() as f32;
-        unsafe {
-            brush.SetTransform(&(Matrix3x2::scale(zoom, zoom) * Matrix3x2::translation(x, y)));
-            target.rt.FillRoundedRectangle(&corner, &brush);
+    // A card with no image at all is text-only along a horizontal dock.
+    let text_only = card_text_only(card);
+    if !(text_only && !frame.edge.vertical()) {
+        if let Some(art) = &card.art {
+            let brush = art_brush(target, id, view.revision, art)?.clone();
+            let zoom = side / art.side() as f32;
+            unsafe {
+                brush.SetTransform(&(Matrix3x2::scale(zoom, zoom) * Matrix3x2::translation(x, y)));
+                target.rt.FillRoundedRectangle(&corner, &brush);
+            }
+        } else {
+            // No image: the app's icon on a quiet tile, or a note.
+            unsafe {
+                target.brush.SetColor(&D2D1_COLOR_F { a: 0.08, ..p.text });
+                target.rt.FillRoundedRectangle(&corner, &target.brush);
+            }
+            use wisp_plugin_api::Icon;
+            let fallback = if text_only {
+                Icon::Note
+            } else {
+                card.app.clone().map_or(Icon::Music, Icon::App)
+            };
+            draw_plugin_icon(
+                target,
+                formats,
+                frame,
+                id,
+                card.icon.as_ref().unwrap_or(&fallback),
+                area,
+                1.0,
+            )?;
         }
-    } else {
-        // No image: the app's icon on a quiet tile, or a note.
-        unsafe {
-            target.brush.SetColor(&D2D1_COLOR_F { a: 0.08, ..p.text });
-            target.rt.FillRoundedRectangle(&corner, &target.brush);
-        }
-        use wisp_plugin_api::Icon;
-        let fallback = card.app.clone().map_or(Icon::Music, Icon::App);
-        draw_plugin_icon(
-            target,
-            formats,
-            frame,
-            id,
-            card.icon.as_ref().unwrap_or(&fallback),
-            area,
-            1.0,
-        )?;
     }
     if frame.edge.vertical() {
         return Ok(());
     }
-    let start = x + side + 9.0 * scale;
-    let end = right - 6.0 * scale;
+    let (start, end) = if text_only {
+        text_only_span(left, right, scale)
+    } else {
+        (x + side + 9.0 * scale, right - 6.0 * scale)
+    };
     if let Some(graph) = &card.graph {
         draw_graph_cached(
             target,
@@ -2892,6 +2903,16 @@ fn draw_plugin_card(
 /// A card's image size, in DIPs, and its gap from the card's start.
 const ART: f32 = 32.0;
 const ART_INSET: f32 = 5.0;
+
+/// Whether a card has nothing to draw in its image slot.
+fn card_text_only(card: &wisp_plugin_api::Card) -> bool {
+    card.art.is_none() && card.icon.is_none() && card.app.is_none()
+}
+
+/// The text run of an image-less card: the card's padding on both sides.
+fn text_only_span(left: f32, right: f32, scale: f32) -> (f32, f32) {
+    (left + ART_INSET * scale, right - ART_INSET * scale)
+}
 
 /// The card image's brush, rebuilt when its view changes.
 fn art_brush<'a>(
@@ -3432,5 +3453,33 @@ mod own_width_tests {
         assert_eq!(timeline_position(83_400, 225_000, false, elapsed), 83_400);
         assert_eq!(timeline_position(224_000, 225_000, true, elapsed), 225_000);
         assert_eq!(timeline_position(10, 0, true, elapsed), 0);
+    }
+
+    #[test]
+    fn an_image_less_card_is_text_only_and_uses_the_full_width() {
+        use wisp_plugin_api::{Art, Card, Icon, Text};
+        let mut card = Card {
+            title: Text::new("Latest note").unwrap(),
+            subtitle: Some(Text::new("2 min ago").unwrap()),
+            app: None,
+            art: None,
+            icon: None,
+            action: None,
+            scroll: None,
+            graph: None,
+        };
+        assert!(card_text_only(&card));
+        // Full width: the same padding on both sides, at any scale.
+        assert_eq!(text_only_span(10.0, 166.0, 1.0), (15.0, 161.0));
+        assert_eq!(text_only_span(10.0, 166.0, 2.0), (20.0, 156.0));
+
+        card.icon = Some(Icon::Note);
+        assert!(!card_text_only(&card));
+        card.icon = None;
+        card.app = Some(Text::new("notepad").unwrap());
+        assert!(!card_text_only(&card));
+        card.app = None;
+        card.art = Some(Art::new(1, &[0, 0, 0]).unwrap());
+        assert!(!card_text_only(&card));
     }
 }
