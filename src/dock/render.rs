@@ -2421,17 +2421,36 @@ fn draw_plugin_button(
     let (left, right) = bounds;
     let scale = frame.layout_scale;
     if let Some(graph) = &button.graph {
-        // Inset the plot from every edge. Across the bottom the chip is twice
-        // as wide, so the sparkline keeps a comfortable height. Down a side it
-        // stays a square inside the normal button.
-        let plot = if frame.edge.vertical() {
-            let centre = (left + right) / 2.0;
-            let middle = (TILE_TOP + TILE_BOTTOM) / 2.0 * scale;
-            let half = 12.0 * scale;
+        // The sparkline sits in a quiet well, so a calm, low line still reads
+        // as a graph rather than a rule. Across the bottom the chip is twice
+        // as wide; down a side it stays a square inside the normal button.
+        let middle = (TILE_TOP + TILE_BOTTOM) / 2.0 * scale;
+        let well = if frame.edge.vertical() {
+            let (centre, half) = ((left + right) / 2.0, 14.0 * scale);
             rect(centre - half, middle - half, centre + half, middle + half)
         } else {
-            rect(left + 5.0 * scale, 13.0 * scale, right - 5.0 * scale, 43.0 * scale)
+            rect(
+                left + 3.0 * scale,
+                middle - 14.0 * scale,
+                right - 3.0 * scale,
+                middle + 14.0 * scale,
+            )
         };
+        unsafe {
+            target.brush.SetColor(&D2D1_COLOR_F {
+                a: 0.06,
+                ..frame.palette.text
+            });
+            target
+                .rt
+                .FillRoundedRectangle(&rounded(well, 7.0 * scale), &target.brush);
+        }
+        let plot = rect(
+            well.left + 6.0 * scale,
+            well.top + 7.0 * scale,
+            well.right - 6.0 * scale,
+            well.bottom - 7.0 * scale,
+        );
         return draw_graph_cached(
             target,
             frame.palette,
