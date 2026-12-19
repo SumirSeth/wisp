@@ -591,6 +591,33 @@ fn uninstall_removes_plugin_data_without_following_junctions() {
 }
 
 #[test]
+fn data_left_in_use_is_cleared_before_a_reinstall_starts() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let data = tempfile::tempdir().unwrap();
+    let listing = install_listing(MANIFEST);
+    install_fake(&listing, data.path(), MANIFEST, ASSET).unwrap();
+    let storage = manifest::create_plugin_data(data.path(), listing.id).unwrap();
+    fs::write(storage.join("notes.txt"), "old").unwrap();
+    // Another program holds the file open without delete sharing.
+    let held = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(windows::Win32::Storage::FileSystem::FILE_SHARE_READ.0)
+        .open(storage.join("notes.txt"))
+        .unwrap();
+    uninstall(listing.id, data.path()).unwrap();
+    assert!(storage.join(".wisp-removed").is_file());
+    drop(held);
+    install_fake(&listing, data.path(), MANIFEST, ASSET).unwrap();
+    super::clear_removed_data(data.path(), listing.id).unwrap();
+    assert!(!storage.exists());
+    // Without a marker, data is the plugin's and stays.
+    let storage = manifest::create_plugin_data(data.path(), listing.id).unwrap();
+    fs::write(storage.join("notes.txt"), "new").unwrap();
+    super::clear_removed_data(data.path(), listing.id).unwrap();
+    assert_eq!(fs::read_to_string(storage.join("notes.txt")).unwrap(), "new");
+}
+
+#[test]
 fn uninstall_refuses_a_redirected_root_and_unlinks_junctions_inside_it() {
     let data = tempfile::tempdir().unwrap();
     let outside = tempfile::tempdir().unwrap();

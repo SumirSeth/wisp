@@ -274,13 +274,45 @@ pub(super) fn uninstall(id: Id, data: &Path) -> Result<(), String> {
         .map_err(|error| format!("Could not remove {}: {error}", id.as_str()))?;
 
         // Keep the worker stopped until both directories have been handled.
-        let storage = root.with_file_name(manifest::PLUGIN_DATA);
-        let _ = retry_sharing(|| {
-            let _storage_guard = open_plugins_root(&storage, FILE_SHARE_READ.0)?;
-            remove_package(&storage, id, &storage.join(id.as_str()))
-        });
+        // The package is gone either way; data still in use is marked so a
+        // later install starts clean instead of inheriting it.
+        let _ = remove_data(&root.with_file_name(manifest::PLUGIN_DATA), id);
         Ok(())
     })
+}
+
+/// Left in a data folder that uninstall could not fully delete.
+const REMOVED_MARKER: &str = ".wisp-removed";
+
+/// Deletes `<storage>/<id>`. On failure, marks what is left as removed.
+fn remove_data(storage: &Path, id: Id) -> io::Result<()> {
+    let folder = storage.join(id.as_str());
+    let result = retry_sharing(|| {
+        let _storage_guard = open_plugins_root(storage, FILE_SHARE_READ.0)?;
+        remove_package(storage, id, &folder)
+    });
+    match result {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => {
+            // Only write into a real directory, never through a junction.
+            let real = fs::symlink_metadata(&folder)
+                .is_ok_and(|meta| meta.is_dir() && meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0);
+            if real {
+                let _ = fs::write(folder.join(REMOVED_MARKER), b"");
+            }
+            Err(error)
+        }
+        ok => ok,
+    }
+}
+
+/// Finishes an uninstall that left data behind, before the plugin starts again.
+pub(super) fn clear_removed_data(data: &Path, id: Id) -> Result<(), String> {
+    let storage = manifest::plugins_dir(data)?.with_file_name(manifest::PLUGIN_DATA);
+    if !fs::symlink_metadata(storage.join(id.as_str()).join(REMOVED_MARKER)).is_ok_and(|meta| meta.is_file()) {
+        return Ok(());
+    }
+    remove_data(&storage, id).map_err(|error| format!("Could not clear old data for {}: {error}", id.as_str()))
 }
 
 fn retry_sharing<T>(mut action: impl FnMut() -> io::Result<T>) -> io::Result<T> {

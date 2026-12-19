@@ -335,6 +335,11 @@ pub(crate) fn uninstall(id: Id, data: &Path) -> Result<(), String> {
     package::uninstall(id, data)
 }
 
+/// Deletes data an earlier uninstall could not, so a reinstalled plugin starts clean.
+pub(crate) fn clear_removed_data(data: &Path, id: Id) -> Result<(), String> {
+    package::clear_removed_data(data, id)
+}
+
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

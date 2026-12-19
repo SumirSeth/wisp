@@ -1226,16 +1226,7 @@ impl Launcher {
             dock.set_tray(self.taskbar.as_ref().is_some_and(TaskbarWorker::is_active));
             if self.visible { dock.hide() } else { dock.show() }
         }
-        let launcher_plugins = self
-            .dock
-            .as_ref()
-            .map(|dock| dock.launcher_plugins().to_vec())
-            .unwrap_or_default();
-        if self.launcher_plugins != launcher_plugins {
-            self.launcher_plugins = launcher_plugins;
-            // A new provider list needs a fresh query, even for the same text.
-            self.clear_plugin_query();
-        }
+        self.sync_launcher_plugins();
         self.sync_reserve();
         if needs_minimize_hook && self.minimize_hook.is_none() {
             match crate::minimize::Hook::start() {
@@ -2412,6 +2403,21 @@ impl Launcher {
             unsafe {
                 SetTimer(Some(self.hwnd), PLUGIN_QUERY_TIMER, PLUGIN_STABLE_MS, None);
             }
+        }
+    }
+
+    /// Takes the dock's launcher providers, which change with the config and
+    /// with installed packages (an update can change a keyword).
+    fn sync_launcher_plugins(&mut self) {
+        let launcher_plugins = self
+            .dock
+            .as_ref()
+            .map(|dock| dock.launcher_plugins().to_vec())
+            .unwrap_or_default();
+        if self.launcher_plugins != launcher_plugins {
+            self.launcher_plugins = launcher_plugins;
+            // A new provider list needs a fresh query, even for the same text.
+            self.clear_plugin_query();
         }
     }
 
@@ -4878,6 +4884,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                     }
                     dock.reload_pins();
                 }
+                l.sync_launcher_plugins();
             });
         }
         update_notice::MESSAGE => {

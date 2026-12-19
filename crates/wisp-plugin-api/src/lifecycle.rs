@@ -116,6 +116,11 @@ impl Host {
         self.launcher
     }
 
+    /// Past the first view, so launcher queries and requests can be sent.
+    pub fn ready(&self) -> bool {
+        matches!(self.phase, HostPhase::Ready { .. })
+    }
+
     /// Opens a result of the newest query, as an activation with that query's
     /// ID. The plugin replies with Activated.
     pub fn open_result(&mut self, id: Number, action: u16, now: Tick, until: Tick) -> Result<Option<Message>, Error> {
