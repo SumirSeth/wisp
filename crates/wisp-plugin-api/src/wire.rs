@@ -775,15 +775,8 @@ impl<'a> Input<'a> {
             return Err(Error::Count);
         }
         for _ in 0..count {
-            let label = self.text()?;
-            let action = self.short()?;
-            let then = match self.byte()? {
-                0 => Then::Close,
-                1 => Then::Stay,
-                2 => Then::Fill,
-                _ => return Err(Error::Tag),
-            };
-            item.more.push(ItemAction { label, action, then })?;
+            let more = self.item_action()?;
+            item.more.push(more)?;
         }
         item.fill = if self.boolean()? {
             Some(self.query_text()?)
@@ -794,6 +787,18 @@ impl<'a> Input<'a> {
             return Err(Error::State);
         }
         Ok(item)
+    }
+
+    fn item_action(&mut self) -> Result<ItemAction, Error> {
+        let label = self.text()?;
+        let action = self.short()?;
+        let then = match self.byte()? {
+            0 => Then::Close,
+            1 => Then::Stay,
+            2 => Then::Fill,
+            _ => return Err(Error::Tag),
+        };
+        Ok(ItemAction { label, action, then })
     }
 
     fn card(&mut self, card: &mut Option<Card>) -> Result<(), Error> {
@@ -1718,26 +1723,40 @@ mod proofs {
         assert!(bytes[14] == 1 && bytes[15] == 1 && bytes[16] == 0 && bytes[17] == b'f');
     }
 
+    // A whole item with actions is too large to decode under CBMC, so its
+    // parts are proved here and the whole is covered by the wire tests.
     #[kani::proof]
     #[kani::unwind(16)]
-    fn launcher_item_action_decode() {
+    fn item_action_decode() {
         let action: u16 = kani::any();
         let tag: u8 = kani::any();
-        let mut bytes = [0; 18];
-        bytes[..3].copy_from_slice(&[1, 0, b't']);
-        bytes[7..11].copy_from_slice(&[1, 1, 0, b'e']);
-        bytes[11..13].copy_from_slice(&action.to_le_bytes());
-        bytes[13] = tag;
-        bytes[14..].copy_from_slice(&[1, 1, 0, b'f']);
+        let mut bytes = [0; 6];
+        bytes[..3].copy_from_slice(&[1, 0, b'e']);
+        bytes[3..5].copy_from_slice(&action.to_le_bytes());
+        bytes[5] = tag;
         let mut input = Input(&bytes);
-        match input.launcher_item() {
+        match input.item_action() {
             Ok(decoded) => {
-                assert!(tag < 3 && decoded.more.len() == 1 && decoded.more[0].action == action);
-                assert!(decoded.more[0].label.as_str() == "e");
-                assert!(decoded.fill.as_ref().is_some_and(|fill| fill.as_str() == "f") && input.0.is_empty());
+                assert!(tag < 3 && decoded.label.as_str() == "e" && decoded.action == action);
+                assert!(decoded.then == [Then::Close, Then::Stay, Then::Fill][usize::from(tag)]);
+                assert!(input.0.is_empty());
             }
             Err(error) => assert!(tag >= 3 && error == Error::Tag),
         }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(16)]
+    fn launcher_item_fill_decode() {
+        let action: u16 = kani::any();
+        let mut bytes = [0; 12];
+        bytes[..3].copy_from_slice(&[1, 0, b't']);
+        bytes[5..7].copy_from_slice(&action.to_le_bytes());
+        bytes[8..].copy_from_slice(&[1, 1, 0, b'f']);
+        let mut input = Input(&bytes);
+        let decoded = input.launcher_item().ok().unwrap();
+        assert!(decoded.action == action && decoded.more.is_empty());
+        assert!(decoded.fill.as_ref().is_some_and(|fill| fill.as_str() == "f") && input.0.is_empty());
     }
 
     #[kani::proof]
