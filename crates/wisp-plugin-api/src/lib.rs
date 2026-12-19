@@ -35,6 +35,8 @@ pub const MAX_LABEL: usize = 80;
 pub const MAX_HOVER_ROWS: usize = 8;
 /// A progress row's whole is split into this many steps.
 pub const PROGRESS_STEPS: u16 = 1000;
+/// The most samples a graph carries. Each sample is a percentage.
+pub const MAX_GRAPH_SAMPLES: usize = 48;
 pub const MAX_APP_ID: usize = 256;
 pub const MAX_TITLE: usize = 128;
 
@@ -491,6 +493,8 @@ pub struct Card {
     pub icon: Option<Icon>,
     pub action: Option<Action>,
     pub scroll: Option<u16>,
+    /// A subtle history drawn behind the title and subtitle.
+    pub graph: Option<Graph>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -545,6 +549,36 @@ impl Default for MenuItem {
 
 // --- Hover cards and badges -------------------------------------------------
 
+/// A short history for a sparkline, oldest sample first. Each sample is a
+/// percentage from 0 to 100, so the host can scale it without more context.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Graph {
+    samples: List<u8, MAX_GRAPH_SAMPLES>,
+}
+
+impl Graph {
+    pub fn new(samples: &[u8]) -> Result<Self, Error> {
+        let mut graph = Self::default();
+        for &sample in samples {
+            graph.push(sample)?;
+        }
+        Ok(graph)
+    }
+
+    /// Adds one percentage sample at the newest end.
+    pub fn push(&mut self, sample: u8) -> Result<(), Error> {
+        if sample > 100 {
+            return Err(Error::Number);
+        }
+        self.samples.push(sample)
+    }
+
+    /// The samples, oldest first.
+    pub fn samples(&self) -> &[u8] {
+        &self.samples
+    }
+}
+
 /// A row of a section's hover card. Wisp draws the card; the plugin only
 /// describes its content.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -559,6 +593,12 @@ pub enum HoverRow {
     IconText { icon: Icon, text: Text<MAX_LABEL> },
     /// A label over a bar filled to `fraction` of [`PROGRESS_STEPS`].
     Progress { label: Text<MAX_LABEL>, fraction: u16 },
+    /// A label on the left, a value on the right and a sparkline under them.
+    Graph {
+        label: Text<MAX_LABEL>,
+        value: Text<MAX_LABEL>,
+        graph: Graph,
+    },
     /// A quieter, single line of secondary text, such as an artist or album.
     Line { text: Text<MAX_LABEL> },
     /// Playback progress through a track or other timed item. `duration_ms`

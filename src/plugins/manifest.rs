@@ -91,6 +91,9 @@ pub(super) struct Package {
     pub(super) contribution: Result<Contribution, String>,
     pub(super) launcher: Option<LauncherPlugin>,
     clock: bool,
+    /// Whether the companion declares a dock section, Now tile or clock and
+    /// so must publish a first view. A launcher-only companion need not.
+    pub(super) expects_view: bool,
     compatible: bool,
     sections: Vec<SectionDeclaration>,
     tiles: Vec<TileDeclaration>,
@@ -130,6 +133,11 @@ pub(super) fn parse(text: &str, expected: Id) -> Result<Package, String> {
     let launcher = std::mem::take(&mut manifest.launcher);
     let mut parsed_launcher = None;
     let clock = manifest.clock.is_some();
+    // A section list is defaulted for executable plugins below, so decide
+    // from what the manifest actually declares. Only launcher-only companions
+    // may skip the first view; every other plugin keeps the startup timeout.
+    let declares_view = !sections.is_empty() || !tiles.is_empty() || clock;
+    let expects_view = !(launcher.is_some() && !declares_view);
     let contribution = if compatible {
         validate_sections(&mut sections, &manifest, name.as_deref().unwrap_or(expected.as_str()))
             .and_then(|()| validate_tiles(&mut tiles, &manifest))
@@ -154,6 +162,7 @@ pub(super) fn parse(text: &str, expected: Id) -> Result<Package, String> {
         contribution,
         launcher: parsed_launcher,
         clock,
+        expects_view,
         compatible,
         sections,
         tiles,
@@ -393,6 +402,7 @@ pub(super) struct Executable {
     pub sections: Vec<SectionDeclaration>,
     pub tiles: Vec<TileDeclaration>,
     pub clock: bool,
+    pub expects_view: bool,
 }
 
 pub(super) fn executable(plugins: &Path, id: Id) -> Result<Executable, String> {
@@ -409,6 +419,7 @@ pub(super) fn executable(plugins: &Path, id: Id) -> Result<Executable, String> {
         sections: package.sections,
         tiles: package.tiles,
         clock: package.clock,
+        expects_view: package.expects_view,
     })
 }
 
@@ -1018,6 +1029,27 @@ default = true
         )
         .unwrap();
         assert!(package.contribution.is_err() && package.launcher.is_none());
+    }
+
+    #[test]
+    fn only_launcher_only_companions_skip_the_first_view() {
+        let id = Id::parse("clip@wisp").unwrap();
+        let base = "id = 'clip@wisp'\napi = '0.1'\nextension = 'dock-section'\nexecutable = 'clip.exe'";
+        let launcher = "\n[launcher]\nname = 'Clipboard'\nkeyword = 'cb'";
+        // A launcher with no dock section, Now tile or clock never sends a view.
+        assert!(!parse(&format!("{base}{launcher}"), id).unwrap().expects_view);
+        // Without the launcher the default dock section still expects one.
+        assert!(parse(base, id).unwrap().expects_view);
+        for declared in [
+            "\n[[section]]\nid = 'main'\nname = 'Main'",
+            "\n[[tile]]\nid = 'cpu'\nname = 'CPU'",
+            "\n[clock]",
+        ] {
+            assert!(
+                parse(&format!("{base}{declared}{launcher}"), id).unwrap().expects_view,
+                "{declared}"
+            );
+        }
     }
 
     #[test]

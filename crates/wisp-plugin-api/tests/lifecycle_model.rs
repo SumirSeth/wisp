@@ -136,7 +136,7 @@ impl State {
         self.generation += 1;
         self.enabled = true;
         self.resources = 0b0111;
-        self.host = Some(Host::starting(self.generation, self.now + 2));
+        self.host = Some(Host::starting(self.generation, self.now + 2, true));
     }
 
     fn terminal(&mut self, from: u64, disposition: Disposition) {

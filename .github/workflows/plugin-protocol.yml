@@ -43,6 +43,9 @@ jobs:
           - hover_progress_round_trip
           - hover_line_round_trip
           - hover_timeline_round_trip
+          - graph_round_trip
+          - hover_graph_round_trip
+          - card_graph_round_trip
           - badge_round_trip
           - section_revisions_are_independent
           - companion_rejects_duplicate_and_expired_requests

@@ -23,11 +23,22 @@ const BADGE: usize = 1 + 1 + 2;
 const HOVER_ROW: usize = 1 + ICON + (2 + MAX_LABEL);
 const HOVER_LINE: usize = 1 + (2 + MAX_LABEL);
 const HOVER_TIMELINE: usize = 1 + 4 + 4 + 1;
+const GRAPH: usize = 1 + MAX_GRAPH_SAMPLES;
+const HOVER_GRAPH: usize = 1 + (2 + MAX_LABEL) + (2 + MAX_LABEL) + GRAPH;
 const _: () = assert!(HOVER_LINE <= HOVER_ROW);
 const _: () = assert!(HOVER_TIMELINE <= HOVER_ROW);
+const _: () = assert!(HOVER_GRAPH <= HOVER_ROW);
 const HOVER: usize = (2 + MAX_LABEL) + 1 + MAX_HOVER_ROWS * HOVER_ROW;
-const CARD: usize =
-    1 + (2 + MAX_TITLE) + (1 + 2 + MAX_TITLE) + (1 + 2 + MAX_APP_ID) + (1 + 1 + ART_BYTES) + (1 + ICON) + 3 + 3;
+const CARD: usize = 1
+    + (2 + MAX_TITLE)
+    + (1 + 2 + MAX_TITLE)
+    + (1 + 2 + MAX_APP_ID)
+    + (1 + 1 + ART_BYTES)
+    + (1 + ICON)
+    + 3
+    + 3
+    + 1
+    + GRAPH;
 const _: () = assert!(2 + 1 + MAX_SETTINGS * (2 + MAX_SETTING_KEY + 1 + 2 + MAX_SETTING_TEXT) <= MAX_FRAME);
 const _: () = assert!(2 + 2 + 1 + 1 + ICON_BYTES <= MAX_FRAME);
 // Now tiles and notifications stay inside the same frame bound.
@@ -655,8 +666,33 @@ impl<'a> Input<'a> {
                 duration_ms: self.word()?,
                 playing: self.boolean()?,
             },
+            5 => HoverRow::Graph {
+                label: self.text()?,
+                value: self.text()?,
+                graph: self.graph()?,
+            },
             _ => return Err(Error::Tag),
         })
+    }
+
+    fn graph(&mut self) -> Result<Graph, Error> {
+        let count = usize::from(self.byte()?);
+        if count > MAX_GRAPH_SAMPLES {
+            return Err(Error::Count);
+        }
+        let mut graph = Graph::default();
+        for _ in 0..count {
+            graph.push(self.byte()?)?;
+        }
+        Ok(graph)
+    }
+
+    fn optional_graph(&mut self) -> Result<Option<Graph>, Error> {
+        if self.boolean()? {
+            Ok(Some(self.graph()?))
+        } else {
+            Ok(None)
+        }
     }
 
     fn hover_card(&mut self) -> Result<HoverCard, Error> {
@@ -726,6 +762,7 @@ impl<'a> Input<'a> {
             icon: None,
             action: None,
             scroll: None,
+            graph: None,
         });
         if self.boolean()? {
             self.art(&mut card.art)?;
@@ -733,6 +770,7 @@ impl<'a> Input<'a> {
         card.icon = self.optional_icon()?;
         card.action = self.action()?;
         card.scroll = self.scroll()?;
+        card.graph = self.optional_graph()?;
         Ok(())
     }
 
@@ -999,8 +1037,24 @@ impl Output<'_> {
                 self.put(&duration_ms.to_le_bytes())?;
                 self.byte(u8::from(*playing))?;
             }
+            HoverRow::Graph { label, value, graph } => {
+                self.byte(5)?;
+                self.text(label.as_str())?;
+                self.text(value.as_str())?;
+                self.graph(graph)?;
+            }
         }
         Ok(())
+    }
+
+    fn graph(&mut self, graph: &Graph) -> Result<(), Error> {
+        self.byte(graph.samples().len() as u8)?;
+        self.put(graph.samples())
+    }
+
+    fn optional_graph(&mut self, graph: Option<&Graph>) -> Result<(), Error> {
+        self.byte(u8::from(graph.is_some()))?;
+        graph.map_or(Ok(()), |graph| self.graph(graph))
     }
 
     fn hover_card(&mut self, card: &HoverCard) -> Result<(), Error> {
@@ -1073,7 +1127,8 @@ impl Output<'_> {
         }
         self.optional_icon(card.icon.as_ref())?;
         self.action(card.action)?;
-        self.scroll(card.scroll)
+        self.scroll(card.scroll)?;
+        self.optional_graph(card.graph.as_ref())
     }
 
     fn view_header(&mut self, section: Section, revision: Number, present: bool) -> Result<(), Error> {
@@ -1412,6 +1467,57 @@ mod proofs {
         assert!(matches!(round_trip_hover_row::<10>(&row),
             HoverRow::Timeline { position_ms: pos, duration_ms: dur, playing: active }
                 if pos == position_ms && dur == duration_ms && active == playing));
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn graph_round_trip() {
+        let middle: u8 = kani::any();
+        kani::assume(middle <= 100);
+        let graph = Graph::new(&[0, middle, 100]).unwrap();
+        let mut bytes = [0; GRAPH];
+        let mut output = Output {
+            bytes: &mut bytes,
+            written: 0,
+        };
+        output.graph(&graph).ok().unwrap();
+        assert!(output.written == 4);
+        let mut input = Input(&bytes[..output.written]);
+        let decoded = input.graph().ok().unwrap();
+        assert!(decoded.samples() == graph.samples() && input.0.is_empty());
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn hover_graph_round_trip() {
+        let row = HoverRow::Graph {
+            label: Text::new("a").unwrap(),
+            value: Text::new("b").unwrap(),
+            graph: Graph::new(&[1, 2, 3]).unwrap(),
+        };
+        assert!(matches!(
+            round_trip_hover_row::<11>(&row),
+            HoverRow::Graph { label, value, graph }
+                if label.as_str() == "a" && value.as_str() == "b" && graph.samples() == [1, 2, 3]
+        ));
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn card_graph_round_trip() {
+        let last: u8 = kani::any();
+        kani::assume(last <= 100);
+        let graph = Graph::new(&[0, last]).unwrap();
+        let mut bytes = [0; 1 + GRAPH];
+        let mut output = Output {
+            bytes: &mut bytes,
+            written: 0,
+        };
+        output.optional_graph(Some(&graph)).ok().unwrap();
+        let written = output.written;
+        let mut input = Input(&bytes[..written]);
+        let decoded = input.optional_graph().ok().unwrap().unwrap();
+        assert!(decoded.samples() == graph.samples() && input.0.is_empty());
     }
 
     #[kani::proof]

@@ -65,6 +65,10 @@ pub struct Host {
     generation: u64,
     next: Number,
     phase: HostPhase,
+    /// Whether the companion is expected to publish a first view before it
+    /// can serve launcher queries. A launcher-only companion declares no
+    /// visual contribution, so its handshake goes straight to Ready.
+    expects_view: bool,
     revisions: [Option<Number>; MAX_SECTIONS],
     tiles: [Option<Number>; MAX_TILES],
     clock: Option<Number>,
@@ -90,11 +94,15 @@ pub enum HostEvent {
 }
 
 impl Host {
-    pub fn starting(generation: u64, until: Tick) -> Self {
+    /// Starts the handshake. `expects_view` is true when the manifest declares
+    /// a dock section, a Now tile or a clock, so the companion must publish a
+    /// first view before the host serves launcher queries and dock requests.
+    pub fn starting(generation: u64, until: Tick, expects_view: bool) -> Self {
         Self {
             generation,
             next: Number::new(2).unwrap(),
             phase: HostPhase::Starting(until),
+            expects_view,
             revisions: [None; MAX_SECTIONS],
             tiles: [None; MAX_TILES],
             clock: None,
@@ -186,7 +194,11 @@ impl Host {
                 if request.id != id {
                     return Err(Error::State);
                 }
-                self.phase = HostPhase::FirstView(request.until);
+                self.phase = if self.expects_view {
+                    HostPhase::FirstView(request.until)
+                } else {
+                    HostPhase::Ready { pending: None }
+                };
                 HostEvent::Initialized
             }
             Route::DockView {
@@ -857,7 +869,7 @@ mod proofs {
     // the handshake and view messages in the same CBMC program.
     fn ready() -> (Host, Revision) {
         let generation = kani::any();
-        let mut host = Host::starting(generation, 10);
+        let mut host = Host::starting(generation, 10, true);
         host.phase = HostPhase::Ready { pending: None };
         host.revisions[Section::FIRST.index()] = Some(Number::MIN);
         let revision = Revision {
@@ -887,7 +899,7 @@ mod proofs {
 
     #[kani::proof]
     fn section_revisions_are_independent() {
-        let mut host = Host::starting(1, 10);
+        let mut host = Host::starting(1, 10, true);
         host.phase = HostPhase::FirstView(10);
         let first = Section::FIRST;
         let second = Section::new(1).unwrap();
