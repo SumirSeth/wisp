@@ -747,6 +747,8 @@ struct State {
     tray_click: Option<(tray_host::Key, Instant)>,
     /// The demo's flyout and its hovered icon, applied as icons arrive.
     held_flyout: Option<Option<usize>>,
+    /// The demo's held plugin part, applied again as plugin sections arrive.
+    held_plugin: Option<logic::Part>,
 }
 
 type DockMessage = (HWND, u32, WPARAM, LPARAM);
@@ -1180,6 +1182,7 @@ impl Dock {
             windows_close_hover: None,
             tray_click: None,
             held_flyout: None,
+            held_plugin: None,
         }));
         let instance = unsafe { GetModuleHandleW(None)? };
         let class = WNDCLASSEXW {
@@ -1950,12 +1953,22 @@ impl Dock {
                     .and_then(|i| i.parse().ok())
                     .zip(mock::media())
                     .map(|(index, (id, _))| logic::Part::Plugin(id, index)),
+                // "plugin:notes@wisp/main#0" hovers a live plugin's first part.
+                Some(part) if part.starts_with("plugin:") => {
+                    let (key, index) = part.split_once('#').unwrap_or((part, "0"));
+                    crate::plugins::SectionKey::parse(key)
+                        .zip(index.parse().ok())
+                        .map(|(id, index)| logic::Part::Plugin(id, index))
+                }
                 Some(part) => part
                     .strip_prefix("tray")
                     .and_then(|i| i.parse().ok())
                     .map(logic::Part::Tray),
                 _ => None,
             };
+            s.held_plugin = s.hover_part.filter(|part| {
+                hover_part.is_some_and(|p| p.starts_with("plugin:")) && matches!(part, logic::Part::Plugin(..))
+            });
             if mock::on() {
                 s.plugins.still_clock = mock::clock_face(hover_part);
             }
@@ -4148,6 +4161,12 @@ impl State {
             && unsafe { IsWindowVisible(self.tip) }.as_bool()
         {
             self.show_tip();
+        }
+        if self.held
+            && let Some(part) = self.held_plugin
+        {
+            self.hover_part = Some(part);
+            self.apply_hold();
         }
         if self.plugins.has_attention() && self.visible && !self.suspended && !self.revealed && !self.locked {
             let cursor = (self.autohide && self.fixed.is_none()).then(|| cursor_pos().unwrap_or_default());
