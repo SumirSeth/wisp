@@ -1021,6 +1021,7 @@ pub struct ItemAction {
     pub label: Text<MAX_ACTION_LABEL>,
     pub action: u16,
     pub then: Then,
+    pub icon: ActionIcon,
 }
 
 impl Default for ItemAction {
@@ -1030,8 +1031,22 @@ impl Default for ItemAction {
             label: Text::new("?").expect("valid placeholder"),
             action: 0,
             then: Then::Close,
+            icon: ActionIcon::Row,
         }
     }
+}
+
+/// The icon on an extra action's row.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ActionIcon {
+    /// The icon of the row the action belongs to.
+    #[default]
+    Row,
+    Copy,
+    Edit,
+    Delete,
+    /// Registered icon, using the host's icon colour for a mask.
+    Custom(u16),
 }
 
 /// What the launcher does after sending an extra action to the plugin.

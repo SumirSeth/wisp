@@ -41,6 +41,25 @@ fn parse<'a>(query: &'a str, keyword: &str) -> Option<Query<'a>> {
     query.trim().eq_ignore_ascii_case(keyword).then_some(Query::Bare)
 }
 
+/// Plugins whose keyword or name starts with what was typed, offered as rows
+/// so their keyword can be found without knowing it.
+pub(super) fn suggestions<'a>(
+    query: &str,
+    providers: &'a [LauncherPlugin],
+) -> impl Iterator<Item = &'a LauncherPlugin> {
+    let query = query.trim().to_lowercase();
+    providers.iter().filter(move |provider| {
+        let Some(keyword) = provider.keyword.as_deref() else {
+            return false;
+        };
+        let name = provider.name.to_lowercase();
+        query.chars().count() >= 2
+            && (keyword.to_lowercase().starts_with(&query)
+                || name.starts_with(&query)
+                || name.split_whitespace().any(|word| word.starts_with(&query)))
+    })
+}
+
 /// Keep an existing suffix intact when typing or pasting into it.
 pub(super) fn insert(editor: &mut Editor, text: &str, providers: &[LauncherPlugin]) -> bool {
     let selection = editor.selection();
@@ -125,6 +144,26 @@ mod tests {
             keyword: Some("note".into()),
             global: false,
         }
+    }
+
+    #[test]
+    fn suggests_a_plugin_by_its_keyword_or_name() {
+        let mut notes = provider("notes@wisp");
+        notes.name = "Quick Notes".into();
+        let mut silent = provider("silent@wisp");
+        silent.keyword = None;
+        let providers = [notes, silent];
+        let names = |query| {
+            suggestions(query, &providers)
+                .map(|p| p.name.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names("no"), ["Quick Notes"]);
+        assert_eq!(names("QUICK"), ["Quick Notes"]);
+        assert_eq!(names(" notes "), ["Quick Notes"]);
+        assert!(names("n").is_empty());
+        assert!(names("tes").is_empty());
+        assert!(names("silent").is_empty());
     }
 
     #[test]

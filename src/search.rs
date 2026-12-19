@@ -111,6 +111,8 @@ pub enum Action {
         action: u16,
         after: PluginAfter,
     },
+    /// Starts a plugin's keyword mode, as typing its keyword and a space does.
+    PluginMode(crate::plugins::Id),
     /// A row that only shows information, such as "Looking for networks…".
     None,
 }

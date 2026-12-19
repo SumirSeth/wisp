@@ -76,6 +76,10 @@ pub mod glyph {
     pub const LOCK: &str = "\u{E72E}";
     pub const OPEN: &str = "\u{E785}";
     pub const LOCATION: &str = "\u{E81D}";
+    pub const COPY: &str = "\u{E8C8}";
+    pub const EDIT: &str = "\u{E70F}";
+    pub const DELETE: &str = "\u{E74D}";
+    pub const PLUGIN: &str = "\u{EA86}";
 }
 
 #[derive(Debug, Clone, PartialEq)]

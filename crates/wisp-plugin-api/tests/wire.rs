@@ -264,8 +264,20 @@ fn item_action() -> impl Strategy<Value = ItemAction> {
         text::<MAX_ACTION_LABEL>(),
         any::<u16>(),
         prop_oneof![Just(Then::Close), Just(Then::Stay), Just(Then::Fill)],
+        prop_oneof![
+            Just(ActionIcon::Row),
+            Just(ActionIcon::Copy),
+            Just(ActionIcon::Edit),
+            Just(ActionIcon::Delete),
+            any::<u16>().prop_map(ActionIcon::Custom),
+        ],
     )
-        .prop_map(|(label, action, then)| ItemAction { label, action, then })
+        .prop_map(|(label, action, then, icon)| ItemAction {
+            label,
+            action,
+            then,
+            icon,
+        })
 }
 
 /// A launcher row with every field at its widest.
@@ -279,6 +291,7 @@ fn widest_launcher_item() -> LauncherItem {
                 label: Text::new(&"l".repeat(MAX_ACTION_LABEL)).unwrap(),
                 action: u16::MAX,
                 then: Then::Fill,
+                icon: ActionIcon::Custom(u16::MAX),
             })
             .unwrap();
     }
@@ -294,6 +307,7 @@ fn a_fill_action_needs_fill_text() {
             label: Text::new("Edit").unwrap(),
             action: 2,
             then: Then::Fill,
+            icon: ActionIcon::Edit,
         })
         .unwrap();
     let mut items = LauncherItems::default();

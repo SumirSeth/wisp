@@ -2133,6 +2133,19 @@ impl Launcher {
             let _span = util::perf::Span::new("command_results");
             commands::search(self.editor.text(), &self.command_state)
         };
+        self.base_results.extend(
+            keyword::suggestions(self.editor.text(), &self.launcher_plugins).map(|plugin| {
+                let keyword = plugin.keyword.as_deref().unwrap_or_default();
+                ResultItem::new(
+                    Kind::Command,
+                    plugin.name.as_str(),
+                    format!("Type \"{keyword}\" and a space"),
+                    Action::PluginMode(plugin.id),
+                )
+                .glyph(commands::glyph::PLUGIN)
+                .verb("Open")
+            }),
+        );
         self.base_results.extend(commands::open_windows::target_items(
             self.editor.text(),
             self.previous_target.as_ref(),
@@ -2615,10 +2628,26 @@ impl Launcher {
         if let Some(icon) = &item.icon {
             (result.icon, result.glyph) = self.plugin_icon(plugin, icon);
         }
-        result.more = item
+        let icons: Vec<_> = item
             .more
             .iter()
             .map(|more| {
+                use crate::commands::glyph;
+                use wisp_plugin_api::ActionIcon;
+                match more.icon {
+                    ActionIcon::Row => (result.icon.clone(), result.glyph),
+                    ActionIcon::Copy => (None, Some(glyph::COPY)),
+                    ActionIcon::Edit => (None, Some(glyph::EDIT)),
+                    ActionIcon::Delete => (None, Some(glyph::DELETE)),
+                    ActionIcon::Custom(id) => (self.registered_plugin_icon(plugin, id, false), None),
+                }
+            })
+            .collect();
+        result.more = item
+            .more
+            .iter()
+            .zip(icons)
+            .map(|(more, icon)| {
                 use wisp_plugin_api::Then;
                 let after = match more.then {
                     Then::Close => crate::search::PluginAfter::Close,
@@ -2634,7 +2663,7 @@ impl Launcher {
                     after,
                 };
                 let mut row = ResultItem::new(Kind::Plugin, more.label.as_str(), item.title.as_str(), action);
-                (row.icon, row.glyph) = (result.icon.clone(), result.glyph);
+                (row.icon, row.glyph) = icon;
                 row
             })
             .collect();
@@ -2814,6 +2843,10 @@ impl Launcher {
             }
             Action::Surface(index) => {
                 self.open_surface(*index);
+                return;
+            }
+            Action::PluginMode(plugin) => {
+                self.type_keyword(*plugin);
                 return;
             }
             Action::Plugin {

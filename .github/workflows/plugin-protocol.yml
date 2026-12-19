@@ -70,6 +70,7 @@ jobs:
           - launcher_item_decode
           - launcher_item_action_encode
           - item_action_decode
+          - action_icon_decode
           - launcher_item_fill_decode
           - launcher_item_subtitle_encode
           - launcher_item_subtitle_decode

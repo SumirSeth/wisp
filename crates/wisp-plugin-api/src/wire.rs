@@ -51,7 +51,7 @@ const _: () = assert!(TILE_VIEW <= MAX_FRAME);
 const _: () = assert!(NOTICE <= MAX_FRAME);
 
 // Launcher routes.
-const ITEM_ACTION: usize = (2 + MAX_ACTION_LABEL) + 2 + 1;
+const ITEM_ACTION: usize = (2 + MAX_ACTION_LABEL) + 2 + 1 + 3;
 const LAUNCHER_ITEM: usize = (2 + MAX_LAUNCHER_TITLE)
     + 1
     + (2 + MAX_LAUNCHER_SUBTITLE)
@@ -798,7 +798,24 @@ impl<'a> Input<'a> {
             2 => Then::Fill,
             _ => return Err(Error::Tag),
         };
-        Ok(ItemAction { label, action, then })
+        let icon = self.action_icon()?;
+        Ok(ItemAction {
+            label,
+            action,
+            then,
+            icon,
+        })
+    }
+
+    fn action_icon(&mut self) -> Result<ActionIcon, Error> {
+        Ok(match self.byte()? {
+            0 => ActionIcon::Row,
+            1 => ActionIcon::Copy,
+            2 => ActionIcon::Edit,
+            3 => ActionIcon::Delete,
+            4 => ActionIcon::Custom(self.short()?),
+            _ => return Err(Error::Tag),
+        })
     }
 
     fn card(&mut self, card: &mut Option<Card>) -> Result<(), Error> {
@@ -1190,6 +1207,16 @@ impl Output<'_> {
                 Then::Stay => 1,
                 Then::Fill => 2,
             })?;
+            match more.icon {
+                ActionIcon::Row => self.byte(0)?,
+                ActionIcon::Copy => self.byte(1)?,
+                ActionIcon::Edit => self.byte(2)?,
+                ActionIcon::Delete => self.byte(3)?,
+                ActionIcon::Custom(id) => {
+                    self.byte(4)?;
+                    self.put(&id.to_le_bytes())?;
+                }
+            }
         }
         self.optional(item.fill.as_ref().map(Text::as_str))
     }
@@ -1707,11 +1734,12 @@ mod proofs {
                 label: Text::new("e").unwrap(),
                 action,
                 then: Then::Fill,
+                icon: ActionIcon::Edit,
             })
             .ok()
             .unwrap();
         item.fill = Some(QueryText::new("f").unwrap());
-        let mut bytes = [0; 18];
+        let mut bytes = [0; 19];
         let mut output = Output {
             bytes: &mut bytes,
             written: 0,
@@ -1719,8 +1747,8 @@ mod proofs {
         output.launcher_item(&item).ok().unwrap();
         assert!(output.written == bytes.len());
         assert!(bytes[7] == 1 && bytes[8] == 1 && bytes[9] == 0 && bytes[10] == b'e');
-        assert!(u16::from_le_bytes([bytes[11], bytes[12]]) == action && bytes[13] == 2);
-        assert!(bytes[14] == 1 && bytes[15] == 1 && bytes[16] == 0 && bytes[17] == b'f');
+        assert!(u16::from_le_bytes([bytes[11], bytes[12]]) == action && bytes[13] == 2 && bytes[14] == 2);
+        assert!(bytes[15] == 1 && bytes[16] == 1 && bytes[17] == 0 && bytes[18] == b'f');
     }
 
     // A whole item with actions is too large to decode under CBMC, so its
@@ -1730,7 +1758,7 @@ mod proofs {
     fn item_action_decode() {
         let action: u16 = kani::any();
         let tag: u8 = kani::any();
-        let mut bytes = [0; 6];
+        let mut bytes = [0; 7];
         bytes[..3].copy_from_slice(&[1, 0, b'e']);
         bytes[3..5].copy_from_slice(&action.to_le_bytes());
         bytes[5] = tag;
@@ -1739,9 +1767,28 @@ mod proofs {
             Ok(decoded) => {
                 assert!(tag < 3 && decoded.label.as_str() == "e" && decoded.action == action);
                 assert!(decoded.then == [Then::Close, Then::Stay, Then::Fill][usize::from(tag)]);
-                assert!(input.0.is_empty());
+                assert!(decoded.icon == ActionIcon::Row && input.0.is_empty());
             }
             Err(error) => assert!(tag >= 3 && error == Error::Tag),
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn action_icon_decode() {
+        let tag: u8 = kani::any();
+        let id: u16 = kani::any();
+        let mut bytes = [0; 3];
+        bytes[0] = tag;
+        bytes[1..].copy_from_slice(&id.to_le_bytes());
+        let mut input = Input(&bytes);
+        match input.action_icon() {
+            Ok(ActionIcon::Custom(decoded)) => assert!(tag == 4 && decoded == id && input.0.is_empty()),
+            Ok(icon) => {
+                let expected = [ActionIcon::Row, ActionIcon::Copy, ActionIcon::Edit, ActionIcon::Delete];
+                assert!(tag < 4 && icon == expected[usize::from(tag)] && input.0.len() == 2);
+            }
+            Err(error) => assert!(tag > 4 && error == Error::Tag),
         }
     }
 
