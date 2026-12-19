@@ -142,20 +142,10 @@ pub fn launcher() -> Vec<crate::search::ResultItem> {
     .collect()
 }
 
-/// A plausible graph history, oldest first, for the mocks and captures.
-fn history() -> Vec<u8> {
-    (0..wisp_plugin_api::MAX_GRAPH_SAMPLES)
-        .map(|i| {
-            let wave = ((i as f32) * 0.55).sin() * 18.0 + 46.0;
-            (wave + (i % 7) as f32 * 2.0).clamp(0.0, 100.0) as u8
-        })
-        .collect()
-}
-
 /// A playing track in the media plugin's section, as `media@wisp` draws it.
 pub fn media() -> Option<(crate::plugins::SectionKey, wisp_plugin_api::DockView)> {
     use wisp_plugin_api::{
-        Action, Art, Badge, Button, Buttons, Card, DockView, Graph, HoverCard, HoverRow, Icon, Menu, MenuItem, Text,
+        Action, Art, Badge, Button, Buttons, Card, DockView, HoverCard, HoverRow, Icon, Menu, MenuItem, Text,
     };
     let mut buttons = Buttons::default();
     for (icon, action) in [(Icon::Previous, 3), (Icon::Pause, 2), (Icon::Next, 4)] {
@@ -189,7 +179,7 @@ pub fn media() -> Option<(crate::plugins::SectionKey, wisp_plugin_api::DockView)
         icon: None,
         action: Some(Action::OpenNow),
         scroll: None,
-        graph: Some(Graph::new(&history()).ok()?),
+        graph: None,
     });
     let mut hover = HoverCard::new(Text::new("Midnight City (Extended Club Mix) \u{2014} M83").ok()?);
     hover
@@ -209,13 +199,6 @@ pub fn media() -> Option<(crate::plugins::SectionKey, wisp_plugin_api::DockView)
             playing: true,
         })
         .ok()?;
-    hover
-        .push(HoverRow::Graph {
-            label: Text::new("Memory").ok()?,
-            value: Text::new("46%").ok()?,
-            graph: Graph::new(&history()).ok()?,
-        })
-        .ok()?;
     view.hover = Some(hover);
     view.badge = Some(Badge::Count(3));
     Some((crate::plugins::SectionKey::parse("plugin:media@wisp/main")?, view))
@@ -228,7 +211,7 @@ pub fn media_status() -> Option<(
     [wisp_plugin_api::IconImage; 2],
 )> {
     use wisp_plugin_api::{
-        Action, Badge, Button, Buttons, Card, DockView, Graph, Icon, IconFormat, IconImage, Menu, MenuItem, Text,
+        Action, Badge, Button, Buttons, Card, DockView, Icon, IconFormat, IconImage, Menu, MenuItem, Text,
     };
     let mut buttons = Buttons::default();
     buttons
@@ -286,7 +269,7 @@ pub fn media_status() -> Option<(
         icon: Some(Icon::Custom(2)),
         action: None,
         scroll: None,
-        graph: Some(Graph::new(&history()).ok()?),
+        graph: None,
     });
     view.badge = Some(Badge::Count(150));
     Some((
