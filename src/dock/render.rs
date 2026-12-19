@@ -207,14 +207,14 @@ pub struct Frame<'a> {
     pub shield: &'a Option<Arc<IconPixels>>,
     pub attention: &'a logic::AttentionTracker,
     pub animations_enabled: bool,
-    pub hover_levels: &'a [f32],
+    pub hover_levels: &'a [crate::motion::Tween],
     pub app_icon_size: f32,
     pub layout_scale: f32,
     pub scroll: usize,
     pub status: &'a Status,
     pub radios: &'a super::status::Radios,
     pub hover_part: Option<Part>,
-    pub hover_part_level: f32,
+    pub hover_part_level: crate::motion::Tween,
     /// Every shown notification icon, and which of them sit in the dock.
     pub tray: &'a [Shown],
     pub(super) tray_motion: &'a HashMap<Key, TrayMotion>,
@@ -1959,7 +1959,6 @@ fn draw_flyout(target: &mut Target, frame: &FlyoutFrame, label_format: Option<&I
     });
     let scale = frame.dpi as f32 / 96.0;
     let snap = |dip: f32| (dip * scale).round() / scale;
-    let zoom = frame.geometry.zoom;
     for (index, icon) in shown().enumerate() {
         let cell = frame
             .geometry
@@ -1987,13 +1986,7 @@ fn draw_flyout(target: &mut Target, frame: &FlyoutFrame, label_format: Option<&I
             let mut base = Matrix3x2::identity();
             unsafe {
                 target.rt.GetTransform(&mut base);
-                target.rt.SetTransform(&Matrix3x2 {
-                    M11: zoom,
-                    M22: zoom,
-                    M31: left,
-                    M32: top,
-                    ..Matrix3x2::identity()
-                });
+                target.rt.SetTransform(&Matrix3x2::translation(left, top));
                 target.brush.SetColor(&D2D1_COLOR_F {
                     a: frame.palette.text.a * cell.opacity,
                     ..frame.palette.text
@@ -2004,7 +1997,7 @@ fn draw_flyout(target: &mut Target, frame: &FlyoutFrame, label_format: Option<&I
                 &target.brush,
                 format,
                 label,
-                rect(0.0, 0.0, (right - left) / zoom, (bottom - top) / zoom),
+                rect(0.0, 0.0, right - left, bottom - top),
             );
             unsafe { target.rt.SetTransform(&base) };
         }
@@ -2027,7 +2020,7 @@ fn draw_flyout_icon(target: &mut Target, frame: &FlyoutFrame, icon: &Shown, cell
         (left + right) / 2.0,
         (top + bottom) / 2.0,
         cell.opacity,
-        frame.geometry.zoom,
+        1.0,
     )
 }
 
@@ -2084,11 +2077,7 @@ unsafe fn draw(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
         } else {
             0
         };
-        let (pulse_now, slowdown) = if has_attention {
-            (Instant::now(), crate::util::perf::slowdown())
-        } else {
-            (now, 1.0)
-        };
+        let pulse_now = now;
         target.bitmaps.retain(|key, _| icons.contains_key(key));
         for index in usize::from(!frame.layout.launcher)..=running {
             let button = index
@@ -2125,7 +2114,6 @@ unsafe fn draw(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
                         .map(|window| window.hwnd)
                         .filter(|&hwnd| hwnd != foreground && hwnd != root_foreground),
                     pulse_now,
-                    slowdown,
                 )
             } else {
                 None
@@ -2141,10 +2129,13 @@ unsafe fn draw(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
                     &fill,
                 );
             }
-            let progress = frame.hover_levels.get(index).copied().unwrap_or(0.0);
+            let progress = frame
+                .hover_levels
+                .get(index)
+                .map_or(0.0, |level| level.value(frame.now));
             if progress > 0.0 {
                 let mut color = p.row_selected;
-                color.a *= crate::ease::smoothstep(progress) * opacity;
+                color.a *= progress * opacity;
                 tile(
                     target,
                     frame,
@@ -2153,11 +2144,7 @@ unsafe fn draw(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
                     &color,
                 );
             }
-            let lift = if item.is_some() {
-                2.0 * crate::ease::smoothstep(progress)
-            } else {
-                0.0
-            };
+            let lift = if item.is_some() { 2.0 * progress } else { 0.0 };
             let icon_size = *app_icon_size * motion::zoom(opacity);
             let [left, top, right, bottom] =
                 frame
@@ -2976,7 +2963,7 @@ fn draw_status(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
     let hovered_icons = frame.layout.hovered_icon_span(*hover_part, scale);
     if let Some((start, end)) = hovered_icons {
         let mut color = p.row_selected;
-        color.a *= crate::ease::smoothstep(*hover_part_level);
+        color.a *= hover_part_level.value(frame.now);
         if frame.edge.vertical() {
             let inset = TILE_TOP * scale;
             let side = frame.layout.cross(scale);
@@ -3041,13 +3028,14 @@ fn draw_status(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
             }
         };
         let open_chevron = part == Part::Chevron && frame.flyout_open;
+        let part_level = hover_part_level.value(frame.now);
         if !matches!(part, Part::Icon(_))
             && *hover_part == Some(part)
-            && *hover_part_level > 0.0
+            && part_level > 0.0
             && !(open_chevron && frame.edge.vertical())
         {
             let mut color = p.row_selected;
-            color.a *= crate::ease::smoothstep(*hover_part_level) * opacity;
+            color.a *= part_level * opacity;
             highlight(&color);
         }
         if open_chevron {

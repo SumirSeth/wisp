@@ -6,8 +6,9 @@ use super::*;
 impl State {
     /// How far through its time a running slide is: 1 or more once it is over.
     fn slide_progress(&self) -> Option<f32> {
-        self.slide
-            .map(|start| start.elapsed().as_secs_f32() * 1000.0 / crate::util::perf::slowdown() / SLIDE_MS)
+        self.slide.map(|start| {
+            crate::motion::elapsed_ms(start, self.motion_sample) / (crate::motion::BASE.as_secs_f32() * 1000.0)
+        })
     }
 
     pub(super) fn slide_value(&self) -> f32 {
@@ -37,7 +38,9 @@ impl State {
         }
         self.slide_from = self.slide_value();
         self.slide_to = to;
-        self.slide = Some(Instant::now());
+        let now = Instant::now();
+        self.motion_sample = now;
+        self.slide = Some(now);
         self.request_frame();
     }
 

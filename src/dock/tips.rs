@@ -178,6 +178,8 @@ impl State {
     }
 
     pub(super) fn hide_tip(&mut self) {
+        // A tooltip or card takes the popup: end any pill reveal plainly.
+        self.pill_reveal.reset(self.tip);
         self.tip_target = None;
         self.card = None;
         self.card_hover = None;

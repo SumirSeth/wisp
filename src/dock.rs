@@ -42,6 +42,8 @@ mod presenter;
 mod quick_link;
 #[path = "dock/render.rs"]
 mod render;
+#[path = "dock/reveal.rs"]
+mod reveal;
 #[path = "dock/slide.rs"]
 mod slide;
 #[path = "dock/space.rs"]
@@ -183,8 +185,6 @@ fn init_shell_hook_message() -> u32 {
 /// Watches the pointer for the bottom edge while the dock is hidden, and
 /// for leaving while it shows.
 const POLL_TIMER: usize = 102;
-/// 10 ms tick that steps the dock's entry and collection animations.
-const HOVER_TIMER: usize = 105;
 const POLL_MS: u32 = 100;
 /// Polls faster while the pointer moves in the lower part of a screen and the
 /// dock is hidden, so the dock starts to slide in soon after the pointer
@@ -196,10 +196,6 @@ const NEAR_POLL_MS: u32 = 15;
 const STILL_POLLS: u8 = 4;
 /// Polls the pointer may spend away from the dock before it hides.
 const HIDE_AFTER: u8 = 5;
-/// The slide and the hover take this long. The owner's frames step them
-/// (`Dock::frame`), so no timer here does.
-const SLIDE_MS: f32 = 180.0;
-const HOVER_MS: f32 = 110.0;
 /// Hides the desktop pill after a scroll.
 const DESKTOP_TIMER: usize = 106;
 /// Fires as each minute starts, for the clock.
@@ -519,7 +515,7 @@ impl TrayMotion {
     }
 
     fn between(from: TrayPosition, to: TrayPosition, fade: motion::Motion) -> Self {
-        let axis = |from, to| motion::Motion { from, to, ..fade };
+        let axis = |from, to| fade.axis(from, to);
         let mut transition = Self {
             fade,
             cell: None,
@@ -563,7 +559,6 @@ struct State {
     press: Option<Press>,
     suppress_click: bool,
     motion_sample: Instant,
-    motion_timer: bool,
     app_motion: HashMap<Option<String>, motion::Motion>,
     app_exits: Vec<AppExit>,
     palette: Palette,
@@ -591,7 +586,7 @@ struct State {
     percent_width: f32,
     radio_worker: status::RadioWorker,
     hover_part: Option<logic::Part>,
-    hover_part_level: f32,
+    hover_part_level: crate::motion::Tween,
     /// The pointer touched the bottom edge, so the dock slid in.
     revealed: bool,
     away: u8,
@@ -643,7 +638,7 @@ struct State {
     slide: Option<Instant>,
     slide_from: f32,
     slide_to: f32,
-    hover_levels: Vec<f32>,
+    hover_levels: Vec<crate::motion::Tween>,
     hover_tick: Option<Instant>,
     /// Wheel delta over the volume not yet spent on a whole percent.
     wheel: i32,
@@ -672,8 +667,9 @@ struct State {
     /// Lists the notification icons missing from the dock above the chevron.
     flyout: HWND,
     flyout_open: bool,
-    /// When the flyout began settling in, for its opening bounce.
-    flyout_settle: Option<Instant>,
+    flyout_reveal: reveal::Reveal,
+    windows_reveal: reveal::Reveal,
+    pill_reveal: reveal::Reveal,
     flyout_hover: Option<usize>,
     flyout_columns: usize,
     flyout_limit: usize,
@@ -1063,7 +1059,6 @@ impl Dock {
             press: None,
             suppress_click: false,
             motion_sample: Instant::now(),
-            motion_timer: false,
             app_motion: HashMap::new(),
             app_exits: Vec::new(),
             palette: Palette::new(true, true),
@@ -1096,7 +1091,7 @@ impl Dock {
             percent_width: 28.0,
             radio_worker: status::RadioWorker::default(),
             hover_part: None,
-            hover_part_level: 0.0,
+            hover_part_level: crate::motion::Tween::rest(0.0),
             revealed: false,
             away: 0,
             poll_ms: POLL_MS,
@@ -1145,7 +1140,9 @@ impl Dock {
             hidden: Vec::new(),
             flyout: HWND::default(),
             flyout_open: false,
-            flyout_settle: None,
+            flyout_reveal: reveal::Reveal::default(),
+            windows_reveal: reveal::Reveal::default(),
+            pill_reveal: reveal::Reveal::default(),
             flyout_hover: None,
             flyout_columns: logic::FLYOUT_COLUMNS,
             flyout_limit: usize::MAX,
@@ -1461,21 +1458,31 @@ impl Dock {
         // While a handler holds the state, assume so: the frame is applied once it lets go.
         self.state
             .try_borrow()
-            .map(|s| s.slide.is_some() || s.hover_tick.is_some() || s.attention_pulse)
+            .map(|s| {
+                s.slide.is_some()
+                    || s.hover_tick.is_some()
+                    || s.attention_pulse
+                    || s.flyout_reveal.active()
+                    || s.windows_reveal.active()
+                    || s.pill_reveal.active()
+            })
             .unwrap_or(true)
     }
 
     pub fn frame(&mut self) {
         self.update(Some("frame"), move |s| {
+            let now = Instant::now();
+            s.motion_sample = now;
             if s.slide.is_some() {
                 s.step_slide();
             }
             if s.hover_tick.is_some() {
-                s.step_hover();
+                s.step_hover(now);
             }
             if s.attention_pulse {
-                s.step_attention();
+                s.step_attention(now);
             }
+            s.step_reveals(now);
         });
     }
 
@@ -2183,22 +2190,14 @@ impl State {
 
     fn request_motion_tick(&mut self) {
         self.motion_sample = Instant::now();
-        self.hover_tick.get_or_insert(self.motion_sample);
-        if !self.motion_timer {
-            self.motion_timer = unsafe { SetTimer(Some(self.hwnd), HOVER_TIMER, 10, None) } != 0;
-            if !self.motion_timer {
-                self.request_frame();
-            }
+        if self.hover_tick.is_none() {
+            self.hover_tick = Some(self.motion_sample);
+            self.request_frame();
         }
     }
 
     fn stop_hover_tick(&mut self) {
         self.hover_tick = None;
-        if std::mem::take(&mut self.motion_timer) {
-            unsafe {
-                let _ = KillTimer(Some(self.hwnd), HOVER_TIMER);
-            }
-        }
     }
 
     fn update_app_motion(&mut self, old: &[Item]) {
@@ -2236,16 +2235,10 @@ impl State {
         self.app_motion.clear();
         for (index, item) in self.items.iter().enumerate() {
             let target = index as f32;
-            let (from, opacity, duration) = prior
-                .remove(&item.key.as_deref())
-                .map_or((target, 0.0, motion::ENTER_MS), |(from, opacity)| {
-                    (from, opacity, motion::MOVE_MS)
-                });
+            let (from, opacity) = prior.remove(&item.key.as_deref()).unwrap_or((target, 0.0));
             if from != target || opacity < 1.0 {
-                self.app_motion.insert(
-                    item.key.clone(),
-                    motion::Motion::arriving(from, target, opacity, Duration::from_millis(duration), now),
-                );
+                self.app_motion
+                    .insert(item.key.clone(), motion::Motion::arriving(from, target, opacity, now));
             }
         }
         for item in old {
@@ -2254,7 +2247,7 @@ impl State {
                     app: item.app.clone(),
                     key: item.key.clone(),
                     exe_icon: item.exe_icon.clone(),
-                    motion: motion::Motion::departing(position, opacity, Duration::from_millis(motion::EXIT_MS), now),
+                    motion: motion::Motion::departing(position, opacity, now),
                 });
             }
         }
@@ -2304,12 +2297,7 @@ impl State {
                 .filter(|(from, _)| std::mem::discriminant(from) == std::mem::discriminant(&to))
                 .unwrap_or((to, 0.0));
             if from != to || opacity < 1.0 {
-                let duration = Duration::from_millis(if opacity < 1.0 {
-                    motion::ENTER_MS
-                } else {
-                    motion::MOVE_MS
-                });
-                let fade = motion::Motion::arriving(0.0, 0.0, opacity, duration, now);
+                let fade = motion::Motion::arriving(0.0, 0.0, opacity, now);
                 self.tray_motion.insert(key, TrayMotion::between(from, to, fade));
             }
         }
@@ -2318,7 +2306,7 @@ impl State {
             if !new_positions.contains_key(&key)
                 && let Some(&(position, opacity)) = prior.get(&key)
             {
-                let fade = motion::Motion::departing(0.0, opacity, Duration::from_millis(motion::EXIT_MS), now);
+                let fade = motion::Motion::departing(0.0, opacity, now);
                 self.tray_exits.push(TrayExit {
                     shown: shown.clone(),
                     motion: TrayMotion::between(position, position, fade),
@@ -2462,14 +2450,31 @@ impl State {
             self.app_exits.clear();
             self.tray_motion.clear();
             self.tray_exits.clear();
-            self.flyout_settle = None;
-            if self.flyout_open {
-                self.layout_flyout();
+            let now = Instant::now();
+            // Every reveal jumps to where it was heading.
+            let closing = self.flyout_reveal.hiding();
+            self.flyout_reveal.snap();
+            if closing {
+                self.finish_close_flyout();
+            } else if self.flyout_open {
+                self.flyout_reveal.apply(self.flyout, self.dpi, now);
             }
-            if self.thumbnails.animating_out() {
+            let closing = self.windows_reveal.hiding();
+            self.windows_reveal.snap();
+            if closing {
                 self.hide_windows();
             } else if !self.thumbnails.is_empty() {
-                self.thumbnails.snap_shown(self.windows, self.dpi);
+                self.windows_reveal.apply(self.windows, self.dpi, now);
+            }
+            let closing = self.pill_reveal.hiding();
+            self.pill_reveal.snap();
+            if closing {
+                unsafe {
+                    let _ = ShowWindow(self.tip, SW_HIDE);
+                }
+                self.pill_reveal.reset(self.tip);
+            } else {
+                self.pill_reveal.apply(self.tip, self.dpi, now);
             }
             self.animate_hover();
             if self.visible && !self.suspended {
@@ -2736,8 +2741,7 @@ impl State {
                 && (self.revealed || self.slide.is_some())
                 && (!self.fullscreen || self.revealed_over_fullscreen());
             if shown && attention_changed {
-                self.attention_pulse =
-                    self.animations_enabled && self.attention.animating(now, crate::util::perf::slowdown());
+                self.attention_pulse = self.animations_enabled && self.attention.animating(now);
                 if self.attention_pulse {
                     self.request_frame();
                 }
@@ -3162,18 +3166,7 @@ impl State {
 
     fn animate_hover(&mut self) {
         if !self.animations_enabled {
-            self.hover_levels.resize(self.button_count() + 1, 0.0);
-            self.hover_levels.fill(0.0);
-            if let Some(index) = self.hover
-                && let Some(level) = self.hover_levels.get_mut(index)
-            {
-                *level = 1.0;
-            }
-            self.hover_part_level = if self.hover_part.is_some() { 1.0 } else { 0.0 };
-            self.stop_hover_tick();
-            unsafe {
-                let _ = InvalidateRect(Some(self.hwnd), None, false);
-            }
+            self.snap_hover();
             return;
         }
         if self.hover_tick.is_none() {
@@ -3182,27 +3175,38 @@ impl State {
         }
     }
 
-    fn step_hover(&mut self) {
-        let now = Instant::now();
-        self.motion_sample = now;
-        let step = self.hover_tick.replace(now).map_or(1.0, |last| {
-            now.duration_since(last).as_secs_f32() * 1000.0 / crate::util::perf::slowdown() / HOVER_MS
-        });
-        self.hover_levels.resize(self.button_count() + 1, 0.0);
+    /// Ends every hover at its goal, for reduced motion.
+    fn snap_hover(&mut self) {
+        self.hover_levels
+            .resize_with(self.button_count() + 1, || crate::motion::Tween::rest(0.0));
+        for (index, level) in self.hover_levels.iter_mut().enumerate() {
+            level.jump(if self.hover == Some(index) { 1.0 } else { 0.0 });
+        }
+        self.hover_part_level
+            .jump(if self.hover_part.is_some() { 1.0 } else { 0.0 });
+        self.stop_hover_tick();
+        unsafe {
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
+        }
+    }
+
+    fn step_hover(&mut self, now: Instant) {
+        self.hover_tick = Some(now);
+        self.hover_levels
+            .resize_with(self.button_count() + 1, || crate::motion::Tween::rest(0.0));
         let mut moving = false;
         for (index, level) in self.hover_levels.iter_mut().enumerate() {
             let goal = if self.hover == Some(index) { 1.0 } else { 0.0 };
-            *level += (goal - *level).clamp(-step, step);
-            moving |= *level != goal;
+            retarget_hover(level, now, goal);
+            moving |= !level.done(now);
         }
         let part_goal = if self.hover_part.is_some() { 1.0 } else { 0.0 };
-        self.hover_part_level += (part_goal - self.hover_part_level).clamp(-step, step);
-        moving |= self.hover_part_level != part_goal;
+        retarget_hover(&mut self.hover_part_level, now, part_goal);
+        moving |= !self.hover_part_level.done(now);
         let publish_list = self.flyout_open
             && self.flyout_presenter.is_list()
-            && (self.flyout_settle.is_some() || !self.tray_motion.is_empty());
+            && (self.flyout_reveal.active() || !self.tray_motion.is_empty());
         moving |= self.step_collection_motion();
-        moving |= self.step_flyout_settle();
         if publish_list {
             self.publish_rects();
         }
@@ -4250,17 +4254,28 @@ impl State {
         let (width, height) = ((width * scale).ceil() as i32, (height * scale).ceil() as i32);
         let gap = (6.0 * scale).round() as i32;
         self.desktop_pill = Some(desktops);
+        let (x, y) = if self.edge.vertical() {
+            let info = self.window_monitor_info().unwrap_or_default();
+            self.popup_origin(self.resting_rect(), width, height, gap, info.rcWork)
+        } else {
+            let mut dock = RECT::default();
+            unsafe {
+                let _ = GetWindowRect(self.hwnd, &mut dock);
+            }
+            ((dock.left + dock.right - width) / 2, dock.top - gap - height)
+        };
+        show_popup(self.tip, x, y, width, height);
+        let now = Instant::now();
+        self.pill_reveal.show(now, (x, y, self.edge));
+        if !self.animations_enabled {
+            self.pill_reveal.snap();
+        }
+        self.pill_reveal.apply(self.tip, self.dpi, now);
+        if self.pill_reveal.active() {
+            self.request_frame();
+        }
         unsafe {
             let _ = KillTimer(Some(self.hwnd), TIP_TIMER);
-            let (x, y) = if self.edge.vertical() {
-                let info = self.window_monitor_info().unwrap_or_default();
-                self.popup_origin(self.resting_rect(), width, height, gap, info.rcWork)
-            } else {
-                let mut dock = RECT::default();
-                let _ = GetWindowRect(self.hwnd, &mut dock);
-                ((dock.left + dock.right - width) / 2, dock.top - gap - height)
-            };
-            show_popup(self.tip, x, y, width, height);
             if !self.held {
                 SetTimer(Some(self.hwnd), DESKTOP_TIMER, DESKTOP_PILL_MS, None);
             }
@@ -4744,6 +4759,16 @@ fn track_leave(hwnd: HWND) {
     }
 }
 
+/// Moves a hover level to `goal` on the standard clock, from where it shows.
+/// The duration never depends on the distance left to cover.
+fn retarget_hover(level: &mut crate::motion::Tween, now: Instant, goal: f32) {
+    if level.target() == goal {
+        return;
+    }
+    let curve = crate::motion::Curve::towards(level.value(now), goal);
+    level.retarget(now, goal, crate::motion::QUICK, curve);
+}
+
 /// Places a popup above other topmost windows and shows it, without giving
 /// it the focus.
 fn show_popup(popup: HWND, x: i32, y: i32, width: i32, height: i32) {
@@ -4980,10 +5005,6 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
                     s.poll((*pointer).modal.get() > 0);
                     return LRESULT(0);
                 }
-                WM_TIMER if wp.0 == HOVER_TIMER => {
-                    s.step_hover();
-                    return LRESULT(0);
-                }
                 WM_DOCK_WAKE => {
                     s.wake();
                     return LRESULT(0);
@@ -5019,7 +5040,16 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
                 WM_TIMER if wp.0 == DESKTOP_TIMER => {
                     let _ = KillTimer(Some(hwnd), DESKTOP_TIMER);
                     if s.desktop_pill.take().is_some() {
-                        let _ = ShowWindow(s.tip, SW_HIDE);
+                        let now = Instant::now();
+                        s.pill_reveal.hide(now);
+                        if !s.animations_enabled {
+                            s.pill_reveal.snap();
+                        }
+                        if s.pill_reveal.active() {
+                            s.request_frame();
+                        } else {
+                            let _ = ShowWindow(s.tip, SW_HIDE);
+                        }
                     }
                     return LRESULT(0);
                 }
@@ -5055,10 +5085,6 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
                     } else {
                         s.hide_thumb_anim();
                     }
-                    return LRESULT(0);
-                }
-                WM_TIMER if wp.0 == thumbnails::TIMER => {
-                    s.step_thumb_anim();
                     return LRESULT(0);
                 }
                 WM_RADIOS => {
