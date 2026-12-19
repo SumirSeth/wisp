@@ -424,7 +424,7 @@ pub(super) fn create_plugin_data(data: &Path, id: Id) -> Result<PathBuf, String>
     let root = fs::canonicalize(data).map_err(|error| error.to_string())?;
     let plugins = create_child_dir(&root, PLUGIN_DATA)?;
     let folder = create_child_dir(&plugins, id.as_str())?;
-    // Phase 3 AppContainer sandboxing will grant the plugin access to this folder.
+    // Phase 3 AppContainer sandboxing will grant access only to this folder for plugin-owned files.
     let canonical = fs::canonicalize(&folder).map_err(|error| error.to_string())?;
     if canonical != folder {
         return Err(format!("invalid plugin data path: {}", folder.display()));

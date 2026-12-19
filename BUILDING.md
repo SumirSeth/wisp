@@ -10,7 +10,7 @@ passed in `--data`. Wisp creates it at `plugin-data/<plugin id>` next to `config
 It survives disable and update. Uninstall attempts to delete it.
 
 User settings are read-only to the plugin. Phase 3 AppContainer sandboxing will
-grant the plugin access to its data directory for storage.
+grant access only to this directory for plugin-owned files.
 
 ## Launcher keywords
 
@@ -33,3 +33,6 @@ After initialization, publish a view such as `plugin.view(None)` if your plugin
 has no dock content. Send a `Results` batch for the query ID. Wisp waits up to 250 ms for the first
 batch when the user presses Enter or clicks while results are loading. If the
 batch has a row, Wisp opens the first one with `OpenResult`.
+
+Update existing companions to accept `--data` and decode queries with the
+current protocol crate, which allows empty `QueryText`.

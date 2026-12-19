@@ -3,7 +3,7 @@
 //! Wisp starts executable plugins with `--pipe "<name>" --data "<absolute path>"`.
 //! Store plugin-owned files in the data folder. It survives disable and update.
 //! Uninstall attempts to delete it. User settings are read-only to the plugin.
-//! Phase 3 AppContainer sandboxing will grant the plugin this folder for storage.
+//! Phase 3 AppContainer sandboxing will grant access only to this folder for plugin-owned files.
 
 #![no_std]
 #![forbid(unsafe_code)]
