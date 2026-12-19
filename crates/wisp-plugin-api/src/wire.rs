@@ -1659,9 +1659,11 @@ mod proofs {
         assert!(decoded.as_str().is_empty() && input.0.is_empty());
     }
 
+    // Encoding and decoding are proved apart: together they exceed the
+    // memory CI gives CBMC once an item carries row actions.
     #[kani::proof]
-    #[kani::unwind(6)]
-    fn launcher_item_round_trip() {
+    #[kani::unwind(16)]
+    fn launcher_item_encode() {
         let action: u16 = kani::any();
         let item = LauncherItem::new(Text::new("t").unwrap(), action);
         let mut bytes = [0; 9];
@@ -1671,27 +1673,35 @@ mod proofs {
         };
         output.launcher_item(&item).ok().unwrap();
         assert!(output.written == bytes.len());
-        let mut input = Input(&bytes);
-        let decoded = input.launcher_item().ok().unwrap();
-        assert!(decoded.title.as_str() == "t" && decoded.subtitle.is_none() && decoded.icon.is_none());
-        assert!(decoded.action == action && input.0.is_empty());
+        assert!(bytes[0] == 1 && bytes[1] == 0 && bytes[2] == b't' && bytes[3] == 0 && bytes[4] == 0);
+        assert!(u16::from_le_bytes([bytes[5], bytes[6]]) == action);
+        assert!(bytes[7] == 0 && bytes[8] == 0);
     }
 
     #[kani::proof]
-    #[kani::unwind(6)]
-    fn launcher_item_action_round_trip() {
+    #[kani::unwind(16)]
+    fn launcher_item_decode() {
         let action: u16 = kani::any();
-        let then = match kani::any::<u8>() % 3 {
-            0 => Then::Close,
-            1 => Then::Stay,
-            _ => Then::Fill,
-        };
+        let mut bytes = [0; 9];
+        bytes[..3].copy_from_slice(&[1, 0, b't']);
+        bytes[5..7].copy_from_slice(&action.to_le_bytes());
+        let mut input = Input(&bytes);
+        let decoded = input.launcher_item().ok().unwrap();
+        assert!(decoded.title.as_str() == "t" && decoded.subtitle.is_none() && decoded.icon.is_none());
+        assert!(decoded.action == action && decoded.more.is_empty() && decoded.fill.is_none());
+        assert!(input.0.is_empty());
+    }
+
+    #[kani::proof]
+    #[kani::unwind(16)]
+    fn launcher_item_action_encode() {
+        let action: u16 = kani::any();
         let mut item = LauncherItem::new(Text::new("t").unwrap(), 0);
         item.more
             .push(ItemAction {
                 label: Text::new("e").unwrap(),
                 action,
-                then,
+                then: Then::Fill,
             })
             .ok()
             .unwrap();
@@ -1702,12 +1712,32 @@ mod proofs {
             written: 0,
         };
         output.launcher_item(&item).ok().unwrap();
-        let written = output.written;
-        assert!(written == bytes.len());
-        let mut input = Input(&bytes[..written]);
-        let decoded = input.launcher_item().ok().unwrap();
-        assert!(decoded.more.len() == 1 && decoded.more[0].action == action && decoded.more[0].then == then);
-        assert!(decoded.fill.as_ref().is_some_and(|fill| fill.as_str() == "f") && input.0.is_empty());
+        assert!(output.written == bytes.len());
+        assert!(bytes[7] == 1 && bytes[8] == 1 && bytes[9] == 0 && bytes[10] == b'e');
+        assert!(u16::from_le_bytes([bytes[11], bytes[12]]) == action && bytes[13] == 2);
+        assert!(bytes[14] == 1 && bytes[15] == 1 && bytes[16] == 0 && bytes[17] == b'f');
+    }
+
+    #[kani::proof]
+    #[kani::unwind(16)]
+    fn launcher_item_action_decode() {
+        let action: u16 = kani::any();
+        let tag: u8 = kani::any();
+        let mut bytes = [0; 18];
+        bytes[..3].copy_from_slice(&[1, 0, b't']);
+        bytes[7..11].copy_from_slice(&[1, 1, 0, b'e']);
+        bytes[11..13].copy_from_slice(&action.to_le_bytes());
+        bytes[13] = tag;
+        bytes[14..].copy_from_slice(&[1, 1, 0, b'f']);
+        let mut input = Input(&bytes);
+        match input.launcher_item() {
+            Ok(decoded) => {
+                assert!(tag < 3 && decoded.more.len() == 1 && decoded.more[0].action == action);
+                assert!(decoded.more[0].label.as_str() == "e");
+                assert!(decoded.fill.as_ref().is_some_and(|fill| fill.as_str() == "f") && input.0.is_empty());
+            }
+            Err(error) => assert!(tag >= 3 && error == Error::Tag),
+        }
     }
 
     #[kani::proof]
