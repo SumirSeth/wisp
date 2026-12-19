@@ -2609,11 +2609,35 @@ impl Launcher {
             plugin,
             query,
             action: item.action,
+            after: crate::search::PluginAfter::Close,
         };
         let mut result = ResultItem::new(Kind::Plugin, item.title.as_str(), subtitle, action);
         if let Some(icon) = &item.icon {
             (result.icon, result.glyph) = self.plugin_icon(plugin, icon);
         }
+        result.more = item
+            .more
+            .iter()
+            .map(|more| {
+                use wisp_plugin_api::Then;
+                let after = match more.then {
+                    Then::Close => crate::search::PluginAfter::Close,
+                    Then::Stay => crate::search::PluginAfter::Stay,
+                    Then::Fill => {
+                        crate::search::PluginAfter::Fill(item.fill.as_ref().map_or("", |fill| fill.as_str()).to_owned())
+                    }
+                };
+                let action = Action::Plugin {
+                    plugin,
+                    query,
+                    action: more.action,
+                    after,
+                };
+                let mut row = ResultItem::new(Kind::Plugin, more.label.as_str(), item.title.as_str(), action);
+                (row.icon, row.glyph) = (result.icon.clone(), result.glyph);
+                row
+            })
+            .collect();
         result
     }
 
@@ -2792,11 +2816,34 @@ impl Launcher {
                 self.open_surface(*index);
                 return;
             }
-            Action::Plugin { plugin, query, action } => {
+            Action::Plugin {
+                plugin,
+                query,
+                action,
+                after,
+            } => {
                 if let Some(dock) = &mut self.dock {
                     dock.open_launcher_result(*plugin, *query, *action);
                 }
-                self.hide_after_launch();
+                match after.clone() {
+                    crate::search::PluginAfter::Close => self.hide_after_launch(),
+                    crate::search::PluginAfter::Stay => {
+                        // The open goes out before the fresh query, so the
+                        // new rows show what it changed.
+                        self.leave_scope();
+                        self.clear_plugin_query();
+                        self.refresh_results();
+                    }
+                    crate::search::PluginAfter::Fill(text) => {
+                        self.leave_scope();
+                        let head = self.editor.text()[..self.keyword_prefix()].to_owned();
+                        self.editor.set_text(&format!("{head}{text}"));
+                        self.editor.keep_after(self.keyword_prefix());
+                        self.armed = None;
+                        self.update_results();
+                        self.restart_caret();
+                    }
+                }
                 return;
             }
         };

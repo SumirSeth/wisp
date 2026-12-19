@@ -51,7 +51,17 @@ const _: () = assert!(TILE_VIEW <= MAX_FRAME);
 const _: () = assert!(NOTICE <= MAX_FRAME);
 
 // Launcher routes.
-const LAUNCHER_ITEM: usize = (2 + MAX_LAUNCHER_TITLE) + 1 + (2 + MAX_LAUNCHER_SUBTITLE) + 1 + ICON + 2;
+const ITEM_ACTION: usize = (2 + MAX_ACTION_LABEL) + 2 + 1;
+const LAUNCHER_ITEM: usize = (2 + MAX_LAUNCHER_TITLE)
+    + 1
+    + (2 + MAX_LAUNCHER_SUBTITLE)
+    + 1
+    + ICON
+    + 2
+    + 1
+    + MAX_ITEM_ACTIONS * ITEM_ACTION
+    + 1
+    + (2 + MAX_QUERY);
 const _: () = assert!(2 + 8 + 1 + 1 + MAX_LAUNCHER_ITEMS * LAUNCHER_ITEM <= MAX_FRAME);
 const _: () = assert!(2 + 8 + 2 + MAX_QUERY <= MAX_FRAME);
 
@@ -756,12 +766,34 @@ impl<'a> Input<'a> {
     }
 
     fn launcher_item(&mut self) -> Result<LauncherItem, Error> {
-        Ok(LauncherItem {
-            title: self.text()?,
-            subtitle: if self.boolean()? { Some(self.text()?) } else { None },
-            icon: self.optional_icon()?,
-            action: self.short()?,
-        })
+        let mut item = LauncherItem::new(self.text()?, 0);
+        item.subtitle = if self.boolean()? { Some(self.text()?) } else { None };
+        item.icon = self.optional_icon()?;
+        item.action = self.short()?;
+        let count = usize::from(self.byte()?);
+        if count > MAX_ITEM_ACTIONS {
+            return Err(Error::Count);
+        }
+        for _ in 0..count {
+            let label = self.text()?;
+            let action = self.short()?;
+            let then = match self.byte()? {
+                0 => Then::Close,
+                1 => Then::Stay,
+                2 => Then::Fill,
+                _ => return Err(Error::Tag),
+            };
+            item.more.push(ItemAction { label, action, then })?;
+        }
+        item.fill = if self.boolean()? {
+            Some(self.query_text()?)
+        } else {
+            None
+        };
+        if !item.valid() {
+            return Err(Error::State);
+        }
+        Ok(item)
     }
 
     fn card(&mut self, card: &mut Option<Card>) -> Result<(), Error> {
@@ -1137,10 +1169,24 @@ impl Output<'_> {
     }
 
     fn launcher_item(&mut self, item: &LauncherItem) -> Result<(), Error> {
+        if !item.valid() {
+            return Err(Error::State);
+        }
         self.text(item.title.as_str())?;
         self.optional(item.subtitle.as_ref().map(Text::as_str))?;
         self.optional_icon(item.icon.as_ref())?;
-        self.put(&item.action.to_le_bytes())
+        self.put(&item.action.to_le_bytes())?;
+        self.byte(item.more.len() as u8)?;
+        for more in item.more.iter() {
+            self.text(more.label.as_str())?;
+            self.put(&more.action.to_le_bytes())?;
+            self.byte(match more.then {
+                Then::Close => 0,
+                Then::Stay => 1,
+                Then::Fill => 2,
+            })?;
+        }
+        self.optional(item.fill.as_ref().map(Text::as_str))
     }
 
     fn card(&mut self, card: &Card) -> Result<(), Error> {
@@ -1618,7 +1664,7 @@ mod proofs {
     fn launcher_item_round_trip() {
         let action: u16 = kani::any();
         let item = LauncherItem::new(Text::new("t").unwrap(), action);
-        let mut bytes = [0; 7];
+        let mut bytes = [0; 9];
         let mut output = Output {
             bytes: &mut bytes,
             written: 0,
@@ -1632,16 +1678,45 @@ mod proofs {
     }
 
     #[kani::proof]
+    #[kani::unwind(6)]
+    fn launcher_item_action_round_trip() {
+        let action: u16 = kani::any();
+        let then = match kani::any::<u8>() % 3 {
+            0 => Then::Close,
+            1 => Then::Stay,
+            _ => Then::Fill,
+        };
+        let mut item = LauncherItem::new(Text::new("t").unwrap(), 0);
+        item.more
+            .push(ItemAction {
+                label: Text::new("e").unwrap(),
+                action,
+                then,
+            })
+            .ok()
+            .unwrap();
+        item.fill = Some(QueryText::new("f").unwrap());
+        let mut bytes = [0; 18];
+        let mut output = Output {
+            bytes: &mut bytes,
+            written: 0,
+        };
+        output.launcher_item(&item).ok().unwrap();
+        let written = output.written;
+        assert!(written == bytes.len());
+        let mut input = Input(&bytes[..written]);
+        let decoded = input.launcher_item().ok().unwrap();
+        assert!(decoded.more.len() == 1 && decoded.more[0].action == action && decoded.more[0].then == then);
+        assert!(decoded.fill.as_ref().is_some_and(|fill| fill.as_str() == "f") && input.0.is_empty());
+    }
+
+    #[kani::proof]
     #[kani::unwind(16)]
     fn launcher_item_subtitle_encode() {
         let action: u16 = kani::any();
-        let item = LauncherItem {
-            title: Text::new("t").unwrap(),
-            subtitle: Some(Text::new("s").unwrap()),
-            icon: None,
-            action,
-        };
-        let mut bytes = [0; 10];
+        let mut item = LauncherItem::new(Text::new("t").unwrap(), action);
+        item.subtitle = Some(Text::new("s").unwrap());
+        let mut bytes = [0; 12];
         let mut output = Output {
             bytes: &mut bytes,
             written: 0,
@@ -1650,18 +1725,18 @@ mod proofs {
         assert!(output.written == bytes.len());
         assert!(bytes[0] == 1 && bytes[1] == 0 && bytes[2] == b't');
         assert!(bytes[3] == 1 && bytes[4] == 1 && bytes[5] == 0 && bytes[6] == b's');
-        assert!(bytes[7] == 0);
+        assert!(bytes[7] == 0 && bytes[10] == 0 && bytes[11] == 0);
     }
 
     #[kani::proof]
     #[kani::unwind(16)]
     fn launcher_item_subtitle_decode() {
         let action: u16 = kani::any();
-        let mut bytes = [0; 10];
+        let mut bytes = [0; 12];
         bytes[..3].copy_from_slice(&[1, 0, b't']);
         bytes[3..7].copy_from_slice(&[1, 1, 0, b's']);
         bytes[7] = 0;
-        bytes[8..].copy_from_slice(&action.to_le_bytes());
+        bytes[8..10].copy_from_slice(&action.to_le_bytes());
         let mut input = Input(&bytes);
         let decoded = input.launcher_item().ok().unwrap();
         assert!(decoded.title.as_str() == "t");

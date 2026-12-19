@@ -234,12 +234,77 @@ fn launcher_item() -> impl Strategy<Value = LauncherItem> {
         proptest::option::of(icon()),
         any::<u16>(),
     )
-        .prop_map(|(title, subtitle, icon, action)| LauncherItem {
-            title,
-            subtitle,
-            icon,
-            action,
+        .prop_map(|(title, subtitle, icon, action)| {
+            let mut item = LauncherItem::new(title, action);
+            item.subtitle = subtitle;
+            item.icon = icon;
+            item
         })
+        .prop_flat_map(|item| {
+            (
+                proptest::collection::vec(item_action(), 0..=MAX_ITEM_ACTIONS),
+                proptest::option::of(text::<MAX_QUERY>().prop_map(|text| QueryText::new(text.as_str()).unwrap())),
+            )
+                .prop_map(move |(more, fill)| {
+                    let mut item = item.clone();
+                    for action in more {
+                        item.more.push(action).unwrap();
+                    }
+                    item.fill = fill;
+                    if !item.valid() {
+                        item.fill = Some(QueryText::new("").unwrap());
+                    }
+                    item
+                })
+        })
+}
+
+fn item_action() -> impl Strategy<Value = ItemAction> {
+    (
+        text::<MAX_ACTION_LABEL>(),
+        any::<u16>(),
+        prop_oneof![Just(Then::Close), Just(Then::Stay), Just(Then::Fill)],
+    )
+        .prop_map(|(label, action, then)| ItemAction { label, action, then })
+}
+
+/// A launcher row with every field at its widest.
+fn widest_launcher_item() -> LauncherItem {
+    let mut item = LauncherItem::new(Text::new(&"t".repeat(MAX_LAUNCHER_TITLE)).unwrap(), u16::MAX);
+    item.subtitle = Some(Text::new(&"s".repeat(MAX_LAUNCHER_SUBTITLE)).unwrap());
+    item.icon = Some(Icon::App(Text::new(&"a".repeat(MAX_APP_ID)).unwrap()));
+    for _ in 0..MAX_ITEM_ACTIONS {
+        item.more
+            .push(ItemAction {
+                label: Text::new(&"l".repeat(MAX_ACTION_LABEL)).unwrap(),
+                action: u16::MAX,
+                then: Then::Fill,
+            })
+            .unwrap();
+    }
+    item.fill = Some(QueryText::new(&"f".repeat(MAX_QUERY)).unwrap());
+    item
+}
+
+#[test]
+fn a_fill_action_needs_fill_text() {
+    let mut item = LauncherItem::new(Text::new("t").unwrap(), 1);
+    item.more
+        .push(ItemAction {
+            label: Text::new("Edit").unwrap(),
+            action: 2,
+            then: Then::Fill,
+        })
+        .unwrap();
+    let mut items = LauncherItems::default();
+    items.push(item).unwrap();
+    let message = Message::V01(Route::Results {
+        id: Number::MIN,
+        done: true,
+        items,
+    });
+    let mut frame = [0; HEADER + MAX_FRAME];
+    assert_eq!(encode(&message, &mut frame), Err(Error::State));
 }
 
 fn launcher_items() -> impl Strategy<Value = LauncherItems> {
@@ -698,14 +763,7 @@ fn every_route_fits_on_a_one_megabyte_stack() {
         assert!(matches!(receive_plugin(plugin, id, &query), PluginEvent::Query { .. }));
         let mut items = LauncherItems::default();
         for _ in 0..MAX_LAUNCHER_ITEMS {
-            items
-                .push(LauncherItem {
-                    title: Text::new(&"t".repeat(MAX_LAUNCHER_TITLE)).unwrap(),
-                    subtitle: Some(Text::new(&"s".repeat(MAX_LAUNCHER_SUBTITLE)).unwrap()),
-                    icon: Some(Icon::App(Text::new(&"a".repeat(MAX_APP_ID)).unwrap())),
-                    action: u16::MAX,
-                })
-                .unwrap();
+            items.push(widest_launcher_item()).unwrap();
         }
         // The supervisor handles Results before dispatching to Host::received.
         let results = round_trip(&Message::V01(Route::Results {
@@ -1350,14 +1408,7 @@ fn launcher_routes_are_bounded_and_open_reuses_the_query_id() {
 
     let mut items = LauncherItems::default();
     for _ in 0..MAX_LAUNCHER_ITEMS {
-        items
-            .push(LauncherItem {
-                title: Text::new(&"t".repeat(MAX_LAUNCHER_TITLE)).unwrap(),
-                subtitle: Some(Text::new(&"s".repeat(MAX_LAUNCHER_SUBTITLE)).unwrap()),
-                icon: Some(Icon::App(Text::new(&"a".repeat(MAX_APP_ID)).unwrap())),
-                action: u16::MAX,
-            })
-            .unwrap();
+        items.push(widest_launcher_item()).unwrap();
     }
     let results = Message::V01(Route::Results {
         id: Number::MAX,

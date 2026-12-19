@@ -109,6 +109,7 @@ pub enum Action {
         plugin: crate::plugins::Id,
         query: wisp_plugin_api::Number,
         action: u16,
+        after: PluginAfter,
     },
     /// A row that only shows information, such as "Looking for networks…".
     None,
@@ -156,6 +157,18 @@ pub struct ResultItem {
     /// The Enter label. Without one, the kind's verb is used.
     pub verb: Option<&'static str>,
     pub drill: Option<Drill>,
+    /// A plugin row's extra actions, listed on Tab.
+    pub more: Vec<ResultItem>,
+}
+
+/// What the launcher does once a plugin result's action is sent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PluginAfter {
+    Close,
+    /// Stays open and asks the plugin again.
+    Stay,
+    /// Stays open with this text after the keyword.
+    Fill(String),
 }
 
 impl ResultItem {
@@ -170,6 +183,7 @@ impl ResultItem {
             glyph: None,
             verb: None,
             drill: None,
+            more: Vec::new(),
         }
     }
 
@@ -190,7 +204,8 @@ impl ResultItem {
 
     /// Whether Tab can open a list for this result.
     pub fn has_more(&self) -> bool {
-        self.drill.is_some()
+        !self.more.is_empty()
+            || self.drill.is_some()
             || matches!(
                 self.action,
                 Action::Surface(_) | Action::Launch { .. } | Action::Command(Command::FocusWindow(_))
@@ -201,6 +216,9 @@ impl ResultItem {
 
     /// The list Tab opens: the result's actions. Empty if it has none.
     pub fn actions(&self) -> Vec<ResultItem> {
+        if !self.more.is_empty() {
+            return self.more.clone();
+        }
         let mut actions = Vec::new();
         let item = |title: &str, action: Action| ResultItem::new(self.kind, title, self.title.clone(), action);
         match &self.action {
@@ -860,6 +878,31 @@ fn url_encode(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_plugin_rows_extra_actions_are_its_tab_list() {
+        let plugin = crate::plugins::Id::parse("notes@wisp").unwrap();
+        let open = |action, after| Action::Plugin {
+            plugin,
+            query: wisp_plugin_api::Number::MIN,
+            action,
+            after,
+        };
+        let mut row = ResultItem::new(Kind::Plugin, "buy milk", "Copy", open(1, PluginAfter::Close));
+        assert!(!row.has_more());
+        row.more = vec![
+            ResultItem::new(
+                Kind::Plugin,
+                "Edit",
+                "buy milk",
+                open(2, PluginAfter::Fill("buy milk".into())),
+            ),
+            ResultItem::new(Kind::Plugin, "Delete", "buy milk", open(3, PluginAfter::Stay)),
+        ];
+        assert!(row.has_more());
+        let titles: Vec<_> = row.actions().into_iter().map(|action| action.title).collect();
+        assert_eq!(titles, ["Edit", "Delete"]);
+    }
 
     #[test]
     fn apps_show_a_short_place() {

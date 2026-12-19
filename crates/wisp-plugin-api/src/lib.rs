@@ -49,6 +49,9 @@ pub type QueryText = Text<MAX_QUERY, true>;
 pub const MAX_LAUNCHER_ITEMS: usize = 8;
 pub const MAX_LAUNCHER_TITLE: usize = 80;
 pub const MAX_LAUNCHER_SUBTITLE: usize = 120;
+/// Extra actions a launcher row lists when the user presses Tab.
+pub const MAX_ITEM_ACTIONS: usize = 3;
+pub const MAX_ACTION_LABEL: usize = 32;
 /// The longest side of a card's image, in pixels.
 pub const MAX_ART_SIDE: usize = 64;
 const ART_BYTES: usize = MAX_ART_SIDE * MAX_ART_SIDE * 3;
@@ -985,7 +988,12 @@ pub struct LauncherItem {
     pub title: Text<MAX_LAUNCHER_TITLE>,
     pub subtitle: Option<Text<MAX_LAUNCHER_SUBTITLE>>,
     pub icon: Option<Icon>,
+    /// Sent back with OpenResult on Enter or click; the launcher then closes.
     pub action: u16,
+    /// Listed when the user presses Tab on the row.
+    pub more: List<ItemAction, MAX_ITEM_ACTIONS>,
+    /// The text an action with [`Then::Fill`] puts after the keyword.
+    pub fill: Option<QueryText>,
 }
 
 impl LauncherItem {
@@ -995,8 +1003,49 @@ impl LauncherItem {
             subtitle: None,
             icon: None,
             action,
+            more: List::default(),
+            fill: None,
         }
     }
+
+    /// Whether the row is well formed: an action that fills the launcher
+    /// needs text to fill it with.
+    pub fn valid(&self) -> bool {
+        self.fill.is_some() || !self.more.iter().any(|more| more.then == Then::Fill)
+    }
+}
+
+/// One of a launcher row's extra actions, sent back with OpenResult.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ItemAction {
+    pub label: Text<MAX_ACTION_LABEL>,
+    pub action: u16,
+    pub then: Then,
+}
+
+impl Default for ItemAction {
+    fn default() -> Self {
+        // Only fills unused list slots; the placeholder is never encoded.
+        Self {
+            label: Text::new("?").expect("valid placeholder"),
+            action: 0,
+            then: Then::Close,
+        }
+    }
+}
+
+/// What the launcher does after sending an extra action to the plugin.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Then {
+    /// Closes, as Enter does.
+    #[default]
+    Close,
+    /// Stays open in keyword mode and asks the plugin again, so its rows
+    /// show the change.
+    Stay,
+    /// Stays open and replaces the text after the keyword with the row's
+    /// `fill`, ready to edit.
+    Fill,
 }
 
 impl Default for LauncherItem {

@@ -135,7 +135,17 @@ pub fn launcher() -> Vec<crate::search::ResultItem> {
     ]
     .into_iter()
     .map(|(title, subtitle, glyph, action)| {
-        let mut item = ResultItem::new(Kind::Plugin, title, subtitle, Action::Plugin { plugin, query, action });
+        let mut item = ResultItem::new(
+            Kind::Plugin,
+            title,
+            subtitle,
+            Action::Plugin {
+                plugin,
+                query,
+                action,
+                after: crate::search::PluginAfter::Close,
+            },
+        );
         item.glyph = Some(glyph);
         item
     })
