@@ -2347,6 +2347,20 @@ impl Launcher {
         self.finish_results_update(anchor.as_ref(), height_before);
     }
 
+    /// The bytes of `keyword ` shown as the chip while a plugin is addressed.
+    /// The editor keeps them, but the caret never enters them, so Backspace
+    /// at the start of the shown text removes the chip.
+    fn keyword_prefix(&self) -> usize {
+        if self.scope.is_some() || self.surface.is_some() {
+            return 0;
+        }
+        let text = self.editor.text();
+        match keyword::find(text, &self.launcher_plugins) {
+            Some((_, keyword::Query::Scoped(suffix))) => text.len() - suffix.len(),
+            _ => 0,
+        }
+    }
+
     fn keyword_mode(&self) -> Option<&KeywordMode> {
         self.plugin_query.as_ref()?.keyword.as_ref()
     }
@@ -3510,6 +3524,7 @@ impl Launcher {
             }
             _ => return false,
         }
+        self.editor.keep_after(self.keyword_prefix());
         if edited {
             self.armed = None;
             self.leave_preview(true);
@@ -3563,6 +3578,7 @@ impl Launcher {
         if let Some(ch) = self.editor.decode_utf16(unit)
             && self.insert_query_text(ch.encode_utf8(&mut [0; 4]))
         {
+            self.editor.keep_after(self.keyword_prefix());
             self.armed = None;
             self.leave_preview(true);
             self.update_results();
@@ -3706,26 +3722,31 @@ impl Launcher {
                 (self.launcher_width, height)
             });
         let edge = self.dock_edge();
-        let text = self.editor.text();
+        // In keyword mode the chip stands for `keyword `, so only the rest shows.
+        let prefix = self.keyword_prefix();
+        let full = self.editor.text();
+        let text = &full[prefix..];
         let frame = Frame {
             palette: &self.palette,
             width: self.launcher_width,
             text,
-            caret: util::utf16_offset(text, self.editor.caret()),
-            anchor: util::utf16_offset(text, self.editor.anchor()),
+            caret: util::utf16_offset(text, self.editor.caret().saturating_sub(prefix)),
+            anchor: util::utf16_offset(text, self.editor.anchor().saturating_sub(prefix)),
             caret_visible: self.caret_visible,
             placeholder: if self.scope.is_some() || self.surface.is_some() {
                 "Filter"
+            } else if prefix > 0 {
+                ""
             } else {
                 PLACEHOLDER
             },
             chip: match (&self.scope, &self.surface) {
                 (_, Some(open)) => self.surfaces.specs.get(open.index).map(|spec| spec.title.as_str()),
                 (Some(scope), None) => Some(scope.title.as_str()),
-                (None, None) => keyword::find(text, &self.launcher_plugins).and_then(|(provider, query)| match query {
-                    keyword::Query::Bare => None,
-                    keyword::Query::Scoped(_) => Some(provider.name.as_str()),
-                }),
+                (None, None) if prefix > 0 => {
+                    keyword::find(full, &self.launcher_plugins).map(|(provider, _)| provider.name.as_str())
+                }
+                (None, None) => None,
             },
             results: &self.results,
             selected: self.selected,

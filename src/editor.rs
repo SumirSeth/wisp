@@ -40,6 +40,13 @@ impl Editor {
         &self.text[self.selection()]
     }
 
+    /// Keeps the caret and the selection at or after byte `start`.
+    pub fn keep_after(&mut self, start: usize) {
+        let start = start.min(self.text.len());
+        self.caret = self.caret.max(start);
+        self.anchor = self.anchor.max(start);
+    }
+
     pub fn select_all(&mut self) {
         self.anchor = 0;
         self.caret = self.text.len();
@@ -231,6 +238,24 @@ impl Editor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keep_after_holds_the_caret_out_of_a_folded_keyword() {
+        let mut editor = Editor::default();
+        editor.set_text("note buy milk");
+        editor.home(false);
+        editor.keep_after(5);
+        assert_eq!((editor.caret(), editor.anchor()), (5, 5));
+        editor.select_all();
+        editor.keep_after(5);
+        assert_eq!(editor.selected_text(), "buy milk");
+        editor.insert("");
+        assert_eq!(editor.text(), "note ");
+        // Backspace at the start of the shown text removes the space, which
+        // leaves keyword mode and so removes the chip.
+        assert!(editor.backspace(false));
+        assert_eq!(editor.text(), "note");
+    }
 
     fn typed(s: &str) -> Editor {
         let mut e = Editor::default();
