@@ -77,7 +77,7 @@ const LAUNCHER: usize = 2;
 const ABOUT: usize = 3;
 const WELCOME: usize = 4;
 const DOCK: usize = 5;
-const PLUGINS: usize = 6;
+pub(crate) const PLUGINS: usize = 6;
 const PAGES: [(usize, &str); 6] = [
     (GENERAL, "general"),
     (DOCK, "dock"),

@@ -330,15 +330,18 @@ enum AfterMenu {
         crate::plugins::Revision,
         wisp_plugin_api::Action,
     ),
+    /// The host's own menu item, which opens Settings on its Plugins page.
+    OpenPlugins,
 }
 
 impl Outside {
     fn run(self, hwnd: HWND) -> Option<AfterMenu> {
         match self {
             Outside::AppMenu(menu) => (*menu).track(hwnd),
-            Outside::PluginMenu(id, revision, items) => {
-                items.track(hwnd).map(|action| AfterMenu::Plugin(id, revision, action))
-            }
+            Outside::PluginMenu(id, revision, items) => items.track(hwnd).map(|choice| match choice {
+                menu::PluginMenuChoice::Plugin(action) => AfterMenu::Plugin(id, revision, action),
+                menu::PluginMenuChoice::OpenPlugins => AfterMenu::OpenPlugins,
+            }),
             Outside::Chevron { owner } => {
                 chevron_track(hwnd, owner);
                 None
@@ -791,6 +794,11 @@ impl StateCell {
                 Some(AfterMenu::Plugin(id, revision, action)) => {
                     if let Some(host) = s.plugins.menu(*id, *revision, *action) {
                         s.host_action(*id, host);
+                    }
+                }
+                Some(AfterMenu::OpenPlugins) => {
+                    if let Err(error) = crate::launch::settings_page(crate::native_settings::PLUGINS) {
+                        crate::tray::notify(s.owner, "Could not open Settings", &error.message(), true);
                     }
                 }
                 _ => {}
@@ -5230,16 +5238,9 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
                         ContextHit::Part(logic::Part::Clock) => None,
                         ContextHit::Part(logic::Part::Plugin(id, _)) => {
                             s.acknowledge_plugin(id);
-                            s.plugins
-                                .view(id)
-                                .filter(|view| !view.body.menu.is_empty())
-                                .map(|view| {
-                                    Outside::PluginMenu(
-                                        id,
-                                        view.revision,
-                                        menu::PluginMenu::new(&s, id, &view.body.menu),
-                                    )
-                                })
+                            s.plugins.view(id).map(|view| {
+                                Outside::PluginMenu(id, view.revision, menu::PluginMenu::new(&s, id, &view.body.menu))
+                            })
                         }
                     };
                     s.finish_attention_scroll();

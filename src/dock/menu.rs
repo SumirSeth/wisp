@@ -56,6 +56,14 @@ pub(super) struct PluginMenu {
     dpi: u32,
 }
 
+/// What a plugin menu offers: the plugin's own action, or the host's item that
+/// opens Settings. The host item never reaches the plugin.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum PluginMenuChoice {
+    Plugin(wisp_plugin_api::Action),
+    OpenPlugins,
+}
+
 enum MenuIcon {
     Registered(std::sync::Arc<crate::plugins::Bitmap>),
     App(std::sync::Arc<crate::indexer::IconPixels>),
@@ -101,7 +109,28 @@ impl PluginMenu {
         }
     }
 
-    pub(super) fn track(self, hwnd: HWND) -> Option<wisp_plugin_api::Action> {
+    /// The command the host's Settings item carries: it follows the plugin's
+    /// own rows, whether or not the plugin has any.
+    fn host_command(items: &[wisp_plugin_api::MenuItem]) -> usize {
+        items.len() + 1
+    }
+
+    /// What a picked command means. The host item maps to Settings, never to
+    /// a plugin action.
+    fn choice(items: &[wisp_plugin_api::MenuItem], picked: usize) -> Option<PluginMenuChoice> {
+        if picked == 0 {
+            return None;
+        }
+        if picked == Self::host_command(items) {
+            return Some(PluginMenuChoice::OpenPlugins);
+        }
+        items
+            .get(picked - 1)
+            .and_then(wisp_plugin_api::MenuItem::action)
+            .map(PluginMenuChoice::Plugin)
+    }
+
+    pub(super) fn track(self, hwnd: HWND) -> Option<PluginMenuChoice> {
         use windows::Win32::Graphics::Gdi::{COLOR_GRAYTEXT, COLOR_MENUTEXT, DeleteObject, GetSysColor};
         use wisp_plugin_api::{Icon, MenuItem};
         unsafe {
@@ -162,6 +191,22 @@ impl PluginMenu {
                     return None;
                 }
             }
+            // The host's item ends the menu. It is added here, never sent to
+            // the plugin as a menu action.
+            let mut appended: windows::core::Result<()> = Ok(());
+            if !self.items.is_empty() {
+                appended = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+            }
+            if appended.is_ok() {
+                appended = AppendMenuW(menu, MF_STRING, Self::host_command(&self.items), w!("Open plugins"));
+            }
+            if appended.is_err() {
+                let _ = DestroyMenu(menu);
+                for (_, bitmap) in bitmaps {
+                    let _ = DeleteObject(bitmap.into());
+                }
+                return None;
+            }
             for &(command, bitmap) in &bitmaps {
                 let info = MENUITEMINFOW {
                     cbSize: size_of::<MENUITEMINFOW>() as u32,
@@ -175,7 +220,7 @@ impl PluginMenu {
             for (_, bitmap) in bitmaps {
                 let _ = DeleteObject(bitmap.into());
             }
-            self.items.get(picked.checked_sub(1)?).and_then(MenuItem::action)
+            Self::choice(&self.items, picked)
         }
     }
 }
@@ -615,5 +660,21 @@ mod tests {
             assert_eq!(context_hit(None, Some(part)), ContextHit::Part(part));
             assert_eq!(context_hit(Some(1), Some(part)), ContextHit::App(1));
         }
+    }
+
+    #[test]
+    fn a_plugin_menu_ends_with_the_hosts_open_plugins_item() {
+        use wisp_plugin_api::{Action, MenuItem, Text};
+
+        let items = [MenuItem::new(Text::new("Do").expect("valid label"), Action::Plugin(1))];
+        let host = PluginMenu::host_command(&items);
+        assert_eq!(host, 2);
+        assert_eq!(
+            PluginMenu::choice(&items, 1),
+            Some(PluginMenuChoice::Plugin(Action::Plugin(1)))
+        );
+        assert_eq!(PluginMenu::choice(&items, host), Some(PluginMenuChoice::OpenPlugins));
+        // An empty plugin menu still offers the host's item.
+        assert_eq!(PluginMenu::choice(&[], 1), Some(PluginMenuChoice::OpenPlugins));
     }
 }

@@ -105,6 +105,11 @@ pub fn update_settings() -> Result<()> {
     post_settings(crate::native_settings::GENERAL)
 }
 
+/// Opens Settings on `page`, a number from `native_settings`.
+pub fn settings_page(page: usize) -> Result<()> {
+    post_settings(page)
+}
+
 /// Asks the launcher's window to open Settings, through its deferred window
 /// message. `page` is the number `native_settings::open` reads. Does nothing
 /// if the launcher's window is gone.
