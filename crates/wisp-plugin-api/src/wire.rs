@@ -1506,8 +1506,9 @@ mod proofs {
             written: 0,
         };
         output.graph(&graph).ok().unwrap();
-        assert!(output.written == 4);
-        let mut input = Input(&bytes[..output.written]);
+        let written = output.written;
+        assert!(written == 4);
+        let mut input = Input(&bytes[..written]);
         let decoded = input.graph().ok().unwrap();
         assert!(decoded.samples() == graph.samples() && input.0.is_empty());
     }
@@ -1880,7 +1881,7 @@ mod proofs {
         let written = output.written;
         let mut input = Input(&bytes[..written]);
         let decoded = input.button().ok().unwrap();
-        let graph = decoded.graph.ok().unwrap();
+        let graph = decoded.graph.unwrap();
         assert!(graph.samples().len() == 3 && graph.samples()[1] == middle);
         assert!(matches!(decoded.icon, Icon::Music) && decoded.action.is_none() && input.0.is_empty());
     }
