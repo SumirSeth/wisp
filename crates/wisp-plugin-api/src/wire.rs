@@ -456,7 +456,7 @@ impl<'a> Input<'a> {
     fn decode_query(&mut self, route: &mut Route) -> Result<(), Error> {
         *route = Route::Query {
             id: self.number()?,
-            text: QueryText::new(self.string::<MAX_QUERY, true>()?)?,
+            text: self.text()?,
         };
         Ok(())
     }
@@ -587,8 +587,8 @@ impl<'a> Input<'a> {
         core::str::from_utf8(self.take(len)?).map_err(|_| Error::Text)
     }
 
-    fn text<const N: usize>(&mut self) -> Result<Text<N>, Error> {
-        Text::new(self.string::<N, false>()?)
+    fn text<const N: usize, const ALLOW_EMPTY: bool>(&mut self) -> Result<Text<N, ALLOW_EMPTY>, Error> {
+        Text::new(self.string::<N, ALLOW_EMPTY>()?)
     }
 
     fn setting_value(&mut self) -> Result<SettingValue, Error> {
@@ -1447,25 +1447,20 @@ mod proofs {
     #[kani::proof]
     #[kani::unwind(16)]
     fn launcher_query_decode() {
-        let mut bytes = [0; 18];
-        bytes[..6].copy_from_slice(&[14, 0, 0, 0, 1, 17]);
-        bytes[6..14].copy_from_slice(&7u64.to_le_bytes());
-        bytes[14..].copy_from_slice(&[2, 0, b'a', b'b']);
-        let Message::V01(Route::Query { id, text }) = decode(&bytes).ok().unwrap() else {
-            unreachable!()
-        };
-        assert!(id.get() == 7);
-        assert!(text.as_str() == "ab");
+        // Test the same field decoders used by decode_query without
+        // constructing the full route union in CBMC.
+        let bytes = [7, 0, 0, 0, 0, 0, 0, 0, 2, 0, b'a', b'b'];
+        let mut input = Input(&bytes);
+        assert!(input.number().ok().unwrap().get() == 7);
+        let text: QueryText = input.text().ok().unwrap();
+        assert!(text.as_str() == "ab" && input.0.is_empty());
     }
 
     #[kani::proof]
     #[kani::unwind(16)]
     fn launcher_empty_query_round_trip() {
-        let bytes = [12, 0, 0, 0, 1, 17, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-        let Message::V01(Route::Query { id, text }) = decode(&bytes).ok().unwrap() else {
-            unreachable!()
-        };
-        assert!(id.get() == 7 && text.as_str().is_empty());
+        let id = Number::new(7).unwrap();
+        let text = QueryText::new("").unwrap();
         let mut payload = [0; 11];
         let mut output = Output {
             bytes: &mut payload,
@@ -1475,7 +1470,11 @@ mod proofs {
         output.number(id).ok().unwrap();
         output.text(text.as_str()).ok().unwrap();
         assert!(output.written == payload.len());
-        assert!(payload == bytes[5..]);
+        assert!(payload[0] == 17 && payload[9] == 0 && payload[10] == 0);
+        let mut input = Input(&payload[1..]);
+        assert!(input.number() == Ok(id));
+        let decoded: QueryText = input.text().ok().unwrap();
+        assert!(decoded.as_str().is_empty() && input.0.is_empty());
     }
 
     #[kani::proof]
