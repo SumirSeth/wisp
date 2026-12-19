@@ -271,7 +271,15 @@ pub(super) fn uninstall(id: Id, data: &Path) -> Result<(), String> {
             let _root_guard = open_plugins_root(&root, FILE_SHARE_READ.0)?;
             remove_package(&root, id, &package)
         })
-        .map_err(|error| format!("Could not remove {}: {error}", id.as_str()))
+        .map_err(|error| format!("Could not remove {}: {error}", id.as_str()))?;
+
+        // Keep the worker stopped until both directories have been handled.
+        let storage = root.with_file_name(manifest::PLUGIN_DATA);
+        let _ = retry_sharing(|| {
+            let _storage_guard = open_plugins_root(&storage, FILE_SHARE_READ.0)?;
+            remove_package(&storage, id, &storage.join(id.as_str()))
+        });
+        Ok(())
     })
 }
 
@@ -354,13 +362,27 @@ fn can_traverse(entry: &fs::File) -> io::Result<bool> {
 }
 
 fn remove_entry(path: &Path, entry: fs::File) -> io::Result<()> {
-    if can_traverse(&entry)? {
-        for child in fs::read_dir(path)? {
+    if !can_traverse(&entry)? {
+        return delete_entry(&entry);
+    }
+    // Plugin data can be deeply nested. Keep ancestors pinned while walking
+    // the tree without putting one call frame per directory on the stack.
+    let mut directories = vec![(entry, fs::read_dir(path)?)];
+    while let Some((_, children)) = directories.last_mut() {
+        if let Some(child) = children.next() {
             let path = child?.path();
-            remove_entry(&path, open_for_removal(&path)?)?;
+            let entry = open_for_removal(&path)?;
+            if can_traverse(&entry)? {
+                directories.push((entry, fs::read_dir(path)?));
+            } else {
+                delete_entry(&entry)?;
+            }
+        } else if let Some((directory, children)) = directories.pop() {
+            drop(children);
+            delete_entry(&directory)?;
         }
     }
-    delete_entry(&entry)
+    Ok(())
 }
 
 fn delete_entry(entry: &fs::File) -> io::Result<()> {

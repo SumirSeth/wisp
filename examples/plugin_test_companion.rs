@@ -14,12 +14,19 @@ use wisp_plugin_api::{
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args_os().skip(1);
-    let (Some(flag), Some(name), None) = (args.next(), args.next(), args.next()) else {
-        return Err("test fixture expects --pipe".into());
+    let (Some(pipe_flag), Some(name), Some(data_flag), Some(data), None) =
+        (args.next(), args.next(), args.next(), args.next(), args.next())
+    else {
+        return Err("test fixture expects --pipe and --data".into());
     };
-    if flag != "--pipe" || !name.to_string_lossy().starts_with(r"\\.\pipe\wisp-plugin-") {
+    if pipe_flag != "--pipe" || !name.to_string_lossy().starts_with(r"\\.\pipe\wisp-plugin-") {
         return Err("test fixture expects a local Wisp pipe".into());
     }
+    let data = std::path::PathBuf::from(data);
+    if data_flag != "--data" || !data.is_absolute() || !data.is_dir() {
+        return Err("test fixture expects an absolute plugin data directory".into());
+    }
+    std::fs::write(data.join("fixture.txt"), "plugin data")?;
     let mut pipe = OpenOptions::new()
         .read(true)
         .write(true)

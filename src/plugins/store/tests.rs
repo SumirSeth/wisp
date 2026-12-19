@@ -478,6 +478,10 @@ fn update_keeps_config_and_replaces_the_complete_package_after_verification() {
     let config = b"[plugins]\n'media@wisp' = false\n[plugin-settings.'media@wisp']\nshow = true\n";
     fs::write(data.path().join("config.toml"), config).unwrap();
     let listing = install_listing(MANIFEST);
+    let note = manifest::create_plugin_data(data.path(), listing.id)
+        .unwrap()
+        .join("note.txt");
+    fs::write(&note, "keep this note").unwrap();
 
     let error = package::update_with(&listing, data.path(), |url, _| {
         if url.ends_with("plugin.toml") {
@@ -500,6 +504,7 @@ fn update_keeps_config_and_replaces_the_complete_package_after_verification() {
     assert_eq!(fs::read(installed.join("asset.dat")).unwrap(), ASSET);
     assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
     assert_eq!(fs::read(data.path().join("config.toml")).unwrap(), config);
+    assert_eq!(fs::read_to_string(note).unwrap(), "keep this note");
 }
 
 pub(in crate::plugins) fn update_running_fixture(
@@ -542,6 +547,47 @@ fn junction(link: &Path, target: &Path) {
         .output()
         .unwrap();
     assert!(output.status.success(), "{output:?}");
+}
+
+#[test]
+fn plugin_data_rejects_junctions_at_both_levels() {
+    let data = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let id = Id::parse(ID).unwrap();
+    let storage = data.path().join(manifest::PLUGIN_DATA);
+    junction(&storage, outside.path());
+    assert!(manifest::create_plugin_data(data.path(), id).is_err());
+    assert!(!outside.path().join(ID).exists());
+
+    fs::remove_dir(&storage).unwrap();
+    fs::create_dir(&storage).unwrap();
+    junction(&storage.join(ID), outside.path());
+    assert!(manifest::create_plugin_data(data.path(), id).is_err());
+}
+
+#[test]
+fn uninstall_removes_plugin_data_without_following_junctions() {
+    let data = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let listing = install_listing(MANIFEST);
+    install_fake(&listing, data.path(), MANIFEST, ASSET).unwrap();
+    let storage = manifest::create_plugin_data(data.path(), listing.id).unwrap();
+    assert_eq!(
+        storage,
+        fs::canonicalize(data.path())
+            .unwrap()
+            .join(manifest::PLUGIN_DATA)
+            .join(ID)
+    );
+    fs::write(storage.join("notes.txt"), "my notes").unwrap();
+    let other = manifest::create_plugin_data(data.path(), Id::parse("other@wisp").unwrap()).unwrap();
+    let sentinel = outside.path().join("keep.txt");
+    fs::write(&sentinel, "keep").unwrap();
+    junction(&storage.join("outside"), outside.path());
+    uninstall(listing.id, data.path()).unwrap();
+    assert!(!storage.exists());
+    assert!(other.is_dir());
+    assert_eq!(fs::read_to_string(sentinel).unwrap(), "keep");
 }
 
 #[test]

@@ -249,7 +249,7 @@ impl Worker {
                                 .collect();
                             mailbox.sections(keys);
                             mailbox.set_name(&package.name);
-                            supervise(&package.path, id, &mailbox, &control, &receiver, &package, retry);
+                            supervise(&data, id, &mailbox, &control, &receiver, &package, retry);
                         }
                         Ok::<(), String>(())
                     };
@@ -385,7 +385,7 @@ fn receive(input: &Receiver<Event>, stopping: impl Fn() -> bool, deadline: Optio
 }
 
 fn supervise(
-    exe: &Path,
+    data: &Path,
     id: Id,
     mailbox: &Mailbox,
     control: &Control,
@@ -403,7 +403,7 @@ fn supervise(
         }
         let started = Instant::now();
         mailbox.starting();
-        if let Err(error) = run(exe, id, mailbox, control, input, package, epoch)
+        if let Err(error) = run(data, id, mailbox, control, input, package, epoch)
             && !control.stopping.is_set()
         {
             mailbox.fail(error.kind());
@@ -426,7 +426,7 @@ fn supervise(
 }
 
 fn run(
-    exe: &Path,
+    data: &Path,
     id: Id,
     mailbox: &Mailbox,
     control: &Control,
@@ -435,7 +435,8 @@ fn run(
     epoch: u64,
 ) -> io::Result<()> {
     let started = Instant::now();
-    let (process, pipe) = Process::start(exe, STARTUP, &control.stopping)?;
+    let data = manifest::create_plugin_data(data, id).map_err(io::Error::other)?;
+    let (process, pipe) = Process::start(&package.path, &data, STARTUP, &control.stopping)?;
     if control.stopping.is_set() {
         return Err(io::ErrorKind::Interrupted.into());
     }

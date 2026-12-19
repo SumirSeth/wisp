@@ -414,12 +414,31 @@ pub(super) fn executable(plugins: &Path, id: Id) -> Result<Executable, String> {
 
 pub(crate) fn create_plugins_dir(data: &Path) -> Result<PathBuf, String> {
     fs::create_dir_all(data).map_err(|error| error.to_string())?;
-    match fs::create_dir(data.join("plugins")) {
+    let root = fs::canonicalize(data).map_err(|error| error.to_string())?;
+    create_child_dir(&root, "plugins")
+}
+
+pub(super) const PLUGIN_DATA: &str = "plugin-data";
+
+pub(super) fn create_plugin_data(data: &Path, id: Id) -> Result<PathBuf, String> {
+    let root = fs::canonicalize(data).map_err(|error| error.to_string())?;
+    let plugins = create_child_dir(&root, PLUGIN_DATA)?;
+    let folder = create_child_dir(&plugins, id.as_str())?;
+    // Phase 3 AppContainer sandboxing will grant the plugin access to this folder.
+    let canonical = fs::canonicalize(&folder).map_err(|error| error.to_string())?;
+    if canonical != folder {
+        return Err(format!("invalid plugin data path: {}", folder.display()));
+    }
+    Ok(canonical)
+}
+
+fn create_child_dir(parent: &Path, name: &str) -> Result<PathBuf, String> {
+    match fs::create_dir(parent.join(name)) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
         Err(error) => return Err(error.to_string()),
     }
-    plugins_dir(data)
+    child(parent, name, true)
 }
 
 pub(crate) struct InstalledPackage {

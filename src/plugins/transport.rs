@@ -101,9 +101,9 @@ pub(super) struct Process {
 }
 
 impl Process {
-    /// Starts `exe` with `--pipe <name>`, in the executable's directory and
+    /// Starts `exe` with `--pipe <name> --data <path>`, in the executable's directory and
     /// without a console, and waits up to `timeout` for it to connect.
-    pub(super) fn start(exe: &Path, timeout: Duration, stop: &Stop) -> io::Result<(Process, Pipe)> {
+    pub(super) fn start(exe: &Path, data: &Path, timeout: Duration, stop: &Stop) -> io::Result<(Process, Pipe)> {
         if stop.is_set() {
             return Err(io::ErrorKind::Interrupted.into());
         }
@@ -138,7 +138,7 @@ impl Process {
         let job = unsafe { Owned::new(job) };
         limit_job(*job)?;
 
-        let (process, thread, pid) = spawn(&exe, &name)?;
+        let (process, thread, pid) = spawn(&exe, &name, data)?;
         if let Err(error) = unsafe { AssignProcessToJobObject(*job, *process) } {
             unsafe {
                 let _ = TerminateProcess(*process, 1);
@@ -449,19 +449,21 @@ fn limit_job(job: HANDLE) -> io::Result<()> {
     .map_err(io::Error::from)
 }
 
-/// Creates the executable suspended, with `--pipe <name>` and its own
-/// directory as the working directory.
-fn spawn(exe: &Path, name: &str) -> io::Result<(Owned<HANDLE>, Owned<HANDLE>, u32)> {
+/// Creates the executable suspended, passing the pipe and data paths.
+/// The package directory is the working directory.
+fn spawn(exe: &Path, name: &str, data: &Path) -> io::Result<(Owned<HANDLE>, Owned<HANDLE>, u32)> {
     let parent = exe
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let mut command = Vec::with_capacity(exe.as_os_str().len() + name.len() + 16);
+    let mut command = Vec::with_capacity(exe.as_os_str().len() + name.len() + data.as_os_str().len() + 24);
     command.push(b'"' as u16);
     command.extend(exe.as_os_str().encode_wide());
     command.push(b'"' as u16);
     command.extend(" --pipe \"".encode_utf16());
     command.extend(name.encode_utf16());
+    command.extend("\" --data \"".encode_utf16());
+    command.extend(data.as_os_str().encode_wide());
     command.push(b'"' as u16);
     command.push(0);
     let startup = STARTUPINFOW {

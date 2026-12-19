@@ -34,7 +34,7 @@ impl Drop for PluginThread {
 
 fn package(id: &str, executable_var: &str) -> (TempDir, Id) {
     let exe = PathBuf::from(std::env::var_os(executable_var).expect(executable_var));
-    let root = tempfile::tempdir().unwrap();
+    let root = tempfile::Builder::new().prefix("plugin data ").tempdir().unwrap();
     let package = root.path().join("plugins").join(id);
     std::fs::create_dir_all(&package).unwrap();
     std::fs::copy(exe, package.join("companion.exe")).unwrap();
@@ -298,7 +298,7 @@ fn windows_queued_shortcut_survives_request_timeout() {
 
 #[test]
 #[ignore = "requires an isolated APPDATA and the built plugin_test_companion example"]
-fn windows_stopping_a_plugin_removes_its_tiles() {
+fn windows_disabling_a_plugin_removes_its_tiles_and_keeps_its_data() {
     let (root, id) = package("fixture@wisp", "WISP_PLUGIN_TEST_FIXTURE");
     let config = BTreeMap::from([(id.as_str().to_owned(), true)]);
     let mut host = Host::default();
@@ -313,6 +313,12 @@ fn windows_stopping_a_plugin_removes_its_tiles() {
         (!host.tiles().is_empty()).then_some(())
     });
     assert_eq!(host.tiles().len(), 1);
+    let saved_file = root
+        .path()
+        .join(manifest::PLUGIN_DATA)
+        .join(id.as_str())
+        .join("fixture.txt");
+    assert_eq!(std::fs::read_to_string(&saved_file).unwrap(), "plugin data");
     host.configure_with(
         &BTreeMap::new(),
         || false,
@@ -323,6 +329,7 @@ fn windows_stopping_a_plugin_removes_its_tiles() {
         host.take_updates(HWND::default());
         host.tiles().is_empty().then_some(())
     });
+    assert_eq!(std::fs::read_to_string(saved_file).unwrap(), "plugin data");
 }
 
 #[test]
