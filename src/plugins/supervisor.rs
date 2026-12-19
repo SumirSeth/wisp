@@ -106,20 +106,38 @@ impl Control {
     /// queue can never leave the companion answering an older one.
     fn query(&self, id: api::Number, text: api::QueryText) {
         let mut work = self.launcher.lock().unwrap();
-        if work.query.as_ref().is_none_or(|(current, ..)| id > *current) {
-            work.query = Some((id, text, Instant::now()));
+        if work.query.as_ref().is_none_or(|query| id > query.id) {
+            work.query = Some(LauncherQuery {
+                id,
+                text,
+                asked: Instant::now(),
+                delivered: false,
+            });
         }
         drop(work);
         let _ = self.events.try_send(Event::ContextChanged);
     }
 
-    /// The query to send to a companion that has sent `sent` so far.
-    fn query_after(&self, sent: Option<api::Number>) -> Option<(api::Number, api::QueryText)> {
-        let work = self.launcher.lock().unwrap();
-        work.query
-            .as_ref()
-            .filter(|(id, _, asked)| sent.is_none_or(|sent| *id > sent) && asked.elapsed() < QUERY_REPLAY)
-            .map(|(id, text, _)| (*id, text.clone()))
+    /// The query to send to a companion that has been sent `sent` so far,
+    /// and whose launcher is on `current`. A queued open of the current query
+    /// goes first, or the newer query would leave it nothing to open.
+    fn query_after(
+        &self,
+        sent: Option<api::Number>,
+        current: Option<api::Number>,
+    ) -> Option<(api::Number, api::QueryText)> {
+        let mut work = self.launcher.lock().unwrap();
+        if current.is_some() && work.open.is_some_and(|(id, _)| Some(id) == current) {
+            return None;
+        }
+        let query = work.query.as_mut()?;
+        // Only a query an earlier companion already had goes stale; one still
+        // waiting for its first companion is sent however long startup took.
+        if sent.is_some_and(|sent| query.id <= sent) || (query.delivered && query.asked.elapsed() >= QUERY_REPLAY) {
+            return None;
+        }
+        query.delivered = true;
+        Some((query.id, query.text.clone()))
     }
 
     /// Waits for any outstanding request instead of being dropped by it.
@@ -128,8 +146,19 @@ impl Control {
         let _ = self.events.try_send(Event::ContextChanged);
     }
 
-    fn take_open(&self) -> Option<(api::Number, u16)> {
-        self.launcher.lock().unwrap().open.take()
+    /// Takes the queued open once `current` is its query. An open of an older
+    /// query than the companion's current one can no longer be honoured.
+    fn take_open(&self, current: Option<api::Number>) -> Option<(api::Number, u16)> {
+        let current = current?;
+        let mut work = self.launcher.lock().unwrap();
+        match work.open {
+            Some((id, _)) if id == current => work.open.take(),
+            Some((id, _)) if id < current => {
+                work.open = None;
+                None
+            }
+            _ => None,
+        }
     }
 }
 
@@ -138,9 +167,17 @@ impl Control {
 struct LauncherWork {
     /// The newest query. Kept across restarts, so a companion that starts or
     /// restarts during a search still answers it.
-    query: Option<(api::Number, api::QueryText, Instant)>,
+    query: Option<LauncherQuery>,
     /// The newest result to open, sent once no other request is outstanding.
     open: Option<(api::Number, u16)>,
+}
+
+struct LauncherQuery {
+    id: api::Number,
+    text: api::QueryText,
+    asked: Instant,
+    /// Sent to some companion already, so a replay may go stale.
+    delivered: bool,
 }
 
 /// A restarted companion is not asked a query older than this.
@@ -623,7 +660,7 @@ impl Connection<'_> {
                     }
                 }
                 if host.ready()
-                    && let Some((id, text)) = self.control.query_after(sent_query)
+                    && let Some((id, text)) = self.control.query_after(sent_query, host.launcher())
                 {
                     sent_query = Some(id);
                     if let Some(message) = host.query(id, text).map_err(io::Error::other)? {
@@ -635,7 +672,7 @@ impl Connection<'_> {
                 // After the query, so a result of the query just sent can open.
                 if host.ready()
                     && host.deadline().is_none()
-                    && let Some((id, action)) = self.control.take_open()
+                    && let Some((id, action)) = self.control.take_open(host.launcher())
                 {
                     let now = tick();
                     let until = now.saturating_add(REQUEST.as_millis() as u64);
@@ -661,7 +698,7 @@ impl Connection<'_> {
                                             "too many launcher results",
                                         ));
                                     }
-                                    self.mailbox.launcher(id, done, &items);
+                                    self.mailbox.launcher(self.epoch, id, done, &items);
                                 }
                                 continue;
                             }
@@ -947,9 +984,171 @@ mod tests {
             assert_eq!(output.queries, [newest]);
             assert_eq!(output.log, ["query", "notice", "open"]);
             // A restarted companion is asked the same query again.
-            assert_eq!(control.query_after(None).map(|(id, _)| id), Some(newest));
-            assert_eq!(control.query_after(Some(newest)), None);
+            assert_eq!(control.query_after(None, None).map(|(id, _)| id), Some(newest));
+            assert_eq!(control.query_after(Some(newest), None), None);
         });
+    }
+
+    #[test]
+    fn a_restart_replaces_launcher_rows_even_when_its_clear_coalesces() {
+        on_plugin_stack(|| {
+            let (events, _input) = mpsc::sync_channel(QUEUE);
+            let mailbox = Arc::new(Mailbox::new(HWND::default()));
+            let id = Id::parse("notes@wisp").unwrap();
+            let mut host = super::super::Host::default();
+            host.workers.insert(
+                id,
+                Worker {
+                    mailbox: mailbox.clone(),
+                    views: BTreeMap::new(),
+                    attention: BTreeSet::new(),
+                    icons: BTreeMap::new(),
+                    keys: Box::default(),
+                    clock: None,
+                    tiles: BTreeMap::new(),
+                    control: Arc::new(Control {
+                        events,
+                        stopping: Stop::new().unwrap(),
+                        settings: Mutex::default(),
+                        environment: Mutex::default(),
+                        shortcut: Mutex::default(),
+                        launcher: Mutex::default(),
+                    }),
+                    thread: None,
+                },
+            );
+            let query = api::Number::new(5).unwrap();
+            let rows = |title| {
+                let mut items = api::LauncherItems::default();
+                items
+                    .push(api::LauncherItem::new(api::Text::new(title).unwrap(), 1))
+                    .unwrap();
+                items
+            };
+            mailbox.launcher(1, query, false, &rows("old"));
+            host.take_updates(HWND::default());
+            // The companion restarts and the new one answers the replayed
+            // query before the host drains the mailbox.
+            mailbox.publish(Update::Clear);
+            mailbox.launcher(2, query, true, &rows("new"));
+            host.take_updates(HWND::default());
+            let results = host.take_launcher_results();
+            assert_eq!(results.len(), 1);
+            let (_, update) = &results[0];
+            assert_eq!((update.epoch, update.done), (2, true));
+            assert_eq!(update.items.len(), 1);
+            assert_eq!(update.items[0].title.as_str(), "new");
+        });
+    }
+
+    #[test]
+    fn a_queued_open_goes_before_a_newer_query() {
+        on_plugin_stack(|| {
+            let (events, input) = mpsc::sync_channel(QUEUE);
+            let control = Control {
+                events,
+                stopping: Stop::new().unwrap(),
+                environment: Mutex::default(),
+                settings: Mutex::default(),
+                shortcut: Mutex::default(),
+                launcher: Mutex::default(),
+            };
+            let mailbox = Mailbox::new(HWND::default());
+            let connection = Connection {
+                mailbox: &mailbox,
+                input: &input,
+                control: &control,
+                settings: &[],
+                section_count: 1,
+                shortcut_count: 0,
+                tile_count: 0,
+                clock_declared: false,
+                connected: &AtomicBool::new(true),
+                epoch: 1,
+            };
+            let received = |route| control.events.send(Event::Received(1, Message::V01(route))).unwrap();
+            received(api::Route::Initialized { id: api::Number::MIN });
+            received(api::Route::DockView {
+                section: api::Section::FIRST,
+                revision: api::Number::MIN,
+                view: None,
+            });
+            control.events.send(Event::NotificationActivate(1, 17)).unwrap();
+            control.query(api::Number::new(1).unwrap(), api::QueryText::new("milk").unwrap());
+
+            struct Output<'a> {
+                control: &'a Control,
+                log: Vec<(&'static str, u64)>,
+            }
+            impl io::Write for Output<'_> {
+                fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                    match api::decode(bytes).unwrap() {
+                        Message::V01(api::Route::Query { id, .. }) => {
+                            self.log.push(("query", id.get()));
+                            if id.get() == 2 {
+                                self.control.events.send(Event::Disconnected(1)).unwrap();
+                            }
+                        }
+                        Message::V01(api::Route::NotificationActivate { id, action: 17 }) => {
+                            self.log.push(("notice", 0));
+                            // Enter on query 1, then a newer query, both
+                            // before the notification's reply.
+                            self.control.open_result(api::Number::new(1).unwrap(), 5);
+                            self.control
+                                .query(api::Number::new(2).unwrap(), api::QueryText::new("tea").unwrap());
+                            let reply = Message::V01(api::Route::NotificationActivated { id, accepted: true });
+                            self.control.events.send(Event::Received(1, reply)).unwrap();
+                        }
+                        Message::V01(api::Route::OpenResult { id, action: 5 }) => {
+                            self.log.push(("open", id.get()));
+                            let reply = Message::V01(api::Route::Activated {
+                                section: api::Section::FIRST,
+                                id,
+                                accepted: true,
+                            });
+                            self.control.events.send(Event::Received(1, reply)).unwrap();
+                        }
+                        Message::V01(api::Route::Initialize { .. }) => {}
+                        other => panic!("unexpected message {other:?}"),
+                    }
+                    Ok(bytes.len())
+                }
+
+                fn flush(&mut self) -> io::Result<()> {
+                    Ok(())
+                }
+            }
+            let mut output = Output {
+                control: &control,
+                log: Vec::new(),
+            };
+            let error = connection
+                .exchange(Id::parse("test@wisp").unwrap(), Instant::now(), STARTUP, &mut output)
+                .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::BrokenPipe, "{:?}", output.log);
+            assert_eq!(output.log, [("query", 1), ("notice", 0), ("open", 1), ("query", 2)]);
+        });
+    }
+
+    #[test]
+    fn a_query_waiting_for_its_first_companion_never_goes_stale() {
+        let (events, _input) = mpsc::sync_channel(QUEUE);
+        let control = Control {
+            events,
+            stopping: Stop::new().unwrap(),
+            environment: Mutex::default(),
+            settings: Mutex::default(),
+            shortcut: Mutex::default(),
+            launcher: Mutex::default(),
+        };
+        let id = api::Number::new(3).unwrap();
+        control.query(id, api::QueryText::new("milk").unwrap());
+        let old = Instant::now().checked_sub(QUERY_REPLAY * 2).unwrap();
+        control.launcher.lock().unwrap().query.as_mut().unwrap().asked = old;
+        // Slow startup: never delivered, so it is still sent.
+        assert_eq!(control.query_after(None, None).map(|(id, _)| id), Some(id));
+        // Delivered once and old: a restarted companion is not asked again.
+        assert_eq!(control.query_after(None, None), None);
     }
 
     #[test]

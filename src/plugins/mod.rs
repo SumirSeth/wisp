@@ -130,6 +130,9 @@ impl Bitmap {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct LauncherUpdate {
     pub id: wisp_plugin_api::Number,
+    /// The companion connection that sent these rows. A restarted companion
+    /// answers a replayed query from scratch, so its rows replace older ones.
+    pub epoch: u64,
     /// An empty initial batch stays distinguishable when later batches coalesce.
     pub first_has_items: bool,
     pub done: bool,
@@ -555,16 +558,17 @@ impl Mailbox {
         );
     }
 
-    fn launcher(&self, id: wisp_plugin_api::Number, done: bool, items: &wisp_plugin_api::LauncherItems) {
+    fn launcher(&self, epoch: u64, id: wisp_plugin_api::Number, done: bool, items: &wisp_plugin_api::LauncherItems) {
         self.change(
             |state| match &mut state.changes.launcher {
-                Some(update) if update.id == id => {
+                Some(update) if update.id == id && update.epoch == epoch => {
                     update.items.extend(items.iter().cloned());
                     update.done |= done;
                 }
                 current => {
                     *current = Some(LauncherUpdate {
                         id,
+                        epoch,
                         first_has_items: !items.is_empty(),
                         done,
                         items: items.to_vec(),
@@ -826,9 +830,12 @@ impl Host {
         let mut launcher = Vec::new();
         for (id, worker) in &mut self.workers {
             let changes = worker.mailbox.take_updates();
+            // A restart's clear and the new companion's first rows can arrive
+            // together: drop the old rows, then keep the new ones.
             if changes.clear {
                 launcher.push((*id, None));
-            } else if let Some(update) = changes.launcher {
+            }
+            if let Some(update) = changes.launcher {
                 launcher.push((*id, Some(update)));
             }
             if changes.clear {
@@ -933,7 +940,9 @@ impl Host {
         for (id, update) in launcher {
             use std::collections::btree_map::Entry;
             match (self.launcher.entry(id), update) {
-                (Entry::Occupied(mut entry), Some(update)) if entry.get().id == update.id => {
+                (Entry::Occupied(mut entry), Some(update))
+                    if entry.get().id == update.id && entry.get().epoch == update.epoch =>
+                {
                     let current = entry.get_mut();
                     current.items.extend(update.items);
                     current.done |= update.done;

@@ -805,6 +805,8 @@ struct PluginQuery {
     asked: std::collections::BTreeSet<crate::plugins::Id>,
     /// Plugins that said they have no more results.
     done: std::collections::BTreeSet<crate::plugins::Id>,
+    /// The companion connection whose rows each plugin's rows came from.
+    epochs: std::collections::BTreeMap<crate::plugins::Id, u64>,
 }
 
 struct KeywordMode {
@@ -2394,6 +2396,7 @@ impl Launcher {
             keyword: mode,
             asked: std::collections::BTreeSet::new(),
             done: std::collections::BTreeSet::new(),
+            epochs: std::collections::BTreeMap::new(),
         });
         if let Some((plugin, text)) = keyword_ask {
             self.ask_plugin(plugin, id, text);
@@ -2418,6 +2421,9 @@ impl Launcher {
             self.launcher_plugins = launcher_plugins;
             // A new provider list needs a fresh query, even for the same text.
             self.clear_plugin_query();
+            if self.visible {
+                self.refresh_results();
+            }
         }
     }
 
@@ -2485,7 +2491,8 @@ impl Launcher {
     /// Takes rows the plugin host has for the current query. Older IDs drop.
     fn drain_plugin_launcher(&mut self) {
         let updates = self.dock.as_mut().map(Dock::take_launcher_results).unwrap_or_default();
-        if updates.is_empty() {
+        // A surface replaced the results; its search is not the plugin's.
+        if updates.is_empty() || self.surface.is_some() {
             return;
         }
         let Some(query) = &self.plugin_query else {
@@ -2499,7 +2506,22 @@ impl Launcher {
         for (plugin, update) in updates {
             // Rows from an older keystroke are stale.
             let query = self.plugin_query.as_mut().expect("current query");
-            if update.id != id || !query.asked.contains(&plugin) || query.done.contains(&plugin) {
+            if update.id != id || !query.asked.contains(&plugin) {
+                continue;
+            }
+            // A restarted companion answers the replayed query from scratch,
+            // so its rows replace the ones its predecessor sent.
+            if query
+                .epochs
+                .insert(plugin, update.epoch)
+                .is_some_and(|old| old != update.epoch)
+            {
+                query.done.remove(&plugin);
+                self.plugin_rows
+                    .retain(|row| !matches!(row.item.action, Action::Plugin { plugin: from, .. } if from == plugin));
+                changed = true;
+            }
+            if query.done.contains(&plugin) {
                 continue;
             }
             if let Some(mode) = &mut query.keyword
@@ -3835,6 +3857,8 @@ impl Launcher {
             _ => None,
         });
         self.leave_scope();
+        // A pending keyword open must not fire into the surface.
+        self.clear_plugin_query();
         let parent = surface::parent_index(&self.surfaces.specs, self.surface.as_ref().map(|s| s.index), index);
         let parent_focus = self
             .surface
@@ -4877,7 +4901,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
         WM_APP_RELOAD => {
             with_launcher(|l| {
                 l.reload_config_if_changed();
-                l.read_update_notice();
+                // Providers first, so a refresh below asks the current ones.
                 if let Some(dock) = &mut l.dock {
                     if wparam.0 == crate::settings_system::PLUGIN_PACKAGES_CHANGED {
                         dock.configure(&dock::DockConfig::from(&l.config));
@@ -4885,6 +4909,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                     dock.reload_pins();
                 }
                 l.sync_launcher_plugins();
+                l.read_update_notice();
             });
         }
         update_notice::MESSAGE => {
