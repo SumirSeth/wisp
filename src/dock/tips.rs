@@ -4,18 +4,19 @@
 use super::*;
 
 impl State {
-    /// Whether a plugin section's card part has a hover card to show.
-    fn plugin_card(&self, id: crate::plugins::SectionKey) -> bool {
+    /// Whether a plugin section's part shows its hover card: the card of a
+    /// section that has one, or any button of a section without one.
+    fn plugin_card(&self, id: crate::plugins::SectionKey, index: u8) -> bool {
         self.plugins
             .view(id)
-            .is_some_and(|view| view.body.card.is_some() && view.body.hover.is_some())
+            .is_some_and(|view| view.body.hover.is_some() && (view.body.card.is_none() || index == 0))
     }
 
     /// The part the current card belongs to, if the tip has one.
     pub(super) fn card_part(&self) -> Option<logic::Part> {
         match self.tip_target {
             Some(tray::Tip::Clock) => Some(logic::Part::Clock),
-            Some(tray::Tip::Plugin(id, 0)) if self.plugin_card(id) => Some(logic::Part::Plugin(id, 0)),
+            Some(tray::Tip::Plugin(id, index)) if self.plugin_card(id, index) => Some(logic::Part::Plugin(id, index)),
             _ => None,
         }
     }
@@ -35,7 +36,7 @@ impl State {
                 let Some(view) = self.plugins.view(id) else {
                     return;
                 };
-                let (Some(dock_card), Some(hover)) = (view.body.card.as_ref(), view.body.hover.as_ref()) else {
+                let Some(hover) = view.body.hover.as_ref() else {
                     return;
                 };
                 let shown = match &self.card {
@@ -47,7 +48,7 @@ impl State {
                     view.revision,
                     view.updated,
                     shown,
-                    dock_card.art.is_some(),
+                    view.body.card.as_ref().is_some_and(|card| card.art.is_some()),
                     hover,
                 ) else {
                     return;
