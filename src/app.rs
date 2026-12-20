@@ -1463,6 +1463,25 @@ impl Launcher {
         }
     }
 
+    /// Follows Windows' animation setting while something runs: when it turns
+    /// off, everything lands at once and asks for no more frames.
+    fn sync_motion(&mut self) {
+        let enabled = !crate::motion::reduced();
+        if enabled == self.animations_enabled {
+            return;
+        }
+        self.animations_enabled = enabled;
+        if enabled {
+            return;
+        }
+        if let Some(open) = &mut self.surface {
+            open.slides = [None; 2];
+        }
+        if self.morph.is_some() {
+            self.step_morph();
+        }
+    }
+
     fn apply_theme(&mut self) {
         let dark = match self.config.theme {
             Theme::Dark => true,
@@ -5320,6 +5339,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
         WM_THEMECHANGED | WM_POWERBROADCAST => {
             with_launcher(|l| {
                 l.apply_theme();
+                l.sync_motion();
                 if let Some(dock) = &l.dock {
                     dock.on_broadcast(msg, wparam);
                 }
@@ -5335,6 +5355,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                 let _ = ReplyMessage(LRESULT(0));
             }
             with_launcher(|l| {
+                l.sync_motion();
                 if let Some(dock) = &l.dock {
                     dock.on_broadcast(msg, wparam);
                 }

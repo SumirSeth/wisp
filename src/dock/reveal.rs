@@ -14,8 +14,9 @@ pub(super) struct Reveal {
     target: f32,
     /// A segment is still being stepped.
     running: bool,
-    /// The alpha last given to the window.
+    /// The alpha last given to the window, and whether it is layered now.
     alpha: u8,
+    layered: bool,
     /// The popup's rest position, edge and size owner.
     rest: Option<(i32, i32, logic::Edge)>,
 }
@@ -27,6 +28,7 @@ impl Default for Reveal {
             target: 0.0,
             running: false,
             alpha: 255,
+            layered: false,
             rest: None,
         }
     }
@@ -52,13 +54,6 @@ impl Reveal {
     /// Stops stepping; callers hide or leave the popup.
     pub fn finish(&mut self) {
         self.running = false;
-    }
-
-    /// Forgets the reveal without touching the window, for an instant hide.
-    pub fn clear(&mut self) {
-        self.target = 0.0;
-        self.running = false;
-        self.amount.jump(0.0);
     }
 
     /// Whether the reveal is on its way out.
@@ -102,7 +97,8 @@ impl Reveal {
         self.running = false;
         self.amount.jump(0.0);
         self.alpha = 255;
-        set_alpha(hwnd, 1.0);
+        self.layered = false;
+        clear_alpha(hwnd);
     }
 
     /// Moves the popup to its rest place less the rise left, and sets its
@@ -129,9 +125,18 @@ impl Reveal {
             }
         }
         let alpha = (255.0 * amount.clamp(0.0, 1.0)).round() as u8;
-        if alpha != self.alpha {
+        if self.amount.done(now) {
+            // A shown window draws plainly again. A hidden one keeps its last
+            // alpha until it is hidden and reset, so it never flashes.
+            if self.target == 1.0 {
+                clear_alpha(hwnd);
+                self.alpha = 255;
+                self.layered = false;
+            }
+        } else if alpha != self.alpha || !self.layered {
             set_alpha(hwnd, amount);
             self.alpha = alpha;
+            self.layered = true;
         }
     }
 }
@@ -171,17 +176,17 @@ impl State {
             }
         }
 
-        if self.pill_reveal.active() {
-            self.pill_reveal.apply(self.tip, self.dpi, now);
-            if self.pill_reveal.done(now) {
-                let hiding = self.pill_reveal.hiding();
+        if self.tip_reveal.active() {
+            self.tip_reveal.apply(self.tip, self.dpi, now);
+            if self.tip_reveal.done(now) {
+                let hiding = self.tip_reveal.hiding();
                 if hiding {
                     unsafe {
                         let _ = ShowWindow(self.tip, SW_HIDE);
                     }
-                    self.pill_reveal.reset(self.tip);
+                    self.tip_reveal.reset(self.tip);
                 } else {
-                    self.pill_reveal.finish();
+                    self.tip_reveal.finish();
                 }
             } else {
                 moving = true;
@@ -200,6 +205,17 @@ fn set_alpha(hwnd: HWND, amount: f32) {
         }
         let alpha = (255.0 * amount.clamp(0.0, 1.0)).round() as u8;
         let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA);
+    }
+}
+
+/// Restores full alpha and drops the layered style once a reveal settles.
+fn clear_alpha(hwnd: HWND) {
+    unsafe {
+        let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        if style & WS_EX_LAYERED.0 as isize != 0 {
+            let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style & !(WS_EX_LAYERED.0 as isize));
+        }
     }
 }
 
@@ -255,5 +271,15 @@ mod tests {
         assert!(reveal.done(middle + crate::motion::QUICK));
         reveal.show(middle + crate::motion::QUICK, (0, 0, logic::Edge::Bottom));
         assert!(!reveal.hiding());
+    }
+
+    #[test]
+    fn a_snap_lands_on_the_target_without_frames() {
+        let now = Instant::now();
+        let mut reveal = Reveal::default();
+        reveal.show(now, (0, 0, logic::Edge::Bottom));
+        reveal.snap();
+        assert!(!reveal.active());
+        assert_eq!(reveal.amount(now), 1.0);
     }
 }

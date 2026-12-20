@@ -135,7 +135,7 @@ impl State {
         self.windows_rows.clear();
         self.windows_targets.clear();
         self.windows_aim.clear();
-        self.windows_reveal.clear();
+        self.windows_reveal.reset(self.windows);
         unsafe {
             let _ = KillTimer(Some(self.hwnd), WINDOWS_TIMER);
             let _ = KillTimer(Some(self.hwnd), WINDOWS_HIDE_TIMER);
@@ -272,11 +272,6 @@ impl State {
             self.thumbnails.sync(self.windows, &targets, self.dpi);
         } else {
             self.clear_thumbnails();
-        }
-        // Both modes fade as one popup.
-        unsafe {
-            let style = GetWindowLongPtrW(self.windows, GWL_EXSTYLE);
-            SetWindowLongPtrW(self.windows, GWL_EXSTYLE, style | WS_EX_LAYERED.0 as isize);
         }
         // Keep the first (most recently used) windows. The last place only
         // reports the rest and has no target or hover highlight.

@@ -80,8 +80,22 @@ impl State {
             self.card_aim.record(cursor, now, scale);
         }
         self.card = Some(card);
-        show_popup(self.tip, x, y, width, height);
+        self.show_tip_at(x, y, width, height);
         self.refresh_card_anim();
+    }
+
+    /// Shows the tip popup and starts or continues its reveal.
+    pub(super) fn show_tip_at(&mut self, x: i32, y: i32, width: i32, height: i32) {
+        show_popup(self.tip, x, y, width, height);
+        let now = Instant::now();
+        self.tip_reveal.show(now, (x, y, self.edge));
+        if !self.animations_enabled {
+            self.tip_reveal.snap();
+        }
+        self.tip_reveal.apply(self.tip, self.dpi, now);
+        if self.tip_reveal.active() {
+            self.request_frame();
+        }
     }
 
     /// Starts, restarts or stops the card's animation timer for its current
@@ -178,8 +192,6 @@ impl State {
     }
 
     pub(super) fn hide_tip(&mut self) {
-        // A tooltip or card takes the popup: end any pill reveal plainly.
-        self.pill_reveal.reset(self.tip);
         self.tip_target = None;
         self.card = None;
         self.card_hover = None;
@@ -190,8 +202,24 @@ impl State {
             let _ = KillTimer(Some(self.hwnd), CARD_HIDE_TIMER);
             let _ = KillTimer(Some(self.hwnd), DESKTOP_TIMER);
             let _ = KillTimer(Some(self.hwnd), TIP_TIMER);
+        }
+        let now = Instant::now();
+        let visible = unsafe { IsWindowVisible(self.tip) }.as_bool();
+        if visible && self.tip_reveal.amount(now) > 0.0 {
+            // Fade out over the pixels already drawn: no repaint needed.
+            self.tip_reveal.hide(now);
+            if !self.animations_enabled {
+                self.tip_reveal.snap();
+            }
+            if self.tip_reveal.active() {
+                self.request_frame();
+                return;
+            }
+        }
+        unsafe {
             let _ = ShowWindow(self.tip, SW_HIDE);
         }
+        self.tip_reveal.reset(self.tip);
     }
 
     /// Shows the tooltip above what the pointer rests on.
@@ -311,6 +339,6 @@ impl State {
             self.popup_origin(anchor, width, height, gap, bounds)
         };
         self.tip_text = text;
-        show_popup(self.tip, x, y, width, height);
+        self.show_tip_at(x, y, width, height);
     }
 }

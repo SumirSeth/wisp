@@ -669,7 +669,7 @@ struct State {
     flyout_open: bool,
     flyout_reveal: reveal::Reveal,
     windows_reveal: reveal::Reveal,
-    pill_reveal: reveal::Reveal,
+    tip_reveal: reveal::Reveal,
     flyout_hover: Option<usize>,
     flyout_columns: usize,
     flyout_limit: usize,
@@ -1114,7 +1114,7 @@ impl Dock {
             dodge_windows: false,
             search_button: true,
             suspended: false,
-            animations_enabled: crate::theme::animations_enabled(),
+            animations_enabled: !crate::motion::reduced(),
             held_dpi: None,
             top: 0,
             slide: None,
@@ -1142,7 +1142,7 @@ impl Dock {
             flyout_open: false,
             flyout_reveal: reveal::Reveal::default(),
             windows_reveal: reveal::Reveal::default(),
-            pill_reveal: reveal::Reveal::default(),
+            tip_reveal: reveal::Reveal::default(),
             flyout_hover: None,
             flyout_columns: logic::FLYOUT_COLUMNS,
             flyout_limit: usize::MAX,
@@ -1464,7 +1464,7 @@ impl Dock {
                     || s.attention_pulse
                     || s.flyout_reveal.active()
                     || s.windows_reveal.active()
-                    || s.pill_reveal.active()
+                    || s.tip_reveal.active()
             })
             .unwrap_or(true)
     }
@@ -1962,6 +1962,9 @@ impl Dock {
             s.animate_hover();
             s.hover_part = match hover_part {
                 Some("volume" | "battery" | "status") => Some(logic::Part::Status),
+                // The standalone icons, when the order gives each its own part.
+                Some("icon-sound") => Some(logic::Part::Icon(logic::StatusItem::Sound)),
+                Some("icon-battery") => Some(logic::Part::Icon(logic::StatusItem::Battery)),
                 Some("clock") => Some(logic::Part::Clock),
                 Some("chevron") => Some(logic::Part::Chevron),
                 // "media0" and "media1" hover the still media view's buttons.
@@ -2438,7 +2441,7 @@ impl State {
     /// Rereads whether Windows animates. When that turned off, every
     /// animation under way ends where it was heading.
     fn sync_animations(&mut self) {
-        let enabled = crate::theme::animations_enabled();
+        let enabled = !crate::motion::reduced();
         let previous = std::mem::replace(&mut self.animations_enabled, enabled);
         if previous == enabled {
             return;
@@ -2466,15 +2469,15 @@ impl State {
             } else if !self.thumbnails.is_empty() {
                 self.windows_reveal.apply(self.windows, self.dpi, now);
             }
-            let closing = self.pill_reveal.hiding();
-            self.pill_reveal.snap();
+            let closing = self.tip_reveal.hiding();
+            self.tip_reveal.snap();
             if closing {
                 unsafe {
                     let _ = ShowWindow(self.tip, SW_HIDE);
                 }
-                self.pill_reveal.reset(self.tip);
+                self.tip_reveal.reset(self.tip);
             } else {
-                self.pill_reveal.apply(self.tip, self.dpi, now);
+                self.tip_reveal.apply(self.tip, self.dpi, now);
             }
             self.animate_hover();
             if self.visible && !self.suspended {
@@ -4264,16 +4267,7 @@ impl State {
             }
             ((dock.left + dock.right - width) / 2, dock.top - gap - height)
         };
-        show_popup(self.tip, x, y, width, height);
-        let now = Instant::now();
-        self.pill_reveal.show(now, (x, y, self.edge));
-        if !self.animations_enabled {
-            self.pill_reveal.snap();
-        }
-        self.pill_reveal.apply(self.tip, self.dpi, now);
-        if self.pill_reveal.active() {
-            self.request_frame();
-        }
+        self.show_tip_at(x, y, width, height);
         unsafe {
             let _ = KillTimer(Some(self.hwnd), TIP_TIMER);
             if !self.held {
@@ -5041,14 +5035,16 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
                     let _ = KillTimer(Some(hwnd), DESKTOP_TIMER);
                     if s.desktop_pill.take().is_some() {
                         let now = Instant::now();
-                        s.pill_reveal.hide(now);
+                        s.tip_reveal.hide(now);
                         if !s.animations_enabled {
-                            s.pill_reveal.snap();
+                            s.tip_reveal.snap();
                         }
-                        if s.pill_reveal.active() {
+                        if s.tip_reveal.active() {
                             s.request_frame();
                         } else {
                             let _ = ShowWindow(s.tip, SW_HIDE);
+                            let tip = s.tip;
+                            s.tip_reveal.reset(tip);
                         }
                     }
                     return LRESULT(0);

@@ -890,7 +890,7 @@ impl Renderer {
             let title_y = CARD_PAD + (header_height - text_block) / 2.0;
             unsafe { target.brush.SetColor(&palette.text) };
             if animations_enabled && card.overflow {
-                let offset = marquee_offset(now.saturating_duration_since(card.shown), card.marquee_span());
+                let offset = marquee_offset(crate::motion::since(card.shown, now), card.marquee_span());
                 let clip = rect(text_x, title_y, text_x + text_width, title_y + HOVER_TITLE_H);
                 // The title fades out at an edge it has more text beyond.
                 let fade = marquee_fade(target, text_x, text_width, offset, card.marquee_span());
@@ -991,7 +991,7 @@ impl Renderer {
                         duration_ms,
                         playing,
                     } => {
-                        let elapsed = now.saturating_duration_since(card.updated);
+                        let elapsed = crate::motion::since(card.updated, now);
                         let position = timeline_position(*position_ms, *duration_ms, *playing, elapsed);
                         draw_hover_timeline(
                             target,
@@ -1463,7 +1463,7 @@ impl HoverLayout {
     }
 
     fn timeline_running(&self, now: Instant) -> bool {
-        let elapsed = now.saturating_duration_since(self.updated);
+        let elapsed = crate::motion::since(self.updated, now);
         self.rows.iter().any(|row| match row {
             HoverRowLayout::Timeline {
                 position_ms,
@@ -1483,7 +1483,7 @@ impl HoverLayout {
     pub(super) fn should_redraw(&self, animations_enabled: bool, now: Instant) -> bool {
         let marquee = animations_enabled
             && self.overflow
-            && marquee_moving(now.saturating_duration_since(self.shown), self.marquee_span());
+            && marquee_moving(crate::motion::since(self.shown, now), self.marquee_span());
         let timeline = self.timeline_running(now);
         marquee || timeline
     }
@@ -3167,15 +3167,37 @@ fn draw_status(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
                                 let low = cells[i].2;
                                 let muted = i == 0 && status.volume.is_some_and(|v| v.muted);
                                 let color = if low { &p.warning } else { &p.icon };
-                                if hovering || low || muted {
-                                    brush.SetColor(color);
-                                    text(rt, brush, &formats.glyph, cells[i].0, upper);
+                                // Hover lifts the glyph and brings its label up;
+                                // a low or muted icon always shows the label.
+                                let shown = if hovering {
+                                    part_level
+                                } else if low || muted {
+                                    1.0
+                                } else {
+                                    0.0
+                                };
+                                let between = |a: D2D_RECT_F, b: D2D_RECT_F| D2D_RECT_F {
+                                    left: a.left,
+                                    top: a.top + (b.top - a.top) * shown,
+                                    right: a.right,
+                                    bottom: a.bottom + (b.bottom - a.bottom) * shown,
+                                };
+                                brush.SetColor(color);
+                                text(rt, brush, &formats.glyph, cells[i].0, between(middle, upper));
+                                if shown > 0.0 {
                                     let percent = Short::new(format_args!("{percent}%"));
                                     let value = if muted { "Muted" } else { percent.as_str() };
-                                    text(rt, brush, &formats.value, value, lower);
-                                } else {
-                                    brush.SetColor(color);
-                                    text(rt, brush, &formats.glyph, cells[i].0, middle);
+                                    let mut label = *color;
+                                    label.a *= shown;
+                                    brush.SetColor(&label);
+                                    // A small rise as the label appears.
+                                    let rise = (1.0 - shown) * 2.0 * frame.layout_scale;
+                                    let at = D2D_RECT_F {
+                                        top: lower.top + rise,
+                                        bottom: lower.bottom + rise,
+                                        ..lower
+                                    };
+                                    text(rt, brush, &formats.value, value, at);
                                 }
                             }
                             continue;

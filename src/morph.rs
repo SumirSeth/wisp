@@ -8,19 +8,15 @@ use crate::dock::logic::Edge;
 /// ease-out: most of the way at once, then a soft landing. Its last frames
 /// move less than a pixel, so they cost no resize and, once the fade is
 /// done, no drawing either.
-fn timings(opening: bool) -> (std::time::Duration, std::time::Duration, crate::motion::Curve) {
-    use crate::motion::{BASE, Curve, QUICK, TRAVEL};
-    if opening {
-        (BASE, TRAVEL, Curve::Enter)
-    } else {
-        (QUICK, BASE, Curve::Exit)
-    }
+fn timings(opening: bool) -> (std::time::Duration, std::time::Duration) {
+    use crate::motion::{BASE, QUICK, TRAVEL};
+    if opening { (BASE, TRAVEL) } else { (QUICK, BASE) }
 }
 
 /// Where a morph is, `elapsed_ms` after it began.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Clock {
-    /// Linear progress of the cross-fade, 0 to 1.
+    /// Progress of the cross-fade, 0 to 1.
     pub fade: f32,
     /// How far the window is from its start to its target size, 0 to 1.
     pub travel: f32,
@@ -43,7 +39,7 @@ pub fn duration(opening: bool) -> f32 {
 
 pub fn clock(elapsed_ms: f32, opening: bool) -> Clock {
     use crate::motion::Curve;
-    let (fade, travel, _) = timings(opening);
+    let (fade, travel) = timings(opening);
     let fade_t = elapsed_ms / (fade.as_secs_f32() * 1000.0);
     let travel_t = elapsed_ms / (travel.as_secs_f32() * 1000.0);
     Clock {

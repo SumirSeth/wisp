@@ -291,6 +291,7 @@ impl State {
         unsafe {
             let _ = ShowWindow(self.flyout, SW_HIDE);
         }
+        self.flyout_reveal.reset(self.flyout);
         self.publish_rects();
     }
 }

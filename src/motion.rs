@@ -48,6 +48,11 @@ pub fn elapsed_ms(start: Instant, now: Instant) -> f32 {
     now.saturating_duration_since(start).as_secs_f32() * 1000.0 / crate::util::perf::slowdown()
 }
 
+/// The same stretch as a duration, for animations that keep their own clock.
+pub fn since(start: Instant, now: Instant) -> Duration {
+    Duration::from_secs_f32(elapsed_ms(start, now) / 1000.0)
+}
+
 /// Whether motion should be skipped: Windows' setting or a capture override.
 pub fn reduced() -> bool {
     !crate::theme::animations_enabled() || crate::util::perf::hook_on("WISP_REDUCED_MOTION")
