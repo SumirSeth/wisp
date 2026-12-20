@@ -44,17 +44,23 @@ fn card() -> impl Strategy<Value = Card> {
         proptest::option::of(action()),
         proptest::option::of(any::<u16>()),
         proptest::option::of(graph()),
+        prop_oneof![Just(CardLayout::Full), Just(CardLayout::Compact)],
+        any::<bool>(),
     )
-        .prop_map(|(title, subtitle, app, art, icon, action, scroll, graph)| Card {
-            title,
-            subtitle,
-            app,
-            art,
-            icon,
-            action,
-            scroll,
-            graph,
-        })
+        .prop_map(
+            |(title, subtitle, app, art, icon, action, scroll, graph, layout, indicator)| Card {
+                title,
+                subtitle,
+                app,
+                art,
+                icon,
+                action,
+                scroll,
+                graph,
+                layout,
+                indicator,
+            },
+        )
 }
 
 fn icon() -> impl Strategy<Value = Icon> {
@@ -534,6 +540,8 @@ fn full_dock_view() -> DockView {
         action: Some(Action::Plugin(u16::MAX)),
         scroll: Some(u16::MAX),
         graph: Some(Graph::new(&[100; MAX_GRAPH_SAMPLES]).unwrap()),
+        layout: CardLayout::Compact,
+        indicator: true,
     });
     let mut hover = HoverCard::new(Text::new(&"h".repeat(MAX_LABEL)).unwrap());
     for _ in 0..MAX_HOVER_ROWS {
@@ -887,6 +895,8 @@ fn card_parts_come_before_the_buttons() {
         action: Some(Action::OpenNow),
         scroll: Some(8),
         graph: None,
+        layout: CardLayout::Full,
+        indicator: false,
     });
     assert_eq!(view.parts(), 2);
     assert_eq!(view.action_at(0), Some(Action::OpenNow));
@@ -1568,6 +1578,8 @@ fn card_only_view_round_trips() {
             action: Some(Action::Plugin(3)),
             scroll: Some(4),
             graph: None,
+            layout: CardLayout::Full,
+            indicator: false,
         },
         Menu::default(),
     );
@@ -1588,6 +1600,49 @@ fn card_only_view_round_trips() {
         view.card = None;
     }
     assert_eq!(encode(&message, &mut frame), Err(Error::Count));
+}
+
+#[test]
+fn compact_card_layout_and_indicator_round_trip() {
+    let view = DockView::card_only(
+        Text::new("Track").unwrap(),
+        Card {
+            title: Text::new("Song").unwrap(),
+            subtitle: None,
+            app: None,
+            art: None,
+            icon: Some(Icon::Music),
+            action: Some(Action::Plugin(1)),
+            scroll: Some(5),
+            graph: None,
+            layout: CardLayout::Compact,
+            indicator: true,
+        },
+        Menu::default(),
+    );
+    let message = Message::V01(Route::DockView {
+        section: Section::FIRST,
+        revision: Number::MIN,
+        view: Some(view),
+    });
+    let mut frame = [0; HEADER + MAX_FRAME];
+    let len = encode(&message, &mut frame).unwrap();
+    // Buttons count, menu count, hover flag and badge follow the card.
+    assert_eq!(&frame[len - 6..len - 4], &[1, 1]);
+    assert_eq!(decode(&frame[..len]), Ok(message));
+    // An unknown layout tag is rejected.
+    frame[len - 6] = 2;
+    assert_eq!(decode(&frame[..len]), Err(Error::Tag));
+    // The indicator flag is a boolean.
+    frame[len - 6] = 0;
+    frame[len - 5] = 2;
+    assert_eq!(decode(&frame[..len]), Err(Error::Tag));
+    frame[len - 5] = 0;
+    let Message::V01(Route::DockView { view: Some(view), .. }) = decode(&frame[..len]).unwrap() else {
+        unreachable!()
+    };
+    let card = view.card.unwrap();
+    assert_eq!((card.layout, card.indicator), (CardLayout::Full, false));
 }
 
 #[test]
