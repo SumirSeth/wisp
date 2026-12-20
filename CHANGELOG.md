@@ -4,6 +4,12 @@ User-facing changes in each release. Each release on GitHub lists these notes an
 
 ## Unreleased
 
+### Changes
+
+- Now's media tile shows the track's cover art. It names installed web apps by their site, such as Spotify, and browsers by name, instead of "App" or a profile code.
+- App icons in the launcher and the dock are sharper when they are scaled down.
+- In Now, the brightness slider spans its whole row.
+
 ### Fixes
 
 - WPF apps and installers, such as Discord's, no longer crash on startup while **Hide the taskbar** is on. (#240, by @Web-Zhaba, fixes #239)
