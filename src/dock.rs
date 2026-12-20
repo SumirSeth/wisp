@@ -59,6 +59,8 @@ mod status;
 mod thumbnails;
 #[path = "dock/tray.rs"]
 mod tray;
+#[path = "dock/warmth.rs"]
+mod warmth;
 #[path = "dock/window_list.rs"]
 mod window_list;
 
@@ -696,6 +698,8 @@ struct State {
     flyout_reveal: reveal::Reveal,
     windows_reveal: reveal::Reveal,
     tip_reveal: reveal::Reveal,
+    /// Keeps hover popups warm while the pointer moves along the dock.
+    hover_warmth: warmth::Warmth,
     flyout_hover: Option<usize>,
     flyout_columns: usize,
     flyout_limit: usize,
@@ -1170,6 +1174,7 @@ impl Dock {
             flyout_reveal: reveal::Reveal::default(),
             windows_reveal: reveal::Reveal::default(),
             tip_reveal: reveal::Reveal::default(),
+            hover_warmth: warmth::Warmth::default(),
             flyout_hover: None,
             flyout_columns: logic::FLYOUT_COLUMNS,
             flyout_limit: usize::MAX,
@@ -2841,6 +2846,7 @@ impl State {
         self.close_flyout();
         self.hide_tip();
         self.hide_windows();
+        self.hover_warmth.clear();
         self.stop_slide();
         self.attention_pulse = false;
         self.radio_worker.hide();
@@ -4317,7 +4323,7 @@ impl State {
             }
             ((dock.left + dock.right - width) / 2, dock.top - gap - height)
         };
-        self.show_tip_at(x, y, width, height);
+        self.show_tip_at(x, y, width, height, false);
         unsafe {
             let _ = KillTimer(Some(self.hwnd), TIP_TIMER);
             if !self.held {
@@ -5144,7 +5150,12 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
                     return DefWindowProcW(hwnd, msg, wp, lp);
                 }
                 WM_TIMER if wp.0 == TIP_TIMER => {
-                    s.show_tip();
+                    if s.tip_target.is_some() {
+                        s.show_tip();
+                    } else if !cursor_pos().is_some_and(|cursor| s.over_card(cursor)) {
+                        // The pointer stayed away past the grace period.
+                        s.hide_tip();
+                    }
                     return LRESULT(0);
                 }
                 WM_TIMER if wp.0 == CARD_HIDE_TIMER => {
@@ -5186,7 +5197,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
                 }
                 WM_TIMER if wp.0 == WINDOWS_TIMER => {
                     s.prefetch_jump_list();
-                    s.show_windows();
+                    s.show_windows(false);
                     return LRESULT(0);
                 }
                 WM_TIMER if wp.0 == WINDOWS_HIDE_TIMER => {
