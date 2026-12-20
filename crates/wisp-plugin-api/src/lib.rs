@@ -491,6 +491,17 @@ impl fmt::Debug for Art {
     }
 }
 
+/// How a section lays out its card in the dock.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CardLayout {
+    /// The full card: title, optional subtitle and art, with the section's buttons.
+    #[default]
+    Full,
+    /// An app-icon-sized slot showing only the art, or the app or fallback icon.
+    /// A click runs the card's action and the wheel runs its scroll action.
+    Compact,
+}
+
 /// What a section is showing, such as the playing track: a title, an optional
 /// second line and an image. Without an image, the app's icon stands in.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -504,6 +515,9 @@ pub struct Card {
     pub scroll: Option<u16>,
     /// A subtle history drawn behind the title and subtitle.
     pub graph: Option<Graph>,
+    pub layout: CardLayout,
+    /// Draws the app-style running indicator below a Compact card.
+    pub indicator: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

@@ -4164,7 +4164,7 @@ impl Launcher {
         if let Some(Some(media)) = &self.command_state.media
             && media.art.is_none()
             && !media.logo
-            && let Some(app) = self.apps.iter().find(|app| app.name.eq_ignore_ascii_case(&media.app))
+            && let Some(app) = crate::indexer::find_app(&self.apps, &media.source_id, &media.app)
             && let Some(widget) = open
                 .widgets
                 .iter_mut()

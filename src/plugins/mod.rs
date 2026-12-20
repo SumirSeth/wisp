@@ -417,6 +417,7 @@ pub(crate) struct Slots {
     pub id: SectionKey,
     pub parts: u8,
     pub card: bool,
+    pub compact: bool,
     /// The part index of the one button drawing a graph, if any.
     pub graph: Option<u8>,
 }
@@ -427,6 +428,10 @@ impl Slots {
             id,
             parts: body.parts() as u8,
             card: body.card.is_some(),
+            compact: body
+                .card
+                .as_ref()
+                .is_some_and(|card| card.layout == wisp_plugin_api::CardLayout::Compact),
             graph: body
                 .buttons()
                 .iter()

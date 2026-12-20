@@ -1773,7 +1773,10 @@ impl RowLayout<'_> {
         match part {
             Part::Icon(item) => own_icon_width(item, self.percent_width, self.edge) * scale,
             Part::Plugin(id, index) => {
-                let width = if !self.edge.vertical() && index == 0 && self.has_card(id) {
+                let compact = index == 0 && self.compact_card(id);
+                let width = if compact {
+                    if self.edge.vertical() { SIDE_SLOT } else { SLOT }
+                } else if !self.edge.vertical() && index == 0 && self.has_card(id) {
                     CARD_W
                 } else {
                     Part::Plugin(id, index).width(self.edge)
@@ -1806,6 +1809,11 @@ impl RowLayout<'_> {
     /// Whether the plugin section starts with a card.
     pub fn has_card(self, id: crate::plugins::SectionKey) -> bool {
         self.plugins.iter().any(|slots| slots.id == id && slots.card)
+    }
+
+    /// Whether the plugin section's card is an app-icon-sized slot.
+    pub fn compact_card(self, id: crate::plugins::SectionKey) -> bool {
+        self.plugins.iter().any(|slots| slots.id == id && slots.compact)
     }
 
     /// DIPs from a plugin section's start to its part `index`; past the last
@@ -3166,6 +3174,7 @@ mod tests {
                         id: media,
                         parts: 2,
                         card: false,
+                        compact: false,
                         graph: None,
                     }],
                     plugin_budget: f32::INFINITY,
@@ -3216,6 +3225,7 @@ mod tests {
                     id: media,
                     parts: 2,
                     card: false,
+                    compact: false,
                     graph: Some(1),
                 }],
                 plugin_budget: f32::INFINITY,
@@ -3257,6 +3267,8 @@ mod tests {
                 action: Some(Action::Plugin(1)),
                 scroll: Some(2),
                 graph: None,
+                layout: wisp_plugin_api::CardLayout::Full,
+                indicator: false,
             },
             Menu::default(),
         );
@@ -3288,6 +3300,68 @@ mod tests {
                 [part]
             );
             let center = row.part_left(part, 1.0).unwrap() + row.part_along(part, 1.0) / 2.0;
+            assert_eq!(row.part_hit(center, row.cross(1.0) / 2.0, row.parts(), 1.0), Some(part));
+        }
+    }
+
+    #[test]
+    fn compact_cards_take_an_app_slot_on_every_edge() {
+        use wisp_plugin_api::{Action, Card, CardLayout, DockView, Menu, Text};
+
+        let key = crate::plugins::SectionKey::parse("plugin:media@wisp/main").unwrap();
+        let view = DockView::card_only(
+            Text::new("Song").unwrap(),
+            Card {
+                title: Text::new("Song").unwrap(),
+                subtitle: None,
+                app: None,
+                art: None,
+                icon: None,
+                action: Some(Action::Plugin(1)),
+                scroll: Some(2),
+                graph: None,
+                layout: CardLayout::Compact,
+                indicator: true,
+            },
+            Menu::default(),
+        );
+        let slots = crate::plugins::Slots::of(key, &view);
+        assert!(slots.card && slots.compact);
+        assert_eq!(slots.parts, 1);
+        let order = [Section::Clock, Section::Plugin(key)];
+        let plugins = [slots];
+        let part = Part::Plugin(key, 0);
+        for edge in [Edge::Bottom, Edge::Left, Edge::Right] {
+            let row = RowLayout {
+                launcher: false,
+                button_width: None,
+                icon_only: 0,
+                apps: AppLayout {
+                    count: 0,
+                    pinned: 0,
+                    edge,
+                },
+                order: &order,
+                plugins: &plugins,
+                plugin_budget: f32::INFINITY,
+                tray: None,
+                status: StatusPlacement::default(),
+                percent_width: 28.0,
+                edge,
+            };
+            let expected = if edge.vertical() { SIDE_SLOT } else { SLOT };
+            assert_eq!(row.part_width(part, 1.0), expected, "{edge:?}");
+            assert_eq!(
+                row.part_along(part, 1.0),
+                if edge.vertical() { height(1.0) } else { SLOT }
+            );
+            let (_, start, width) = row
+                .sections(1.0)
+                .find(|&(item, _, _)| item == Section::Plugin(key))
+                .unwrap();
+            assert_eq!(width, if edge.vertical() { height(1.0) } else { SLOT });
+            assert_eq!(row.part_left(part, 1.0), Some(start));
+            let center = start + row.part_along(part, 1.0) / 2.0;
             assert_eq!(row.part_hit(center, row.cross(1.0) / 2.0, row.parts(), 1.0), Some(part));
         }
     }

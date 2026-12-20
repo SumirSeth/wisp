@@ -191,6 +191,8 @@ pub fn media() -> Option<(crate::plugins::SectionKey, wisp_plugin_api::DockView)
         action: Some(Action::OpenNow),
         scroll: None,
         graph: None,
+        layout: wisp_plugin_api::CardLayout::Full,
+        indicator: false,
     });
     let mut hover = HoverCard::new(Text::new("Midnight City (Extended Club Mix) \u{2014} M83").ok()?);
     hover
@@ -282,6 +284,8 @@ pub fn media_status() -> Option<(
         action: None,
         scroll: None,
         graph: None,
+        layout: wisp_plugin_api::CardLayout::Full,
+        indicator: false,
     });
     view.badge = Some(Badge::Count(150));
     Some((

@@ -52,7 +52,41 @@ struct Target {
     /// A card's or button's graph geometry, by section and part, rebuilt only
     /// when its view or layout changes.
     card_graphs: HashMap<(crate::plugins::SectionKey, u8), CardGraph>,
+    /// A compact card's art bitmap and rounded mask, rebuilt only when its
+    /// view or size changes.
+    compact_art: HashMap<crate::plugins::SectionKey, CompactArt>,
+    /// Installed app IDs that plugin app IDs resolved to, for the app list
+    /// they were resolved against, so paints never search the list.
+    app_ids: AppIds,
     size: D2D_SIZE_U,
+}
+
+#[derive(Default)]
+struct AppIds {
+    list: (usize, usize),
+    resolved: HashMap<String, Option<String>>,
+}
+
+impl AppIds {
+    fn resolve(&mut self, apps: &[crate::indexer::AppEntry], id: &str) -> Option<&str> {
+        let list = (apps.as_ptr() as usize, apps.len());
+        if self.list != list {
+            self.list = list;
+            self.resolved.clear();
+        }
+        if !self.resolved.contains_key(id) {
+            let found = crate::indexer::find_app(apps, id, "").map(|app| app.id.clone());
+            self.resolved.insert(id.to_owned(), found);
+        }
+        self.resolved.get(id)?.as_deref()
+    }
+}
+
+struct CompactArt {
+    revision: crate::plugins::Revision,
+    bitmap: ID2D1Bitmap,
+    bounds: [f32; 4],
+    geometry: ID2D1Geometry,
 }
 
 struct CardGraph {
@@ -204,6 +238,7 @@ pub struct Frame<'a> {
     pub(super) app_motion: &'a HashMap<Option<String>, motion::Motion>,
     pub(super) app_exits: &'a [AppExit],
     pub icons: &'a HashMap<String, Arc<IconPixels>>,
+    pub apps: &'a [crate::indexer::AppEntry],
     pub shield: &'a Option<Arc<IconPixels>>,
     pub attention: &'a logic::AttentionTracker,
     pub animations_enabled: bool,
@@ -450,6 +485,9 @@ impl Renderer {
             target
                 .card_graphs
                 .retain(|(key, _), cached| plugins.view(*key).is_some_and(|view| view.revision == cached.revision));
+            target
+                .compact_art
+                .retain(|key, cached| plugins.view(*key).is_some_and(|view| view.revision == cached.revision));
         }
     }
 
@@ -476,6 +514,8 @@ impl Renderer {
                 art: HashMap::new(),
                 plugin_icons: HashMap::new(),
                 card_graphs: HashMap::new(),
+                compact_art: HashMap::new(),
+                app_ids: AppIds::default(),
                 size: D2D_SIZE_U::default(),
             });
         }
@@ -1365,6 +1405,8 @@ impl Renderer {
                     art: HashMap::new(),
                     plugin_icons: HashMap::new(),
                     card_graphs: HashMap::new(),
+                    compact_art: HashMap::new(),
+                    app_ids: AppIds::default(),
                     size,
                 });
             }
@@ -2539,12 +2581,17 @@ fn draw_plugin_icon(
     let icon_rect = rect(x, y, x + 2.0 * half, y + 2.0 * half);
     if let Icon::App(id) = icon {
         // Resolve only icons the host already knows.
-        if let Some((key, pixels)) = frame.icons.get_key_value(id.as_str()).or_else(|| {
-            frame
-                .icons
-                .iter()
-                .find(|(key, _)| key.eq_ignore_ascii_case(id.as_str()))
-        }) {
+        let resolved = target.app_ids.resolve(frame.apps, id.as_str());
+        if let Some((key, pixels)) = resolved
+            .and_then(|resolved| frame.icons.get_key_value(resolved))
+            .or_else(|| frame.icons.get_key_value(id.as_str()))
+            .or_else(|| {
+                frame
+                    .icons
+                    .iter()
+                    .find(|(key, _)| key.eq_ignore_ascii_case(id.as_str()))
+            })
+        {
             return draw_app_bitmap(target, Some(key), pixels, icon_rect, opacity);
         }
     }
@@ -2778,6 +2825,10 @@ fn draw_plugin_card(
 ) -> Result<()> {
     let scale = frame.layout_scale;
     let p = frame.palette;
+    if card.layout == wisp_plugin_api::CardLayout::Compact {
+        draw_compact_card(target, formats, frame, id, view, card, left, right)?;
+        return Ok(());
+    }
     let side = ART * scale;
     let middle = (TILE_TOP + TILE_BOTTOM) / 2.0 * scale;
     let x = if frame.edge.vertical() {
@@ -2873,6 +2924,141 @@ fn draw_plugin_card(
     Ok(())
 }
 
+/// An app-icon-sized card: art, or the app or fallback icon on a quiet tile,
+/// with a running dot underneath while the card's indicator is on.
+#[allow(clippy::too_many_arguments)]
+fn draw_compact_card(
+    target: &mut Target,
+    formats: &Formats,
+    frame: &Frame,
+    id: crate::plugins::SectionKey,
+    view: &crate::plugins::View,
+    card: &wisp_plugin_api::Card,
+    left: f32,
+    right: f32,
+) -> Result<()> {
+    let scale = frame.layout_scale;
+    let side = frame.app_icon_size;
+    let center = (left + right) / 2.0;
+    let top = ICON_CENTER_Y * scale - side / 2.0;
+    let area = frame.snap_rect(center - side / 2.0, top, center + side / 2.0, top + side);
+    if let Some(art) = &card.art {
+        draw_compact_art(target, id, view.revision, art, area)?;
+    } else {
+        unsafe {
+            target.brush.SetColor(&D2D1_COLOR_F {
+                a: 0.08,
+                ..frame.palette.text
+            });
+            target
+                .rt
+                .FillRoundedRectangle(&rounded(area, compact_radius(area)), &target.brush);
+        }
+        use wisp_plugin_api::Icon;
+        let text_only = card_text_only(card);
+        let fallback = if text_only {
+            Icon::Note
+        } else {
+            card.app.clone().map_or(Icon::Music, Icon::App)
+        };
+        draw_plugin_icon(
+            target,
+            formats,
+            frame,
+            id,
+            card.icon.as_ref().unwrap_or(&fallback),
+            area,
+            1.0,
+        )?;
+    }
+    if card.indicator {
+        let half = 1.5 * scale;
+        unsafe {
+            target.brush.SetColor(&frame.palette.indicator);
+            target.rt.FillRoundedRectangle(
+                &rounded(
+                    frame.snap_rect(
+                        center - half,
+                        INDICATOR_TOP * scale,
+                        center + half,
+                        (INDICATOR_TOP + 3.0) * scale,
+                    ),
+                    1.5 * scale,
+                ),
+                &target.brush,
+            );
+        }
+    }
+    Ok(())
+}
+
+/// The corner of a compact card, in proportion to its side like an app icon's.
+fn compact_radius(area: D2D_RECT_F) -> f32 {
+    (area.right - area.left) * 0.2
+}
+
+/// Draws compact card art with cubic filtering inside a cached rounded mask.
+fn draw_compact_art(
+    target: &mut Target,
+    id: crate::plugins::SectionKey,
+    revision: crate::plugins::Revision,
+    art: &wisp_plugin_api::Art,
+    area: D2D_RECT_F,
+) -> Result<()> {
+    let edges = [area.left, area.top, area.right, area.bottom];
+    if target
+        .compact_art
+        .get(&id)
+        .is_none_or(|cached| cached.revision != revision)
+    {
+        let bitmap = art_bitmap(&target.rt, art)?;
+        let geometry: ID2D1Geometry = unsafe {
+            target
+                .factory
+                .CreateRoundedRectangleGeometry(&rounded(area, compact_radius(area)))?
+                .into()
+        };
+        target.compact_art.insert(
+            id,
+            CompactArt {
+                revision,
+                bitmap,
+                bounds: edges,
+                geometry,
+            },
+        );
+    } else if target.compact_art[&id].bounds != edges {
+        let geometry: ID2D1Geometry = unsafe {
+            target
+                .factory
+                .CreateRoundedRectangleGeometry(&rounded(area, compact_radius(area)))?
+                .into()
+        };
+        let cached = target.compact_art.get_mut(&id).unwrap();
+        cached.bounds = edges;
+        cached.geometry = geometry;
+    }
+    let Target { rt, compact_art, .. } = target;
+    let cached = &compact_art[&id];
+    unsafe {
+        rt.PushLayer(
+            &D2D1_LAYER_PARAMETERS {
+                contentBounds: area,
+                geometricMask: std::mem::ManuallyDrop::new(Some(cached.geometry.clone())),
+                maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                maskTransform: Matrix3x2::identity(),
+                opacity: 1.0,
+                opacityBrush: std::mem::ManuallyDrop::new(None),
+                layerOptions: D2D1_LAYER_OPTIONS_NONE,
+            },
+            None,
+        );
+        crate::render::draw_icon(rt, &cached.bitmap, &area, 1.0);
+        rt.PopLayer();
+    }
+    Ok(())
+}
+
 /// A card's image size, in DIPs, and its gap from the card's start.
 const ART: f32 = 32.0;
 const ART_INSET: f32 = 5.0;
@@ -2895,31 +3081,8 @@ fn art_brush<'a>(
     art: &wisp_plugin_api::Art,
 ) -> Result<&'a ID2D1BitmapBrush> {
     if target.art.get(&id).is_none_or(|(old, _)| *old != revision) {
-        let side = art.side() as u32;
-        let bgra: Vec<u8> = art
-            .rgb()
-            .as_chunks::<3>()
-            .0
-            .iter()
-            .flat_map(|&[r, g, b]| [b, g, r, 255])
-            .collect();
+        let bitmap = art_bitmap(&target.rt, art)?;
         let brush = unsafe {
-            let bitmap = target.rt.CreateBitmap(
-                D2D_SIZE_U {
-                    width: side,
-                    height: side,
-                },
-                Some(bgra.as_ptr().cast()),
-                side * 4,
-                &D2D1_BITMAP_PROPERTIES {
-                    pixelFormat: D2D1_PIXEL_FORMAT {
-                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                        alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-                    },
-                    dpiX: 96.0,
-                    dpiY: 96.0,
-                },
-            )?;
             target.rt.CreateBitmapBrush(
                 &bitmap,
                 Some(&D2D1_BITMAP_BRUSH_PROPERTIES {
@@ -2933,6 +3096,36 @@ fn art_brush<'a>(
         target.art.insert(id, (revision, brush));
     }
     Ok(&target.art[&id].1)
+}
+
+/// A card image as a bitmap in premultiplied BGRA.
+fn art_bitmap(rt: &ID2D1HwndRenderTarget, art: &wisp_plugin_api::Art) -> Result<ID2D1Bitmap> {
+    let side = art.side() as u32;
+    let bgra: Vec<u8> = art
+        .rgb()
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .flat_map(|&[r, g, b]| [b, g, r, 255])
+        .collect();
+    unsafe {
+        rt.CreateBitmap(
+            D2D_SIZE_U {
+                width: side,
+                height: side,
+            },
+            Some(bgra.as_ptr().cast()),
+            side * 4,
+            &D2D1_BITMAP_PROPERTIES {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+            },
+        )
+    }
 }
 
 /// A separator, the status matrix and the two-line clock.
@@ -3094,7 +3287,20 @@ fn draw_status(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
                 if let Some(badge) = badge {
                     let scale = frame.layout_scale;
                     let middle = (TILE_TOP + TILE_BOTTOM) / 2.0 * scale;
-                    let (right, top) = if index == 0 && view.body.card.is_some() {
+                    let compact = index == 0
+                        && view
+                            .body
+                            .card
+                            .as_ref()
+                            .is_some_and(|card| card.layout == wisp_plugin_api::CardLayout::Compact);
+                    let (right, top) = if compact {
+                        let side = frame.app_icon_size;
+                        let center = (left + right) / 2.0;
+                        (
+                            frame.snap(center + side / 2.0),
+                            frame.snap(ICON_CENTER_Y * scale - side / 2.0),
+                        )
+                    } else if index == 0 && view.body.card.is_some() {
                         let side = ART * scale;
                         let x = if frame.edge.vertical() {
                             frame.snap((left + right) / 2.0 - side / 2.0)
@@ -3463,6 +3669,8 @@ mod own_width_tests {
             action: None,
             scroll: None,
             graph: None,
+            layout: wisp_plugin_api::CardLayout::Full,
+            indicator: false,
         };
         assert!(card_text_only(&card));
         // Full width: the same padding on both sides, at any scale.

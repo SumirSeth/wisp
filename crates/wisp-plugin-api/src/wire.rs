@@ -40,7 +40,9 @@ const CARD: usize = 1
     + 3
     + 3
     + 1
-    + GRAPH;
+    + GRAPH
+    + 1
+    + 1;
 const _: () = assert!(2 + 1 + MAX_SETTINGS * (2 + MAX_SETTING_KEY + 1 + 2 + MAX_SETTING_TEXT) <= MAX_FRAME);
 const _: () = assert!(2 + 2 + 1 + 1 + ICON_BYTES <= MAX_FRAME);
 // Now tiles and notifications stay inside the same frame bound.
@@ -831,6 +833,8 @@ impl<'a> Input<'a> {
             action: None,
             scroll: None,
             graph: None,
+            layout: CardLayout::Full,
+            indicator: false,
         });
         if self.boolean()? {
             self.art(&mut card.art)?;
@@ -839,7 +843,17 @@ impl<'a> Input<'a> {
         card.action = self.action()?;
         card.scroll = self.scroll()?;
         card.graph = self.optional_graph()?;
+        card.layout = self.card_layout()?;
+        card.indicator = self.boolean()?;
         Ok(())
+    }
+
+    fn card_layout(&mut self) -> Result<CardLayout, Error> {
+        match self.byte()? {
+            0 => Ok(CardLayout::Full),
+            1 => Ok(CardLayout::Compact),
+            _ => Err(Error::Tag),
+        }
     }
 
     fn art(&mut self, art: &mut Option<Art>) -> Result<(), Error> {
@@ -1233,7 +1247,16 @@ impl Output<'_> {
         self.optional_icon(card.icon.as_ref())?;
         self.action(card.action)?;
         self.scroll(card.scroll)?;
-        self.optional_graph(card.graph.as_ref())
+        self.optional_graph(card.graph.as_ref())?;
+        self.card_layout(card.layout)?;
+        self.byte(u8::from(card.indicator))
+    }
+
+    fn card_layout(&mut self, layout: CardLayout) -> Result<(), Error> {
+        self.byte(match layout {
+            CardLayout::Full => 0,
+            CardLayout::Compact => 1,
+        })
     }
 
     fn view_header(&mut self, section: Section, revision: Number, present: bool) -> Result<(), Error> {
@@ -1622,6 +1645,55 @@ mod proofs {
         let mut input = Input(&bytes[..written]);
         let decoded = input.optional_graph().ok().unwrap().unwrap();
         assert!(decoded.samples() == graph.samples() && input.0.is_empty());
+    }
+
+    // A whole card carries a 64-pixel art buffer, so its new trailing fields
+    // are proved apart like the launcher items.
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn card_layout_encode() {
+        let layout = if kani::any() {
+            CardLayout::Compact
+        } else {
+            CardLayout::Full
+        };
+        let indicator: bool = kani::any();
+        let mut bytes = [0; 2];
+        let mut output = Output {
+            bytes: &mut bytes,
+            written: 0,
+        };
+        output.card_layout(layout).ok().unwrap();
+        output.byte(u8::from(indicator)).ok().unwrap();
+        assert!(output.written == bytes.len());
+        assert!(bytes[0] == if layout == CardLayout::Compact { 1 } else { 0 });
+        assert!(bytes[1] == u8::from(indicator));
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn card_layout_decode() {
+        let layout_tag: u8 = kani::any();
+        let indicator: u8 = kani::any();
+        let mut input = Input(&[layout_tag, indicator]);
+        match input.card_layout() {
+            Ok(layout) => {
+                assert!(layout_tag < 2);
+                assert!(
+                    layout
+                        == if layout_tag == 0 {
+                            CardLayout::Full
+                        } else {
+                            CardLayout::Compact
+                        }
+                );
+                match input.boolean() {
+                    Ok(flag) => assert!(indicator < 2 && flag == (indicator == 1) && input.0.is_empty()),
+                    Err(error) => assert!(indicator > 1 && error == Error::Tag && input.0.is_empty()),
+                }
+            }
+            Err(error) => assert!(layout_tag > 1 && error == Error::Tag && input.0.len() == 1),
+        }
     }
 
     #[kani::proof]
