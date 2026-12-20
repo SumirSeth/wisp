@@ -655,6 +655,26 @@ pub fn edge_hold(
     bottom_edge_hold(&monitors, turn(previous), turn(current), dock_span, already_held).map(back)
 }
 
+/// Whether the pointer is on the dock, in the gap between it and its edge, or
+/// within `slack` of either. `screen` is the dock's own screen, if known: on a
+/// stacked setup another screen lies past its edge, and the dock does not
+/// reach it, so a pointer there must not keep the dock revealed.
+pub fn near_dock(
+    edge: Edge,
+    dock: windows::Win32::Foundation::RECT,
+    screen: Option<windows::Win32::Foundation::RECT>,
+    point: windows::Win32::Foundation::POINT,
+    slack: i32,
+) -> bool {
+    point.x >= dock.left - slack
+        && point.x < dock.right + slack
+        && point.y >= dock.top - slack
+        && match edge {
+            Edge::Bottom => screen.is_none_or(|screen| point.y < screen.bottom + slack),
+            Edge::Left | Edge::Right => point.y < dock.bottom + slack,
+        }
+}
+
 /// Whether the pointer rests in the two-pixel band at the seam it was held on.
 pub fn at_held_edge_on(
     edge: Edge,
@@ -694,7 +714,7 @@ pub fn at_held_edge_on(
 
 #[cfg(test)]
 mod edge_tests {
-    use super::{at_held_edge, bottom_edge_hold, glided};
+    use super::{Edge, at_held_edge, bottom_edge_hold, glided, near_dock};
     use std::time::Duration;
     use windows::Win32::Foundation::{POINT, RECT};
 
@@ -772,6 +792,46 @@ mod edge_tests {
             bottom_edge_hold(&monitors, point(1280, 2500), point(1280, 2520), 960..1600, false),
             None
         );
+    }
+
+    #[test]
+    fn a_bottom_dock_is_near_only_up_to_its_own_screens_edge() {
+        let dock = RECT {
+            left: 960,
+            top: 1380,
+            right: 1600,
+            bottom: 1440,
+        };
+        // On the dock, in the gap under it, and just past the seam.
+        for y in [1380, 1420, 1439, 1448] {
+            assert!(near_dock(Edge::Bottom, dock, Some(UPPER), point(1280, y), 12), "at {y}");
+        }
+        // Below the seam lies another screen, not the dock's edge.
+        for y in [1460, 1800, 2519] {
+            assert!(
+                !near_dock(Edge::Bottom, dock, Some(UPPER), point(1280, y), 12),
+                "at {y}"
+            );
+        }
+        // Beside the dock's span, even on its screen.
+        assert!(!near_dock(Edge::Bottom, dock, Some(UPPER), point(400, 1439), 12));
+    }
+
+    #[test]
+    fn a_side_dock_is_near_across_and_along_its_rect() {
+        let dock = RECT {
+            left: 0,
+            top: 500,
+            right: 44,
+            bottom: 900,
+        };
+        // In the gap left of the dock, and over it.
+        assert!(near_dock(Edge::Left, dock, Some(UPPER), point(-5, 700), 12));
+        assert!(near_dock(Edge::Left, dock, Some(UPPER), point(20, 700), 12));
+        // Past the gap, or past either end of the dock.
+        assert!(!near_dock(Edge::Left, dock, Some(UPPER), point(-13, 700), 12));
+        assert!(!near_dock(Edge::Left, dock, Some(UPPER), point(20, 487), 12));
+        assert!(!near_dock(Edge::Left, dock, Some(UPPER), point(20, 912), 12));
     }
 
     #[test]
