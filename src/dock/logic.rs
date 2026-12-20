@@ -1505,6 +1505,14 @@ pub fn move_section(order: &mut [Section], section: Section, target: Section) {
     }
 }
 
+/// What an app drag at one place does: reorder inside the apps, or carry the
+/// whole apps section once it crosses into a neighbour.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AppDrag {
+    Reorder,
+    Group,
+}
+
 /// One padded row, with section gaps only outside adjacent own-icon clusters.
 #[derive(Clone, Copy)]
 pub struct RowLayout<'a> {
@@ -1950,6 +1958,24 @@ impl RowLayout<'_> {
             }
         }
         target
+    }
+
+    /// What an app drag at `x` does. `grouped` is whether it already carries
+    /// the apps section: outside the apps span it keeps doing so until the
+    /// pointer comes back inside, so a move does not bounce back to reordering.
+    pub fn app_drag(self, x: f32, scale: f32, grouped: bool) -> AppDrag {
+        if self.section_target(Section::Apps, x, scale) != Section::Apps {
+            return AppDrag::Group;
+        }
+        let inside = self
+            .sections(scale)
+            .find(|&(section, _, _)| section == Section::Apps)
+            .is_some_and(|(_, left, width)| (left..left + width).contains(&x));
+        if inside || !grouped {
+            AppDrag::Reorder
+        } else {
+            AppDrag::Group
+        }
     }
 
     pub fn drop_target(self, x: f32, scale: f32, scroll: usize, pins: usize) -> Option<DropTarget> {
@@ -4178,6 +4204,51 @@ mod tests {
         assert_eq!(Part::Clock.section(), Section::Clock);
         let id = crate::plugins::SectionKey::parse("plugin:notes@wisp/main").unwrap();
         assert_eq!(Part::Plugin(id, 1).section(), Section::Plugin(id));
+    }
+
+    #[test]
+    fn an_app_drag_groups_only_after_crossing_a_neighbour() {
+        let order = [Section::Apps, Section::Clock];
+        let row = RowLayout {
+            launcher: false,
+            button_width: None,
+            icon_only: 0,
+            percent_width: 28.0,
+            edge: Edge::Bottom,
+            status: StatusPlacement::default(),
+            apps: AppLayout {
+                count: 6,
+                pinned: 0,
+                edge: Edge::Bottom,
+            },
+            order: &order,
+            plugins: &[],
+            plugin_budget: f32::INFINITY,
+            tray: None,
+        };
+        let span = |section| {
+            let (_, left, width) = row.sections(1.0).find(|&(item, _, _)| item == section).unwrap();
+            (left, width)
+        };
+        let (apps_left, apps_width) = span(Section::Apps);
+        let (clock_left, clock_width) = span(Section::Clock);
+        let middle = apps_left + apps_width / 2.0;
+        assert_eq!(row.app_drag(middle, 1.0, false), AppDrag::Reorder);
+        assert_eq!(row.app_drag(middle, 1.0, true), AppDrag::Reorder);
+
+        // Past the apps edge but short of the clock's centre: no move yet.
+        let edge = apps_left + apps_width + 0.1;
+        assert_eq!(row.app_drag(edge, 1.0, false), AppDrag::Reorder);
+        // A grouped drag keeps its group until the pointer comes back.
+        assert_eq!(row.app_drag(edge, 1.0, true), AppDrag::Group);
+
+        let past = clock_left + clock_width / 2.0 + 0.1;
+        assert_eq!(row.app_drag(past, 1.0, false), AppDrag::Group);
+
+        // With nothing to move past, an app drag always reorders.
+        let alone = [Section::Apps];
+        let row = RowLayout { order: &alone, ..row };
+        assert_eq!(row.app_drag(past, 1.0, false), AppDrag::Reorder);
     }
 
     #[test]

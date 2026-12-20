@@ -411,10 +411,11 @@ fn create_formats(dw: &IDWriteFactory, text: PCWSTR, display: PCWSTR, icons: PCW
 }
 
 impl Frame<'_> {
-    /// The lift level of an app slot, by its app ID.
+    /// The lift level of an app slot, by its app ID. The whole apps group
+    /// lifts together while the section is carried.
     fn lift_app(&self, id: &str) -> f32 {
         self.lift
-            .filter(|(lift, _)| lift.lifts_app(id))
+            .filter(|(lift, _)| lift.lifts_app(id) || lift.lifts_section(logic::Section::Apps))
             .map_or(0.0, |(_, level)| level)
     }
 
