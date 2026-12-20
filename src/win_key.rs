@@ -34,20 +34,18 @@ impl Tap {
         self.held(left.0.into()) || self.held(right.0.into())
     }
 
-    fn clear_released_modifiers(&mut self, mut async_down: impl FnMut(u32) -> bool) {
-        for modifier in [
-            VK_LWIN,
-            VK_RWIN,
-            VK_LCONTROL,
-            VK_RCONTROL,
-            VK_LMENU,
-            VK_RMENU,
-            VK_LSHIFT,
-            VK_RSHIFT,
-        ] {
-            let vk = modifier.0.into();
-            if self.held(vk) && !async_down(vk) {
-                self.key(vk, false, false);
+    /// Forgets held keys that Windows no longer reports down. A hook can miss
+    /// a key-up, for example while another desktop has the input, and a stale
+    /// hold would otherwise block every later Win tap.
+    fn clear_released(&mut self, mut async_down: impl FnMut(u32) -> bool) {
+        let held = self.held;
+        for (slot, mut bits) in held.into_iter().enumerate() {
+            while bits != 0 {
+                let vk = (slot * 64 + bits.trailing_zeros() as usize) as u32;
+                if !async_down(vk) {
+                    self.key(vk, false, false);
+                }
+                bits &= bits - 1;
             }
         }
     }
@@ -112,7 +110,7 @@ impl Keys {
         if self.use_tap && down && is_win(vk) {
             // The hook runs before this Win-down updates async state. The
             // previous state distinguishes a stale hold from an auto-repeat.
-            self.tap.clear_released_modifiers(&mut async_down);
+            self.tap.clear_released(&mut async_down);
         }
         let digit = self.use_numbers.then(|| digit_slot(vk)).flatten();
         let was_down = digit.is_some() && self.tap.held(vk);
@@ -130,7 +128,7 @@ impl Keys {
             }
             // The pending event is a digit, so prior modifier events have
             // already updated async state if Windows accepted them.
-            self.tap.clear_released_modifiers(async_down);
+            self.tap.clear_released(async_down);
             if self.tap.either_held(VK_LWIN, VK_RWIN)
                 && !self.tap.either_held(VK_LCONTROL, VK_RCONTROL)
                 && !self.tap.either_held(VK_LMENU, VK_RMENU)
@@ -419,6 +417,17 @@ mod tests {
             assert_eq!(keys.key(L, true, false, || 1, |_| false), KeyAction::Pass);
             assert_eq!(chord(&mut keys, L, false, 1), KeyAction::Tap);
         }
+    }
+
+    #[test]
+    fn a_missed_release_of_any_key_does_not_block_the_next_tap() {
+        let mut keys = number_keys();
+        chord(&mut keys, E, true, 1);
+        chord(&mut keys, L, true, 1);
+        assert_eq!(chord(&mut keys, L, false, 1), KeyAction::Pass);
+        // E's key-up was missed, but Windows no longer reports it down.
+        assert_eq!(keys.key(L, true, false, || 1, |vk| vk != E), KeyAction::Pass);
+        assert_eq!(keys.key(L, false, false, || 1, |_| true), KeyAction::Tap);
     }
 
     #[test]
