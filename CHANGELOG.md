@@ -13,7 +13,6 @@ User-facing changes in each release. Each release on GitHub lists these notes an
 ### Fixes
 
 - An auto-hidden dock no longer stays up when the pointer moves onto a screen below its own, such as after switching screen resolution. (#237, reported by @acheton)
-- Opening Wisp with **Run as administrator** from another account no longer installs it into that account, where you cannot use it. Wisp explains how to open it normally: it installs for your account without admin rights. (fixes #236, reported by @oleua)
 - **Run as administrator** under another account no longer installs Wisp into that account. Wisp asks you to open it normally, which installs it for you without admin rights. (#236, reported by @oleua)
 - WPF apps and installers, such as Discord's, no longer crash on startup while **Hide the taskbar** is on. (#240, by @Web-Zhaba, fixes #239)
 - ProtonVPN's tray icon no longer appears and then disappears after you close and reopen ProtonVPN. (fixes #235, reported by @RyoKokutou)
