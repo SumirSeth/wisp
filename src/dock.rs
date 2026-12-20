@@ -4763,23 +4763,6 @@ fn retarget_hover(level: &mut crate::motion::Tween, now: Instant, goal: f32) {
     level.retarget(now, goal, crate::motion::QUICK, curve);
 }
 
-/// Places a popup above other topmost windows and shows it, without giving
-/// it the focus.
-fn show_popup(popup: HWND, x: i32, y: i32, width: i32, height: i32) {
-    unsafe {
-        let _ = SetWindowPos(
-            popup,
-            Some(HWND_TOPMOST),
-            x,
-            y,
-            width,
-            height,
-            SWP_NOACTIVATE | SWP_SHOWWINDOW,
-        );
-        let _ = InvalidateRect(Some(popup), None, false);
-    }
-}
-
 /// The screen under the pointer, if the pointer is within its width.
 fn cursor_monitor(cursor: POINT) -> Option<RECT> {
     let monitor = monitor_info(unsafe { MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST) })?.rcMonitor;

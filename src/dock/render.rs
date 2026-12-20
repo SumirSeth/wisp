@@ -3169,10 +3169,10 @@ fn draw_status(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
                                 let color = if low { &p.warning } else { &p.icon };
                                 // Hover lifts the glyph and brings its label up;
                                 // a low or muted icon always shows the label.
-                                let shown = if hovering {
-                                    part_level
-                                } else if low || muted {
+                                let shown = if low || muted {
                                     1.0
+                                } else if hovering {
+                                    part_level
                                 } else {
                                     0.0
                                 };

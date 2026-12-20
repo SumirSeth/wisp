@@ -86,13 +86,10 @@ impl State {
 
     /// Shows the tip popup and starts or continues its reveal.
     pub(super) fn show_tip_at(&mut self, x: i32, y: i32, width: i32, height: i32) {
-        show_popup(self.tip, x, y, width, height);
         let now = Instant::now();
-        self.tip_reveal.show(now, (x, y, self.edge));
-        if !self.animations_enabled {
-            self.tip_reveal.snap();
-        }
-        self.tip_reveal.apply(self.tip, self.dpi, now);
+        let animate = self.animations_enabled;
+        self.tip_reveal
+            .present(self.tip, (x, y, self.edge), (width, height), self.dpi, now, animate);
         if self.tip_reveal.active() {
             self.request_frame();
         }

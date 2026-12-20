@@ -330,13 +330,16 @@ impl State {
         } else {
             anchor.top - gap - height
         };
-        show_popup(self.windows, x, rest_top, width, height);
         let now = Instant::now();
-        self.windows_reveal.show(now, (x, rest_top, self.edge));
-        if !self.animations_enabled {
-            self.windows_reveal.snap();
-        }
-        self.windows_reveal.apply(self.windows, self.dpi, now);
+        let animate = self.animations_enabled;
+        self.windows_reveal.present(
+            self.windows,
+            (x, rest_top, self.edge),
+            (width, height),
+            self.dpi,
+            now,
+            animate,
+        );
         if thumbnails {
             // A resize can move tiles beneath a stationary pointer.
             if self.windows_hover.is_some()

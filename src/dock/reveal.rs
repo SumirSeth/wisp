@@ -101,29 +101,62 @@ impl Reveal {
         clear_alpha(hwnd);
     }
 
+    /// Shows `hwnd` above other topmost windows at `rest` and starts or
+    /// continues its reveal. The alpha is set before the window shows, so a
+    /// popup never shows a frame at full opacity.
+    pub fn present(
+        &mut self,
+        hwnd: HWND,
+        rest: (i32, i32, logic::Edge),
+        (width, height): (i32, i32),
+        dpi: u32,
+        now: Instant,
+        animate: bool,
+    ) {
+        self.show(now, rest);
+        if !animate {
+            self.snap();
+        }
+        self.apply_alpha(hwnd, now);
+        let (x, y) = self.position(dpi, now).unwrap_or((rest.0, rest.1));
+        unsafe {
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_TOPMOST),
+                x,
+                y,
+                width,
+                height,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+            let _ = InvalidateRect(Some(hwnd), None, false);
+        }
+    }
+
     /// Moves the popup to its rest place less the rise left, and sets its
     /// alpha. Hit tests stay on the rest geometry: only the window moves.
     pub fn apply(&mut self, hwnd: HWND, dpi: u32, now: Instant) {
-        let amount = self.amount(now);
-        if let Some((x, y, edge)) = self.rest {
-            // A hide only fades: it keeps the popup at rest.
-            let (dx, dy) = if self.hiding() {
-                (0, 0)
-            } else {
-                offset(amount, dpi, edge)
-            };
+        if let Some((x, y)) = self.position(dpi, now) {
             unsafe {
-                let _ = SetWindowPos(
-                    hwnd,
-                    None,
-                    x + dx,
-                    y + dy,
-                    0,
-                    0,
-                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-                );
+                let _ = SetWindowPos(hwnd, None, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
             }
         }
+        self.apply_alpha(hwnd, now);
+    }
+
+    /// Where the window sits now. A hide only fades: it keeps the popup at rest.
+    fn position(&self, dpi: u32, now: Instant) -> Option<(i32, i32)> {
+        let (x, y, edge) = self.rest?;
+        let (dx, dy) = if self.hiding() {
+            (0, 0)
+        } else {
+            offset(self.amount(now), dpi, edge)
+        };
+        Some((x + dx, y + dy))
+    }
+
+    fn apply_alpha(&mut self, hwnd: HWND, now: Instant) {
+        let amount = self.amount(now);
         let alpha = (255.0 * amount.clamp(0.0, 1.0)).round() as u8;
         if self.amount.done(now) {
             // A shown window draws plainly again. A hidden one keeps its last
