@@ -6,7 +6,7 @@ User-facing changes in each release. Each release on GitHub lists these notes an
 
 ### Fixes
 
-- Mirror Explorer's `TaskbandHWND` property onto the tray proxy so .NET WPF apps and installers no longer crash with `NotImplementedException` in `ITaskbarList::HrInit`. (#240, by @Web-Zhaba, fixes #239)
+- WPF apps and installers, such as Discord's, no longer crash on startup while **Hide the taskbar** is on. (#240, by @Web-Zhaba, fixes #239)
 - Search continues resizing from its current height when results change again, without extending the opening fade. (#218, by @lukas0711)
 
 ## 0.11.1 - 2026-12-18

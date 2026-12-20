@@ -452,7 +452,7 @@ impl Host {
             .map_err(|e| e.message())?;
             self.proxy = Some(proxy);
             let _ = SetPropW(proxy, PROXY_PROP, Some(HANDLE(1 as _)));
-            sync_taskband_prop(proxy, tray);
+            sync_taskband_prop(proxy, tray, pid);
             // Explorer's tray accepts these from lower integrity apps, so ours must too.
             let _ = ChangeWindowMessageFilterEx(proxy, WM_COPYDATA, MSGFLT_ALLOW, None);
             // Start and taskbar flyouts lift Explorer's tray into a higher
@@ -663,7 +663,7 @@ impl Host {
                     icons_changed(&self.shared);
                 }
                 if let Some(proxy) = self.proxy {
-                    sync_taskband_prop(proxy, explorer.tray);
+                    sync_taskband_prop(proxy, explorer.tray, explorer.pid);
                 }
                 self.refresh_if_ready();
             }
@@ -747,11 +747,29 @@ fn owner_alive(hwnd: u32, pid: u32) -> bool {
 
 /// Mirrors Explorer's `TaskbandHWND` property onto the proxy so `ITaskbarList`
 /// callers (e.g. WPF apps) resolve the taskband instead of returning `E_NOTIMPL`.
-fn sync_taskband_prop(proxy: HWND, tray: HWND) {
+/// Only a live window of Explorer's process is mirrored. While Explorer shows
+/// none, a mirrored taskband that is still alive stays, since removing it would
+/// bring the crash back; one that is gone is removed, so its handle is never
+/// advertised once it belongs to another window.
+fn sync_taskband_prop(proxy: HWND, tray: HWND, explorer_pid: u32) {
+    let explorers = |taskband: HANDLE| {
+        let mut pid = 0;
+        !taskband.is_invalid()
+            && unsafe {
+                IsWindow(Some(HWND(taskband.0))).as_bool()
+                    && GetWindowThreadProcessId(HWND(taskband.0), Some(&mut pid)) != 0
+            }
+            && pid == explorer_pid
+    };
     unsafe {
         let taskband = GetPropW(tray, TASKBAND_PROP);
-        if !taskband.is_invalid() && GetPropW(proxy, TASKBAND_PROP) != taskband {
-            let _ = SetPropW(proxy, TASKBAND_PROP, Some(taskband));
+        let mirrored = GetPropW(proxy, TASKBAND_PROP);
+        if explorers(taskband) {
+            if mirrored != taskband && SetPropW(proxy, TASKBAND_PROP, Some(taskband)).is_err() {
+                eprintln!("Tray host: could not mirror Explorer's taskband");
+            }
+        } else if !mirrored.is_invalid() && !explorers(mirrored) {
+            let _ = RemovePropW(proxy, TASKBAND_PROP);
         }
     }
 }
@@ -1302,6 +1320,66 @@ mod tests {
             icons_changed(&shared);
             assert!(received());
             DestroyWindow(window).unwrap();
+        }
+    }
+
+    #[test]
+    fn the_proxy_mirrors_only_a_live_taskband_of_explorer() {
+        let window = || unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                w!("STATIC"),
+                w!(""),
+                WINDOW_STYLE::default(),
+                0,
+                0,
+                0,
+                0,
+                Some(HWND_MESSAGE),
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+        };
+        let mirrored = |proxy| unsafe { GetPropW(proxy, TASKBAND_PROP).0 };
+        let pid = unsafe { GetCurrentProcessId() };
+        let (tray, proxy, first, second) = (window(), window(), window(), window());
+        unsafe {
+            // Nothing to mirror yet.
+            sync_taskband_prop(proxy, tray, pid);
+            assert!(mirrored(proxy).is_null());
+
+            SetPropW(tray, TASKBAND_PROP, Some(HANDLE(first.0))).unwrap();
+            sync_taskband_prop(proxy, tray, pid);
+            assert_eq!(mirrored(proxy), first.0);
+            // A window outside Explorer's process is neither mirrored nor kept.
+            sync_taskband_prop(proxy, tray, pid + 1);
+            assert!(mirrored(proxy).is_null());
+
+            SetPropW(tray, TASKBAND_PROP, Some(HANDLE(second.0))).unwrap();
+            sync_taskband_prop(proxy, tray, pid);
+            assert_eq!(mirrored(proxy), second.0);
+
+            // Explorer drops its property: the live taskband stays mirrored.
+            let _ = RemovePropW(tray, TASKBAND_PROP);
+            sync_taskband_prop(proxy, tray, pid);
+            assert_eq!(mirrored(proxy), second.0);
+
+            // The taskband is destroyed: its handle is no longer advertised.
+            DestroyWindow(second).unwrap();
+            sync_taskband_prop(proxy, tray, pid);
+            assert!(mirrored(proxy).is_null());
+
+            // A dead handle on Explorer's side is not copied either.
+            SetPropW(tray, TASKBAND_PROP, Some(HANDLE(second.0))).unwrap();
+            sync_taskband_prop(proxy, tray, pid);
+            assert!(mirrored(proxy).is_null());
+
+            for hwnd in [tray, proxy, first] {
+                let _ = RemovePropW(hwnd, TASKBAND_PROP);
+                DestroyWindow(hwnd).unwrap();
+            }
         }
     }
 }
