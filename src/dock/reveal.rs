@@ -1,11 +1,40 @@
-//! A popup's reveal: a short fade with a small rise toward the dock. One
-//! type drives the tray flyout, the window list and the desktop pill.
+//! A popup's reveal: a short fade with a small rise toward the dock, and a
+//! slide when a warm popup moves to a new item. One type drives the tray
+//! flyout, the window list and the desktop pill.
 
 use super::*;
 
 /// How far a popup starts from its rest position, in DIPs. Enough to read as
 /// a settle without appearing to fly in from below.
 const RISE: f32 = 10.0;
+
+/// A warm swap sliding the popup from where it was to its new rest.
+#[derive(Clone, Copy)]
+struct Glide {
+    tween: crate::motion::Tween,
+    from: (i32, i32),
+    to: (i32, i32),
+}
+
+impl Glide {
+    fn new(now: Instant, from: (i32, i32), to: (i32, i32)) -> Self {
+        Self {
+            tween: crate::motion::Tween::new(now, 0.0, 1.0, crate::motion::QUICK, crate::motion::Curve::Enter),
+            from,
+            to,
+        }
+    }
+
+    fn position(&self, now: Instant) -> (i32, i32) {
+        let t = self.tween.value(now);
+        let mix = |from: i32, to: i32| from + ((to - from) as f32 * t).round() as i32;
+        (mix(self.from.0, self.to.0), mix(self.from.1, self.to.1))
+    }
+
+    fn done(&self, now: Instant) -> bool {
+        self.tween.done(now)
+    }
+}
 
 /// A reversible reveal, sampled from its own clock.
 #[derive(Clone, Copy)]
@@ -19,6 +48,8 @@ pub(super) struct Reveal {
     layered: bool,
     /// The popup's rest position, edge and size owner.
     rest: Option<(i32, i32, logic::Edge)>,
+    /// A slide to a new rest after a warm swap.
+    glide: Option<Glide>,
 }
 
 impl Default for Reveal {
@@ -30,6 +61,7 @@ impl Default for Reveal {
             alpha: 255,
             layered: false,
             rest: None,
+            glide: None,
         }
     }
 }
@@ -40,11 +72,11 @@ impl Reveal {
     }
 
     pub fn active(&self) -> bool {
-        self.running
+        self.running || self.glide.is_some()
     }
 
     pub fn done(&self, now: Instant) -> bool {
-        self.amount.done(now)
+        self.amount.done(now) && self.glide.is_none_or(|glide| glide.done(now))
     }
 
     pub fn rest(&self) -> Option<(i32, i32, logic::Edge)> {
@@ -54,6 +86,7 @@ impl Reveal {
     /// Stops stepping; callers hide or leave the popup.
     pub fn finish(&mut self) {
         self.running = false;
+        self.glide = None;
     }
 
     /// Whether the reveal is on its way out.
@@ -80,6 +113,7 @@ impl Reveal {
         }
         self.target = 0.0;
         self.running = true;
+        self.glide = None;
         self.amount
             .retarget(now, 0.0, crate::motion::QUICK, crate::motion::Curve::Exit);
     }
@@ -88,6 +122,7 @@ impl Reveal {
     pub fn snap(&mut self) {
         self.amount.snap();
         self.running = false;
+        self.glide = None;
     }
 
     /// A tooltip or card is taking the popup: drop the reveal and restore
@@ -96,6 +131,7 @@ impl Reveal {
         self.target = 0.0;
         self.running = false;
         self.amount.jump(0.0);
+        self.glide = None;
         self.alpha = 255;
         self.layered = false;
         clear_alpha(hwnd);
@@ -110,9 +146,12 @@ impl Reveal {
         (width, height): (i32, i32),
         dpi: u32,
         now: Instant,
+        animate: bool,
     ) {
+        let from = self.position(dpi, now);
         self.settle_shown(rest);
         clear_alpha(hwnd);
+        self.start_glide(now, from, (rest.0, rest.1), animate);
         let (x, y) = self.position(dpi, now).unwrap_or((rest.0, rest.1));
         unsafe {
             let _ = SetWindowPos(
@@ -134,8 +173,20 @@ impl Reveal {
         self.target = 1.0;
         self.running = false;
         self.amount.jump(1.0);
+        self.glide = None;
         self.alpha = 255;
         self.layered = false;
+    }
+
+    /// Slides from `from` to `rest` unless motion is reduced or there is
+    /// nowhere to go. A new glide continues from the position showing.
+    fn start_glide(&mut self, now: Instant, from: Option<(i32, i32)>, rest: (i32, i32), animate: bool) {
+        if animate
+            && let Some(from) = from
+            && from != rest
+        {
+            self.glide = Some(Glide::new(now, from, rest));
+        }
     }
 
     /// Shows `hwnd` above other topmost windows at `rest` and starts or
@@ -178,11 +229,17 @@ impl Reveal {
                 let _ = SetWindowPos(hwnd, None, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
             }
         }
+        if self.glide.is_some_and(|glide| glide.done(now)) {
+            self.glide = None;
+        }
         self.apply_alpha(hwnd, now);
     }
 
     /// Where the window sits now. A hide only fades: it keeps the popup at rest.
     fn position(&self, dpi: u32, now: Instant) -> Option<(i32, i32)> {
+        if let Some(glide) = self.glide {
+            return Some(glide.position(now));
+        }
         let (x, y, edge) = self.rest?;
         let (dx, dy) = if self.hiding() {
             (0, 0)
@@ -368,5 +425,48 @@ mod tests {
         reveal.snap();
         assert!(!reveal.active());
         assert_eq!(reveal.amount(now), 1.0);
+    }
+
+    #[test]
+    fn a_glide_slides_to_the_new_rest_over_quick() {
+        let now = Instant::now();
+        let mut reveal = Reveal::default();
+        reveal.settle_shown((0, 100, logic::Edge::Bottom));
+        let from = reveal.position(96, now).unwrap();
+        assert_eq!(from, (0, 100));
+        reveal.settle_shown((200, 100, logic::Edge::Bottom));
+        reveal.start_glide(now, Some(from), (200, 100), true);
+        assert!(reveal.active());
+        let middle = now + crate::motion::QUICK / 2;
+        let (x, y) = reveal.position(96, middle).unwrap();
+        assert!(x > 0 && x < 200, "{x}");
+        assert_eq!(y, 100);
+        assert!(!reveal.done(middle));
+        assert_eq!(reveal.position(96, now + crate::motion::QUICK), Some((200, 100)));
+    }
+
+    #[test]
+    fn a_glide_can_be_retargeted_from_where_it_is() {
+        let now = Instant::now();
+        let mut glide = Glide::new(now, (0, 0), (100, 40));
+        let middle = now + crate::motion::QUICK / 2;
+        let shown = glide.position(middle);
+        assert!(shown.0 > 0 && shown.0 < 100);
+        // A new target continues from the position showing, not the old rest.
+        glide = Glide::new(middle, shown, (200, 0));
+        assert_eq!(glide.position(middle), shown);
+        assert_eq!(glide.position(middle + crate::motion::QUICK), (200, 0));
+        assert!(glide.done(middle + crate::motion::QUICK));
+    }
+
+    #[test]
+    fn reduced_motion_or_no_move_starts_no_glide() {
+        let now = Instant::now();
+        let mut reveal = Reveal::default();
+        reveal.settle_shown((0, 0, logic::Edge::Bottom));
+        reveal.start_glide(now, Some((10, 10)), (20, 20), false);
+        assert!(!reveal.active());
+        reveal.start_glide(now, Some((20, 20)), (20, 20), true);
+        assert!(!reveal.active());
     }
 }

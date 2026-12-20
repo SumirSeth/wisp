@@ -90,8 +90,9 @@ impl State {
     pub(super) fn show_tip_at(&mut self, x: i32, y: i32, width: i32, height: i32, swap: bool) {
         let now = Instant::now();
         if swap {
+            let animate = self.animations_enabled;
             self.tip_reveal
-                .swap(self.tip, (x, y, self.edge), (width, height), self.dpi, now);
+                .swap(self.tip, (x, y, self.edge), (width, height), self.dpi, now, animate);
         } else {
             let animate = self.animations_enabled;
             self.tip_reveal
@@ -175,7 +176,7 @@ impl State {
     }
 
     /// The pointer rests on `target`; its tooltip follows after a moment, or
-    /// at once while another hover popup is showing.
+    /// after a short pause while another hover popup is showing.
     pub(super) fn hover_tip(&mut self, target: Option<tray::Tip>) {
         let now = Instant::now();
         let over = target.is_some() || self.hover.is_some() || self.hover_part.is_some();
@@ -188,11 +189,15 @@ impl State {
         let target = target.filter(|t| !(matches!(t, tray::Tip::Flyout(_)) && self.flyout_menu.is_some()));
         // A shown tooltip still has to settle when the pointer reaches an
         // item with none of its own.
-        let resting = self.tip_target == target && (target.is_some() || !self.tip_showing(now));
+        let resting = self.tip_target == target
+            && self.tip_pending.is_none_or(|pending| Some(pending) == target)
+            && (target.is_some() || !self.tip_showing(now));
         if resting || self.held {
             return;
         }
         let Some(target) = target else {
+            // A warm pause ends with the pointer: let the grace run instead.
+            self.tip_pending = None;
             if entry.wait || over {
                 self.hide_tip();
             } else if self.tip_showing(now) {
@@ -216,20 +221,41 @@ impl State {
             }
             return;
         }
-        // The shown popup takes the new item's content: no wait, no fade.
-        // The desktop pill shares the popup and outranks a tooltip, so it goes.
-        if self.desktop_pill.is_some() {
-            self.hide_tip();
+        // Warm: let the pointer rest a moment, so sweeping across the dock
+        // does not flash a popup for every icon. The shown popup stays put.
+        if entry.dwell && self.tip_pending != Some(target) {
+            self.tip_pending = Some(target);
+            unsafe {
+                let _ = SetTimer(Some(self.hwnd), TIP_TIMER, warmth::WARM_MS, None);
+            }
         }
-        self.tip_target = Some(target);
-        self.hide_windows();
-        if !self.show_tip_with(!entry.fade) {
+    }
+
+    /// Fires the tooltip timer: finishes a warm pause, a cold wait, or a grace.
+    pub(super) fn tip_timer(&mut self) {
+        if let Some(target) = self.tip_pending.take() {
+            // Any pointer move would have re-armed or cleared the pause, so
+            // the pointer still rests on the item.
+            if self.desktop_pill.is_some() {
+                // The pill shares the popup and outranks a tooltip.
+                self.hide_tip();
+            }
+            self.tip_target = Some(target);
+            self.hide_windows();
+            if !self.show_tip_with(true) {
+                self.hide_tip();
+            }
+        } else if self.tip_target.is_some() {
+            self.show_tip();
+        } else if !cursor_pos().is_some_and(|cursor| self.over_card(cursor)) {
+            // The pointer stayed away past the grace period.
             self.hide_tip();
         }
     }
 
     pub(super) fn hide_tip(&mut self) {
         self.tip_target = None;
+        self.tip_pending = None;
         self.card = None;
         self.card_hover = None;
         self.card_aim.clear();
@@ -276,7 +302,10 @@ impl State {
             self.refresh_radios(status::RADIO_HOVER);
         }
         unsafe {
-            let _ = KillTimer(Some(self.hwnd), TIP_TIMER);
+            // A warm pause still owns the timer until it fires.
+            if self.tip_pending.is_none() {
+                let _ = KillTimer(Some(self.hwnd), TIP_TIMER);
+            }
         }
         if self.card_part().is_some() {
             return self.show_card(swap);

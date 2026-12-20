@@ -726,6 +726,8 @@ struct State {
     tip_renderer: render::Renderer,
     /// What the pointer rests on, and the text the tooltip shows for it.
     tip_target: Option<tray::Tip>,
+    /// The item a warm pause is waiting to swap the tooltip to.
+    tip_pending: Option<tray::Tip>,
     tip_text: String,
     /// The clock's calendar or a plugin's hover card while its tooltip shows it.
     card: Option<Card>,
@@ -741,6 +743,8 @@ struct State {
     windows_renderer: render::Renderer,
     name_hook: HWINEVENTHOOK,
     windows_slot: Option<usize>,
+    /// The app a warm pause is waiting to swap the window list to.
+    windows_pending: Option<usize>,
     windows_rows: Vec<String>,
     windows_targets: Vec<isize>,
     /// How the window titles fill the list's columns.
@@ -1191,6 +1195,7 @@ impl Dock {
             tip: HWND::default(),
             tip_renderer: render::Renderer::new()?,
             tip_target: None,
+            tip_pending: None,
             tip_text: String::new(),
             card: None,
             card_aim: logic::PointerTrail::default(),
@@ -1202,6 +1207,7 @@ impl Dock {
             windows_renderer: render::Renderer::new()?,
             name_hook: HWINEVENTHOOK::default(),
             windows_slot: None,
+            windows_pending: None,
             windows_rows: Vec::new(),
             windows_targets: Vec::new(),
             windows_list: logic::ListGrid::default(),
@@ -4305,6 +4311,7 @@ impl State {
             self.hide_tip();
         }
         self.tip_target = None;
+        self.tip_pending = None;
         let name = &desktops.names[desktops.current];
         let Ok((width, height)) = self.tip_renderer.measure_desktops(desktops.names.len(), name) else {
             return;
@@ -5150,12 +5157,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
                     return DefWindowProcW(hwnd, msg, wp, lp);
                 }
                 WM_TIMER if wp.0 == TIP_TIMER => {
-                    if s.tip_target.is_some() {
-                        s.show_tip();
-                    } else if !cursor_pos().is_some_and(|cursor| s.over_card(cursor)) {
-                        // The pointer stayed away past the grace period.
-                        s.hide_tip();
-                    }
+                    s.tip_timer();
                     return LRESULT(0);
                 }
                 WM_TIMER if wp.0 == CARD_HIDE_TIMER => {
@@ -5196,8 +5198,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
                     return LRESULT(0);
                 }
                 WM_TIMER if wp.0 == WINDOWS_TIMER => {
-                    s.prefetch_jump_list();
-                    s.show_windows(false);
+                    s.windows_timer();
                     return LRESULT(0);
                 }
                 WM_TIMER if wp.0 == WINDOWS_HIDE_TIMER => {
