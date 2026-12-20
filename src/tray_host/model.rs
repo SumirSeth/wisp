@@ -174,9 +174,13 @@ impl<I> Model<I> {
 }
 
 fn merge<I>(icon: &mut Icon<I>, n: &Notify, image: Option<Option<I>>, revision: u64) {
-    // GUID icons may move to another window; callbacks go to the latest.
-    icon.hwnd = n.hwnd;
-    icon.uid = n.uid;
+    // A GUID identifies the icon by itself, and apps send its updates with a
+    // null window and ID. Only a packet that names a window moves the
+    // callback target; a GUID icon may still move to another window.
+    if n.hwnd != 0 {
+        icon.hwnd = n.hwnd;
+        icon.uid = n.uid;
+    }
     if n.flags & wire::NIF_MESSAGE != 0 {
         icon.callback = n.callback;
     }
@@ -386,6 +390,32 @@ mod tests {
             guid: Some(guid),
         };
         assert_eq!(model.find_query(&query).unwrap().tip, "Moved");
+    }
+
+    #[test]
+    fn guid_updates_without_a_window_keep_the_callback_target() {
+        let mut model = Model::<u8>::default();
+        let guid = GUID::from_u128(0x5678);
+        let mut add = parse(NIM_ADD, NIF_MESSAGE | NIF_ICON | NIF_STATE | NIF_GUID, 7, "App");
+        add.guid = Some(guid);
+        assert!(model.apply(&add, true, Some(Some(1)), owner()));
+        // Apps such as H.NotifyIcon show their icon with NIF_STATE alone,
+        // leaving hWnd and uID zero: the GUID is the identity, and the window
+        // added above stays the one that receives callbacks.
+        let mut show = parse_notify(&packet(NIM_MODIFY, NIF_STATE | NIF_GUID, 0, 0, "")).unwrap();
+        show.guid = Some(guid);
+        show.state = 0;
+        assert!(model.apply(&show, true, None, Owner::default()));
+        let icon = &model.icons[0];
+        assert_eq!((icon.hwnd, icon.uid, icon.callback), (0x100, 7, 0x8001));
+        assert!(icon.visible());
+        // The dock prunes icons whose window is gone, so this one survives.
+        assert!(!model.retain(|icon| icon.hwnd != 0));
+        // A delete by GUID needs no window and still removes it.
+        let mut delete = parse_notify(&packet(NIM_DELETE, NIF_GUID, 0, 0, "")).unwrap();
+        delete.guid = Some(guid);
+        assert!(model.apply(&delete, true, None, Owner::default()));
+        assert!(model.icons.is_empty());
     }
 
     #[test]
