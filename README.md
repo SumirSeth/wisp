@@ -64,10 +64,7 @@ Wisp is opinionated: the dock and the launcher are one window, the keyboard come
 To update, open Wisp Settings, select **Check for updates** under **General**, then **Install and restart**. To uninstall, open **Settings → Apps** in Windows.
 
 > [!NOTE]
-> Wisp installs for your account and never needs administrator rights. **Run as administrator** installs it for that administrator instead.
-
-> [!NOTE]
-> Wisp is not code-signed. If SmartScreen warns you, select **More info → Run anyway**. If Windows then says it cannot access the file, select **Unblock** in the download's **Properties** (or extract the ZIP first) and check your antivirus quarantine.
+> Wisp is not code-signed and installs for your account without administrator rights. If SmartScreen warns you, select **More info → Run anyway**. If Windows then cannot open the file, extract the ZIP first or select **Unblock** in the file's **Properties**.
 
 > [!NOTE]
 > PowerToys Run also uses <kbd>Alt</kbd>+<kbd>Space</kbd>. Turn it off, or change Wisp's shortcut.
