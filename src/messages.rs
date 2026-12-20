@@ -51,6 +51,8 @@ pub const WM_DOCK_RESCAN: u32 = WM_APP + 33;
 pub const WM_PLUGINS_CHANGED: u32 = WM_APP + 34;
 /// Launcher rows from plugins are ready to consume.
 pub const WM_PLUGIN_RESULTS: u32 = WM_APP + 35;
+/// A reading of the screen behind the hidden dock is ready.
+pub const WM_DOCK_BEHIND: u32 = WM_APP + 36;
 pub const WM_TASKBAR_SHOW: u32 = WM_APP + 40;
 pub const WM_RECOVERY_DONE: u32 = WM_APP + 41;
 /// The taskbar thread finished a job.

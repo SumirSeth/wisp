@@ -127,7 +127,7 @@ use crate::messages::WM_RADIOS;
 use crate::messages::WM_REFRESH;
 pub use crate::messages::WM_SHOW_LAUNCHER;
 pub use crate::messages::WM_SHOW_NOW;
-use crate::messages::{WM_DOCK_DODGE, WM_DOCK_NUMBER, WM_DOCK_STATUS};
+use crate::messages::{WM_DOCK_BEHIND, WM_DOCK_DODGE, WM_DOCK_NUMBER, WM_DOCK_STATUS};
 /// The tray host's icons changed.
 use crate::messages::{WM_PLUGIN_RESULTS, WM_PLUGINS_CHANGED, WM_TRAY_CHANGED};
 /// Shows a notification icon's tooltip after a short hover.
@@ -641,6 +641,10 @@ struct State {
     base_palette: Palette,
     /// What was last seen where the dock rests, which sets how thick its fill must be.
     behind: crate::theme::Behind,
+    /// Which reading of the screen is the latest asked for, and where a
+    /// reading lands when the thread that takes it is done.
+    behind_asked: u64,
+    behind_ready: std::sync::Arc<std::sync::Mutex<Option<(u64, crate::theme::Behind)>>>,
     backdrop: Backdrop,
     /// The user's dock color, kept so system theme changes reapply it.
     tint: Option<Tint>,
@@ -949,6 +953,7 @@ pub(crate) fn retain_message(msg: u32) -> bool {
             | WM_MOUSELEAVE
             | WM_REFRESH
             | WM_ARTWORK
+            | WM_DOCK_BEHIND
             | WM_DOCK_STATUS
             | WM_DOCK_NUMBER
             | WM_TRAY_CHANGED
@@ -1151,6 +1156,8 @@ impl Dock {
             palette: Palette::new(true, true),
             base_palette: Palette::new(true, true),
             behind: crate::theme::Behind::any(),
+            behind_asked: 0,
+            behind_ready: Default::default(),
             backdrop: Backdrop::Acrylic,
             tint: None,
             dark: true,
@@ -1505,6 +1512,7 @@ impl Dock {
                 WM_DOCK_DODGE
                     | WM_REFRESH
                     | WM_ARTWORK
+                    | WM_DOCK_BEHIND
                     | WM_DOCK_STATUS
                     | WM_TRAY_CHANGED
                     | WM_PLUGINS_CHANGED
@@ -3572,7 +3580,10 @@ impl State {
     }
 
     /// Looks at where the dock rests while it is not there, so the fill can
-    /// be only as thick as what shows behind it needs.
+    /// be only as thick as what shows behind it needs. Reading the screen
+    /// waits about 7 ms for Windows to compose a frame, so a thread does it
+    /// and the dock slides in meanwhile; the reading lands within the slide's
+    /// first frames, while the dock is still mostly off screen.
     fn sample_behind(&mut self) {
         if Self::contrast_mode() != "auto" {
             return;
@@ -3590,21 +3601,29 @@ impl State {
             right: self.left + (window.right - window.left),
             bottom: self.top + (window.bottom - window.top),
         };
-        let started = Instant::now();
-        let Some(behind) = crate::theme::sample_behind(rest) else {
+        self.behind_asked += 1;
+        let (asked, ready, hwnd) = (self.behind_asked, self.behind_ready.clone(), self.hwnd.0 as isize);
+        std::thread::spawn(move || {
+            let Some(behind) = crate::theme::sample_behind(rest) else {
+                return;
+            };
+            *ready.lock().unwrap_or_else(|e| e.into_inner()) = Some((asked, behind));
+            unsafe {
+                let _ = PostMessageW(Some(HWND(hwnd as *mut _)), WM_DOCK_BEHIND, WPARAM(0), LPARAM(0));
+            }
+        });
+    }
+
+    /// Fits the fill to the latest reading of the screen behind the dock.
+    fn take_behind(&mut self) {
+        let reading = self.behind_ready.lock().unwrap_or_else(|e| e.into_inner()).take();
+        // An older reading than the one last asked for is stale.
+        let Some((_, behind)) = reading.filter(|(asked, _)| *asked == self.behind_asked) else {
             return;
         };
         crate::util::perf::event("sample_behind");
-        let sampled = started.elapsed();
         self.behind = behind;
         self.palette = self.fitted_palette();
-        if std::env::var_os("WISP_CONTRAST_LOG").is_some() {
-            eprintln!(
-                "sampled in {sampled:?}, fitted in {:?}, fill {:.2}",
-                started.elapsed() - sampled,
-                self.palette.background.a
-            );
-        }
         unsafe {
             let _ = InvalidateRect(Some(self.hwnd), None, false);
         }
@@ -5416,6 +5435,10 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
                 WM_TIMER if wp.0 == CLOCK_TIMER => {
                     s.update_status();
                     arm_clock(hwnd);
+                    return LRESULT(0);
+                }
+                WM_DOCK_BEHIND => {
+                    s.take_behind();
                     return LRESULT(0);
                 }
                 WM_ARTWORK => {
