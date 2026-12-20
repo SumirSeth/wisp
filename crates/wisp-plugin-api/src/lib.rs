@@ -498,8 +498,20 @@ pub enum CardLayout {
     #[default]
     Full,
     /// An app-icon-sized slot showing only the art, or the app or fallback icon.
-    /// A click runs the card's action and the wheel runs its scroll action.
+    /// A click runs the card's action and a sideways drag runs its swipe action.
     Compact,
+}
+
+/// The track-skip actions a Compact card offers to a sideways drag: the cover
+/// follows the pointer and reveals the glyph for the side it uncovers. Each is
+/// a plugin action ID, sent back as an activation on release past the
+/// threshold. Only actions the session allows are set.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Swipe {
+    /// Runs when the cover is dragged toward the start of the dock.
+    pub previous: Option<u16>,
+    /// Runs when the cover is dragged toward the end of the dock.
+    pub next: Option<u16>,
 }
 
 /// What a section is showing, such as the playing track: a title, an optional
@@ -513,6 +525,8 @@ pub struct Card {
     pub icon: Option<Icon>,
     pub action: Option<Action>,
     pub scroll: Option<u16>,
+    /// A sideways drag on a Compact card, when the section offers one.
+    pub swipe: Option<Swipe>,
     /// A subtle history drawn behind the title and subtitle.
     pub graph: Option<Graph>,
     pub layout: CardLayout,

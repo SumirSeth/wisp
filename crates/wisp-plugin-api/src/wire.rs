@@ -39,6 +39,7 @@ const CARD: usize = 1
     + (1 + ICON)
     + 3
     + 3
+    + (1 + (1 + 2) + (1 + 2))
     + 1
     + GRAPH
     + 1
@@ -741,6 +742,16 @@ impl<'a> Input<'a> {
         }
     }
 
+    fn swipe(&mut self) -> Result<Option<Swipe>, Error> {
+        if !self.boolean()? {
+            return Ok(None);
+        }
+        Ok(Some(Swipe {
+            previous: self.optional_short()?,
+            next: self.optional_short()?,
+        }))
+    }
+
     fn icon(&mut self) -> Result<Icon, Error> {
         Ok(match self.byte()? {
             0 => Icon::Music,
@@ -832,6 +843,7 @@ impl<'a> Input<'a> {
             icon: None,
             action: None,
             scroll: None,
+            swipe: None,
             graph: None,
             layout: CardLayout::Full,
             indicator: false,
@@ -842,6 +854,7 @@ impl<'a> Input<'a> {
         card.icon = self.optional_icon()?;
         card.action = self.action()?;
         card.scroll = self.scroll()?;
+        card.swipe = self.swipe()?;
         card.graph = self.optional_graph()?;
         card.layout = self.card_layout()?;
         card.indicator = self.boolean()?;
@@ -1174,6 +1187,15 @@ impl Output<'_> {
         Ok(())
     }
 
+    fn swipe(&mut self, swipe: Option<Swipe>) -> Result<(), Error> {
+        self.byte(u8::from(swipe.is_some()))?;
+        if let Some(swipe) = swipe {
+            self.optional_short(swipe.previous)?;
+            self.optional_short(swipe.next)?;
+        }
+        Ok(())
+    }
+
     fn icon(&mut self, icon: &Icon) -> Result<(), Error> {
         match icon {
             Icon::Music => self.byte(0),
@@ -1247,6 +1269,7 @@ impl Output<'_> {
         self.optional_icon(card.icon.as_ref())?;
         self.action(card.action)?;
         self.scroll(card.scroll)?;
+        self.swipe(card.swipe)?;
         self.optional_graph(card.graph.as_ref())?;
         self.card_layout(card.layout)?;
         self.byte(u8::from(card.indicator))
@@ -1693,6 +1716,64 @@ mod proofs {
                 }
             }
             Err(error) => assert!(layout_tag > 1 && error == Error::Tag && input.0.len() == 1),
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn card_swipe_encode() {
+        let swipe = Swipe {
+            previous: kani::any::<bool>().then(kani::any),
+            next: kani::any::<bool>().then(kani::any),
+        };
+        let mut bytes = [0; 7];
+        let mut output = Output {
+            bytes: &mut bytes,
+            written: 0,
+        };
+        output.swipe(Some(swipe)).ok().unwrap();
+        assert!(
+            output.written == 3 + 2 * usize::from(swipe.previous.is_some()) + 2 * usize::from(swipe.next.is_some())
+        );
+        let mut at = 0;
+        assert!(bytes[at] == 1);
+        at += 1;
+        for value in [swipe.previous, swipe.next] {
+            assert!(bytes[at] == u8::from(value.is_some()));
+            at += 1;
+            if let Some(value) = value {
+                assert!(u16::from_le_bytes([bytes[at], bytes[at + 1]]) == value);
+                at += 2;
+            }
+        }
+        assert!(at == output.written);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn card_swipe_decode() {
+        let flag: u8 = kani::any();
+        let previous: u16 = kani::any();
+        let next: u16 = kani::any();
+        let mut bytes = [0; 7];
+        bytes[0] = flag;
+        bytes[1] = 1;
+        bytes[2..4].copy_from_slice(&previous.to_le_bytes());
+        bytes[4] = 1;
+        bytes[5..7].copy_from_slice(&next.to_le_bytes());
+        let mut input = Input(&bytes);
+        match input.swipe() {
+            Ok(swipe) => {
+                assert!(flag < 2);
+                match swipe {
+                    Some(swipe) => {
+                        assert!(flag == 1 && swipe.previous == Some(previous) && swipe.next == Some(next));
+                        assert!(input.0.is_empty());
+                    }
+                    None => assert!(flag == 0 && input.0.len() == 6),
+                }
+            }
+            Err(error) => assert!(flag > 1 && error == Error::Tag),
         }
     }
 

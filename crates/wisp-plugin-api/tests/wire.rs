@@ -34,6 +34,11 @@ fn graph() -> impl Strategy<Value = Graph> {
     proptest::collection::vec(0..=100_u8, 0..=MAX_GRAPH_SAMPLES).prop_map(|samples| Graph::new(&samples).unwrap())
 }
 
+fn swipe() -> impl Strategy<Value = Swipe> {
+    (proptest::option::of(any::<u16>()), proptest::option::of(any::<u16>()))
+        .prop_map(|(previous, next)| Swipe { previous, next })
+}
+
 fn card() -> impl Strategy<Value = Card> {
     (
         text(),
@@ -43,12 +48,13 @@ fn card() -> impl Strategy<Value = Card> {
         proptest::option::of(icon()),
         proptest::option::of(action()),
         proptest::option::of(any::<u16>()),
+        proptest::option::of(swipe()),
         proptest::option::of(graph()),
         prop_oneof![Just(CardLayout::Full), Just(CardLayout::Compact)],
         any::<bool>(),
     )
         .prop_map(
-            |(title, subtitle, app, art, icon, action, scroll, graph, layout, indicator)| Card {
+            |(title, subtitle, app, art, icon, action, scroll, swipe, graph, layout, indicator)| Card {
                 title,
                 subtitle,
                 app,
@@ -56,6 +62,7 @@ fn card() -> impl Strategy<Value = Card> {
                 icon,
                 action,
                 scroll,
+                swipe,
                 graph,
                 layout,
                 indicator,
@@ -539,6 +546,10 @@ fn full_dock_view() -> DockView {
         icon: Some(Icon::App(Text::new(&"i".repeat(MAX_APP_ID)).unwrap())),
         action: Some(Action::Plugin(u16::MAX)),
         scroll: Some(u16::MAX),
+        swipe: Some(Swipe {
+            previous: Some(u16::MAX),
+            next: Some(u16::MAX),
+        }),
         graph: Some(Graph::new(&[100; MAX_GRAPH_SAMPLES]).unwrap()),
         layout: CardLayout::Compact,
         indicator: true,
@@ -894,6 +905,7 @@ fn card_parts_come_before_the_buttons() {
         icon: None,
         action: Some(Action::OpenNow),
         scroll: Some(8),
+        swipe: None,
         graph: None,
         layout: CardLayout::Full,
         indicator: false,
@@ -1577,6 +1589,7 @@ fn card_only_view_round_trips() {
             icon: Some(Icon::Note),
             action: Some(Action::Plugin(3)),
             scroll: Some(4),
+            swipe: None,
             graph: None,
             layout: CardLayout::Full,
             indicator: false,
@@ -1614,6 +1627,10 @@ fn compact_card_layout_and_indicator_round_trip() {
             icon: Some(Icon::Music),
             action: Some(Action::Plugin(1)),
             scroll: Some(5),
+            swipe: Some(Swipe {
+                previous: Some(7),
+                next: None,
+            }),
             graph: None,
             layout: CardLayout::Compact,
             indicator: true,
@@ -1627,22 +1644,32 @@ fn compact_card_layout_and_indicator_round_trip() {
     });
     let mut frame = [0; HEADER + MAX_FRAME];
     let len = encode(&message, &mut frame).unwrap();
-    // Buttons count, menu count, hover flag and badge follow the card.
+    // The swipe flag and its actions, then the layout and indicator, then the
+    // buttons count, menu count, hover flag and badge.
     assert_eq!(&frame[len - 6..len - 4], &[1, 1]);
+    assert_eq!(&frame[len - 12..len - 7], &[1, 1, 7, 0, 0]);
+    let layout = len - 6;
     assert_eq!(decode(&frame[..len]), Ok(message));
     // An unknown layout tag is rejected.
-    frame[len - 6] = 2;
+    frame[layout] = 2;
     assert_eq!(decode(&frame[..len]), Err(Error::Tag));
     // The indicator flag is a boolean.
-    frame[len - 6] = 0;
-    frame[len - 5] = 2;
+    frame[layout] = 0;
+    frame[layout + 1] = 2;
     assert_eq!(decode(&frame[..len]), Err(Error::Tag));
-    frame[len - 5] = 0;
+    frame[layout + 1] = 0;
     let Message::V01(Route::DockView { view: Some(view), .. }) = decode(&frame[..len]).unwrap() else {
         unreachable!()
     };
     let card = view.card.unwrap();
     assert_eq!((card.layout, card.indicator), (CardLayout::Full, false));
+    assert_eq!(
+        card.swipe,
+        Some(Swipe {
+            previous: Some(7),
+            next: None
+        })
+    );
 }
 
 #[test]
