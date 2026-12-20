@@ -245,6 +245,7 @@ fn worker(
     send(Event::SearchCatalog);
     let scanning = Arc::new(AtomicBool::new(false));
     let mut icons_sent = HashSet::new();
+    let mut media_art: Option<String> = None;
     let mut ran = 0;
     let mut night_light_written = 0;
     let mut refresh = |ran: u64| {
@@ -256,12 +257,26 @@ fn worker(
             .filter_map(|(key, exe)| Some((key?, exe.clone())))
             .filter(|(key, _)| icons_sent.insert(key.clone()))
             .collect();
+        // A new track's art replaces the last one, which the app drops.
+        let art = state.media.as_ref().and_then(|media| media.as_ref()?.art.clone());
+        if art != media_art {
+            if let Some(old) = media_art.take() {
+                icons_sent.remove(&old);
+            }
+            media_art = art;
+        }
+        let art = media_art
+            .as_ref()
+            .filter(|key| icons_sent.insert((*key).clone()))
+            .and_then(|key| Some((key.clone(), media::art_pixels(key)?)));
         send(Event::State(Box::new(state), ran));
-        if !pending.is_empty() {
-            let icons = pending
-                .into_iter()
-                .filter_map(|(key, exe)| Some((key, Arc::new(exe_icon(&exe, icon_size)?))))
-                .collect();
+        // Results go out first; icons follow once they're loaded.
+        let mut icons: Vec<_> = pending
+            .into_iter()
+            .filter_map(|(key, exe)| Some((key, Arc::new(exe_icon(&exe, icon_size)?))))
+            .collect();
+        icons.extend(art);
+        if !icons.is_empty() {
             send(Event::Icons(icons));
         }
     };
@@ -454,6 +469,8 @@ fn read_state() -> State {
                 artist: "M83".into(),
                 app: "Spotify".into(),
                 playing: true,
+                art: media::mock_art(),
+                logo: false,
             })),
             battery: Some(Some(battery::State {
                 percent: 82,
@@ -1235,6 +1252,8 @@ mod tests {
                 artist: "Band".into(),
                 app: "Spotify".into(),
                 playing: true,
+                art: None,
+                logo: false,
             })),
             windows: vec![open_windows::Window {
                 hwnd: 1,

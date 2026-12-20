@@ -674,7 +674,7 @@ fn media_widget(playing: &media::State) -> Widget {
         .collect::<Vec<_>>()
         .join(" · ");
     let play = if playing.playing { glyph::PAUSE } else { glyph::PLAY };
-    Widget::new(
+    let mut widget = Widget::new(
         title,
         detail,
         play,
@@ -685,7 +685,9 @@ fn media_widget(playing: &media::State) -> Widget {
                 (glyph::NEXT, Command::Media(media::Control::Next)),
             ],
         },
-    )
+    );
+    widget.icon = playing.art.clone();
+    widget
 }
 
 /// Applies a command to `state` before the worker confirms it, so a surface
