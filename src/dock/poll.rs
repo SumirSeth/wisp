@@ -211,10 +211,13 @@ impl State {
             || over_windows
             || self.over_card(cursor)
             || self.card.is_some() && self.aiming_at_card(now)
-            || cursor.x >= rect.left - slack
-                && cursor.x < rect.right + slack
-                && cursor.y >= rect.top - slack
-                && (!self.edge.vertical() || cursor.y < rect.bottom + slack)
+            || logic::near_dock(
+                self.edge,
+                rect,
+                (self.monitor_bounds != RECT::default()).then_some(self.monitor_bounds),
+                cursor,
+                slack,
+            )
             // The whole edge reveals the dock, so resting anywhere on it keeps
             // it up. Otherwise a pointer beside it hides and shows it in a loop.
             || cursor_monitor(cursor).is_some_and(|m| {
