@@ -148,7 +148,7 @@ impl Reveal {
         now: Instant,
         animate: bool,
     ) {
-        let from = self.position(dpi, now);
+        let from = self.on_screen(dpi, now);
         self.settle_shown(rest);
         clear_alpha(hwnd);
         self.start_glide(now, from, (rest.0, rest.1), animate);
@@ -233,6 +233,12 @@ impl Reveal {
             self.glide = None;
         }
         self.apply_alpha(hwnd, now);
+    }
+
+    /// Where the window shows now, if it shows at all. Only a popup on
+    /// screen glides; a hidden one appears at its new rest.
+    fn on_screen(&self, dpi: u32, now: Instant) -> Option<(i32, i32)> {
+        (self.amount(now) > 0.0).then(|| self.position(dpi, now)).flatten()
     }
 
     /// Where the window sits now. A hide only fades: it keeps the popup at rest.
@@ -457,6 +463,16 @@ mod tests {
         assert_eq!(glide.position(middle), shown);
         assert_eq!(glide.position(middle + crate::motion::QUICK), (200, 0));
         assert!(glide.done(middle + crate::motion::QUICK));
+    }
+
+    #[test]
+    fn a_hidden_popup_swaps_in_at_its_rest() {
+        let now = Instant::now();
+        let mut reveal = Reveal::default();
+        reveal.settle_shown((0, 0, logic::Edge::Bottom));
+        assert_eq!(reveal.on_screen(96, now), Some((0, 0)));
+        reveal.amount.jump(0.0);
+        assert_eq!(reveal.on_screen(96, now), None);
     }
 
     #[test]
