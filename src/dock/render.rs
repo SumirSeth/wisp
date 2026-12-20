@@ -258,6 +258,8 @@ pub struct Frame<'a> {
     pub flyout_open: bool,
     /// The dragged card's offset, in DIPs, while it is dragged or settling.
     pub swipe: Option<(crate::plugins::SectionKey, f32)>,
+    /// The held card's lift, from 0 at rest to 1 raised, while a reorder waits.
+    pub lift: Option<(crate::plugins::SectionKey, f32)>,
 }
 
 /// The notification-area flyout.
@@ -2814,11 +2816,46 @@ fn draw_graph_cached(
     Ok(())
 }
 
+/// A plugin's card, lifted while a held press waits to be reordered.
+#[allow(clippy::too_many_arguments)]
+fn draw_plugin_card(
+    target: &mut Target,
+    formats: &Formats,
+    frame: &Frame,
+    id: crate::plugins::SectionKey,
+    view: &crate::plugins::View,
+    card: &wisp_plugin_api::Card,
+    left: f32,
+    right: f32,
+) -> Result<()> {
+    let lift = frame.lift.filter(|(key, _)| *key == id).map_or(0.0, |(_, level)| level);
+    if lift <= 0.0 {
+        return draw_card(target, formats, frame, id, view, card, left, right);
+    }
+    let mut base = Matrix3x2::identity();
+    unsafe { target.rt.GetTransform(&mut base) };
+    let center = card_center(frame, left, right);
+    let scale = super::swipe::lift_scale(lift);
+    unsafe {
+        target.rt.SetTransform(
+            &(base
+                * Matrix3x2::translation(-center.X, -center.Y)
+                * Matrix3x2::scale(scale, scale)
+                * Matrix3x2::translation(center.X, center.Y)),
+        );
+    }
+    let compact = card.layout == wisp_plugin_api::CardLayout::Compact;
+    draw_lift_shadow(target, frame, lift_area(frame, left, right, compact), lift);
+    let drawn = draw_card(target, formats, frame, id, view, card, left, right);
+    unsafe { target.rt.SetTransform(&base) };
+    drawn
+}
+
 /// A plugin's card: its image, then a title over a quieter second line. Down
 /// a side only the image fits. While a swipe drags it, the card follows the
 /// pointer inside its slot and fades, uncovering the glyph behind it.
 #[allow(clippy::too_many_arguments)]
-fn draw_plugin_card(
+fn draw_card(
     target: &mut Target,
     formats: &Formats,
     frame: &Frame,
@@ -2898,6 +2935,67 @@ fn swipe_look(frame: &Frame, id: crate::plugins::SectionKey) -> super::swipe::Lo
         .filter(|(key, _)| *key == id)
         .map_or(0.0, |(_, offset)| offset);
     super::swipe::look(offset, frame.app_icon_size)
+}
+
+/// The point a lifted card scales around: the middle of its part.
+fn card_center(frame: &Frame, left: f32, right: f32) -> Vector2 {
+    Vector2 {
+        X: (left + right) / 2.0,
+        Y: (TILE_TOP + TILE_BOTTOM) / 2.0 * frame.layout_scale,
+    }
+}
+
+/// The shape a lifted card's shadow follows.
+fn lift_area(frame: &Frame, left: f32, right: f32, compact: bool) -> D2D_RECT_F {
+    let scale = frame.layout_scale;
+    let middle = (TILE_TOP + TILE_BOTTOM) / 2.0 * scale;
+    let center = (left + right) / 2.0;
+    if compact {
+        let side = frame.app_icon_size;
+        let top = ICON_CENTER_Y * scale - side / 2.0;
+        rect(center - side / 2.0, top, center + side / 2.0, top + side)
+    } else if frame.edge.vertical() {
+        let art = ART * scale;
+        rect(
+            center - art / 2.0,
+            middle - art / 2.0,
+            center + art / 2.0,
+            middle + art / 2.0,
+        )
+    } else {
+        rect(
+            left + ART_INSET * scale,
+            TILE_TOP * scale,
+            right - 6.0 * scale,
+            TILE_BOTTOM * scale,
+        )
+    }
+}
+
+/// A soft shadow under a lifted card: two quiet rounded layers, no allocation.
+fn draw_lift_shadow(target: &mut Target, frame: &Frame, area: D2D_RECT_F, level: f32) {
+    let scale = frame.layout_scale;
+    let drop = 2.0 * scale;
+    for (spread, alpha) in [(4.0, 0.10), (1.5, 0.16)] {
+        let spread = spread * scale;
+        let shadow = rect(
+            area.left - spread,
+            area.top + drop - spread / 2.0,
+            area.right + spread,
+            area.bottom + drop + spread,
+        );
+        unsafe {
+            target.brush.SetColor(&D2D1_COLOR_F {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: alpha * level,
+            });
+            target
+                .rt
+                .FillRoundedRectangle(&rounded(shadow, 6.0 * scale + spread), &target.brush);
+        }
+    }
 }
 
 /// A dragged card's content: how far it has moved along the row and how much

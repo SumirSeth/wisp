@@ -15,7 +15,10 @@ pub const THRESHOLD: f32 = 0.4;
 
 /// How long a press on a swipeable card waits before a drag reorders its
 /// section instead. A quick drag is a swipe; press, hold, then drag to reorder.
-pub const REORDER_HOLD: Duration = Duration::from_millis(400);
+pub const REORDER_HOLD: Duration = Duration::from_millis(500);
+
+/// How much a held card grows while it waits to be reordered.
+pub const LIFT: f32 = 0.04;
 
 /// Which way a drag offers to skip.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -87,6 +90,11 @@ pub fn crossed(delta: f32, slot: f32) -> bool {
     slot > 0.0 && delta.abs() >= THRESHOLD * slot
 }
 
+/// The card's scale at lift `level`, from 1 at rest to 1 + [`LIFT`].
+pub fn lift_scale(level: f32) -> f32 {
+    1.0 + LIFT * level.clamp(0.0, 1.0)
+}
+
 /// How the card and the glyph behind it look at `delta`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Look {
@@ -138,6 +146,15 @@ mod tests {
             Gesture::Swipe
         );
         assert_eq!(gesture(5.0, 4.0, REORDER_HOLD), Gesture::Reorder);
+    }
+
+    #[test]
+    fn a_lifted_card_grows_by_its_lift() {
+        assert_eq!(lift_scale(0.0), 1.0);
+        assert_eq!(lift_scale(1.0), 1.0 + LIFT);
+        assert_eq!(lift_scale(0.5), 1.0 + LIFT / 2.0);
+        assert_eq!(lift_scale(-1.0), 1.0);
+        assert_eq!(lift_scale(2.0), 1.0 + LIFT);
     }
 
     #[test]
