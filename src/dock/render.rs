@@ -256,7 +256,7 @@ pub struct Frame<'a> {
     pub(super) tray_exits: &'a [TrayExit],
     pub inline: &'a [usize],
     pub flyout_open: bool,
-    /// The compact card's cover offset, in DIPs, while it is dragged or settling.
+    /// The dragged card's offset, in DIPs, while it is dragged or settling.
     pub swipe: Option<(crate::plugins::SectionKey, f32)>,
 }
 
@@ -2481,6 +2481,7 @@ fn draw_plugin_button(
             scale,
             0.10,
             0.8,
+            1.0,
         );
     }
     let opacity = if button.action.is_some() || button.scroll.is_some() {
@@ -2774,6 +2775,7 @@ fn draw_graph_cached(
     scale: f32,
     fill: f32,
     stroke: f32,
+    fade: f32,
 ) -> Result<()> {
     let edges = [bounds.left, bounds.top, bounds.right, bounds.bottom];
     let stale = target
@@ -2799,12 +2801,12 @@ fn draw_graph_cached(
     let cached = &card_graphs[&id];
     unsafe {
         brush.SetColor(&D2D1_COLOR_F {
-            a: fill,
+            a: fill * fade,
             ..palette.accent
         });
         rt.FillGeometry(&cached.area, &*brush, None);
         brush.SetColor(&D2D1_COLOR_F {
-            a: stroke,
+            a: stroke * fade,
             ..palette.accent
         });
         rt.DrawGeometry(&cached.line, &*brush, 1.5 * scale, None);
@@ -2813,7 +2815,8 @@ fn draw_graph_cached(
 }
 
 /// A plugin's card: its image, then a title over a quieter second line. Down
-/// a side only the image fits.
+/// a side only the image fits. While a swipe drags it, the card follows the
+/// pointer inside its slot and fades, uncovering the glyph behind it.
 #[allow(clippy::too_many_arguments)]
 fn draw_plugin_card(
     target: &mut Target,
@@ -2825,12 +2828,112 @@ fn draw_plugin_card(
     left: f32,
     right: f32,
 ) -> Result<()> {
+    if card.layout == wisp_plugin_api::CardLayout::Compact {
+        return draw_compact_card(target, formats, frame, id, view, card, left, right);
+    }
+    let vertical = frame.edge.vertical();
+    let look = swipe_look(frame, id);
+    let slide = Slide {
+        offset: look.offset,
+        fade: look.cover,
+        vertical,
+    };
+    if look.offset == 0.0 {
+        return draw_full_card(target, formats, frame, id, view, card, left, right, slide);
+    }
+    // Keep the moving content and its glyph inside the card's slot.
+    let slot = rect(left, 0.0, right, super::logic::height(frame.layout_scale));
+    unsafe {
+        target.rt.PushAxisAlignedClip(&slot, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    }
+    let drawn = draw_full_swipe(target, formats, frame, id, view, card, left, right, look);
+    unsafe { target.rt.PopAxisAlignedClip() };
+    drawn
+}
+
+/// Draws a swiped full card's glyph, then its content in motion.
+#[allow(clippy::too_many_arguments)]
+fn draw_full_swipe(
+    target: &mut Target,
+    formats: &Formats,
+    frame: &Frame,
+    id: crate::plugins::SectionKey,
+    view: &crate::plugins::View,
+    card: &wisp_plugin_api::Card,
+    left: f32,
+    right: f32,
+    look: super::swipe::Look,
+) -> Result<()> {
+    let vertical = frame.edge.vertical();
+    if let Some(skip) = card
+        .swipe
+        .as_ref()
+        .and_then(|actions| super::swipe::skip(look.offset, vertical, actions))
+    {
+        let kind = card.swipe.map(|swipe| swipe.kind).unwrap_or_default();
+        let area = swipe_glyph_area(frame, left, right, look.offset);
+        draw_swipe_glyph(target, formats, frame, id, kind, skip, area, look.glyph)?;
+    }
+    draw_full_card(
+        target,
+        formats,
+        frame,
+        id,
+        view,
+        card,
+        left,
+        right,
+        Slide {
+            offset: look.offset,
+            fade: look.cover,
+            vertical,
+        },
+    )
+}
+
+/// The look of a card's swipe, or rest when another part is being dragged.
+fn swipe_look(frame: &Frame, id: crate::plugins::SectionKey) -> super::swipe::Look {
+    let offset = frame
+        .swipe
+        .filter(|(key, _)| *key == id)
+        .map_or(0.0, |(_, offset)| offset);
+    super::swipe::look(offset, frame.app_icon_size)
+}
+
+/// A dragged card's content: how far it has moved along the row and how much
+/// it has faded.
+#[derive(Clone, Copy)]
+struct Slide {
+    offset: f32,
+    fade: f32,
+    vertical: bool,
+}
+
+impl Slide {
+    fn rect(self, area: D2D_RECT_F) -> D2D_RECT_F {
+        translate_along(area, self.offset, self.vertical)
+    }
+
+    fn alpha(self, alpha: f32) -> f32 {
+        alpha * self.fade
+    }
+}
+
+/// Draws a card's image and text, moved and faded by `slide`.
+#[allow(clippy::too_many_arguments)]
+fn draw_full_card(
+    target: &mut Target,
+    formats: &Formats,
+    frame: &Frame,
+    id: crate::plugins::SectionKey,
+    view: &crate::plugins::View,
+    card: &wisp_plugin_api::Card,
+    left: f32,
+    right: f32,
+    slide: Slide,
+) -> Result<()> {
     let scale = frame.layout_scale;
     let p = frame.palette;
-    if card.layout == wisp_plugin_api::CardLayout::Compact {
-        draw_compact_card(target, formats, frame, id, view, card, left, right)?;
-        return Ok(());
-    }
     let side = ART * scale;
     let middle = (TILE_TOP + TILE_BOTTOM) / 2.0 * scale;
     let x = if frame.edge.vertical() {
@@ -2839,7 +2942,7 @@ fn draw_plugin_card(
         frame.snap(left + ART_INSET * scale)
     };
     let y = frame.snap(middle - side / 2.0);
-    let area = rect(x, y, x + side, y + side);
+    let area = slide.rect(rect(x, y, x + side, y + side));
     let corner = rounded(area, 6.0 * scale);
     // A card with no image at all is text-only along a horizontal dock.
     let text_only = card_text_only(card);
@@ -2848,13 +2951,18 @@ fn draw_plugin_card(
             let brush = art_brush(target, id, view.revision, art)?.clone();
             let zoom = side / art.side() as f32;
             unsafe {
-                brush.SetTransform(&(Matrix3x2::scale(zoom, zoom) * Matrix3x2::translation(x, y)));
+                brush.SetTransform(&(Matrix3x2::scale(zoom, zoom) * Matrix3x2::translation(area.left, area.top)));
+                brush.SetOpacity(slide.fade);
                 target.rt.FillRoundedRectangle(&corner, &brush);
+                brush.SetOpacity(1.0);
             }
         } else {
             // No image: the app's icon on a quiet tile, or a note.
             unsafe {
-                target.brush.SetColor(&D2D1_COLOR_F { a: 0.08, ..p.text });
+                target.brush.SetColor(&D2D1_COLOR_F {
+                    a: slide.alpha(0.08),
+                    ..p.text
+                });
                 target.rt.FillRoundedRectangle(&corner, &target.brush);
             }
             use wisp_plugin_api::Icon;
@@ -2870,7 +2978,7 @@ fn draw_plugin_card(
                 id,
                 card.icon.as_ref().unwrap_or(&fallback),
                 area,
-                1.0,
+                slide.fade,
             )?;
         }
     }
@@ -2883,20 +2991,44 @@ fn draw_plugin_card(
         (x + side + 9.0 * scale, right - 6.0 * scale)
     };
     if let Some(graph) = &card.graph {
-        draw_graph_cached(
+        // Keep the geometry at rest and move the whole drawing, so a drag does
+        // not rebuild the cached path every frame.
+        let bounds = rect(start, y + scale, end, y + side - scale);
+        let mut base = Matrix3x2::identity();
+        let moved = slide.offset != 0.0;
+        if moved {
+            unsafe {
+                target.rt.GetTransform(&mut base);
+                target
+                    .rt
+                    .SetTransform(&(base * Matrix3x2::translation(slide.offset, 0.0)));
+            }
+        }
+        let drawn = draw_graph_cached(
             target,
             p,
             (id, 0),
             view.revision,
             graph,
-            rect(start, y + scale, end, y + side - scale),
+            bounds,
             scale,
             0.12,
             0.45,
-        )?;
+            slide.fade,
+        );
+        if moved {
+            unsafe { target.rt.SetTransform(&base) };
+        }
+        drawn?;
     }
+    let (start, end) = (start + slide.offset, end + slide.offset);
     let (rt, brush) = (&target.rt, &target.brush);
-    unsafe { brush.SetColor(&p.text) };
+    unsafe {
+        brush.SetColor(&D2D1_COLOR_F {
+            a: slide.alpha(p.text.a),
+            ..p.text
+        })
+    };
     match &card.subtitle {
         Some(subtitle) => {
             text(
@@ -2906,7 +3038,12 @@ fn draw_plugin_card(
                 card.title.as_str(),
                 rect(start, y - 2.0 * scale, end, middle + 1.0 * scale),
             );
-            unsafe { brush.SetColor(&p.subtext) };
+            unsafe {
+                brush.SetColor(&D2D1_COLOR_F {
+                    a: slide.alpha(p.subtext.a),
+                    ..p.subtext
+                })
+            };
             text(
                 rt,
                 brush,
@@ -2924,6 +3061,62 @@ fn draw_plugin_card(
         ),
     }
     Ok(())
+}
+
+/// A swipe glyph's box: the side of the card the content uncovers, on the dock's
+/// row.
+fn swipe_glyph_area(frame: &Frame, left: f32, right: f32, offset: f32) -> D2D_RECT_F {
+    let scale = frame.layout_scale;
+    let half = 12.0 * scale;
+    let inset = 4.0 * scale;
+    if frame.edge.vertical() {
+        let cross = (left + right) / 2.0;
+        let along = if offset > 0.0 {
+            half + inset
+        } else {
+            super::logic::height(scale) - half - inset
+        };
+        rect(cross - half, along - half, cross + half, along + half)
+    } else {
+        let x = if offset > 0.0 {
+            left + half + inset
+        } else {
+            right - half - inset
+        };
+        let middle = (TILE_TOP + TILE_BOTTOM) / 2.0 * scale;
+        rect(x - half, middle - half, x + half, middle + half)
+    }
+}
+
+/// Draws the glyph a swipe reveals: a track icon or an item chevron.
+#[allow(clippy::too_many_arguments)]
+fn draw_swipe_glyph(
+    target: &mut Target,
+    formats: &Formats,
+    frame: &Frame,
+    id: crate::plugins::SectionKey,
+    kind: wisp_plugin_api::SwipeKind,
+    skip: super::swipe::Skip,
+    area: D2D_RECT_F,
+    opacity: f32,
+) -> Result<()> {
+    use wisp_plugin_api::{Icon, SwipeKind};
+    if kind == SwipeKind::Items {
+        let glyph = super::swipe::chevron(skip, frame.edge.vertical());
+        unsafe {
+            target.brush.SetColor(&D2D1_COLOR_F {
+                a: frame.palette.icon.a * opacity,
+                ..frame.palette.icon
+            })
+        };
+        text(&target.rt, &target.brush, &formats.chevron, glyph, area);
+        return Ok(());
+    }
+    let icon = match skip {
+        super::swipe::Skip::Previous => Icon::Previous,
+        super::swipe::Skip::Next => Icon::Next,
+    };
+    draw_plugin_icon(target, formats, frame, id, &icon, area, opacity)
 }
 
 /// An app-icon-sized card: art, or the app or fallback icon on a quiet tile,
@@ -2947,27 +3140,19 @@ fn draw_compact_card(
     let top = ICON_CENTER_Y * scale - side / 2.0;
     let area = frame.snap_rect(center - side / 2.0, top, center + side / 2.0, top + side);
     let vertical = frame.edge.vertical();
-    let offset = frame
-        .swipe
-        .filter(|(key, _)| *key == id)
-        .map_or(0.0, |(_, offset)| offset);
-    let look = super::swipe::look(offset, side);
+    let look = swipe_look(frame, id);
     if let Some(skip) = card
         .swipe
         .as_ref()
-        .and_then(|actions| super::swipe::skip(offset, vertical, actions))
+        .and_then(|actions| super::swipe::skip(look.offset, vertical, actions))
     {
-        use wisp_plugin_api::Icon;
-        let icon = match skip {
-            super::swipe::Skip::Previous => Icon::Previous,
-            super::swipe::Skip::Next => Icon::Next,
-        };
         // The glyph emerges from the side the cover uncovers.
         let peek = translate_along(area, -look.offset * 0.5, vertical);
         unsafe {
             target.rt.PushAxisAlignedClip(&area, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
         }
-        let drawn = draw_plugin_icon(target, formats, frame, id, &icon, peek, look.glyph);
+        let kind = card.swipe.map(|swipe| swipe.kind).unwrap_or_default();
+        let drawn = draw_swipe_glyph(target, formats, frame, id, kind, skip, peek, look.glyph);
         unsafe { target.rt.PopAxisAlignedClip() };
         drawn?;
     }

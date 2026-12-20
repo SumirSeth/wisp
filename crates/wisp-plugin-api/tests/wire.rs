@@ -35,8 +35,12 @@ fn graph() -> impl Strategy<Value = Graph> {
 }
 
 fn swipe() -> impl Strategy<Value = Swipe> {
-    (proptest::option::of(any::<u16>()), proptest::option::of(any::<u16>()))
-        .prop_map(|(previous, next)| Swipe { previous, next })
+    (
+        proptest::option::of(any::<u16>()),
+        proptest::option::of(any::<u16>()),
+        prop_oneof![Just(SwipeKind::Tracks), Just(SwipeKind::Items)],
+    )
+        .prop_map(|(previous, next, kind)| Swipe { previous, next, kind })
 }
 
 fn card() -> impl Strategy<Value = Card> {
@@ -549,6 +553,7 @@ fn full_dock_view() -> DockView {
         swipe: Some(Swipe {
             previous: Some(u16::MAX),
             next: Some(u16::MAX),
+            kind: SwipeKind::Items,
         }),
         graph: Some(Graph::new(&[100; MAX_GRAPH_SAMPLES]).unwrap()),
         layout: CardLayout::Compact,
@@ -1630,6 +1635,7 @@ fn compact_card_layout_and_indicator_round_trip() {
             swipe: Some(Swipe {
                 previous: Some(7),
                 next: None,
+                kind: SwipeKind::Items,
             }),
             graph: None,
             layout: CardLayout::Compact,
@@ -1644,10 +1650,10 @@ fn compact_card_layout_and_indicator_round_trip() {
     });
     let mut frame = [0; HEADER + MAX_FRAME];
     let len = encode(&message, &mut frame).unwrap();
-    // The swipe flag and its actions, then the layout and indicator, then the
-    // buttons count, menu count, hover flag and badge.
+    // The swipe flag, its kind and actions, then the graph flag, the layout
+    // and indicator, then the buttons count, menu count and hover flag.
     assert_eq!(&frame[len - 6..len - 4], &[1, 1]);
-    assert_eq!(&frame[len - 12..len - 7], &[1, 1, 7, 0, 0]);
+    assert_eq!(&frame[len - 13..len - 7], &[1, 1, 1, 7, 0, 0]);
     let layout = len - 6;
     assert_eq!(decode(&frame[..len]), Ok(message));
     // An unknown layout tag is rejected.
@@ -1667,7 +1673,8 @@ fn compact_card_layout_and_indicator_round_trip() {
         card.swipe,
         Some(Swipe {
             previous: Some(7),
-            next: None
+            next: None,
+            kind: SwipeKind::Items,
         })
     );
 }
