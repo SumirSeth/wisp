@@ -36,13 +36,14 @@ impl Tap {
 
     /// Forgets held keys that Windows no longer reports down. A hook can miss
     /// a key-up, for example while another desktop has the input, and a stale
-    /// hold would otherwise block every later Win tap.
-    fn clear_released(&mut self, mut async_down: impl FnMut(u32) -> bool) {
+    /// hold would otherwise block every later Win tap. `pending` is the key of
+    /// the event being handled, which Windows has not reported down yet.
+    fn clear_released(&mut self, pending: u32, mut async_down: impl FnMut(u32) -> bool) {
         let held = self.held;
         for (slot, mut bits) in held.into_iter().enumerate() {
             while bits != 0 {
                 let vk = (slot * 64 + bits.trailing_zeros() as usize) as u32;
-                if !async_down(vk) {
+                if vk != pending && !async_down(vk) {
                     self.key(vk, false, false);
                 }
                 bits &= bits - 1;
@@ -110,7 +111,7 @@ impl Keys {
         if self.use_tap && down && is_win(vk) {
             // The hook runs before this Win-down updates async state. The
             // previous state distinguishes a stale hold from an auto-repeat.
-            self.tap.clear_released(&mut async_down);
+            self.tap.clear_released(vk, &mut async_down);
         }
         let digit = self.use_numbers.then(|| digit_slot(vk)).flatten();
         let was_down = digit.is_some() && self.tap.held(vk);
@@ -128,7 +129,7 @@ impl Keys {
             }
             // The pending event is a digit, so prior modifier events have
             // already updated async state if Windows accepted them.
-            self.tap.clear_released(async_down);
+            self.tap.clear_released(vk, async_down);
             if self.tap.either_held(VK_LWIN, VK_RWIN)
                 && !self.tap.either_held(VK_LCONTROL, VK_RCONTROL)
                 && !self.tap.either_held(VK_LMENU, VK_RMENU)
@@ -428,6 +429,19 @@ mod tests {
         // E's key-up was missed, but Windows no longer reports it down.
         assert_eq!(keys.key(L, true, false, || 1, |vk| vk != E), KeyAction::Pass);
         assert_eq!(keys.key(L, false, false, || 1, |_| true), KeyAction::Tap);
+    }
+
+    #[test]
+    fn the_digit_being_handled_stays_held_for_its_auto_repeat() {
+        let mut keys = number_keys();
+        chord(&mut keys, L, true, 1);
+        chord(&mut keys, VK_LCONTROL.0.into(), true, 1);
+        // The hook runs before Windows reports the pending digit as down.
+        assert_eq!(keys.key(0x31, true, false, || 1, |vk| vk != 0x31), KeyAction::Pass);
+        assert!(keys.tap.held(0x31));
+        chord(&mut keys, VK_LCONTROL.0.into(), false, 1);
+        // The auto-repeat belongs to the same press, so it opens nothing new.
+        assert_eq!(chord(&mut keys, 0x31, true, 1), KeyAction::Pass);
     }
 
     #[test]
