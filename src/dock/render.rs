@@ -207,14 +207,14 @@ pub struct Frame<'a> {
     pub shield: &'a Option<Arc<IconPixels>>,
     pub attention: &'a logic::AttentionTracker,
     pub animations_enabled: bool,
-    pub hover_levels: &'a [f32],
+    pub hover_levels: &'a [crate::motion::Tween],
     pub app_icon_size: f32,
     pub layout_scale: f32,
     pub scroll: usize,
     pub status: &'a Status,
     pub radios: &'a super::status::Radios,
     pub hover_part: Option<Part>,
-    pub hover_part_level: f32,
+    pub hover_part_level: crate::motion::Tween,
     /// Every shown notification icon, and which of them sit in the dock.
     pub tray: &'a [Shown],
     pub(super) tray_motion: &'a HashMap<Key, TrayMotion>,
@@ -890,7 +890,7 @@ impl Renderer {
             let title_y = CARD_PAD + (header_height - text_block) / 2.0;
             unsafe { target.brush.SetColor(&palette.text) };
             if animations_enabled && card.overflow {
-                let offset = marquee_offset(now.saturating_duration_since(card.shown), card.marquee_span());
+                let offset = marquee_offset(crate::motion::since(card.shown, now), card.marquee_span());
                 let clip = rect(text_x, title_y, text_x + text_width, title_y + HOVER_TITLE_H);
                 // The title fades out at an edge it has more text beyond.
                 let fade = marquee_fade(target, text_x, text_width, offset, card.marquee_span());
@@ -991,7 +991,7 @@ impl Renderer {
                         duration_ms,
                         playing,
                     } => {
-                        let elapsed = now.saturating_duration_since(card.updated);
+                        let elapsed = crate::motion::since(card.updated, now);
                         let position = timeline_position(*position_ms, *duration_ms, *playing, elapsed);
                         draw_hover_timeline(
                             target,
@@ -1463,7 +1463,7 @@ impl HoverLayout {
     }
 
     fn timeline_running(&self, now: Instant) -> bool {
-        let elapsed = now.saturating_duration_since(self.updated);
+        let elapsed = crate::motion::since(self.updated, now);
         self.rows.iter().any(|row| match row {
             HoverRowLayout::Timeline {
                 position_ms,
@@ -1483,7 +1483,7 @@ impl HoverLayout {
     pub(super) fn should_redraw(&self, animations_enabled: bool, now: Instant) -> bool {
         let marquee = animations_enabled
             && self.overflow
-            && marquee_moving(now.saturating_duration_since(self.shown), self.marquee_span());
+            && marquee_moving(crate::motion::since(self.shown, now), self.marquee_span());
         let timeline = self.timeline_running(now);
         marquee || timeline
     }
@@ -1959,7 +1959,6 @@ fn draw_flyout(target: &mut Target, frame: &FlyoutFrame, label_format: Option<&I
     });
     let scale = frame.dpi as f32 / 96.0;
     let snap = |dip: f32| (dip * scale).round() / scale;
-    let zoom = frame.geometry.zoom;
     for (index, icon) in shown().enumerate() {
         let cell = frame
             .geometry
@@ -1987,13 +1986,7 @@ fn draw_flyout(target: &mut Target, frame: &FlyoutFrame, label_format: Option<&I
             let mut base = Matrix3x2::identity();
             unsafe {
                 target.rt.GetTransform(&mut base);
-                target.rt.SetTransform(&Matrix3x2 {
-                    M11: zoom,
-                    M22: zoom,
-                    M31: left,
-                    M32: top,
-                    ..Matrix3x2::identity()
-                });
+                target.rt.SetTransform(&Matrix3x2::translation(left, top));
                 target.brush.SetColor(&D2D1_COLOR_F {
                     a: frame.palette.text.a * cell.opacity,
                     ..frame.palette.text
@@ -2004,7 +1997,7 @@ fn draw_flyout(target: &mut Target, frame: &FlyoutFrame, label_format: Option<&I
                 &target.brush,
                 format,
                 label,
-                rect(0.0, 0.0, (right - left) / zoom, (bottom - top) / zoom),
+                rect(0.0, 0.0, right - left, bottom - top),
             );
             unsafe { target.rt.SetTransform(&base) };
         }
@@ -2027,7 +2020,7 @@ fn draw_flyout_icon(target: &mut Target, frame: &FlyoutFrame, icon: &Shown, cell
         (left + right) / 2.0,
         (top + bottom) / 2.0,
         cell.opacity,
-        frame.geometry.zoom,
+        1.0,
     )
 }
 
@@ -2084,11 +2077,7 @@ unsafe fn draw(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
         } else {
             0
         };
-        let (pulse_now, slowdown) = if has_attention {
-            (Instant::now(), crate::util::perf::slowdown())
-        } else {
-            (now, 1.0)
-        };
+        let pulse_now = now;
         target.bitmaps.retain(|key, _| icons.contains_key(key));
         for index in usize::from(!frame.layout.launcher)..=running {
             let button = index
@@ -2125,7 +2114,6 @@ unsafe fn draw(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
                         .map(|window| window.hwnd)
                         .filter(|&hwnd| hwnd != foreground && hwnd != root_foreground),
                     pulse_now,
-                    slowdown,
                 )
             } else {
                 None
@@ -2141,10 +2129,13 @@ unsafe fn draw(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
                     &fill,
                 );
             }
-            let progress = frame.hover_levels.get(index).copied().unwrap_or(0.0);
+            let progress = frame
+                .hover_levels
+                .get(index)
+                .map_or(0.0, |level| level.value(frame.now));
             if progress > 0.0 {
                 let mut color = p.row_selected;
-                color.a *= crate::ease::smoothstep(progress) * opacity;
+                color.a *= progress * opacity;
                 tile(
                     target,
                     frame,
@@ -2153,11 +2144,7 @@ unsafe fn draw(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
                     &color,
                 );
             }
-            let lift = if item.is_some() {
-                2.0 * crate::ease::smoothstep(progress)
-            } else {
-                0.0
-            };
+            let lift = if item.is_some() { 2.0 * progress } else { 0.0 };
             let icon_size = *app_icon_size * motion::zoom(opacity);
             let [left, top, right, bottom] =
                 frame
@@ -2976,7 +2963,7 @@ fn draw_status(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
     let hovered_icons = frame.layout.hovered_icon_span(*hover_part, scale);
     if let Some((start, end)) = hovered_icons {
         let mut color = p.row_selected;
-        color.a *= crate::ease::smoothstep(*hover_part_level);
+        color.a *= hover_part_level.value(frame.now);
         if frame.edge.vertical() {
             let inset = TILE_TOP * scale;
             let side = frame.layout.cross(scale);
@@ -3041,13 +3028,14 @@ fn draw_status(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
             }
         };
         let open_chevron = part == Part::Chevron && frame.flyout_open;
+        let part_level = hover_part_level.value(frame.now);
         if !matches!(part, Part::Icon(_))
             && *hover_part == Some(part)
-            && *hover_part_level > 0.0
+            && part_level > 0.0
             && !(open_chevron && frame.edge.vertical())
         {
             let mut color = p.row_selected;
-            color.a *= crate::ease::smoothstep(*hover_part_level) * opacity;
+            color.a *= part_level * opacity;
             highlight(&color);
         }
         if open_chevron {
@@ -3179,15 +3167,37 @@ fn draw_status(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
                                 let low = cells[i].2;
                                 let muted = i == 0 && status.volume.is_some_and(|v| v.muted);
                                 let color = if low { &p.warning } else { &p.icon };
-                                if hovering || low || muted {
-                                    brush.SetColor(color);
-                                    text(rt, brush, &formats.glyph, cells[i].0, upper);
+                                // Hover lifts the glyph and brings its label up;
+                                // a low or muted icon always shows the label.
+                                let shown = if low || muted {
+                                    1.0
+                                } else if hovering {
+                                    part_level
+                                } else {
+                                    0.0
+                                };
+                                let between = |a: D2D_RECT_F, b: D2D_RECT_F| D2D_RECT_F {
+                                    left: a.left,
+                                    top: a.top + (b.top - a.top) * shown,
+                                    right: a.right,
+                                    bottom: a.bottom + (b.bottom - a.bottom) * shown,
+                                };
+                                brush.SetColor(color);
+                                text(rt, brush, &formats.glyph, cells[i].0, between(middle, upper));
+                                if shown > 0.0 {
                                     let percent = Short::new(format_args!("{percent}%"));
                                     let value = if muted { "Muted" } else { percent.as_str() };
-                                    text(rt, brush, &formats.value, value, lower);
-                                } else {
-                                    brush.SetColor(color);
-                                    text(rt, brush, &formats.glyph, cells[i].0, middle);
+                                    let mut label = *color;
+                                    label.a *= shown;
+                                    brush.SetColor(&label);
+                                    // A small rise as the label appears.
+                                    let rise = (1.0 - shown) * 2.0 * frame.layout_scale;
+                                    let at = D2D_RECT_F {
+                                        top: lower.top + rise,
+                                        bottom: lower.bottom + rise,
+                                        ..lower
+                                    };
+                                    text(rt, brush, &formats.value, value, at);
                                 }
                             }
                             continue;

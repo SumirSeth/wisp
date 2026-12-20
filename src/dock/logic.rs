@@ -1056,17 +1056,12 @@ impl AttentionTracker {
 
     /// Returns `Some(0.0..=1.0)` when any window in `hwnds` requests attention,
     /// smoothly pulsing twice on arrival and resting at `0.0` afterwards.
-    pub fn pulse_at(
-        &self,
-        hwnds: impl IntoIterator<Item = isize>,
-        now: std::time::Instant,
-        slowdown: f32,
-    ) -> Option<f32> {
+    pub fn pulse_at(&self, hwnds: impl IntoIterator<Item = isize>, now: std::time::Instant) -> Option<f32> {
         let started = hwnds
             .into_iter()
             .filter_map(|hwnd| self.entries.get(&hwnd)?.last().map(|request| request.started))
             .max()?;
-        let t = now.saturating_duration_since(started).as_secs_f32() * 1000.0 / slowdown.max(0.01) / ATTENTION_PULSE_MS;
+        let t = crate::motion::elapsed_ms(started, now) / ATTENTION_PULSE_MS;
         Some(if t >= 1.0 {
             0.0
         } else {
@@ -1074,12 +1069,11 @@ impl AttentionTracker {
         })
     }
 
-    pub fn animating(&self, now: std::time::Instant, slowdown: f32) -> bool {
-        let scale = 1000.0 / slowdown.max(0.01) / ATTENTION_PULSE_MS;
+    pub fn animating(&self, now: std::time::Instant) -> bool {
         self.entries
             .values()
             .filter_map(|requests| requests.last())
-            .any(|request| now.saturating_duration_since(request.started).as_secs_f32() * scale < 1.0)
+            .any(|request| crate::motion::elapsed_ms(request.started, now) < ATTENTION_PULSE_MS)
     }
 }
 
@@ -1100,8 +1094,8 @@ mod attention_tests {
 
         let later = base + Duration::from_secs(5);
         assert!(!tracker.flash(101, None, later));
-        assert!(!tracker.animating(later, 1.0));
-        assert_eq!(tracker.pulse_at([101], later, 1.0), Some(0.0));
+        assert!(!tracker.animating(later));
+        assert_eq!(tracker.pulse_at([101], later), Some(0.0));
         assert!(tracker.contains(101));
         assert!(tracker.clear(101));
         assert!(!tracker.clear(101));
@@ -1206,20 +1200,14 @@ mod attention_tests {
         tracker.flash(404, None, base);
         let at_ms = |ms: f32| base + Duration::from_micros((ms * 1000.0) as u64);
 
-        assert!(tracker.animating(base, 1.0));
-        assert!(tracker.pulse_at([404], base, 1.0).unwrap().abs() < 1e-4);
-        assert!((tracker.pulse_at([404], at_ms(ATTENTION_PULSE_MS * 0.25), 1.0).unwrap() - 1.0).abs() < 1e-3);
-        assert!(
-            tracker
-                .pulse_at([404], at_ms(ATTENTION_PULSE_MS * 0.50), 1.0)
-                .unwrap()
-                .abs()
-                < 1e-3
-        );
-        assert!((tracker.pulse_at([404], at_ms(ATTENTION_PULSE_MS * 0.75), 1.0).unwrap() - 1.0).abs() < 1e-3);
-        assert!(!tracker.animating(at_ms(ATTENTION_PULSE_MS), 1.0));
-        assert_eq!(tracker.pulse_at([404], at_ms(ATTENTION_PULSE_MS), 1.0), Some(0.0));
-        assert_eq!(tracker.pulse_at([999], base, 1.0), None);
+        assert!(tracker.animating(base));
+        assert!(tracker.pulse_at([404], base).unwrap().abs() < 1e-4);
+        assert!((tracker.pulse_at([404], at_ms(ATTENTION_PULSE_MS * 0.25)).unwrap() - 1.0).abs() < 1e-3);
+        assert!(tracker.pulse_at([404], at_ms(ATTENTION_PULSE_MS * 0.50)).unwrap().abs() < 1e-3);
+        assert!((tracker.pulse_at([404], at_ms(ATTENTION_PULSE_MS * 0.75)).unwrap() - 1.0).abs() < 1e-3);
+        assert!(!tracker.animating(at_ms(ATTENTION_PULSE_MS)));
+        assert_eq!(tracker.pulse_at([404], at_ms(ATTENTION_PULSE_MS)), Some(0.0));
+        assert_eq!(tracker.pulse_at([999], base), None);
     }
 
     #[test]
@@ -1257,14 +1245,13 @@ pub fn slide_value(from: f32, to: f32, progress: f32) -> f32 {
     if t == 1.0 {
         return to;
     }
-    let ease = if to < from {
-        // Showing starts as fast as the old overshooting curve did, then
-        // slows into place without passing it. Hiding stays a smoothstep.
-        crate::ease::out_quart(t)
+    // Showing (towards rest, at 0) settles in; hiding gets out of the way.
+    let curve = if to < from {
+        crate::motion::Curve::Enter
     } else {
-        crate::ease::smoothstep(t)
+        crate::motion::Curve::Exit
     };
-    from + (to - from) * ease
+    from + (to - from) * curve.ease(t)
 }
 
 pub fn icon_pixels(dpi: u32, size: f32) -> i32 {

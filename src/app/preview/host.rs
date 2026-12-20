@@ -62,8 +62,6 @@ const PARK: i32 = 64;
 const CLASS: &str = "qlite_window";
 /// How long a key waits for a busy preview.
 const KEY_MS: u32 = 200;
-/// How long the preview takes to show through the launcher's fill.
-const MIRROR_MS: f32 = 110.0;
 /// How long after Wisp closes a preview its `closed` may take to come.
 const OWN_CLOSE: Duration = Duration::from_millis(500);
 
@@ -599,7 +597,7 @@ impl Shape {
     pub fn step(&mut self, launcher: RECT, animated: bool) -> (RECT, bool) {
         let entering = self.stage != Stage::Leaving;
         let clock = if animated {
-            let elapsed = self.start.elapsed().as_secs_f32() * 1000.0 / crate::util::perf::slowdown();
+            let elapsed = crate::motion::elapsed_ms(self.start, Instant::now());
             crate::morph::clock(elapsed, entering)
         } else {
             crate::morph::Clock::END
@@ -624,8 +622,8 @@ impl Shape {
             (None, _) => 0.0,
             (_, Stage::Leaving) => self.shown,
             (Some((_, since)), Stage::Entering) if animated => {
-                let elapsed = since.elapsed().as_secs_f32() * 1000.0 / crate::util::perf::slowdown();
-                (elapsed / MIRROR_MS).min(1.0)
+                let elapsed = crate::motion::elapsed_ms(*since, Instant::now());
+                crate::motion::enter(elapsed / (crate::motion::QUICK.as_secs_f32() * 1000.0))
             }
             _ => 1.0,
         }

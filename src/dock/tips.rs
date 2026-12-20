@@ -80,8 +80,19 @@ impl State {
             self.card_aim.record(cursor, now, scale);
         }
         self.card = Some(card);
-        show_popup(self.tip, x, y, width, height);
+        self.show_tip_at(x, y, width, height);
         self.refresh_card_anim();
+    }
+
+    /// Shows the tip popup and starts or continues its reveal.
+    pub(super) fn show_tip_at(&mut self, x: i32, y: i32, width: i32, height: i32) {
+        let now = Instant::now();
+        let animate = self.animations_enabled;
+        self.tip_reveal
+            .present(self.tip, (x, y, self.edge), (width, height), self.dpi, now, animate);
+        if self.tip_reveal.active() {
+            self.request_frame();
+        }
     }
 
     /// Starts, restarts or stops the card's animation timer for its current
@@ -188,8 +199,24 @@ impl State {
             let _ = KillTimer(Some(self.hwnd), CARD_HIDE_TIMER);
             let _ = KillTimer(Some(self.hwnd), DESKTOP_TIMER);
             let _ = KillTimer(Some(self.hwnd), TIP_TIMER);
+        }
+        let now = Instant::now();
+        let visible = unsafe { IsWindowVisible(self.tip) }.as_bool();
+        if visible && self.tip_reveal.amount(now) > 0.0 {
+            // Fade out over the pixels already drawn: no repaint needed.
+            self.tip_reveal.hide(now);
+            if !self.animations_enabled {
+                self.tip_reveal.snap();
+            }
+            if self.tip_reveal.active() {
+                self.request_frame();
+                return;
+            }
+        }
+        unsafe {
             let _ = ShowWindow(self.tip, SW_HIDE);
         }
+        self.tip_reveal.reset(self.tip);
     }
 
     /// Shows the tooltip above what the pointer rests on.
@@ -309,6 +336,6 @@ impl State {
             self.popup_origin(anchor, width, height, gap, bounds)
         };
         self.tip_text = text;
-        show_popup(self.tip, x, y, width, height);
+        self.show_tip_at(x, y, width, height);
     }
 }

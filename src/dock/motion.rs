@@ -1,22 +1,9 @@
 //! Short, interruptible collection-item transitions.
 
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
-pub const ENTER_MS: u64 = 220;
-pub const MOVE_MS: u64 = 240;
-/// Shorter than an entry: a leaving item should get out of the way.
-pub const EXIT_MS: u64 = 160;
-/// How long the notification flyout takes to settle when it opens.
-pub const FLYOUT_SETTLE_MS: u64 = 240;
 /// How small a new item starts. Enough to read as growing in, not popping.
 const ENTER_SCALE: f32 = 0.6;
-
-/// The flyout's zoom as it opens: it starts small, settles just past full
-/// size, then rests at 1.
-pub fn flyout_settle(progress: f32) -> f32 {
-    let t = progress.clamp(0.0, 1.0);
-    0.82 + 0.18 * crate::ease::out_back(t, 1.1)
-}
 
 pub fn zoom(opacity: f32) -> f32 {
     ENTER_SCALE + (1.0 - ENTER_SCALE) * opacity.clamp(0.0, 1.0)
@@ -95,7 +82,6 @@ pub(super) fn list_size(
 pub(super) struct FlyoutGeometry {
     size: (f32, f32),
     layout: FlyoutLayout,
-    pub zoom: f32,
 }
 
 pub(super) struct FlyoutCell {
@@ -106,11 +92,8 @@ pub(super) struct FlyoutCell {
 }
 
 impl FlyoutGeometry {
-    pub fn new(size: (f32, f32), layout: FlyoutLayout, opening: Option<Instant>, now: Instant) -> Self {
-        let zoom = opening.map_or(1.0, |started| {
-            flyout_settle(now.saturating_duration_since(started).as_secs_f32() * 1000.0 / FLYOUT_SETTLE_MS as f32)
-        });
-        Self { size, layout, zoom }
+    pub fn new(size: (f32, f32), layout: FlyoutLayout) -> Self {
+        Self { size, layout }
     }
 
     pub fn is_list(&self) -> bool {
@@ -132,13 +115,13 @@ impl FlyoutGeometry {
                 let (x, y) = self.layout.origin(index);
                 (x, y, 1.0)
             });
-        let (width, height) = self.size;
-        let left = width / 2.0 + (x - width / 2.0) * self.zoom;
-        let top = |scroll| height / 2.0 + (y - scroll - height / 2.0) * self.zoom;
+        let width = self.size.0;
+        let left = x;
+        let top = |scroll| y - scroll;
         match self.layout {
             FlyoutLayout::Grid { .. } => {
                 let top = top(0.0);
-                let size = super::logic::FLYOUT_CELL * self.zoom;
+                let size = super::logic::FLYOUT_CELL;
                 let row = [left, top, left + size, top + size];
                 FlyoutCell {
                     row,
@@ -149,13 +132,13 @@ impl FlyoutGeometry {
             }
             FlyoutLayout::List { scroll } => {
                 let top = top(scroll);
-                let bottom = top + LIST_ROW * self.zoom;
-                let right = left + width * self.zoom;
-                let label_left = left + LIST_LABEL_START * self.zoom;
-                let label_right = right - LIST_LABEL_END * self.zoom;
+                let bottom = top + LIST_ROW;
+                let right = left + width;
+                let label_left = left + LIST_LABEL_START;
+                let label_right = right - LIST_LABEL_END;
                 FlyoutCell {
                     row: [left, top, right, bottom],
-                    icon: [left, top, left + LIST_ICON_CELL * self.zoom, bottom],
+                    icon: [left, top, left + LIST_ICON_CELL, bottom],
                     label: (label_right > label_left).then_some([label_left, top, label_right, bottom]),
                     opacity,
                 }
@@ -190,59 +173,47 @@ pub(super) fn contains([left, top, right, bottom]: [f32; 4], x: f32, y: f32) -> 
 
 #[derive(Debug, Clone, Copy)]
 pub struct Motion {
-    pub from: f32,
-    pub to: f32,
-    pub opacity_from: f32,
-    pub opacity_to: f32,
-    pub started: Instant,
-    pub duration: Duration,
-    /// Leaving items speed up as they go; everything else settles.
-    pub accelerate: bool,
+    position: crate::motion::Tween,
+    opacity: crate::motion::Tween,
 }
 
 impl Motion {
     /// An item travelling towards its place, fading in as it goes.
-    pub fn arriving(from: f32, to: f32, opacity_from: f32, duration: Duration, now: Instant) -> Self {
+    pub fn arriving(from: f32, to: f32, opacity_from: f32, now: Instant) -> Self {
+        use crate::motion::{Curve, TRAVEL};
         Self {
-            from,
-            to,
-            opacity_from,
-            opacity_to: 1.0,
-            started: now,
-            duration,
-            accelerate: false,
+            position: crate::motion::Tween::new(now, from, to, TRAVEL, Curve::Enter),
+            opacity: crate::motion::Tween::new(now, opacity_from, 1.0, TRAVEL, Curve::Enter),
         }
     }
 
     /// An item that leaves where it stands, fading out without sliding.
-    pub fn departing(position: f32, opacity_from: f32, duration: Duration, now: Instant) -> Self {
+    pub fn departing(position: f32, opacity_from: f32, now: Instant) -> Self {
+        use crate::motion::{BASE, Curve};
         Self {
-            from: position,
-            to: position,
-            opacity_from,
-            opacity_to: 0.0,
-            started: now,
-            duration,
-            accelerate: true,
+            position: crate::motion::Tween::new(now, position, position, BASE, Curve::Exit),
+            opacity: crate::motion::Tween::new(now, opacity_from, 0.0, BASE, Curve::Exit),
         }
     }
 
-    pub fn progress(self, now: Instant) -> (f32, bool) {
-        let t = (now.duration_since(self.started).as_secs_f32() / self.duration.as_secs_f32()).clamp(0.0, 1.0);
-        let eased = if self.accelerate {
-            crate::ease::in_quad(t)
-        } else {
-            crate::ease::out_cubic(t)
-        };
-        (eased, t < 1.0)
+    /// One axis of a fade, on the same clock and curve.
+    pub fn axis(self, from: f32, to: f32) -> Self {
+        Self {
+            position: self.opacity.retimed(from, to),
+            opacity: self.opacity,
+        }
+    }
+
+    /// Both ends of the position segment.
+    pub fn span(self) -> (f32, f32) {
+        self.position.span()
     }
 
     pub fn value(self, now: Instant) -> (f32, f32, bool) {
-        let (eased, active) = self.progress(now);
         (
-            self.from + (self.to - self.from) * eased,
-            self.opacity_from + (self.opacity_to - self.opacity_from) * eased,
-            active,
+            self.position.value(now),
+            self.opacity.value(now),
+            !self.opacity.done(now),
         )
     }
 }
@@ -252,32 +223,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn flyout_hits_use_zoomed_cell_edges() {
-        let start = Instant::now();
-        let opening = FlyoutGeometry::new(
+    fn flyout_hits_use_the_laid_out_cell_edges() {
+        let now = Instant::now();
+        let geometry = FlyoutGeometry::new(
             super::super::logic::flyout_size(5),
             FlyoutLayout::Grid {
                 columns: super::super::logic::FLYOUT_COLUMNS,
             },
-            Some(start),
-            start,
-        )
-        .cell(0, None, start)
-        .row;
-        let rest = FlyoutGeometry::new(
-            super::super::logic::flyout_size(5),
-            FlyoutLayout::Grid {
-                columns: super::super::logic::FLYOUT_COLUMNS,
-            },
-            None,
-            start,
-        )
-        .cell(0, None, start)
-        .row;
-        assert!(contains(rest, rest[0], rest[1]));
-        assert!(!contains(opening, rest[0], rest[1]));
-        assert!(contains(opening, opening[0], opening[1]));
-        assert!(!contains(opening, opening[2], opening[1]));
+        );
+        let cell = geometry.cell(0, None, now).row;
+        assert!(contains(cell, cell[0], cell[1]));
+        assert!(!contains(cell, cell[2], cell[1]));
+        assert!(!contains(cell, cell[0], cell[3]));
     }
 
     #[test]
@@ -285,7 +242,7 @@ mod tests {
         let now = Instant::now();
         let size = list_size(10, 180.0, 400.0, 180.0, None);
         assert_eq!(size, (240.0, 120.0));
-        let geometry = FlyoutGeometry::new(size, FlyoutLayout::List { scroll: 40.0 }, None, now);
+        let geometry = FlyoutGeometry::new(size, FlyoutLayout::List { scroll: 40.0 });
         let hidden = geometry.cell(0, None, now);
         assert_eq!(geometry.published_icon(&hidden), None);
         assert!(!geometry.hits(&hidden, 20.0, 1.0));
@@ -311,17 +268,17 @@ mod tests {
     }
 
     #[test]
-    fn list_opening_animates_icon_and_label_with_the_same_row() {
+    fn list_geometry_keeps_icon_and_label_on_the_same_row() {
         let now = Instant::now();
-        let geometry = FlyoutGeometry::new((240.0, 99.0), FlyoutLayout::List { scroll: 0.0 }, Some(now), now);
+        let geometry = FlyoutGeometry::new((240.0, 99.0), FlyoutLayout::List { scroll: 0.0 });
         let cell = geometry.cell(0, None, now);
         let [left, top, _, bottom] = cell.row;
         let label = cell.label.unwrap();
-        assert!(left > 0.0 && top > 0.0);
-        assert_eq!(label[0], left + 48.0 * geometry.zoom);
+        assert_eq!(label[0], left + 48.0);
         assert_eq!([label[1], label[3]], [top, bottom]);
-        assert!(!geometry.hits(&cell, 1.0, top));
+        assert!(geometry.hits(&cell, 1.0, top));
         assert!(geometry.hits(&cell, label[0], top));
+        assert!(!geometry.hits(&cell, cell.row[2], top));
         assert_eq!(geometry.published_icon(&cell), Some(cell.icon));
     }
 
@@ -329,7 +286,7 @@ mod tests {
     fn grid_keeps_cell_and_callback_rect_identical() {
         let now = Instant::now();
         let layout = FlyoutLayout::Grid { columns: 5 };
-        let geometry = FlyoutGeometry::new((216.0, 96.0), layout, None, now);
+        let geometry = FlyoutGeometry::new((216.0, 96.0), layout);
         let cell = geometry.cell(6, None, now);
         assert_eq!(cell.row, [48.0, 48.0, 88.0, 88.0]);
         assert_eq!(cell.label, None);
@@ -339,44 +296,24 @@ mod tests {
     }
 
     #[test]
-    fn transition_reaches_both_identity_position_and_opacity_endpoints() {
+    fn an_arrival_reaches_its_position_and_opacity() {
         let start = Instant::now();
-        let motion = Motion {
-            from: 3.0,
-            to: 1.0,
-            opacity_from: 0.0,
-            opacity_to: 1.0,
-            started: start,
-            duration: Duration::from_millis(MOVE_MS),
-            accelerate: false,
-        };
+        let motion = Motion::arriving(3.0, 1.0, 0.0, start);
         assert_eq!(motion.value(start), (3.0, 0.0, true));
-        assert_eq!(motion.value(start + Duration::from_millis(MOVE_MS)), (1.0, 1.0, false));
-    }
-
-    #[test]
-    fn transition_midpoint_eases_toward_target_without_overshoot() {
-        let start = Instant::now();
-        let motion = Motion {
-            from: 0.0,
-            to: 2.0,
-            opacity_from: 1.0,
-            opacity_to: 0.0,
-            started: start,
-            duration: Duration::from_millis(MOVE_MS),
-            accelerate: false,
-        };
-        let (position, opacity, active) = motion.value(start + Duration::from_millis(MOVE_MS / 2));
-        assert!(position > 1.0 && position < 2.0);
-        assert!(opacity < 0.5 && opacity > 0.0);
+        assert_eq!(motion.value(start + crate::motion::TRAVEL), (1.0, 1.0, false));
+        let (position, opacity, active) = motion.value(start + crate::motion::TRAVEL / 2);
+        assert!(position > 1.0 && position < 3.0);
+        assert!(opacity > 0.0 && opacity < 1.0);
         assert!(active);
     }
 
     #[test]
-    fn flyout_settle_overshoots_then_rests_at_full_size() {
-        assert!(flyout_settle(0.0) < 1.0);
-        assert!(flyout_settle(0.65) > 1.0);
-        assert_eq!(flyout_settle(1.0), 1.0);
+    fn a_departure_is_shorter_than_an_arrival() {
+        let start = Instant::now();
+        let leaving = Motion::departing(2.0, 1.0, start);
+        let arriving = Motion::arriving(0.0, 2.0, 0.0, start);
+        assert_eq!(leaving.value(start + crate::motion::BASE), (2.0, 0.0, false));
+        assert!(arriving.value(start + crate::motion::BASE).2);
     }
 
     #[test]

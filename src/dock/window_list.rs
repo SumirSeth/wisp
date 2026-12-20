@@ -72,35 +72,51 @@ impl State {
         }
     }
 
-    /// Applies the current fade to the previews and the popup.
-    fn place_thumbnails(&mut self, amount: f32) {
-        self.thumbnails.place(self.windows, self.dpi, amount);
+    /// Positions the previews; the popup reveal owns the fade.
+    fn place_thumbnails(&mut self) {
+        self.thumbnails.place(self.dpi);
     }
 
-    /// Advances the fade, closing the popup when a hide finishes.
-    pub(super) fn step_thumb_anim(&mut self) {
-        if self.thumbnails.step(self.hwnd, self.windows, self.dpi) {
-            self.hide_windows();
-        }
-    }
-
-    /// Starts the fade in when the previews first appear.
+    /// Starts the fade in when the popup first appears.
     fn show_thumb_anim(&mut self) {
-        if self.animations_enabled {
-            self.thumbnails.begin_show(self.hwnd, self.windows, self.dpi);
+        let now = Instant::now();
+        let Some(rest) = self.windows_reveal.rest() else {
+            return;
+        };
+        self.windows_reveal.show(now, rest);
+        if !self.animations_enabled {
+            self.windows_reveal.snap();
+        }
+        self.windows_reveal.apply(self.windows, self.dpi, now);
+        if self.windows_reveal.active() {
+            self.request_frame();
         }
     }
 
     /// Starts the fade out, closing at once when there is nothing to animate.
     pub(super) fn hide_thumb_anim(&mut self) {
-        if !self.animations_enabled || !self.thumbnails.begin_hide(self.hwnd) {
+        if !self.animations_enabled {
             self.hide_windows();
+            return;
+        }
+        let now = Instant::now();
+        self.windows_reveal.hide(now);
+        if !self.windows_reveal.active() {
+            self.hide_windows();
+        } else {
+            self.request_frame();
         }
     }
 
     /// Reverses a fade out if the pointer came back before it finished.
     pub(super) fn cancel_thumb_hide(&mut self) {
-        self.thumbnails.cancel_hide();
+        let now = Instant::now();
+        if self.windows_reveal.hiding()
+            && let Some(rest) = self.windows_reveal.rest()
+        {
+            self.windows_reveal.show(now, rest);
+            self.request_frame();
+        }
     }
 
     /// Hides the window list and forgets its windows.
@@ -119,10 +135,10 @@ impl State {
         self.windows_rows.clear();
         self.windows_targets.clear();
         self.windows_aim.clear();
+        self.windows_reveal.reset(self.windows);
         unsafe {
             let _ = KillTimer(Some(self.hwnd), WINDOWS_TIMER);
             let _ = KillTimer(Some(self.hwnd), WINDOWS_HIDE_TIMER);
-            let _ = KillTimer(Some(self.hwnd), thumbnails::TIMER);
         }
     }
 
@@ -186,7 +202,7 @@ impl State {
         let Some(slot) = self.windows_slot else {
             return false;
         };
-        if self.thumbnails.animating_out() || !unsafe { IsWindowVisible(self.windows) }.as_bool() {
+        if self.windows_reveal.hiding() || !unsafe { IsWindowVisible(self.windows) }.as_bool() {
             return false;
         }
         let mut popup = RECT::default();
@@ -253,10 +269,6 @@ impl State {
             return;
         }
         if thumbnails {
-            unsafe {
-                let style = GetWindowLongPtrW(self.windows, GWL_EXSTYLE);
-                SetWindowLongPtrW(self.windows, GWL_EXSTYLE, style | WS_EX_LAYERED.0 as isize);
-            }
             self.thumbnails.sync(self.windows, &targets, self.dpi);
         } else {
             self.clear_thumbnails();
@@ -318,15 +330,16 @@ impl State {
         } else {
             anchor.top - gap - height
         };
-        let amount = self.thumbnails.amount();
-        let (popup_x, popup_y) = if thumbnails {
-            self.thumbnails.set_base(x, rest_top, self.edge);
-            let (dx, dy) = thumbnails::rise_offset(amount, self.dpi, self.edge);
-            (x + dx, rest_top + dy)
-        } else {
-            (x, rest_top)
-        };
-        show_popup(self.windows, popup_x, popup_y, width, height);
+        let now = Instant::now();
+        let animate = self.animations_enabled;
+        self.windows_reveal.present(
+            self.windows,
+            (x, rest_top, self.edge),
+            (width, height),
+            self.dpi,
+            now,
+            animate,
+        );
         if thumbnails {
             // A resize can move tiles beneath a stationary pointer.
             if self.windows_hover.is_some()
@@ -338,8 +351,8 @@ impl State {
                 self.windows_close_hover = self.windows_close_hit(lp);
             }
             self.thumbnails.visible = self.windows_targets.len();
-            self.place_thumbnails(amount);
         }
+        self.place_thumbnails();
     }
 
     /// The window row or preview tile under a popup pointer position.

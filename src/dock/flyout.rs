@@ -20,12 +20,7 @@ impl State {
     }
 
     pub(super) fn flyout_geometry(&self) -> motion::FlyoutGeometry {
-        motion::FlyoutGeometry::new(
-            self.flyout_size(),
-            self.flyout_layout(),
-            self.flyout_settle,
-            self.motion_sample,
-        )
+        motion::FlyoutGeometry::new(self.flyout_size(), self.flyout_layout())
     }
 
     fn flyout_cell(&self, geometry: &motion::FlyoutGeometry, index: usize) -> motion::FlyoutCell {
@@ -58,7 +53,7 @@ impl State {
         let (x, y) = self.client_dips(lp);
         let geometry = self.flyout_geometry();
         let count = self.flyout_icons().len();
-        if !geometry.is_list() && geometry.zoom == 1.0 && self.tray_motion.is_empty() {
+        if !geometry.is_list() && self.tray_motion.is_empty() {
             let index = logic::flyout_hit_with_columns(x, y, count, self.flyout_columns)?;
             return geometry
                 .hits(&self.flyout_cell(&geometry, index), x, y)
@@ -138,13 +133,12 @@ impl State {
         self.flyout_scroll = 0.0;
         self.refresh_flyout_labels();
         self.flyout_hover = None;
-        self.flyout_settle = self.animations_enabled.then(Instant::now);
-        if self.flyout_settle.is_some() {
-            self.request_motion_tick();
-        }
         self.layout_flyout();
         if !self.flyout_open {
             return;
+        }
+        if self.flyout_reveal.active() {
+            self.request_frame();
         }
         unsafe {
             let _ = SetWindowPos(
@@ -179,8 +173,9 @@ impl State {
             .filter_map(|transition| transition.cell)
         {
             let edge = logic::FLYOUT_CELL + logic::FLYOUT_PAD;
-            size.0 = size.0.max(x.from.max(x.to) + edge);
-            size.1 = size.1.max(y.from.max(y.to) + edge);
+            let (x, y) = (x.span(), y.span());
+            size.0 = size.0.max(x.0.max(x.1) + edge);
+            size.1 = size.1.max(y.0.max(y.1) + edge);
         }
         if self.flyout_limit != usize::MAX {
             let (width, height) = logic::flyout_size_with_columns(self.flyout_limit, self.flyout_columns);
@@ -249,10 +244,18 @@ impl State {
             return;
         };
         let (x, y) = self.popup_origin(chevron, width, height, margin, bounds);
+        let now = Instant::now();
+        self.flyout_reveal.show(now, (x, y, self.edge));
+        if !self.animations_enabled {
+            self.flyout_reveal.snap();
+        }
         unsafe {
             // Tray updates can relayout an open flyout while an app's menu
             // sits above it. Preserve that order until the flyout opens again.
             let _ = SetWindowPos(self.flyout, None, x, y, width, height, SWP_NOACTIVATE | SWP_NOZORDER);
+        }
+        self.flyout_reveal.apply(self.flyout, self.dpi, now);
+        unsafe {
             let _ = InvalidateRect(Some(self.flyout), None, false);
         }
     }
@@ -264,26 +267,31 @@ impl State {
         self.flyout_open = false;
         self.flyout_hover = None;
         self.end_flyout_menu();
-        self.flyout_settle = None;
-        self.flyout_labels.clear();
         if matches!(self.tip_target, Some(tray::Tip::Flyout(_))) {
             self.hide_tip();
         }
+        let now = Instant::now();
+        self.flyout_reveal.hide(now);
+        if !self.animations_enabled {
+            self.flyout_reveal.snap();
+        }
+        if self.flyout_reveal.active() {
+            self.request_frame();
+        } else {
+            self.finish_close_flyout();
+        }
         unsafe {
-            let _ = ShowWindow(self.flyout, SW_HIDE);
             let _ = InvalidateRect(Some(self.hwnd), None, false);
         }
-        self.publish_rects();
     }
 
-    /// Keeps the flyout's opening bounce running until it settles.
-    pub(super) fn step_flyout_settle(&mut self) -> bool {
-        if self
-            .flyout_settle
-            .is_some_and(|started| started.elapsed() >= Duration::from_millis(motion::FLYOUT_SETTLE_MS))
-        {
-            self.flyout_settle = None;
+    /// Hides the flyout once its reveal has faded out.
+    pub(super) fn finish_close_flyout(&mut self) {
+        self.flyout_labels.clear();
+        unsafe {
+            let _ = ShowWindow(self.flyout, SW_HIDE);
         }
-        self.flyout_settle.is_some()
+        self.flyout_reveal.reset(self.flyout);
+        self.publish_rects();
     }
 }
