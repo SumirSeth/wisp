@@ -44,7 +44,8 @@ pub(crate) fn find_app<'a>(apps: &'a [AppEntry], source_id: &str, name: &str) ->
     }
     let file = source_id.rsplit(['\\', '/']).next().unwrap_or(source_id);
     let stem = strip_exe(file);
-    let short = stem.rsplit('!').next().unwrap_or(stem);
+    // A packaged ID ends in its app's entry point, such as "!App": keep the package.
+    let short = stem.split('!').next().unwrap_or(stem);
     let dotted = short.rsplit('.').next().unwrap_or(short);
     let stems = [stem, short, dotted];
     if let Some(app) = apps.iter().find(|app| {

@@ -55,7 +55,31 @@ struct Target {
     /// A compact card's art bitmap and rounded mask, rebuilt only when its
     /// view or size changes.
     compact_art: HashMap<crate::plugins::SectionKey, CompactArt>,
+    /// Installed app IDs that plugin app IDs resolved to, for the app list
+    /// they were resolved against, so paints never search the list.
+    app_ids: AppIds,
     size: D2D_SIZE_U,
+}
+
+#[derive(Default)]
+struct AppIds {
+    list: (usize, usize),
+    resolved: HashMap<String, Option<String>>,
+}
+
+impl AppIds {
+    fn resolve(&mut self, apps: &[crate::indexer::AppEntry], id: &str) -> Option<&str> {
+        let list = (apps.as_ptr() as usize, apps.len());
+        if self.list != list {
+            self.list = list;
+            self.resolved.clear();
+        }
+        if !self.resolved.contains_key(id) {
+            let found = crate::indexer::find_app(apps, id, "").map(|app| app.id.clone());
+            self.resolved.insert(id.to_owned(), found);
+        }
+        self.resolved.get(id)?.as_deref()
+    }
 }
 
 struct CompactArt {
@@ -491,6 +515,7 @@ impl Renderer {
                 plugin_icons: HashMap::new(),
                 card_graphs: HashMap::new(),
                 compact_art: HashMap::new(),
+                app_ids: AppIds::default(),
                 size: D2D_SIZE_U::default(),
             });
         }
@@ -1381,6 +1406,7 @@ impl Renderer {
                     plugin_icons: HashMap::new(),
                     card_graphs: HashMap::new(),
                     compact_art: HashMap::new(),
+                    app_ids: AppIds::default(),
                     size,
                 });
             }
@@ -2568,7 +2594,7 @@ fn draw_plugin_icon(
     let icon_rect = rect(x, y, x + 2.0 * half, y + 2.0 * half);
     if let Icon::App(id) = icon {
         // Resolve only icons the host already knows.
-        let resolved = crate::indexer::find_app(frame.apps, id.as_str(), "").map(|app| app.id.as_str());
+        let resolved = target.app_ids.resolve(frame.apps, id.as_str());
         if let Some((key, pixels)) = resolved
             .and_then(|resolved| frame.icons.get_key_value(resolved))
             .or_else(|| frame.icons.get_key_value(id.as_str()))
@@ -2937,7 +2963,9 @@ fn draw_compact_card(
                 a: 0.08,
                 ..frame.palette.text
             });
-            target.rt.FillRoundedRectangle(&rounded(area, 6.0), &target.brush);
+            target
+                .rt
+                .FillRoundedRectangle(&rounded(area, compact_radius(area)), &target.brush);
         }
         use wisp_plugin_api::Icon;
         let text_only = card_text_only(card);
@@ -2977,6 +3005,11 @@ fn draw_compact_card(
     Ok(())
 }
 
+/// The corner of a compact card, in proportion to its side like an app icon's.
+fn compact_radius(area: D2D_RECT_F) -> f32 {
+    (area.right - area.left) * 0.2
+}
+
 /// Draws compact card art with cubic filtering inside a cached rounded mask.
 fn draw_compact_art(
     target: &mut Target,
@@ -2995,7 +3028,7 @@ fn draw_compact_art(
         let geometry: ID2D1Geometry = unsafe {
             target
                 .factory
-                .CreateRoundedRectangleGeometry(&rounded(area, 6.0))?
+                .CreateRoundedRectangleGeometry(&rounded(area, compact_radius(area)))?
                 .into()
         };
         target.compact_art.insert(
@@ -3011,7 +3044,7 @@ fn draw_compact_art(
         let geometry: ID2D1Geometry = unsafe {
             target
                 .factory
-                .CreateRoundedRectangleGeometry(&rounded(area, 6.0))?
+                .CreateRoundedRectangleGeometry(&rounded(area, compact_radius(area)))?
                 .into()
         };
         let cached = target.compact_art.get_mut(&id).unwrap();
