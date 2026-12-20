@@ -466,10 +466,33 @@ pub(crate) enum LiftId {
     Section(logic::Section),
 }
 
+impl LiftId {
+    /// Whether this lift belongs to the app slot `id`.
+    fn lifts_app(&self, id: &str) -> bool {
+        matches!(self, Self::App(lifted) if lifted == id)
+    }
+
+    /// Whether this lift belongs to `part`, directly or by its section.
+    fn lifts_part(&self, part: logic::Part) -> bool {
+        match self {
+            Self::Part(lifted) => *lifted == part,
+            Self::Section(lifted) => *lifted == part.section(),
+            Self::App(_) => false,
+        }
+    }
+
+    /// Whether this lift belongs to the part-less `section`.
+    fn lifts_section(&self, section: logic::Section) -> bool {
+        matches!(self, Self::Section(lifted) if *lifted == section)
+    }
+}
+
 struct Press {
     target: PressTarget,
     sections: Vec<logic::Section>,
-    x: i32,
+    /// The pointer's screen coordinate along the row when pressed, so a dock
+    /// relayout under it cannot look like travel.
+    origin: i32,
     /// When the press began, so a drag can tell a swipe from a held reorder.
     started: Instant,
     dragging: bool,
@@ -4064,6 +4087,15 @@ impl State {
         if self.edge.vertical() { point.y } else { point.x }
     }
 
+    /// The pointer's screen coordinate along the row, in physical pixels.
+    fn along_screen(&self, lp: LPARAM) -> i32 {
+        let mut point = lparam_point(lp);
+        unsafe {
+            let _ = ClientToScreen(self.hwnd, &mut point);
+        }
+        if self.edge.vertical() { point.y } else { point.x }
+    }
+
     fn hit(&self, lp: LPARAM) -> Option<usize> {
         let (along, cross) = self.row_point(lp);
         let row = self.row_layout();
@@ -4587,7 +4619,7 @@ impl State {
         self.press = Some(Press {
             target,
             sections: self.order.clone(),
-            x: self.along_coord(lp),
+            origin: self.along_screen(lp),
             started: Instant::now(),
             dragging: false,
             swipe,
@@ -4617,7 +4649,10 @@ impl State {
             return self.finish_press(true);
         }
         let x = self.along_coord(lp);
+        let along = self.along_screen(lp);
         let dpi = self.dpi;
+        // A swipe that the hold overtakes is dropped, and the press reorders.
+        let mut cancelling = None;
         let press = self.press.as_mut().unwrap();
         if !press.dragging {
             // A locked dock is on its way out: a drag must not bring it back.
@@ -4626,7 +4661,7 @@ impl State {
             }
             let metric = if self.edge.vertical() { SM_CYDRAG } else { SM_CXDRAG };
             let threshold = unsafe { GetSystemMetricsForDpi(metric, dpi) }.max(1);
-            let travel = x - press.x;
+            let travel = along - press.origin;
             // On a swipeable card a quick drag is a swipe. Holding still first
             // lifts the card and keeps the dock's press-and-drag reordering.
             let gesture = swipe::gesture(travel as f32, threshold as f32, press.started.elapsed());
@@ -4664,11 +4699,21 @@ impl State {
         } else if let Some(drag) = &mut press.swipe
             && drag.active
         {
-            drag.offset = (x - press.x) as f32 * 96.0 / dpi as f32;
-            unsafe {
-                let _ = InvalidateRect(Some(self.hwnd), None, false);
+            let held = press.started.elapsed() >= motion::REORDER_HOLD;
+            if !swipe::yields_to_hold(held, swipe::crossed(drag.offset, self.app_icon_size)) {
+                drag.offset = (along - press.origin) as f32 * 96.0 / dpi as f32;
+                unsafe {
+                    let _ = InvalidateRect(Some(self.hwnd), None, false);
+                }
+                return true;
             }
-            return true;
+            // The hold wins: settle the cover and let the drag reorder.
+            drag.active = false;
+            cancelling = Some((drag.id, drag.offset));
+        }
+        if let Some((id, offset)) = cancelling {
+            self.settle_swipe(id, offset, false);
+            self.begin_lift();
         }
         let scale = self.layout_scale();
         let x = x as f32 * 96.0 / self.dpi as f32;
@@ -5296,11 +5341,27 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
                     return LRESULT(0);
                 }
                 WM_TIMER if wp.0 == LIFT_TIMER => {
-                    let _ = KillTimer(Some(hwnd), LIFT_TIMER);
-                    if s.press.as_ref().is_some_and(|press| {
-                        !press.dragging && press.lift.is_some() && press.started.elapsed() >= motion::REORDER_HOLD
-                    }) {
-                        s.begin_lift();
+                    // The timer can fire a tick early: wait out the rest
+                    // instead of dropping the hold.
+                    let (wait, lift) = match s.press.as_ref() {
+                        Some(press) if !press.dragging && press.lift.is_some() => {
+                            match motion::hold_left(press.started.elapsed()) {
+                                Some(left) => (Some(left), false),
+                                None => (None, true),
+                            }
+                        }
+                        _ => (None, false),
+                    };
+                    match wait {
+                        Some(left) => {
+                            SetTimer(Some(hwnd), LIFT_TIMER, left.as_millis().max(1) as u32, None);
+                        }
+                        None => {
+                            let _ = KillTimer(Some(hwnd), LIFT_TIMER);
+                            if lift {
+                                s.begin_lift();
+                            }
+                        }
                     }
                     return LRESULT(0);
                 }
@@ -6032,6 +6093,24 @@ impl Drop for State {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_lift_matches_only_its_item() {
+        let app = LiftId::App("app".into());
+        assert!(app.lifts_app("app"));
+        assert!(!app.lifts_app("other"));
+        assert!(!app.lifts_part(logic::Part::Clock));
+
+        let key = crate::plugins::SectionKey::parse("plugin:notes@wisp/main").unwrap();
+        let part = LiftId::Part(logic::Part::Plugin(key, 0));
+        assert!(part.lifts_part(logic::Part::Plugin(key, 0)));
+        assert!(!part.lifts_part(logic::Part::Plugin(key, 1)));
+
+        let section = LiftId::Section(logic::Section::Plugin(key));
+        assert!(section.lifts_part(logic::Part::Plugin(key, 1)));
+        assert!(section.lifts_section(logic::Section::Plugin(key)));
+        assert!(!section.lifts_section(logic::Section::Clock));
+    }
 
     #[test]
     fn number_shortcuts_count_full_app_order() {
