@@ -865,6 +865,17 @@ impl ScreenChoice {
             id => Self::Named(id.to_owned()),
         }
     }
+
+    /// The dock's fixed screen, or `None` when it follows the pointer.
+    pub fn fixed_bounds(&self, autohide: bool) -> Option<RECT> {
+        match self {
+            Self::Pointer if autohide => None,
+            Self::Named(id) => crate::screens::find(id)
+                .map(|screen| screen.bounds)
+                .or_else(crate::screens::main),
+            _ => crate::screens::main(),
+        }
+    }
 }
 
 /// The screen the dock stays on, and whether the user chose it, for the
@@ -2459,13 +2470,7 @@ impl State {
     /// Works out the screen the dock stays on, after a setting or display
     /// change, and shares it with the launcher and the dock's other threads.
     fn resolve_screen(&mut self) {
-        self.fixed = match &self.screen {
-            ScreenChoice::Pointer if self.autohide => None,
-            ScreenChoice::Named(id) => crate::screens::find(id)
-                .map(|screen| screen.bounds)
-                .or_else(crate::screens::main),
-            _ => crate::screens::main(),
-        };
+        self.fixed = self.screen.fixed_bounds(self.autohide);
         if let Ok(mut screen) = SCREEN.lock() {
             *screen = (self.fixed, self.screen != ScreenChoice::Pointer);
         }
