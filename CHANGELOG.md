@@ -7,7 +7,7 @@ User-facing changes in each release. Each release on GitHub lists these notes an
 ### Changes
 
 - Animations across the dock and launcher now share one short, consistent set of timings and easing.
-- Once a dock tooltip or window list shows, moving along the dock shows the next one at once instead of waiting and fading again.
+- Once a dock tooltip or window list shows, moving along the dock swaps the next one in after a short pause and slides it into place, instead of flashing one per icon.
 - The focus timer is now the **Focus Timer** plugin. Install it from **Settings → Plugins**, then scroll over it in the dock to set a countdown.
 
 ### Fixes

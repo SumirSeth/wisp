@@ -1,5 +1,5 @@
-//! Warm hover: once a popup shows, the next one shows at once for a moment,
-//! as on the macOS Dock or the Windows taskbar.
+//! Warm hover: once a popup shows, the next one swaps in after a short pause
+//! for a moment, as on the macOS Dock or the Windows taskbar.
 
 use super::*;
 
@@ -8,13 +8,17 @@ use super::*;
 /// leaving the dock cools.
 pub(super) const GRACE: Duration = Duration::from_millis(300);
 
+/// How long a warm popup waits on a new item before swapping to it, so
+/// sweeping across the dock does not flash one popup per icon.
+pub(super) const WARM_MS: u32 = 80;
+
 /// What a hover popup does when the pointer reaches a new item.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Entry {
     /// Wait the hover delay before showing.
     pub wait: bool,
-    /// Fade in rather than swap at full opacity.
-    pub fade: bool,
+    /// Rest briefly before swapping, so a sweep does not flash.
+    pub dwell: bool,
 }
 
 /// The last instant a hovered item had a popup showing, so a quick move to
@@ -29,7 +33,7 @@ impl Warmth {
     /// hoverable item and `showing` whether a popup is up for it. A popup that
     /// stays under the pointer stays warm; one left behind cools after
     /// [`GRACE`].
-    pub fn entry(&mut self, now: Instant, over: bool, showing: bool, animate: bool) -> Entry {
+    pub fn entry(&mut self, now: Instant, over: bool, showing: bool) -> Entry {
         if over && showing {
             self.last = Some(now);
         }
@@ -38,7 +42,7 @@ impl Warmth {
             .is_some_and(|last| now.saturating_duration_since(last) <= GRACE);
         Entry {
             wait: !warm,
-            fade: animate && !warm,
+            dwell: warm,
         }
     }
 
@@ -65,7 +69,10 @@ impl State {
     /// whether it rests on a hoverable item.
     pub(super) fn hover_entry(&mut self, now: Instant, over: bool) -> Entry {
         let showing = self.tip_showing(now) || self.windows_showing(now);
-        self.hover_warmth.entry(now, over, showing, self.animations_enabled)
+        // A warm pause counts as still on the pointer: the old popup stays up
+        // while the pointer sweeps, so the warmth should not cool mid-sweep.
+        let sweeping = self.tip_pending.is_some() || self.windows_pending.is_some();
+        self.hover_warmth.entry(now, over || sweeping, showing)
     }
 
     /// Whether a tooltip or card is up for the pointer's target.
@@ -88,75 +95,79 @@ mod tests {
     }
 
     #[test]
-    fn a_cold_start_waits_and_fades() {
+    fn a_cold_start_waits() {
         let start = Instant::now();
         let mut warmth = Warmth::default();
-        assert_eq!(warmth.entry(start, true, false, true), Entry { wait: true, fade: true });
+        assert_eq!(
+            warmth.entry(start, true, false),
+            Entry {
+                wait: true,
+                dwell: false
+            }
+        );
     }
 
     #[test]
-    fn a_shown_popup_swaps_the_next_one_at_once() {
+    fn a_shown_popup_keeps_the_next_one_warm() {
         let start = Instant::now();
         let mut warmth = Warmth::default();
-        warmth.entry(start, true, false, true);
+        warmth.entry(start, true, false);
         // The popup has shown while the pointer rests on the item.
         assert_eq!(
-            warmth.entry(at(start, 2000), true, true, true),
+            warmth.entry(at(start, 2000), true, true),
             Entry {
                 wait: false,
-                fade: false
+                dwell: true
             }
         );
-        // The next item takes over without waiting or fading.
+        // The next item swaps after a short pause.
         assert_eq!(
-            warmth.entry(at(start, 2010), true, true, true),
+            warmth.entry(at(start, 2010), true, true),
             Entry {
                 wait: false,
-                fade: false
+                dwell: true
             }
         );
+    }
+
+    #[test]
+    fn a_popup_left_behind_cools_after_the_grace() {
+        let start = Instant::now();
+        let mut warmth = Warmth::default();
+        warmth.entry(start, true, true);
+        // The pointer is gone, and nothing samples the warmth again.
+        let late = at(start, 1000) + GRACE + Duration::from_millis(1);
+        assert!(warmth.entry(late, false, true).wait);
     }
 
     #[test]
     fn crossing_a_gap_within_the_grace_stays_warm() {
         let start = Instant::now();
         let mut warmth = Warmth::default();
-        warmth.entry(at(start, 1000), true, true, true);
+        warmth.entry(at(start, 1000), true, true);
         // The pointer crosses a gap: no item, and the popup is still up.
-        assert!(!warmth.entry(at(start, 1100), false, true, true).wait);
-        assert!(!warmth.entry(at(start, 1200), false, true, true).wait);
+        assert!(!warmth.entry(at(start, 1100), false, true).wait);
+        assert!(!warmth.entry(at(start, 1200), false, true).wait);
         // It reaches the next item before the grace runs out.
-        assert!(!warmth.entry(at(start, 1290), true, true, true).wait);
+        assert!(!warmth.entry(at(start, 1290), true, true).wait);
     }
 
     #[test]
     fn waiting_past_the_grace_cools_the_hover() {
         let start = Instant::now();
         let mut warmth = Warmth::default();
-        warmth.entry(at(start, 1000), true, true, true);
+        warmth.entry(at(start, 1000), true, true);
         let late = at(start, 1000) + GRACE + Duration::from_millis(1);
-        assert!(warmth.entry(late, true, false, true).wait);
+        assert!(warmth.entry(late, true, false).wait);
         assert_eq!(warmth.remaining(late), None);
         assert_eq!(warmth.remaining_ms(late), None);
-    }
-
-    #[test]
-    fn reduced_motion_never_fades() {
-        let start = Instant::now();
-        let mut warmth = Warmth::default();
-        let cold = warmth.entry(start, true, false, false);
-        assert!(cold.wait);
-        assert!(!cold.fade);
-        let warm = warmth.entry(at(start, 500), true, true, false);
-        assert!(!warm.wait);
-        assert!(!warm.fade);
     }
 
     #[test]
     fn the_remaining_grace_shrinks_to_nothing() {
         let start = Instant::now();
         let mut warmth = Warmth::default();
-        warmth.entry(start, true, true, true);
+        warmth.entry(start, true, true);
         assert_eq!(warmth.remaining(start), Some(GRACE));
         assert_eq!(warmth.remaining_ms(start + Duration::from_millis(100)), Some(200));
         // A timer armed at the last instant still gets a millisecond.

@@ -16,7 +16,7 @@ impl State {
         let now = Instant::now();
         let over = slot.is_some() || self.hover.is_some() || self.hover_part.is_some();
         let entry = self.hover_entry(now, over);
-        if self.windows_slot == slot {
+        if self.windows_slot == slot && self.windows_pending.is_none_or(|pending| Some(pending) == slot) {
             // Returning to the same icon during a fade out should keep it open.
             if slot.is_some() {
                 self.cancel_thumb_hide();
@@ -24,6 +24,7 @@ impl State {
             return;
         }
         let Some(slot) = slot else {
+            self.windows_pending = None;
             if entry.wait || over {
                 self.hide_windows();
             } else if self.windows_showing(now) {
@@ -47,9 +48,27 @@ impl State {
             }
             return;
         }
-        // The shown list takes the new icon's windows: rebuild it in place.
-        self.windows_slot = Some(slot);
-        self.show_windows(true);
+        // Warm: let the pointer rest a moment, so sweeping across the dock
+        // does not flash a list for every icon. The shown list stays put.
+        if entry.dwell && self.windows_pending != Some(slot) {
+            self.windows_pending = Some(slot);
+            unsafe {
+                let _ = SetTimer(Some(self.hwnd), WINDOWS_TIMER, warmth::WARM_MS, None);
+            }
+        }
+    }
+
+    /// Fires the window list timer: finishes a warm pause or a cold wait.
+    pub(super) fn windows_timer(&mut self) {
+        self.prefetch_jump_list();
+        if let Some(slot) = self.windows_pending.take() {
+            // Any pointer move would have re-armed or cleared the pause, so
+            // the pointer still rests on the icon.
+            self.windows_slot = Some(slot);
+            self.show_windows(true);
+        } else {
+            self.show_windows(false);
+        }
     }
 
     pub(super) fn sync_name_hook(&mut self) {
@@ -151,6 +170,7 @@ impl State {
             self.remove_name_hook();
         }
         self.windows_slot = None;
+        self.windows_pending = None;
         self.windows_hover = None;
         self.windows_close_hover = None;
         self.windows_rows.clear();
@@ -165,6 +185,11 @@ impl State {
 
     /// Keeps the list a moment while the pointer crosses to it, then hides it.
     pub(super) fn leave_windows(&mut self) {
+        if self.windows_pending.take().is_some() {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), WINDOWS_TIMER);
+            }
+        }
         if self.windows_slot.is_none() {
             return;
         }
@@ -183,7 +208,10 @@ impl State {
     /// at full opacity when `swap`.
     pub(super) fn show_windows(&mut self, swap: bool) {
         unsafe {
-            let _ = KillTimer(Some(self.hwnd), WINDOWS_TIMER);
+            // A warm pause still owns the timer until it fires.
+            if self.windows_pending.is_none() {
+                let _ = KillTimer(Some(self.hwnd), WINDOWS_TIMER);
+            }
         }
         if !self.visible || self.suspended || self.fullscreen || !self.revealed || self.slide_to > 0.5 {
             self.hide_windows();
@@ -355,8 +383,15 @@ impl State {
         };
         let now = Instant::now();
         if swap {
-            self.windows_reveal
-                .swap(self.windows, (x, rest_top, self.edge), (width, height), self.dpi, now);
+            let animate = self.animations_enabled;
+            self.windows_reveal.swap(
+                self.windows,
+                (x, rest_top, self.edge),
+                (width, height),
+                self.dpi,
+                now,
+                animate,
+            );
         } else {
             let animate = self.animations_enabled;
             self.windows_reveal.present(
