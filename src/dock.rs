@@ -500,6 +500,9 @@ struct Press {
     swipe: Option<SwipePress>,
     /// What this press lifts once held or dragged.
     lift: Option<LiftId>,
+    /// An app press that now carries the whole apps section instead of
+    /// reordering inside it.
+    group: bool,
     order: Vec<Option<String>>,
     pins: Vec<AppEntry>,
 }
@@ -4624,6 +4627,7 @@ impl State {
             dragging: false,
             swipe,
             lift,
+            group: false,
             order: self.items.iter().map(|item| item.key.clone()).collect(),
             pins: self.pinned.clone(),
         });
@@ -4636,6 +4640,57 @@ impl State {
                     motion::REORDER_HOLD.as_millis() as u32,
                     None,
                 );
+            }
+        }
+    }
+
+    /// Starts carrying the apps section: the app order returns to where the
+    /// press found it, and the lift moves to the section.
+    fn group_apps(&mut self) {
+        let Some(press) = self.press.as_ref().filter(|press| !press.group) else {
+            return;
+        };
+        let pins = press.pins.clone();
+        let order = press.order.clone();
+        self.press.as_mut().unwrap().group = true;
+        self.pinned = pins;
+        self.items
+            .sort_by_key(|item| order.iter().position(|key| *key == item.key));
+        self.project_buttons();
+        if let Some(lift) = &mut self.lift {
+            lift.id = LiftId::Section(logic::Section::Apps);
+        }
+        self.place();
+        unsafe {
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
+        }
+    }
+
+    /// Returns an app drag to reordering inside the apps section.
+    fn ungroup_apps(&mut self) {
+        let Some(id) = self.press.as_ref().and_then(|press| press.lift.clone()) else {
+            return;
+        };
+        if let Some(press) = self.press.as_mut() {
+            press.group = false;
+        }
+        if let Some(lift) = &mut self.lift {
+            lift.id = id;
+        }
+        unsafe {
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
+        }
+    }
+
+    /// Moves the apps section toward `x`, as a section drag does.
+    fn move_apps_section(&mut self, x: f32, scale: f32) {
+        let section = logic::Section::Apps;
+        let target = self.row_layout().section_target(section, x, scale);
+        if target != section {
+            logic::move_section(&mut self.order, section, target);
+            self.place();
+            unsafe {
+                let _ = InvalidateRect(Some(self.hwnd), None, false);
             }
         }
     }
@@ -4730,12 +4785,21 @@ impl State {
                 }
                 return true;
             }
-            PressTarget::App(id) => id,
+            PressTarget::App(id) => id.clone(),
         };
+        let grouped = self.press.as_ref().unwrap().group;
+        if self.row_layout().app_drag(x, scale, grouped) == logic::AppDrag::Group {
+            self.group_apps();
+            self.move_apps_section(x, scale);
+            return true;
+        }
+        if grouped {
+            self.ungroup_apps();
+        }
         let Some(from) = self
             .items
             .iter()
-            .position(|item| !item.is_uac && item.app.id.eq_ignore_ascii_case(id))
+            .position(|item| !item.is_uac && item.app.id.eq_ignore_ascii_case(&id))
         else {
             self.finish_press(false);
             return true;
@@ -4824,19 +4888,34 @@ impl State {
             }
             self.update_pins();
         } else if !drop {
+            self.order = press.sections;
             self.pinned = press.pins;
             self.items
                 .sort_by_key(|item| press.order.iter().position(|key| *key == item.key));
             self.update_pins();
-        } else if self
-            .pinned
-            .iter()
-            .map(|app| &app.id)
-            .ne(press.pins.iter().map(|app| &app.id))
-        {
-            self.save_pins();
         } else {
-            self.update_pins();
+            if self.order != press.sections {
+                let names: Vec<_> = self.order.iter().map(|section| section.name()).collect();
+                match crate::config::Config::save_order(&names) {
+                    Ok(()) => unsafe {
+                        let _ = PostMessageW(Some(self.owner), crate::messages::WM_APP_RELOAD, WPARAM(0), LPARAM(0));
+                    },
+                    Err(error) => {
+                        eprintln!("Dock order: {error}");
+                        self.order = press.sections;
+                    }
+                }
+            }
+            if self
+                .pinned
+                .iter()
+                .map(|app| &app.id)
+                .ne(press.pins.iter().map(|app| &app.id))
+            {
+                self.save_pins();
+            } else {
+                self.update_pins();
+            }
         }
         self.hover_part = None;
         self.animate_hover();
@@ -4892,7 +4971,13 @@ impl State {
         if self.lift.is_some() {
             return;
         }
-        let Some(id) = self.press.as_ref().and_then(|press| press.lift.clone()) else {
+        let Some(id) = self.press.as_ref().and_then(|press| {
+            if press.group {
+                Some(LiftId::Section(logic::Section::Apps))
+            } else {
+                press.lift.clone()
+            }
+        }) else {
             return;
         };
         unsafe {
@@ -6110,6 +6195,10 @@ mod tests {
         assert!(section.lifts_part(logic::Part::Plugin(key, 1)));
         assert!(section.lifts_section(logic::Section::Plugin(key)));
         assert!(!section.lifts_section(logic::Section::Clock));
+
+        let group = LiftId::Section(logic::Section::Apps);
+        assert!(group.lifts_section(logic::Section::Apps));
+        assert!(!group.lifts_section(logic::Section::Clock));
     }
 
     #[test]
