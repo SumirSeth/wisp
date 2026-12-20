@@ -18,6 +18,7 @@ User-facing changes in each release. Each release on GitHub lists these notes an
 
 - Plugins can now show a compact, app-icon-sized card in the dock. The Media plugin's new **Layout** setting uses it for a single art slot: click to play or pause, or drag the cover sideways to skip tracks. The wheel no longer skips tracks, so scrolling over it still switches desktops.
 - Full-width plugin cards can be dragged sideways too. The card follows the pointer and fades, revealing a Previous/Next glyph or a chevron. Quick Notes uses it to browse your notes while one is shown in the dock.
+- Press and hold a plugin card to lift it, then drag it to a new place in the dock. A quick sideways drag still swipes the card instead.
 - Set a **Dock lock shortcut** under **Settings → Dock** to keep the dock hidden, even at the screen edge. Press it again to bring the dock back. It is off until you set one. (#207, by @dogancemd)
 
 ### Fixes

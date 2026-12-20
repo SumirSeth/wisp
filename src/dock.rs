@@ -146,8 +146,10 @@ const CARD_ANIM_TIMER: usize = 115;
 const CARD_ANIM_MS: u32 = 50;
 /// A playing timeline still updates under reduced motion, once a second.
 const CARD_ANIM_REDUCED_MS: u32 = 1000;
+/// Fires once when a held press on a swipeable card may reorder.
+const SWIPE_HOLD_TIMER: usize = 116;
 /// The last timer ID handled by the dock's wndproc.
-const LAST_TIMER: usize = CARD_ANIM_TIMER;
+const LAST_TIMER: usize = SWIPE_HOLD_TIMER;
 const REFRESH_TIMER: usize = 101;
 /// WM_REFRESH's wParam when only other apps' windows changed.
 const REFRESH_WINDOWS: usize = 1;
@@ -486,6 +488,12 @@ struct SwipeSettle {
     offset: crate::motion::Tween,
 }
 
+/// A held card lifting while it waits to be reordered.
+struct Lift {
+    id: crate::plugins::SectionKey,
+    level: crate::motion::Tween,
+}
+
 #[derive(Clone)]
 pub(super) struct AppExit {
     pub(super) app: AppEntry,
@@ -586,6 +594,8 @@ struct State {
     suppress_click: bool,
     /// The cover settling back after a swipe release.
     swipe_settle: Option<SwipeSettle>,
+    /// The held card lifting, then settling back.
+    lift: Option<Lift>,
     motion_sample: Instant,
     app_motion: HashMap<Option<String>, motion::Motion>,
     app_exits: Vec<AppExit>,
@@ -1093,6 +1103,7 @@ impl Dock {
             press: None,
             suppress_click: false,
             swipe_settle: None,
+            lift: None,
             motion_sample: Instant::now(),
             app_motion: HashMap::new(),
             app_exits: Vec::new(),
@@ -1504,6 +1515,7 @@ impl Dock {
                     || s.windows_reveal.active()
                     || s.tip_reveal.active()
                     || s.swipe_settle.is_some()
+                    || s.lift.as_ref().is_some_and(|lift| !lift.level.done(Instant::now()))
             })
             .unwrap_or(true)
     }
@@ -1523,6 +1535,9 @@ impl Dock {
             }
             if s.swipe_settle.is_some() {
                 s.step_swipe(now);
+            }
+            if s.lift.is_some() {
+                s.step_lift(now);
             }
             s.step_reveals(now);
         });
@@ -2407,6 +2422,8 @@ impl State {
                     .map(|settle| (settle.id, settle.offset.value(now)))
             })
             .filter(|_| self.animations_enabled);
+        // A held card lifts even with reduced motion, so it is not filtered.
+        let lift = self.lift.as_ref().map(|lift| (lift.id, lift.level.value(now)));
         let State {
             renderer,
             order,
@@ -2470,6 +2487,7 @@ impl State {
             inline,
             flyout_open: *flyout_open,
             swipe,
+            lift,
         };
         match rt {
             Some(rt) => renderer.draw_on(rt, frame),
@@ -4509,6 +4527,7 @@ impl State {
         self.finish_press(false);
         self.suppress_click = false;
         self.swipe_settle = None;
+        self.lift = None;
         if self.locked {
             return;
         }
@@ -4555,6 +4574,14 @@ impl State {
         });
         unsafe {
             SetCapture(self.hwnd);
+            if swipe.is_some() {
+                SetTimer(
+                    Some(self.hwnd),
+                    SWIPE_HOLD_TIMER,
+                    swipe::REORDER_HOLD.as_millis() as u32,
+                    None,
+                );
+            }
         }
     }
 
@@ -4577,11 +4604,11 @@ impl State {
             let metric = if self.edge.vertical() { SM_CYDRAG } else { SM_CXDRAG };
             let threshold = unsafe { GetSystemMetricsForDpi(metric, dpi) }.max(1);
             let travel = x - press.x;
-            // On a swippable card a quick drag is a swipe. Holding still first
-            // keeps the dock's press-and-drag section reordering.
-            let swiping = press.swipe.as_ref().is_some_and(|_| {
-                swipe::gesture(travel as f32, threshold as f32, press.started.elapsed()) == swipe::Gesture::Swipe
-            });
+            // On a swipeable card a quick drag is a swipe. Holding still first
+            // lifts the card and keeps the dock's press-and-drag reordering.
+            let gesture = swipe::gesture(travel as f32, threshold as f32, press.started.elapsed());
+            let swiping = press.swipe.is_some() && gesture == swipe::Gesture::Swipe;
+            let lifting = press.swipe.is_some() && gesture == swipe::Gesture::Reorder;
             if travel.abs() < threshold {
                 return false;
             }
@@ -4602,9 +4629,13 @@ impl State {
             self.start_slide(0.0);
             if swiping {
                 unsafe {
+                    let _ = KillTimer(Some(self.hwnd), SWIPE_HOLD_TIMER);
                     let _ = InvalidateRect(Some(self.hwnd), None, false);
                 }
                 return true;
+            }
+            if lifting {
+                self.begin_lift();
             }
         } else if let Some(drag) = &mut press.swipe
             && drag.active
@@ -4686,11 +4717,14 @@ impl State {
             return false;
         };
         unsafe {
+            let _ = KillTimer(Some(self.hwnd), SWIPE_HOLD_TIMER);
             if GetCapture() == self.hwnd {
                 let _ = ReleaseCapture();
             }
         }
-        self.suppress_click |= press.dragging || !drop;
+        let lifted = self.lift.is_some();
+        self.lower_lift();
+        self.suppress_click |= press.dragging || !drop || lifted;
         if !press.dragging {
             return false;
         }
@@ -4777,6 +4811,71 @@ impl State {
     fn step_swipe(&mut self, now: Instant) {
         if self.swipe_settle.as_ref().is_some_and(|settle| settle.offset.done(now)) {
             self.swipe_settle = None;
+        }
+        unsafe {
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
+        }
+    }
+
+    /// Starts the lift that shows a held card can be reordered. Reduced motion
+    /// shows it at once.
+    fn begin_lift(&mut self) {
+        if self.lift.is_some() {
+            return;
+        }
+        let Some(id) = self
+            .press
+            .as_ref()
+            .and_then(|press| press.swipe.as_ref().map(|drag| drag.id))
+        else {
+            return;
+        };
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), SWIPE_HOLD_TIMER);
+        }
+        let now = Instant::now();
+        let level = if self.animations_enabled {
+            crate::motion::Tween::new(now, 0.0, 1.0, crate::motion::QUICK, crate::motion::Curve::Enter)
+        } else {
+            crate::motion::Tween::settled(now, 1.0)
+        };
+        self.lift = Some(Lift { id, level });
+        if self.animations_enabled {
+            self.request_frame();
+        }
+        unsafe {
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
+        }
+    }
+
+    /// Settles a lifted card back after release or cancel.
+    fn lower_lift(&mut self) {
+        let Some(lift) = &mut self.lift else {
+            return;
+        };
+        if !self.animations_enabled {
+            self.lift = None;
+            unsafe {
+                let _ = InvalidateRect(Some(self.hwnd), None, false);
+            }
+            return;
+        }
+        lift.level
+            .retarget(Instant::now(), 0.0, crate::motion::QUICK, crate::motion::Curve::Exit);
+        self.request_frame();
+    }
+
+    fn step_lift(&mut self, now: Instant) {
+        let Some(lift) = &mut self.lift else {
+            return;
+        };
+        if lift.level.done(now) {
+            if lift.level.target() == 0.0 {
+                self.lift = None;
+            } else {
+                // Keep the lifted look without asking for more frames.
+                lift.level.snap();
+            }
         }
         unsafe {
             let _ = InvalidateRect(Some(self.hwnd), None, false);
@@ -5174,6 +5273,16 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
                 }
                 WM_TIMER if wp.0 == CARD_ANIM_TIMER => {
                     s.step_card_anim();
+                    return LRESULT(0);
+                }
+                WM_TIMER if wp.0 == SWIPE_HOLD_TIMER => {
+                    let _ = KillTimer(Some(hwnd), SWIPE_HOLD_TIMER);
+                    if s.press
+                        .as_ref()
+                        .is_some_and(|press| !press.dragging && press.swipe.is_some())
+                    {
+                        s.begin_lift();
+                    }
                     return LRESULT(0);
                 }
                 WM_TIMER if wp.0 == DESKTOP_TIMER => {
