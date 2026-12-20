@@ -92,6 +92,12 @@ pub fn lift_scale(level: f32) -> f32 {
     1.0 + LIFT * level.clamp(0.0, 1.0)
 }
 
+/// Whether a swipe already following the pointer gives way to a reorder: the
+/// press has been held, and the swipe has not crossed its threshold.
+pub fn yields_to_hold(held: bool, crossed: bool) -> bool {
+    held && !crossed
+}
+
 /// How the card and the glyph behind it look at `delta`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Look {
@@ -187,6 +193,14 @@ mod tests {
         assert_eq!(chevron(Skip::Next, false), "\u{E76C}");
         assert_eq!(chevron(Skip::Previous, true), "\u{E70E}");
         assert_eq!(chevron(Skip::Next, true), "\u{E70D}");
+    }
+
+    #[test]
+    fn a_held_swipe_yields_unless_it_has_crossed() {
+        assert!(yields_to_hold(true, false));
+        assert!(!yields_to_hold(true, true));
+        assert!(!yields_to_hold(false, false));
+        assert!(!yields_to_hold(false, true));
     }
 
     #[test]

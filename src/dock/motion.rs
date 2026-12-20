@@ -14,6 +14,12 @@ pub fn lifts_on_drag(swipeable: bool, held: bool) -> bool {
     !swipeable || held
 }
 
+/// The wait left before a press held for `held` may lift. Win32 timers can fire
+/// a tick early, so a hold timer asks again rather than dropping the lift.
+pub fn hold_left(held: Duration) -> Option<Duration> {
+    (held < REORDER_HOLD).then(|| REORDER_HOLD - held)
+}
+
 pub fn zoom(opacity: f32) -> f32 {
     ENTER_SCALE + (1.0 - ENTER_SCALE) * opacity.clamp(0.0, 1.0)
 }
@@ -338,5 +344,16 @@ mod tests {
         assert!(lifts_on_drag(false, true));
         assert!(!lifts_on_drag(true, false));
         assert!(lifts_on_drag(true, true));
+    }
+
+    #[test]
+    fn an_early_hold_timer_waits_out_the_rest() {
+        assert_eq!(hold_left(Duration::ZERO), Some(REORDER_HOLD));
+        assert_eq!(
+            hold_left(REORDER_HOLD - Duration::from_millis(15)),
+            Some(Duration::from_millis(15))
+        );
+        assert_eq!(hold_left(REORDER_HOLD), None);
+        assert_eq!(hold_left(REORDER_HOLD + Duration::from_millis(1)), None);
     }
 }

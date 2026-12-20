@@ -413,27 +413,23 @@ fn create_formats(dw: &IDWriteFactory, text: PCWSTR, display: PCWSTR, icons: PCW
 impl Frame<'_> {
     /// The lift level of an app slot, by its app ID.
     fn lift_app(&self, id: &str) -> f32 {
-        match self.lift {
-            Some((super::LiftId::App(lifted), level)) if lifted == id => level,
-            _ => 0.0,
-        }
+        self.lift
+            .filter(|(lift, _)| lift.lifts_app(id))
+            .map_or(0.0, |(_, level)| level)
     }
 
     /// The lift level of a dock part, matched directly or by its section.
     fn lift_part(&self, part: logic::Part) -> f32 {
-        match self.lift {
-            Some((super::LiftId::Part(lifted), level)) if *lifted == part => level,
-            Some((super::LiftId::Section(lifted), level)) if *lifted == part.section() => level,
-            _ => 0.0,
-        }
+        self.lift
+            .filter(|(lift, _)| lift.lifts_part(part))
+            .map_or(0.0, |(_, level)| level)
     }
 
     /// The lift level of a part-less section, such as the launcher.
     fn lift_section(&self, section: logic::Section) -> f32 {
-        match self.lift {
-            Some((super::LiftId::Section(lifted), level)) if *lifted == section => level,
-            _ => 0.0,
-        }
+        self.lift
+            .filter(|(lift, _)| lift.lifts_section(section))
+            .map_or(0.0, |(_, level)| level)
     }
 
     /// Down a side, draws a compact part (the chevron or a tray icon) that
