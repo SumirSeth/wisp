@@ -256,6 +256,8 @@ pub struct Frame<'a> {
     pub(super) tray_exits: &'a [TrayExit],
     pub inline: &'a [usize],
     pub flyout_open: bool,
+    /// The compact card's cover offset, in DIPs, while it is dragged or settling.
+    pub swipe: Option<(crate::plugins::SectionKey, f32)>,
 }
 
 /// The notification-area flyout.
@@ -2925,7 +2927,9 @@ fn draw_plugin_card(
 }
 
 /// An app-icon-sized card: art, or the app or fallback icon on a quiet tile,
-/// with a running dot underneath while the card's indicator is on.
+/// with a running dot underneath while the card's indicator is on. While a
+/// swipe drags it, the cover follows the pointer inside its slot and fades,
+/// uncovering the Previous or Next glyph behind it.
 #[allow(clippy::too_many_arguments)]
 fn draw_compact_card(
     target: &mut Target,
@@ -2942,17 +2946,47 @@ fn draw_compact_card(
     let center = (left + right) / 2.0;
     let top = ICON_CENTER_Y * scale - side / 2.0;
     let area = frame.snap_rect(center - side / 2.0, top, center + side / 2.0, top + side);
-    if let Some(art) = &card.art {
-        draw_compact_art(target, id, view.revision, art, area)?;
-    } else {
+    let vertical = frame.edge.vertical();
+    let offset = frame
+        .swipe
+        .filter(|(key, _)| *key == id)
+        .map_or(0.0, |(_, offset)| offset);
+    let look = super::swipe::look(offset, side);
+    if let Some(skip) = card
+        .swipe
+        .as_ref()
+        .and_then(|actions| super::swipe::skip(offset, vertical, actions))
+    {
+        use wisp_plugin_api::Icon;
+        let icon = match skip {
+            super::swipe::Skip::Previous => Icon::Previous,
+            super::swipe::Skip::Next => Icon::Next,
+        };
+        // The glyph emerges from the side the cover uncovers.
+        let peek = translate_along(area, -look.offset * 0.5, vertical);
         unsafe {
+            target.rt.PushAxisAlignedClip(&area, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        }
+        let drawn = draw_plugin_icon(target, formats, frame, id, &icon, peek, look.glyph);
+        unsafe { target.rt.PopAxisAlignedClip() };
+        drawn?;
+    }
+    let cover = translate_along(area, look.offset, vertical);
+    if let Some(art) = &card.art {
+        draw_compact_art(target, id, view.revision, art, area, cover, look.cover)?;
+    } else {
+        let clipped = look.offset != 0.0;
+        unsafe {
+            if clipped {
+                target.rt.PushAxisAlignedClip(&area, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            }
             target.brush.SetColor(&D2D1_COLOR_F {
-                a: 0.08,
+                a: 0.08 * look.cover,
                 ..frame.palette.text
             });
             target
                 .rt
-                .FillRoundedRectangle(&rounded(area, compact_radius(area)), &target.brush);
+                .FillRoundedRectangle(&rounded(cover, compact_radius(area)), &target.brush);
         }
         use wisp_plugin_api::Icon;
         let text_only = card_text_only(card);
@@ -2961,15 +2995,21 @@ fn draw_compact_card(
         } else {
             card.app.clone().map_or(Icon::Music, Icon::App)
         };
-        draw_plugin_icon(
+        let drawn = draw_plugin_icon(
             target,
             formats,
             frame,
             id,
             card.icon.as_ref().unwrap_or(&fallback),
-            area,
-            1.0,
-        )?;
+            cover,
+            look.cover,
+        );
+        unsafe {
+            if clipped {
+                target.rt.PopAxisAlignedClip();
+            }
+        }
+        drawn?;
     }
     if card.indicator {
         let half = 1.5 * scale;
@@ -2992,18 +3032,30 @@ fn draw_compact_card(
     Ok(())
 }
 
+/// Moves a rect along the dock's row: across for a bottom dock, down a side.
+fn translate_along(area: D2D_RECT_F, delta: f32, vertical: bool) -> D2D_RECT_F {
+    if vertical {
+        rect(area.left, area.top + delta, area.right, area.bottom + delta)
+    } else {
+        rect(area.left + delta, area.top, area.right + delta, area.bottom)
+    }
+}
+
 /// The corner of a compact card, in proportion to its side like an app icon's.
 fn compact_radius(area: D2D_RECT_F) -> f32 {
     (area.right - area.left) * 0.2
 }
 
 /// Draws compact card art with cubic filtering inside a cached rounded mask.
+/// The mask stays at the card's rest area, so a dragged cover reuses it.
 fn draw_compact_art(
     target: &mut Target,
     id: crate::plugins::SectionKey,
     revision: crate::plugins::Revision,
     art: &wisp_plugin_api::Art,
     area: D2D_RECT_F,
+    cover: D2D_RECT_F,
+    opacity: f32,
 ) -> Result<()> {
     let edges = [area.left, area.top, area.right, area.bottom];
     if target
@@ -3053,7 +3105,7 @@ fn draw_compact_art(
             },
             None,
         );
-        crate::render::draw_icon(rt, &cached.bitmap, &area, 1.0);
+        crate::render::draw_icon(rt, &cached.bitmap, &cover, opacity);
         rt.PopLayer();
     }
     Ok(())
@@ -3668,6 +3720,7 @@ mod own_width_tests {
             icon: None,
             action: None,
             scroll: None,
+            swipe: None,
             graph: None,
             layout: wisp_plugin_api::CardLayout::Full,
             indicator: false,
