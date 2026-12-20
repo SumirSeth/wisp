@@ -4732,22 +4732,6 @@ impl State {
         }
     }
 
-    /// Returns an app drag to reordering inside the apps section.
-    fn ungroup_apps(&mut self) {
-        let Some(id) = self.press.as_ref().and_then(|press| press.lift.clone()) else {
-            return;
-        };
-        if let Some(press) = self.press.as_mut() {
-            press.group = false;
-        }
-        if let Some(lift) = &mut self.lift {
-            lift.id = id;
-        }
-        unsafe {
-            let _ = InvalidateRect(Some(self.hwnd), None, false);
-        }
-    }
-
     /// Moves the apps section toward `x`, as a section drag does.
     fn move_apps_section(&mut self, x: f32, scale: f32) {
         let section = logic::Section::Apps;
@@ -4858,9 +4842,6 @@ impl State {
             self.group_apps();
             self.move_apps_section(x, scale);
             return true;
-        }
-        if grouped {
-            self.ungroup_apps();
         }
         let Some(from) = self
             .items

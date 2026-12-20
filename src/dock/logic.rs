@@ -1960,21 +1960,14 @@ impl RowLayout<'_> {
         target
     }
 
-    /// What an app drag at `x` does. `grouped` is whether it already carries
-    /// the apps section: outside the apps span it keeps doing so until the
-    /// pointer comes back inside, so a move does not bounce back to reordering.
+    /// What an app drag at `x` does. Once it carries the apps section it
+    /// keeps carrying it until release: the moved section lands under the
+    /// pointer, which must not turn the drag back into a reorder.
     pub fn app_drag(self, x: f32, scale: f32, grouped: bool) -> AppDrag {
-        if self.section_target(Section::Apps, x, scale) != Section::Apps {
-            return AppDrag::Group;
-        }
-        let inside = self
-            .sections(scale)
-            .find(|&(section, _, _)| section == Section::Apps)
-            .is_some_and(|(_, left, width)| (left..left + width).contains(&x));
-        if inside || !grouped {
-            AppDrag::Reorder
-        } else {
+        if grouped || self.section_target(Section::Apps, x, scale) != Section::Apps {
             AppDrag::Group
+        } else {
+            AppDrag::Reorder
         }
     }
 
@@ -4234,12 +4227,13 @@ mod tests {
         let (clock_left, clock_width) = span(Section::Clock);
         let middle = apps_left + apps_width / 2.0;
         assert_eq!(row.app_drag(middle, 1.0, false), AppDrag::Reorder);
-        assert_eq!(row.app_drag(middle, 1.0, true), AppDrag::Reorder);
+        // A carried section lands under the pointer and stays carried.
+        assert_eq!(row.app_drag(middle, 1.0, true), AppDrag::Group);
 
         // Past the apps edge but short of the clock's centre: no move yet.
         let edge = apps_left + apps_width + 0.1;
         assert_eq!(row.app_drag(edge, 1.0, false), AppDrag::Reorder);
-        // A grouped drag keeps its group until the pointer comes back.
+        // A grouped drag keeps its group.
         assert_eq!(row.app_drag(edge, 1.0, true), AppDrag::Group);
 
         let past = clock_left + clock_width / 2.0 + 0.1;
