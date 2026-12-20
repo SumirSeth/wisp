@@ -93,12 +93,18 @@ fn contrast(a: f32, b: f32) -> f32 {
     (a.max(b) + 0.05) / (a.min(b) + 0.05)
 }
 
-/// The contrast the dock's text keeps over whatever shows through it: 4.5
-/// on screen. DWM's acrylic shows a little darker than the colors behind it,
-/// so the fit aims higher.
-const TEXT_CONTRAST: f32 = 5.2;
-/// The contrast its quieter text, such as the date, keeps: 3 on screen.
-const SUBTEXT_CONTRAST: f32 = 3.5;
+/// The contrast the dock's text keeps over what shows through it, on
+/// screen: 3 with an opaque fill, easing to 2 at full transparency, so each
+/// step of the slider still shows more of the backdrop.
+fn text_contrast(percent: u32) -> f32 {
+    // DWM's acrylic shows a little darker than the colors behind it, so the
+    // fit aims a little higher than the screen needs.
+    const MARGIN: f32 = 1.15;
+    MARGIN * (3.0 - percent.min(100) as f32 / 100.0)
+}
+
+/// Quieter text, such as the date, keeps about three quarters as much.
+const SUBTEXT_SHARE: f32 = 0.73;
 
 /// `top` at its own opacity over the opaque `below`, as one opaque color.
 fn flatten(top: D2D1_COLOR_F, below: D2D1_COLOR_F) -> D2D1_COLOR_F {
@@ -111,9 +117,9 @@ fn flatten(top: D2D1_COLOR_F, below: D2D1_COLOR_F) -> D2D1_COLOR_F {
     }
 }
 
-/// Whether `palette`'s text and subtext keep their contrast over the
-/// backdrop color `behind` with the fill at opacity `alpha`.
-fn readable(palette: &Palette, behind: D2D1_COLOR_F, alpha: f32) -> bool {
+/// Whether `palette`'s text keeps contrast `text` (and its subtext the
+/// matching share) over the backdrop color `behind` with the fill at `alpha`.
+fn readable(palette: &Palette, behind: D2D1_COLOR_F, alpha: f32, text: f32) -> bool {
     let surface = flatten(
         D2D1_COLOR_F {
             a: alpha,
@@ -122,20 +128,20 @@ fn readable(palette: &Palette, behind: D2D1_COLOR_F, alpha: f32) -> bool {
         behind,
     );
     let lum = luminance(surface);
-    contrast(luminance(flatten(palette.text, surface)), lum) >= TEXT_CONTRAST
-        && contrast(luminance(flatten(palette.subtext, surface)), lum) >= SUBTEXT_CONTRAST
+    contrast(luminance(flatten(palette.text, surface)), lum) >= text
+        && contrast(luminance(flatten(palette.subtext, surface)), lum) >= text * SUBTEXT_SHARE
 }
 
 /// The least fill opacity that keeps `palette` readable over the color
 /// `behind`, or 1 when even an opaque fill cannot.
-fn fill_floor(palette: &Palette, behind: D2D1_COLOR_F) -> f32 {
-    if readable(palette, behind, 0.0) {
+fn fill_floor(palette: &Palette, behind: D2D1_COLOR_F, text: f32) -> f32 {
+    if readable(palette, behind, 0.0, text) {
         return 0.0;
     }
     let (mut low, mut high) = (0.0f32, 1.0f32);
     for _ in 0..16 {
         let mid = (low + high) / 2.0;
-        if readable(palette, behind, mid) {
+        if readable(palette, behind, mid, text) {
             high = mid
         } else {
             low = mid
@@ -144,41 +150,70 @@ fn fill_floor(palette: &Palette, behind: D2D1_COLOR_F) -> f32 {
     high
 }
 
-/// The colors that show behind a surface, each once. Saturated colors mix
-/// with the fill darker than a grey of the same luminance, so the fill is
-/// fitted to the colors themselves.
+/// The colors that show behind a surface, with how often each shows.
+/// Saturated colors mix with the fill darker than a grey of the same
+/// luminance, so the fill is fitted to the colors themselves.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Behind(Vec<u32>);
+pub struct Behind(Vec<(u32, u32)>);
 
 impl Behind {
+    /// The share of the backdrop the fill must suit. The rest, such as a
+    /// small bright icon on the wallpaper, does not thicken the whole fill.
+    const SHARE: f32 = 0.9;
+
     /// Any backdrop at all: black and white are the worst a fill meets.
     pub fn any() -> Self {
-        Self(vec![0x000000, 0xFFFFFF])
+        Self(vec![(0x000000, 1), (0xFFFFFF, 1)])
     }
 
-    /// Only `colors`, each once.
-    pub fn of(colors: impl IntoIterator<Item = u32>) -> Self {
-        let mut colors: Vec<u32> = colors.into_iter().map(|rgb| rgb & 0xFF_FFFF).collect();
-        colors.sort_unstable();
-        colors.dedup();
-        Self(colors)
+    /// The colors in `pixels`, counted.
+    pub fn of(pixels: impl IntoIterator<Item = u32>) -> Self {
+        let mut pixels: Vec<u32> = pixels.into_iter().map(|rgb| rgb & 0xFF_FFFF).collect();
+        pixels.sort_unstable();
+        let mut counted: Vec<(u32, u32)> = Vec::new();
+        for rgb in pixels {
+            match counted.last_mut() {
+                Some((last, count)) if *last == rgb => *count += 1,
+                _ => counted.push((rgb, 1)),
+            }
+        }
+        Self(counted)
+    }
+
+    /// The least fill that suits `SHARE` of the backdrop, given the fill
+    /// each color needs.
+    fn floor(&self, need: impl Fn(u32) -> f32) -> f32 {
+        let mut needs: Vec<(f32, u32)> = self.0.iter().map(|&(rgb, count)| (need(rgb), count)).collect();
+        needs.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let total: u32 = needs.iter().map(|&(_, count)| count).sum();
+        let enough = (total as f32 * Self::SHARE).ceil() as u32;
+        let mut seen = 0;
+        for (fill, count) in needs {
+            seen += count;
+            if seen >= enough {
+                return fill;
+            }
+        }
+        0.0
     }
 }
 
 impl Palette {
+    /// The most opacity fitting may add to the fill the slider gives.
+    const MOST_ADDED: f32 = 0.35;
+
     /// This palette with its fill thickened just enough that text stays
-    /// readable over every color in `behind`. An opaque fill is left as it is.
+    /// readable over most of `behind`. An opaque fill is left as it is.
     pub fn over(&self, behind: &Behind) -> Palette {
         let mut palette = *self;
         if self.background.a >= 1.0 {
             return palette;
         }
-        let floor = behind
-            .0
-            .iter()
-            .map(|&rgb| fill_floor(self, rgba(rgb, 1.0)))
-            .fold(0.0, f32::max);
-        palette.background.a = self.background.a.max(floor);
+        let text = text_contrast(transparency());
+        let floor = behind.floor(|rgb| fill_floor(self, rgba(rgb, 1.0), text));
+        // Like Apple's dimming under clear glass, it adds at most a light
+        // layer, so a see-through setting stays see-through.
+        palette.background.a = self.background.a.max(floor.min(self.background.a + Self::MOST_ADDED));
         palette
     }
 }
@@ -897,10 +932,14 @@ mod tests {
             // Over a backdrop like the theme's own, it stays as clear as asked.
             assert_eq!(palette.over(&Behind::of([kind])).background.a, 0.0, "dark {dark}");
             // Over the opposite one, just thick enough to read.
-            let fitted = palette.over(&Behind::any());
-            assert!(fitted.background.a > 0.4, "dark {dark}: {}", fitted.background.a);
-            assert!(readable(&palette, worst, fitted.background.a));
-            assert!(!readable(&palette, worst, fitted.background.a - 0.01));
+            let fitted = palette.over(&Behind::any()).background.a;
+            // Capped at a light layer, or readable below the cap.
+            assert!(
+                fitted > 0.2 && fitted <= Palette::MOST_ADDED + 1e-6,
+                "dark {dark}: {fitted}"
+            );
+            let text = text_contrast(transparency());
+            assert!(fitted >= Palette::MOST_ADDED - 1e-6 || readable(&palette, worst, fitted, text));
         }
     }
 
@@ -908,6 +947,23 @@ mod tests {
     fn an_opaque_fill_is_left_alone() {
         let palette = Palette::new(true, false);
         assert_eq!(palette.over(&Behind::any()).background.a, 1.0);
+    }
+
+    #[test]
+    fn a_small_bright_patch_does_not_thicken_the_fill() {
+        let mut palette = Palette::new(true, true);
+        palette.background.a = 0.0;
+        let mostly_dark = Behind::of(std::iter::repeat_n(0x101010, 95).chain(std::iter::repeat_n(0xFFFFFF, 5)));
+        assert_eq!(palette.over(&mostly_dark).background.a, 0.0);
+        let half = Behind::of(std::iter::repeat_n(0x101010, 50).chain(std::iter::repeat_n(0xFFFFFF, 50)));
+        assert!(palette.over(&half).background.a > 0.3);
+    }
+
+    #[test]
+    fn the_contrast_target_eases_with_transparency() {
+        assert!(text_contrast(0) > text_contrast(70));
+        assert!(text_contrast(70) > text_contrast(100));
+        assert!(text_contrast(100) >= 2.0);
     }
 
     #[test]
