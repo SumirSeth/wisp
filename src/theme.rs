@@ -180,6 +180,18 @@ impl Behind {
         Self(counted)
     }
 
+    /// Whether most of the backdrop matches `blends`.
+    fn mostly(&self, blends: impl Fn(u32) -> bool) -> bool {
+        let total: u32 = self.0.iter().map(|&(_, count)| count).sum();
+        let matching: u32 = self
+            .0
+            .iter()
+            .filter(|&&(rgb, _)| blends(rgb))
+            .map(|&(_, count)| count)
+            .sum();
+        total > 0 && matching * 2 >= total
+    }
+
     /// The least fill that suits `SHARE` of the backdrop, given the fill
     /// each color needs.
     fn floor(&self, need: impl Fn(u32) -> f32) -> f32 {
@@ -206,15 +218,40 @@ impl Palette {
     /// readable over most of `behind`. An opaque fill is left as it is.
     pub fn over(&self, behind: &Behind) -> Palette {
         let mut palette = *self;
-        if self.background.a >= 1.0 {
-            return palette;
+        if self.background.a < 1.0 {
+            let text = text_contrast(transparency());
+            let floor = behind.floor(|rgb| fill_floor(self, rgba(rgb, 1.0), text));
+            // Like Apple's dimming under clear glass, it adds at most a light
+            // layer, so a see-through setting stays see-through.
+            palette.background.a = self.background.a.max(floor.min(self.background.a + Self::MOST_ADDED));
         }
-        let text = text_contrast(transparency());
-        let floor = behind.floor(|rgb| fill_floor(self, rgba(rgb, 1.0), text));
-        // Like Apple's dimming under clear glass, it adds at most a light
-        // layer, so a see-through setting stays see-through.
-        palette.background.a = self.background.a.max(floor.min(self.background.a + Self::MOST_ADDED));
+        palette.edge = palette.edge_over(behind);
         palette
+    }
+
+    /// The hairline the surface needs over `behind`, if most of the backdrop
+    /// is so close to the surface that its edge would disappear.
+    fn edge_over(&self, behind: &Behind) -> Option<D2D1_COLOR_F> {
+        const BLENDS: f32 = 1.35;
+        let surface = |rgb: u32| {
+            let below = rgba(rgb, 1.0);
+            luminance(flatten(self.background, below))
+        };
+        let blends = |rgb: u32| contrast(surface(rgb), luminance(rgba(rgb, 1.0))) < BLENDS;
+        if !behind.mostly(blends) {
+            return None;
+        }
+        // Light surfaces get a dark line, dark ones a light line.
+        let light = behind
+            .0
+            .iter()
+            .max_by_key(|&&(_, count)| count)
+            .is_some_and(|&(rgb, _)| surface(rgb) > 0.3);
+        Some(if light {
+            rgba(0x000000, 0.16)
+        } else {
+            rgba(0xFFFFFF, 0.18)
+        })
     }
 }
 
@@ -343,38 +380,32 @@ impl Tint {
 
 /// How strongly composition acrylic tints its blur without a dock color.
 const ACCENT_ALPHA: f32 = 0x70 as f32 / 255.0;
-/// How opaque the surface's own fill is over the plain blur at the default
-/// transparency, for `dark` and `mica`: close to the look Windows' acrylic
-/// and mica gave. Mica is the more solid of the two.
-fn usual_fill(dark: bool, mica: bool) -> f32 {
-    match (dark, mica) {
-        (false, false) => 0.9,
-        (false, true) => 0.95,
-        (true, false) => 0.75,
-        (true, true) => 0.85,
-    }
+/// The light theme's tint is fainter: white over the blur washes colors
+/// toward white, which reads as frost rather than glass.
+const LIGHT_ACCENT_ALPHA: f32 = 0x40 as f32 / 255.0;
+/// How opaque the surface's own fill is over the plain blur at the usual
+/// transparency: close to the look Windows' acrylic and mica gave. Mica is
+/// the more solid of the two.
+fn usual_fill(mica: bool) -> f32 {
+    if mica { 0.85 } else { 0.75 }
 }
 
-/// The dark fill over the blur. Past the usual transparency it thins faster
-/// than the light theme's, so the blur keeps the wallpaper's brightness.
-fn dark_glass(usual: f32, percent: u32) -> D2D1_COLOR_F {
-    if percent <= USUAL_TRANSPARENCY {
-        return rgba(0x1C1B21, fill_alpha(usual, percent));
-    }
-    rgba(0x1C1B21, usual * (1.0 - past_usual(percent)).powi(2))
-}
-
-/// The light fill over the blur. Past the usual transparency it thins slower
-/// than the plain fade, so the surface stays light over dark wallpapers.
-fn light_glass(usual: f32, percent: u32) -> D2D1_COLOR_F {
-    rgba(0xF7F7FA, light_alpha(usual, percent))
-}
-
-fn light_alpha(usual: f32, percent: u32) -> f32 {
+/// The fill's opacity over the blur, the same for both themes. Past the
+/// usual transparency it thins faster than the plain fade, so the blur keeps
+/// the wallpaper's color; fitting it to what is behind keeps text readable.
+fn glass_alpha(usual: f32, percent: u32) -> f32 {
     if percent <= USUAL_TRANSPARENCY {
         return fill_alpha(usual, percent);
     }
-    usual * (1.0 - past_usual(percent)).sqrt()
+    usual * (1.0 - past_usual(percent)).powi(2)
+}
+
+fn dark_glass(usual: f32, percent: u32) -> D2D1_COLOR_F {
+    rgba(0x1C1B21, glass_alpha(usual, percent))
+}
+
+fn light_glass(usual: f32, percent: u32) -> D2D1_COLOR_F {
+    rgba(0xF7F7FA, glass_alpha(usual, percent))
 }
 
 /// A light theme's secondary ink for a fill `past` the usual transparency.
@@ -434,6 +465,9 @@ pub struct Palette {
     pub background_solid: D2D1_COLOR_F,
     /// The color composition acrylic lays over its blur, behind the surface.
     pub acrylic_tint: D2D1_COLOR_F,
+    /// A hairline around the surface where it would otherwise blend into
+    /// what is behind it: dark over light backdrops, light over dark ones.
+    pub edge: Option<D2D1_COLOR_F>,
 }
 
 impl Palette {
@@ -501,7 +535,7 @@ impl Palette {
         let mut palette = if dark {
             Self {
                 background: if translucent {
-                    dark_glass(usual_fill(dark, mica), transparency())
+                    dark_glass(usual_fill(mica), transparency())
                 } else {
                     rgba(0x1F1E24, 1.0)
                 },
@@ -520,6 +554,7 @@ impl Palette {
                 warning: rgba(0xF59A62, 1.0),
                 background_solid: rgba(0x1F1E24, 1.0),
                 acrylic_tint: rgba(0x1C1B21, ACCENT_ALPHA),
+                edge: None,
             }
         } else {
             // A thinner fill lets more of the backdrop through, so the
@@ -529,7 +564,7 @@ impl Palette {
             let subtext = light_ink(0x5F5F6B, past);
             Self {
                 background: if translucent {
-                    light_glass(usual_fill(dark, mica), transparency())
+                    light_glass(usual_fill(mica), transparency())
                 } else {
                     rgba(0xF7F7FA, 1.0)
                 },
@@ -550,7 +585,8 @@ impl Palette {
                 indicator: ink(0x6A6A76),
                 warning: rgba(0xA8430A, 1.0),
                 background_solid: rgba(0xFFFFFF, 1.0),
-                acrylic_tint: rgba(0xFFFFFF, ACCENT_ALPHA),
+                acrylic_tint: rgba(0xFFFFFF, LIGHT_ACCENT_ALPHA),
+                edge: None,
             }
         };
         palette.update_match_text();
@@ -838,6 +874,25 @@ pub fn paint_background_with(
             radiusX: (radius - pixel / 2.0).max(0.0),
             radiusY: (radius - pixel / 2.0).max(0.0),
         };
+        // Where the surface would blend into its backdrop, a hairline marks
+        // its edge, and the rim moves one pixel inside it.
+        let rect = match palette.edge {
+            Some(edge) => {
+                brush.SetColor(&edge);
+                rt.DrawRoundedRectangle(&rect, brush, pixel, None);
+                D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: rect.rect.left + pixel,
+                        top: rect.rect.top + pixel,
+                        right: rect.rect.right - pixel,
+                        bottom: rect.rect.bottom - pixel,
+                    },
+                    radiusX: (rect.radiusX - pixel).max(0.0),
+                    radiusY: (rect.radiusY - pixel).max(0.0),
+                }
+            }
+            None => rect,
+        };
         // A light rim, brightest along the top edge, as if lit from above.
         let light_text = palette.text.r > 0.5;
         match rim.brush(rt, light_text, height) {
@@ -950,6 +1005,27 @@ mod tests {
     }
 
     #[test]
+    fn an_edge_shows_only_where_the_surface_blends_in() {
+        let dark = Palette::new(true, true);
+        let light = Palette::new(false, true);
+        // Dark on black and light on white get a line in the opposite tone.
+        assert!(
+            dark.over(&Behind::of([0x000000]))
+                .edge
+                .is_some_and(|edge| edge.r == 1.0)
+        );
+        assert!(
+            light
+                .over(&Behind::of([0xFFFFFF]))
+                .edge
+                .is_some_and(|edge| edge.r == 0.0)
+        );
+        // Against a contrasting backdrop, none.
+        assert_eq!(dark.over(&Behind::of([0x3070C0])).edge, None);
+        assert_eq!(light.over(&Behind::of([0x202020])).edge, None);
+    }
+
+    #[test]
     fn a_small_bright_patch_does_not_thicken_the_fill() {
         let mut palette = Palette::new(true, true);
         palette.background.a = 0.0;
@@ -981,7 +1057,7 @@ mod tests {
         // The glass's thin white layer must not read as a white surface.
         for percent in [70, 85, 100] {
             let mut palette = Palette::new_on(true, true, false);
-            palette.background = dark_glass(usual_fill(true, false), percent);
+            palette.background = dark_glass(usual_fill(false), percent);
             palette.update_match_text();
             assert!(
                 luminance(palette.match_text) > 0.3,
@@ -1002,12 +1078,10 @@ mod tests {
     }
 
     #[test]
-    fn light_glass_stays_light_past_the_usual_transparency() {
-        assert_eq!(light_alpha(0.9, 60), 0.9);
-        let steps: Vec<_> = (60..=100).step_by(10).map(|t| light_alpha(0.9, t)).collect();
-        assert!(steps.windows(2).all(|w| w[1] < w[0]), "{steps:?}");
-        assert!(light_alpha(0.9, 80) > fill_alpha(0.9, 80));
-        assert_eq!(light_alpha(0.9, 100), 0.0);
+    fn both_themes_share_one_glass() {
+        for percent in [0, 40, 70, 100] {
+            assert_eq!(light_glass(0.75, percent).a, dark_glass(0.75, percent).a);
+        }
     }
 
     #[test]
@@ -1056,7 +1130,7 @@ mod tests {
 
     #[test]
     fn transparency_runs_from_opaque_through_the_themes_fill_to_clear() {
-        for usual in [usual_fill(false, false), usual_fill(true, true)] {
+        for usual in [usual_fill(false), usual_fill(true)] {
             assert_eq!(fill_alpha(usual, 0), 1.0);
             assert!((fill_alpha(usual, USUAL_TRANSPARENCY) - usual).abs() < 1e-6);
             assert_eq!(fill_alpha(usual, 100), 0.0);
@@ -1113,7 +1187,7 @@ mod tests {
         let palette = Palette::with_tint(false, true, Tint::parse("#101010"));
         assert!(palette.text.r > 0.5);
         // The default strength over the light theme's fill at the default transparency.
-        let fill = light_alpha(usual_fill(false, false), DEFAULT_TRANSPARENCY);
+        let fill = glass_alpha(usual_fill(false), DEFAULT_TRANSPARENCY);
         assert!((palette.background.a - (Tint::DEFAULT_ALPHA + fill * (1.0 - Tint::DEFAULT_ALPHA))).abs() < 1e-6);
         // A solid surface is always opaque.
         assert_eq!(
