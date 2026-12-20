@@ -30,6 +30,8 @@ pub struct State {
     pub artist: String,
     /// The app that plays, such as "Spotify".
     pub app: String,
+    /// The raw SourceAppUserModelId, such as "Spotify.exe" or a package AUMID.
+    pub source_id: String,
     pub playing: bool,
     /// Key into the icon map for the track's art, cropped to a square.
     pub art: Option<String>,
@@ -56,10 +58,12 @@ pub fn state() -> Option<State> {
     let properties = session.TryGetMediaPropertiesAsync().and_then(|op| op.join()).ok();
     let text = |value: windows::core::Result<windows::core::HSTRING>| value.map(|v| v.to_string()).unwrap_or_default();
     let (art, logo) = picture(properties.as_ref());
+    let source_id = text(session.SourceAppUserModelId());
     Some(State {
         title: properties.as_ref().map(|p| text(p.Title())).unwrap_or_default(),
         artist: properties.as_ref().map(|p| text(p.Artist())).unwrap_or_default(),
-        app: app_name(&text(session.SourceAppUserModelId())),
+        app: app_name(&source_id),
+        source_id,
         playing: session
             .GetPlaybackInfo()
             .and_then(|info| info.PlaybackStatus())

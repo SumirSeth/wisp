@@ -229,6 +229,7 @@ fn ready_state() -> State {
             title: "Song".into(),
             artist: "Band".into(),
             app: "Spotify".into(),
+            source_id: "Spotify.exe".into(),
             playing: true,
             art: None,
             logo: false,
