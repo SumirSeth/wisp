@@ -93,6 +93,165 @@ fn contrast(a: f32, b: f32) -> f32 {
     (a.max(b) + 0.05) / (a.min(b) + 0.05)
 }
 
+/// The contrast the dock's text keeps over whatever shows through it: 4.5
+/// on screen. DWM's acrylic shows a little darker than the colors behind it,
+/// so the fit aims higher.
+const TEXT_CONTRAST: f32 = 5.2;
+/// The contrast its quieter text, such as the date, keeps: 3 on screen.
+const SUBTEXT_CONTRAST: f32 = 3.5;
+
+/// `top` at its own opacity over the opaque `below`, as one opaque color.
+fn flatten(top: D2D1_COLOR_F, below: D2D1_COLOR_F) -> D2D1_COLOR_F {
+    let mix = |t: f32, b: f32| t * top.a + b * (1.0 - top.a);
+    D2D1_COLOR_F {
+        r: mix(top.r, below.r),
+        g: mix(top.g, below.g),
+        b: mix(top.b, below.b),
+        a: 1.0,
+    }
+}
+
+/// Whether `palette`'s text and subtext keep their contrast over the
+/// backdrop color `behind` with the fill at opacity `alpha`.
+fn readable(palette: &Palette, behind: D2D1_COLOR_F, alpha: f32) -> bool {
+    let surface = flatten(
+        D2D1_COLOR_F {
+            a: alpha,
+            ..palette.background
+        },
+        behind,
+    );
+    let lum = luminance(surface);
+    contrast(luminance(flatten(palette.text, surface)), lum) >= TEXT_CONTRAST
+        && contrast(luminance(flatten(palette.subtext, surface)), lum) >= SUBTEXT_CONTRAST
+}
+
+/// The least fill opacity that keeps `palette` readable over the color
+/// `behind`, or 1 when even an opaque fill cannot.
+fn fill_floor(palette: &Palette, behind: D2D1_COLOR_F) -> f32 {
+    if readable(palette, behind, 0.0) {
+        return 0.0;
+    }
+    let (mut low, mut high) = (0.0f32, 1.0f32);
+    for _ in 0..16 {
+        let mid = (low + high) / 2.0;
+        if readable(palette, behind, mid) {
+            high = mid
+        } else {
+            low = mid
+        }
+    }
+    high
+}
+
+/// The colors that show behind a surface, each once. Saturated colors mix
+/// with the fill darker than a grey of the same luminance, so the fill is
+/// fitted to the colors themselves.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Behind(Vec<u32>);
+
+impl Behind {
+    /// Any backdrop at all: black and white are the worst a fill meets.
+    pub fn any() -> Self {
+        Self(vec![0x000000, 0xFFFFFF])
+    }
+
+    /// Only `colors`, each once.
+    pub fn of(colors: impl IntoIterator<Item = u32>) -> Self {
+        let mut colors: Vec<u32> = colors.into_iter().map(|rgb| rgb & 0xFF_FFFF).collect();
+        colors.sort_unstable();
+        colors.dedup();
+        Self(colors)
+    }
+}
+
+impl Palette {
+    /// This palette with its fill thickened just enough that text stays
+    /// readable over every color in `behind`. An opaque fill is left as it is.
+    pub fn over(&self, behind: &Behind) -> Palette {
+        let mut palette = *self;
+        if self.background.a >= 1.0 {
+            return palette;
+        }
+        let floor = behind
+            .0
+            .iter()
+            .map(|&rgb| fill_floor(self, rgba(rgb, 1.0)))
+            .fold(0.0, f32::max);
+        palette.background.a = self.background.a.max(floor);
+        palette
+    }
+}
+
+/// Reads the screen inside `rect` and reports the colors there, in 4-bit
+/// steps so a gradient is a few dozen colors, not hundreds.
+/// The caller makes sure its own window is not there. Protected video reads
+/// as black, which only errs toward a thicker fill for dark text.
+pub fn sample_behind(rect: windows::Win32::Foundation::RECT) -> Option<Behind> {
+    use windows::Win32::Graphics::Gdi::*;
+    const W: i32 = 48;
+    const H: i32 = 6;
+    let (width, height) = (rect.right - rect.left, rect.bottom - rect.top);
+    if width <= 0 || height <= 0 {
+        return None;
+    }
+    unsafe {
+        let screen = GetDC(None);
+        if screen.is_invalid() {
+            return None;
+        }
+        let memory = CreateCompatibleDC(Some(screen));
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: W,
+                biHeight: -H,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits = std::ptr::null_mut();
+        let result = CreateDIBSection(Some(memory), &info, DIB_RGB_COLORS, &mut bits, None, 0)
+            .ok()
+            .and_then(|bitmap| {
+                let old = SelectObject(memory, bitmap.into());
+                SetStretchBltMode(memory, HALFTONE);
+                let copied = StretchBlt(
+                    memory,
+                    0,
+                    0,
+                    W,
+                    H,
+                    Some(screen),
+                    rect.left,
+                    rect.top,
+                    width,
+                    height,
+                    SRCCOPY,
+                )
+                .as_bool();
+                let pixels = std::slice::from_raw_parts(bits as *const u32, (W * H) as usize);
+                // Round toward the middle grey, so a step never makes a
+                // color more extreme than it was.
+                let step = |c: u32| if c >= 0x80 { c & 0xF0 } else { (c | 0x0F).min(0xFF) };
+                let behind = Behind::of(
+                    pixels
+                        .iter()
+                        .map(|&px| step(px >> 16 & 0xFF) << 16 | step(px >> 8 & 0xFF) << 8 | step(px & 0xFF)),
+                );
+                SelectObject(memory, old);
+                let _ = DeleteObject(bitmap.into());
+                copied.then_some(behind)
+            });
+        let _ = DeleteDC(memory);
+        ReleaseDC(None, screen);
+        result
+    }
+}
+
 /// A user-chosen surface color from `dock_color`: `#RRGGBB`, or `#RRGGBBAA`
 /// where `AA` sets how strongly the color covers the theme's acrylic.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -217,6 +376,7 @@ enum Accent {
     Blur,
 }
 
+#[derive(Clone, Copy)]
 pub struct Palette {
     pub background: D2D1_COLOR_F,
     pub text: D2D1_COLOR_F,
@@ -721,6 +881,44 @@ fn rim(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_fill_thickens_only_as_much_as_the_backdrop_needs() {
+        for dark in [true, false] {
+            // A clear fill, as at full transparency.
+            let mut palette = Palette::new(dark, true);
+            palette.background.a = 0.0;
+            let (kind, worst) = if dark {
+                (0x000000, 0xFFFFFF)
+            } else {
+                (0xFFFFFF, 0x000000)
+            };
+            let worst = rgba(worst, 1.0);
+            // Over a backdrop like the theme's own, it stays as clear as asked.
+            assert_eq!(palette.over(&Behind::of([kind])).background.a, 0.0, "dark {dark}");
+            // Over the opposite one, just thick enough to read.
+            let fitted = palette.over(&Behind::any());
+            assert!(fitted.background.a > 0.4, "dark {dark}: {}", fitted.background.a);
+            assert!(readable(&palette, worst, fitted.background.a));
+            assert!(!readable(&palette, worst, fitted.background.a - 0.01));
+        }
+    }
+
+    #[test]
+    fn an_opaque_fill_is_left_alone() {
+        let palette = Palette::new(true, false);
+        assert_eq!(palette.over(&Behind::any()).background.a, 1.0);
+    }
+
+    #[test]
+    fn a_saturated_backdrop_needs_more_fill_than_its_grey() {
+        // Pure blue and the grey of its luminance.
+        let mut palette = Palette::new(false, true);
+        palette.background.a = 0.0;
+        let blue = palette.over(&Behind::of([0x0000FF])).background.a;
+        let grey = palette.over(&Behind::of([0x4C4C4C])).background.a;
+        assert!(blue > grey, "{blue} {grey}");
+    }
 
     #[test]
     fn matched_letters_stay_light_on_clear_dark_glass() {

@@ -634,6 +634,10 @@ struct State {
     app_motion: HashMap<Option<String>, motion::Motion>,
     app_exits: Vec<AppExit>,
     palette: Palette,
+    /// The palette before `behind` thickened its fill.
+    base_palette: Palette,
+    /// What was last seen where the dock rests, which sets how thick its fill must be.
+    behind: crate::theme::Behind,
     backdrop: Backdrop,
     /// The user's dock color, kept so system theme changes reapply it.
     tint: Option<Tint>,
@@ -1142,6 +1146,8 @@ impl Dock {
             app_motion: HashMap::new(),
             app_exits: Vec::new(),
             palette: Palette::new(true, true),
+            base_palette: Palette::new(true, true),
+            behind: crate::theme::Behind::any(),
             backdrop: Backdrop::Acrylic,
             tint: None,
             dark: true,
@@ -2538,7 +2544,8 @@ impl State {
         self.backdrop = backdrop;
         self.tint = tint;
         self.dark = dark;
-        self.palette = crate::theme::apply_backdrop(self.hwnd, dark, backdrop, true, tint);
+        self.base_palette = crate::theme::apply_backdrop(self.hwnd, dark, backdrop, true, tint);
+        self.palette = self.fitted_palette();
         // Popups over the dock (flyouts, tooltips, window lists) wear the same color.
         for hwnd in [self.flyout, self.tip, self.windows] {
             crate::theme::apply_backdrop(hwnd, dark, backdrop, true, tint);
@@ -3259,6 +3266,9 @@ impl State {
             return;
         }
         let hidden = !self.revealed && self.slide.is_none();
+        if hidden {
+            self.sample_behind();
+        }
         self.revealed = true;
         if hidden && !self.attention.is_empty() {
             self.scroll_to_attention = true;
@@ -3542,6 +3552,61 @@ impl State {
         self.publish_minimize_target(monitor, self.resting_rect(), self.dpi, self.scroll, self.row_layout());
     }
 
+    /// How the prototype fits the fill: `off`, `floor` (any backdrop) or
+    /// `auto` (what was seen behind). Read once.
+    fn contrast_mode() -> &'static str {
+        static MODE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        MODE.get_or_init(|| std::env::var("WISP_CONTRAST").unwrap_or_else(|_| "auto".into()))
+    }
+
+    /// The palette with its fill thick enough for what is behind the dock.
+    fn fitted_palette(&self) -> Palette {
+        match Self::contrast_mode() {
+            "off" => self.base_palette,
+            "floor" => self.base_palette.over(&crate::theme::Behind::any()),
+            _ => self.base_palette.over(&self.behind),
+        }
+    }
+
+    /// Looks at where the dock rests while it is not there, so the fill can
+    /// be only as thick as what shows behind it needs.
+    fn sample_behind(&mut self) {
+        if Self::contrast_mode() != "auto" {
+            return;
+        }
+        let mut window = RECT::default();
+        unsafe {
+            if IsWindowVisible(self.hwnd).as_bool() && self.slide_value() < 1.0 {
+                return;
+            }
+            let _ = GetWindowRect(self.hwnd, &mut window);
+        }
+        let rest = RECT {
+            left: self.left,
+            top: self.top,
+            right: self.left + (window.right - window.left),
+            bottom: self.top + (window.bottom - window.top),
+        };
+        let started = Instant::now();
+        let Some(behind) = crate::theme::sample_behind(rest) else {
+            return;
+        };
+        crate::util::perf::event("sample_behind");
+        let sampled = started.elapsed();
+        self.behind = behind;
+        self.palette = self.fitted_palette();
+        if std::env::var_os("WISP_CONTRAST_LOG").is_some() {
+            eprintln!(
+                "sampled in {sampled:?}, fitted in {:?}, fill {:.2}",
+                started.elapsed() - sampled,
+                self.palette.background.a
+            );
+        }
+        unsafe {
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
+        }
+    }
+
     fn place(&mut self) {
         let previous = (self.dpi, self.left, self.top, self.width, self.scroll, self.capacity);
         if self.suspended {
@@ -3722,6 +3787,7 @@ impl State {
         if unsafe { IsWindowVisible(self.tip) }.as_bool() {
             self.show_tip();
         }
+        self.sample_behind();
         self.publish_rects();
     }
 
