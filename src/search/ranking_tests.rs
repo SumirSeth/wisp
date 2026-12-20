@@ -230,6 +230,8 @@ fn ready_state() -> State {
             artist: "Band".into(),
             app: "Spotify".into(),
             playing: true,
+            art: None,
+            logo: false,
         })),
         windows: vec![open_windows::Window {
             hwnd: 1,
