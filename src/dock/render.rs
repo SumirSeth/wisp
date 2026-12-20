@@ -1138,15 +1138,7 @@ fn draw_app_bitmap(
         }
         &target.shield_bitmap.as_ref().unwrap().1
     };
-    unsafe {
-        target.rt.DrawBitmap(
-            bitmap,
-            Some(&area),
-            opacity,
-            D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-            None,
-        );
-    }
+    crate::render::draw_icon(&target.rt, bitmap, &area, opacity);
     Ok(())
 }
 
