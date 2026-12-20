@@ -349,6 +349,7 @@ pub fn run() -> Result<()> {
             registered_dock_hotkey: None,
             dock_locked: false,
             win_key_hook: None,
+            explorer_tray: crate::tray_host::explorer_tray(),
             tray_icon: small_icon,
             palette: Palette::new(true, true),
             dark: true,
@@ -506,6 +507,9 @@ struct Launcher {
     /// stays locked, and only while a dock shortcut can unlock it.
     dock_locked: bool,
     win_key_hook: Option<crate::win_key::Hook>,
+    /// Explorer's tray window when the Win key hook last restarted. Our own
+    /// tray host broadcasts `TaskbarCreated` too, without a new Explorer.
+    explorer_tray: Option<(HWND, u32)>,
     tray_icon: HICON,
     palette: Palette,
     dark: bool,
@@ -997,10 +1001,15 @@ impl Launcher {
 
     /// Reinstalls the Win key hook after the desktop changed. Windows silently
     /// removes a low-level hook that misses its timeout, and nothing tells the
-    /// app, so a fresh hook is the only way back.
-    fn restart_win_key(&mut self) {
+    /// app, so a fresh hook is the only way back. A held Win keeps its chord,
+    /// and the next signal tries again.
+    fn restart_win_key(&mut self) -> bool {
+        if unsafe { GetAsyncKeyState(VK_LWIN.0 as i32) < 0 || GetAsyncKeyState(VK_RWIN.0 as i32) < 0 } {
+            return false;
+        }
         self.win_key_hook = None;
         self.sync_win_key(false);
+        true
     }
 
     fn reload_config_if_changed(&mut self) {
@@ -4042,7 +4051,9 @@ fn replay_pending_messages() {
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if msg == WM_WTSSESSION_CHANGE && wparam.0 == WTS_SESSION_UNLOCK as usize {
-        with_launcher_or_requeue(hwnd, msg, wparam, lparam, Launcher::restart_win_key);
+        with_launcher_or_requeue(hwnd, msg, wparam, lparam, |l| {
+            l.restart_win_key();
+        });
         return LRESULT(0);
     }
     if msg == WM_POWERBROADCAST && wparam.0 == PBT_APMRESUMEAUTOMATIC as usize {
@@ -4055,7 +4066,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 LPARAM(0),
             );
         }
-        with_launcher(|l| l.restart_win_key());
+        with_launcher_or_requeue(hwnd, msg, wparam, LPARAM(0), |l| {
+            l.restart_win_key();
+        });
         return LRESULT(1);
     }
     // The brightness payload is valid only during this call, before broadcast filtering or deferral.
@@ -4659,7 +4672,14 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                 l.updates.notify(l.hwnd);
                 // The new Explorer shows its taskbar again.
                 l.on_taskbar_message(m);
-                l.restart_win_key();
+                // Our tray host broadcasts the same message on refreshes, so
+                // restart the hook only for a new Explorer tray.
+                if let Some(explorer) = crate::tray_host::explorer_tray()
+                    && Some(explorer) != l.explorer_tray
+                    && l.restart_win_key()
+                {
+                    l.explorer_tray = Some(explorer);
+                }
             });
         }
         _ => {}
