@@ -48,6 +48,8 @@ mod reveal;
 mod slide;
 #[path = "dock/space.rs"]
 pub mod space;
+#[path = "dock/swipe.rs"]
+mod swipe;
 #[path = "dock/tips.rs"]
 mod tips;
 
@@ -455,9 +457,31 @@ struct Press {
     target: PressTarget,
     sections: Vec<logic::Section>,
     x: i32,
+    /// When the press began, so a drag can tell a swipe from a held reorder.
+    started: Instant,
     dragging: bool,
+    /// A press on a compact card that offers a swipe.
+    swipe: Option<SwipePress>,
     order: Vec<Option<String>>,
     pins: Vec<AppEntry>,
+}
+
+/// A press on a compact card that can swipe, until it becomes one.
+#[derive(Clone, Copy)]
+struct SwipePress {
+    id: crate::plugins::SectionKey,
+    revision: crate::plugins::Revision,
+    actions: wisp_plugin_api::Swipe,
+    /// The cover's offset from rest, in DIPs, following the pointer.
+    offset: f32,
+    /// Set once the press is a swipe rather than a click or a reorder.
+    active: bool,
+}
+
+/// The cover settling back to rest after a swipe is released.
+struct SwipeSettle {
+    id: crate::plugins::SectionKey,
+    offset: crate::motion::Tween,
 }
 
 #[derive(Clone)]
@@ -558,6 +582,8 @@ struct State {
     order: Vec<logic::Section>,
     press: Option<Press>,
     suppress_click: bool,
+    /// The cover settling back after a swipe release.
+    swipe_settle: Option<SwipeSettle>,
     motion_sample: Instant,
     app_motion: HashMap<Option<String>, motion::Motion>,
     app_exits: Vec<AppExit>,
@@ -1058,6 +1084,7 @@ impl Dock {
             order: logic::DEFAULT_ORDER.to_vec(),
             press: None,
             suppress_click: false,
+            swipe_settle: None,
             motion_sample: Instant::now(),
             app_motion: HashMap::new(),
             app_exits: Vec::new(),
@@ -1465,6 +1492,7 @@ impl Dock {
                     || s.flyout_reveal.active()
                     || s.windows_reveal.active()
                     || s.tip_reveal.active()
+                    || s.swipe_settle.is_some()
             })
             .unwrap_or(true)
     }
@@ -1481,6 +1509,9 @@ impl Dock {
             }
             if s.attention_pulse {
                 s.step_attention(now);
+            }
+            if s.swipe_settle.is_some() {
+                s.step_swipe(now);
             }
             s.step_reveals(now);
         });
@@ -2349,6 +2380,22 @@ impl State {
         let now = self.motion_sample;
         let metrics = self.row_metrics();
         let separate = self.presenter.is_some();
+        // A cover follows the pointer while its card is pressed, then settles.
+        let swipe = self
+            .press
+            .as_ref()
+            .and_then(|press| {
+                press
+                    .swipe
+                    .filter(|drag| drag.active)
+                    .map(|drag| (drag.id, drag.offset))
+            })
+            .or_else(|| {
+                self.swipe_settle
+                    .as_ref()
+                    .map(|settle| (settle.id, settle.offset.value(now)))
+            })
+            .filter(|_| self.animations_enabled);
         let State {
             renderer,
             order,
@@ -2411,6 +2458,7 @@ impl State {
             tray_exits,
             inline,
             flyout_open: *flyout_open,
+            swipe,
         };
         match rt {
             Some(rt) => renderer.draw_on(rt, frame),
@@ -4447,6 +4495,7 @@ impl State {
     fn press(&mut self, lp: LPARAM) {
         self.finish_press(false);
         self.suppress_click = false;
+        self.swipe_settle = None;
         if self.locked {
             return;
         }
@@ -4464,11 +4513,33 @@ impl State {
             }
             PressTarget::Section(self.row_layout().section_at(x, scale))
         };
+        // A compact card that offers a swipe follows the pointer instead of
+        // reordering, unless the press is held first. See `drag_to`.
+        let swipe = self.hit_part(lp).and_then(|part| match part {
+            logic::Part::Plugin(id, 0) => {
+                let view = self.plugins.view(id)?;
+                let card = view.body.card.as_ref()?;
+                if card.layout != wisp_plugin_api::CardLayout::Compact {
+                    return None;
+                }
+                let actions = card.swipe?;
+                (actions.previous.is_some() || actions.next.is_some()).then_some(SwipePress {
+                    id,
+                    revision: view.revision,
+                    actions,
+                    offset: 0.0,
+                    active: false,
+                })
+            }
+            _ => None,
+        });
         self.press = Some(Press {
             target,
             sections: self.order.clone(),
             x: self.along_coord(lp),
+            started: Instant::now(),
             dragging: false,
+            swipe,
             order: self.items.iter().map(|item| item.key.clone()).collect(),
             pins: self.pinned.clone(),
         });
@@ -4486,6 +4557,7 @@ impl State {
             return self.finish_press(true);
         }
         let x = self.along_coord(lp);
+        let dpi = self.dpi;
         let press = self.press.as_mut().unwrap();
         if !press.dragging {
             // A locked dock is on its way out: a drag must not bring it back.
@@ -4493,11 +4565,23 @@ impl State {
                 return self.finish_press(false);
             }
             let metric = if self.edge.vertical() { SM_CYDRAG } else { SM_CXDRAG };
-            let threshold = unsafe { GetSystemMetricsForDpi(metric, self.dpi) }.max(1);
-            if (x - press.x).abs() < threshold {
+            let threshold = unsafe { GetSystemMetricsForDpi(metric, dpi) }.max(1);
+            let travel = x - press.x;
+            // On a swippable card a quick drag is a swipe. Holding still first
+            // keeps the dock's press-and-drag section reordering.
+            let swiping = press.swipe.as_ref().is_some_and(|_| {
+                swipe::gesture(travel as f32, threshold as f32, press.started.elapsed()) == swipe::Gesture::Swipe
+            });
+            if travel.abs() < threshold {
                 return false;
             }
             press.dragging = true;
+            if let Some(drag) = &mut press.swipe
+                && swiping
+            {
+                drag.active = true;
+                drag.offset = travel as f32 * 96.0 / dpi as f32;
+            }
             self.hide_tip();
             self.hide_windows();
             self.close_flyout();
@@ -4506,6 +4590,20 @@ impl State {
             self.animate_hover();
             self.revealed = true;
             self.start_slide(0.0);
+            if swiping {
+                unsafe {
+                    let _ = InvalidateRect(Some(self.hwnd), None, false);
+                }
+                return true;
+            }
+        } else if let Some(drag) = &mut press.swipe
+            && drag.active
+        {
+            drag.offset = (x - press.x) as f32 * 96.0 / dpi as f32;
+            unsafe {
+                let _ = InvalidateRect(Some(self.hwnd), None, false);
+            }
+            return true;
         }
         let scale = self.layout_scale();
         let x = x as f32 * 96.0 / self.dpi as f32;
@@ -4586,6 +4684,16 @@ impl State {
         if !press.dragging {
             return false;
         }
+        if let Some(drag) = press.swipe.filter(|drag| drag.active) {
+            if drop {
+                self.run_swipe(drag);
+            } else {
+                self.settle_swipe(drag.id, drag.offset, false);
+            }
+            self.hover_part = None;
+            self.animate_hover();
+            return true;
+        }
         if matches!(press.target, PressTarget::Section(_)) {
             if !drop {
                 self.order = press.sections;
@@ -4621,6 +4729,48 @@ impl State {
         self.animate_hover();
         self.refresh();
         true
+    }
+
+    /// Runs a released swipe's action and settles its cover.
+    fn run_swipe(&mut self, drag: SwipePress) {
+        let skip = swipe::skip(drag.offset, self.edge.vertical(), &drag.actions);
+        let crossed = swipe::crossed(drag.offset, self.app_icon_size);
+        if let Some(skip) = skip.filter(|_| crossed)
+            && let Some(action) = swipe::action(skip, &drag.actions)
+        {
+            self.activate_plugin(drag.id, drag.revision, wisp_plugin_api::Action::Plugin(action));
+        }
+        self.settle_swipe(drag.id, drag.offset, skip.is_some() && crossed);
+    }
+
+    /// Fades the cover from `offset` back to rest. Reduced motion just drops it.
+    fn settle_swipe(&mut self, id: crate::plugins::SectionKey, offset: f32, ran: bool) {
+        if !self.animations_enabled || offset == 0.0 {
+            self.swipe_settle = None;
+            return;
+        }
+        use crate::motion::{BASE, Curve, QUICK, Tween};
+        // A skipped track settles quickly out of the way; a cover that did not
+        // cross returns at the standard pace. Neither overshoots.
+        let (duration, curve) = if ran {
+            (QUICK, Curve::Exit)
+        } else {
+            (BASE, Curve::Enter)
+        };
+        self.swipe_settle = Some(SwipeSettle {
+            id,
+            offset: Tween::new(Instant::now(), offset, 0.0, duration, curve),
+        });
+        self.request_frame();
+    }
+
+    fn step_swipe(&mut self, now: Instant) {
+        if self.swipe_settle.as_ref().is_some_and(|settle| settle.offset.done(now)) {
+            self.swipe_settle = None;
+        }
+        unsafe {
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
+        }
     }
 
     fn toggle_pin(&mut self, id: &str) {

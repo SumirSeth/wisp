@@ -48,6 +48,8 @@ jobs:
           - card_graph_round_trip
           - card_layout_encode
           - card_layout_decode
+          - card_swipe_encode
+          - card_swipe_decode
           - button_graph_round_trip
           - badge_round_trip
           - section_revisions_are_independent

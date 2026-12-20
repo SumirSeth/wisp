@@ -15,7 +15,7 @@ User-facing changes in each release. Each release on GitHub lists these notes an
 
 ### New
 
-- Plugins can now show a compact, app-icon-sized card in the dock. The Media plugin's new **Layout** setting uses it for a single art slot with click to play or pause and wheel to skip tracks.
+- Plugins can now show a compact, app-icon-sized card in the dock. The Media plugin's new **Layout** setting uses it for a single art slot: click to play or pause, or drag the cover sideways to skip tracks. The wheel no longer skips tracks, so scrolling over it still switches desktops.
 - Set a **Dock lock shortcut** under **Settings → Dock** to keep the dock hidden, even at the screen edge. Press it again to bring the dock back. It is off until you set one. (#207, by @dogancemd)
 
 ### Fixes
