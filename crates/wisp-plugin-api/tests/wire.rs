@@ -1540,6 +1540,30 @@ fn checked_and_disabled_menu_items_have_independent_activation() {
 }
 
 #[test]
+fn a_card_offers_its_swipe_actions() {
+    let card = Card {
+        title: Text::new("Note").unwrap(),
+        subtitle: None,
+        app: None,
+        art: None,
+        icon: None,
+        action: None,
+        scroll: None,
+        swipe: Some(Swipe {
+            previous: None,
+            next: Some(6),
+            kind: SwipeKind::Items,
+        }),
+        graph: None,
+        layout: CardLayout::Full,
+        indicator: false,
+    };
+    let view = DockView::card_only(Text::new("Notes").unwrap(), card, Menu::default());
+    assert!(view.has_action(Action::Plugin(6)));
+    assert!(!view.has_action(Action::Plugin(5)));
+}
+
+#[test]
 fn clock_wire_validates_progress_and_notches() {
     let mut frame = [0; 32];
     let view = |progress| {

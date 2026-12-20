@@ -797,9 +797,18 @@ impl DockView {
         }
     }
 
+    /// Whether the view offers `action` anywhere: its card, including the
+    /// card's swipe, its buttons or its menu.
     pub fn has_action(&self, action: Action) -> bool {
-        self.card.as_ref().is_some_and(|card| card.action == Some(action))
-            || self.buttons.iter().any(|button| button.action == Some(action))
+        self.card.as_ref().is_some_and(|card| {
+            card.action == Some(action)
+                || card.swipe.is_some_and(|swipe| {
+                    [swipe.previous, swipe.next]
+                        .into_iter()
+                        .flatten()
+                        .any(|id| Action::Plugin(id) == action)
+                })
+        }) || self.buttons.iter().any(|button| button.action == Some(action))
             || self.menu.iter().any(|item| item.action() == Some(action))
     }
 }
