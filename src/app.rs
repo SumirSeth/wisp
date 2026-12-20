@@ -1226,14 +1226,11 @@ impl Launcher {
     /// Only the taskbar and the dock's notification area change here, so a
     /// retry cannot touch the launcher or the dock's visibility.
     fn sync_taskbar(&mut self) {
-        let result = match &self.taskbar {
-            Some(hider) if self.config.hide_taskbar => {
-                hider.reapply();
-                Ok(())
-            }
-            _ => TaskbarWorker::configure(&mut self.taskbar, self.hwnd, self.config.hide_taskbar),
-        };
-        if let Err(e) = result {
+        let autohide = (self.config.dock && self.config.dock_autohide).then(|| taskbar::AutohideDock {
+            edge: Edge::parse(&self.config.dock_edge),
+            screen: dock::ScreenChoice::parse(&self.config.dock_screen),
+        });
+        if let Err(e) = TaskbarWorker::configure(&mut self.taskbar, self.hwnd, self.config.hide_taskbar, autohide) {
             self.taskbar_failed(&e);
         }
         self.sync_tray();

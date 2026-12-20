@@ -16,7 +16,7 @@ use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{Error, HRESULT, Result};
 
-use super::TaskbarHider;
+use super::{AutohideDock, TaskbarHider};
 use crate::dock::logic::Edge;
 pub use crate::messages::WM_TASKBAR_RESULT;
 
@@ -25,9 +25,7 @@ const WM_JOB: u32 = WM_APP + 1;
 
 enum Job {
     /// Hide the taskbar, or restore it.
-    Configure(bool),
-    /// Hide it again after Windows or the user showed it.
-    Reapply,
+    Configure(bool, Option<AutohideDock>),
     /// A shell broadcast or hook message the hider reacts to.
     Message(u32),
     KeepEdge(Edge, bool),
@@ -106,22 +104,23 @@ impl TaskbarWorker {
     }
 
     /// Starts hiding the taskbar, or restores it and lets the thread end.
-    pub fn configure(slot: &mut Option<Self>, owner: HWND, enabled: bool) -> Result<()> {
+    pub fn configure(
+        slot: &mut Option<Self>,
+        owner: HWND,
+        enabled: bool,
+        autohide: Option<AutohideDock>,
+    ) -> Result<()> {
         if enabled {
-            if slot.is_none() {
-                let worker = Self::spawn(owner)?;
-                worker.send(Job::Configure(true));
-                *slot = Some(worker);
-            }
+            let worker = match slot {
+                Some(worker) => worker,
+                None => slot.insert(Self::spawn(owner)?),
+            };
+            worker.send(Job::Configure(true, autohide));
         } else if let Some(worker) = slot.take() {
             // The thread restores the taskbar, then ends once this is dropped.
-            worker.send(Job::Configure(false));
+            worker.send(Job::Configure(false, None));
         }
         Ok(())
-    }
-
-    pub fn reapply(&self) {
-        self.send(Job::Reapply);
     }
 
     pub fn on_message(&self, msg: u32) {
@@ -237,19 +236,12 @@ fn run(owner: HWND, inbox: Receiver<Job>, outcomes: Sender<Outcome>, started: Se
 
 fn handle(job: Job, hider: &mut Option<TaskbarHider>, owner: HWND, report: &impl Fn(Outcome), peeking: &AtomicBool) {
     match job {
-        Job::Configure(enabled) => report(Outcome::Applied {
+        Job::Configure(enabled, autohide) => report(Outcome::Applied {
             message: None,
-            result: TaskbarHider::configure(hider, owner, enabled)
+            result: TaskbarHider::configure(hider, owner, enabled, autohide)
                 .map(|()| true)
                 .map_err(Failure::from),
         }),
-        Job::Reapply => {
-            let result = hider.as_mut().map_or(Ok(()), TaskbarHider::reapply);
-            report(Outcome::Applied {
-                message: None,
-                result: result.map(|()| true).map_err(Failure::from),
-            });
-        }
         Job::Message(msg) => {
             let result = hider.as_mut().map_or(Ok(false), |h| h.on_message(msg));
             report(Outcome::Applied {
@@ -277,7 +269,7 @@ fn handle(job: Job, hider: &mut Option<TaskbarHider>, owner: HWND, report: &impl
             report(Outcome::PeekTick(result.map_err(Failure::from)));
         }
         Job::Restore(reply) => {
-            let result = TaskbarHider::configure(hider, owner, false);
+            let result = TaskbarHider::configure(hider, owner, false, None);
             let _ = reply.send(result);
         }
     }

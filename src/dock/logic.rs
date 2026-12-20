@@ -4061,6 +4061,17 @@ mod fullscreen_tests {
         ));
     }
     #[test]
+    fn autohide_work_area_keeps_fullscreen_detection() {
+        let work = RECT {
+            bottom: SCREEN.bottom - 1,
+            ..SCREEN
+        };
+        assert!(!covers_screen(work, SCREEN, work, true, false));
+        assert!(covers_screen(SCREEN, SCREEN, work, false, false));
+        assert!(!blocks_edge_reveal(work, SCREEN, true, false));
+        assert!(blocks_edge_reveal(SCREEN, SCREEN, false, false));
+    }
+    #[test]
     fn fullscreen_survives_releasing_reserved_space() {
         let reserved = RECT { bottom: 1000, ..SCREEN };
         let detected = covers_screen(SCREEN, SCREEN, reserved, true, false);

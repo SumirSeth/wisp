@@ -1,6 +1,8 @@
 //! State comparisons independent of Win32.
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+use crate::dock::logic::Edge;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Rect {
     pub left: i32,
     pub top: i32,
@@ -31,6 +33,32 @@ pub fn reclaimed_work(monitor: Rect, work: Rect, bar: Rect) -> Rect {
         }
     }
     target
+}
+
+/// Keeps maximized windows one pixel inside the dock's edge.
+pub fn reserve_autohide_edge(monitor: Rect, work: &mut Rect, edge: Edge) -> bool {
+    let (side, outer, inner) = autohide_edge(monitor, work, edge);
+    if *side != outer {
+        return false;
+    }
+    *side = inner;
+    true
+}
+
+/// Gives back the pixel if the work area still has our inset.
+pub fn release_autohide_edge(monitor: Rect, work: &mut Rect, edge: Edge) {
+    let (side, outer, inner) = autohide_edge(monitor, work, edge);
+    if *side == inner {
+        *side = outer;
+    }
+}
+
+fn autohide_edge(monitor: Rect, work: &mut Rect, edge: Edge) -> (&mut i32, i32, i32) {
+    match edge {
+        Edge::Bottom => (&mut work.bottom, monitor.bottom, monitor.bottom - 1),
+        Edge::Left => (&mut work.left, monitor.left, monitor.left + 1),
+        Edge::Right => (&mut work.right, monitor.right, monitor.right - 1),
+    }
 }
 
 pub fn visibility_diff(previous: bool, current: bool) -> Option<bool> {
@@ -143,5 +171,45 @@ mod tests {
         assert_eq!(reclaimed_work(monitor, Rect { top: 40, ..monitor }, top), monitor);
         let right = Rect { left: -40, ..monitor };
         assert_eq!(reclaimed_work(monitor, Rect { right: -40, ..monitor }, right), monitor);
+    }
+
+    #[test]
+    fn autohide_insets_only_the_dock_edge_and_gives_it_back() {
+        let monitor = Rect {
+            left: -1920,
+            top: -1080,
+            right: 0,
+            bottom: 0,
+        };
+        let work = Rect { top: -1040, ..monitor };
+        for (edge, expected) in [
+            (Edge::Bottom, Rect { bottom: -1, ..work }),
+            (Edge::Left, Rect { left: -1919, ..work }),
+            (Edge::Right, Rect { right: -1, ..work }),
+        ] {
+            let mut target = work;
+            assert!(reserve_autohide_edge(monitor, &mut target, edge));
+            assert_eq!(target, expected);
+            assert!(!reserve_autohide_edge(monitor, &mut target, edge));
+            release_autohide_edge(monitor, &mut target, edge);
+            assert_eq!(target, work);
+        }
+    }
+
+    #[test]
+    fn autohide_preserves_a_larger_reservation_on_the_same_edge() {
+        let monitor = Rect {
+            right: 1920,
+            bottom: 1080,
+            ..Rect::default()
+        };
+        let work = Rect {
+            bottom: 1040,
+            ..monitor
+        };
+        let mut target = work;
+        assert!(!reserve_autohide_edge(monitor, &mut target, Edge::Bottom));
+        release_autohide_edge(monitor, &mut target, Edge::Bottom);
+        assert_eq!(target, work);
     }
 }

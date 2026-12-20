@@ -1,5 +1,6 @@
 //! Native taskbar snapshot, event-driven suppression and recovery.
 
+use std::collections::HashMap;
 use std::marker::PhantomData;
 use std::process::{Child, Command};
 use std::rc::Rc;
@@ -23,6 +24,7 @@ mod worker;
 use state::Rect;
 pub use worker::{Outcome, TaskbarWorker, WM_TASKBAR_RESULT};
 
+use crate::dock::ScreenChoice;
 use crate::dock::logic::Edge;
 pub use crate::messages::WM_RECOVERY_DONE;
 pub use crate::messages::WM_TASKBAR_SHOW;
@@ -538,6 +540,11 @@ fn run_watchdog(
     Ok(())
 }
 
+pub struct AutohideDock {
+    pub edge: Edge,
+    pub screen: ScreenChoice,
+}
+
 /// Own on the message-loop thread; one active controller per process/session.
 pub struct TaskbarHider {
     snapshot: Snapshot,
@@ -551,6 +558,8 @@ pub struct TaskbarHider {
     /// Leaves the dock's edge of its screen to a dock that keeps its own
     /// space, instead of reclaiming the taskbar's strip there.
     keep_edge: Option<Edge>,
+    autohide: Option<AutohideDock>,
+    insets: HashMap<Rect, Edge>,
     _thread: PhantomData<Rc<()>>,
 }
 
@@ -594,6 +603,8 @@ impl TaskbarHider {
             taskbar_created: unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) },
             peek: None,
             keep_edge: None,
+            autohide: None,
+            insets: HashMap::new(),
             _thread: PhantomData,
         };
         if hook.is_invalid() {
@@ -632,17 +643,16 @@ impl TaskbarHider {
     }
 
     /// Reconcile the runtime config; restoration failures keep recovery armed.
-    pub fn configure(slot: &mut Option<Self>, hwnd: HWND, enabled: bool) -> Result<()> {
+    pub fn configure(slot: &mut Option<Self>, hwnd: HWND, enabled: bool, autohide: Option<AutohideDock>) -> Result<()> {
         if enabled {
-            if slot.is_none() {
-                // Keep the controller when this first hide fails, as later
-                // ones do. While Explorer is still switching the taskbar to
-                // auto-hide, it shows a hidden taskbar right away again, most
-                // often a second screen's. The show hook and the retry hide
-                // it once Explorer is done, without restoring the taskbar and
-                // starting a new watchdog in between.
-                slot.insert(Self::start(hwnd)?).reapply()?;
-            }
+            // Keep the controller if the first hide fails while Explorer is
+            // switching to auto-hide. The show hook or retry hides it again.
+            let hider = match slot {
+                Some(hider) => hider,
+                None => slot.insert(Self::start(hwnd)?),
+            };
+            hider.autohide = autohide;
+            hider.reapply()?;
         } else if let Some(hider) = slot {
             hider.restore()?;
             *slot = None;
@@ -777,8 +787,16 @@ impl TaskbarHider {
                 monitor_info(unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) })?.rcMonitor,
             ),
         };
+        let autohide_bounds = self
+            .autohide
+            .as_ref()
+            .and_then(|dock| dock.screen.fixed_bounds(true))
+            .map(Rect::from);
         for monitor in monitors()? {
             let mut target = monitor.work;
+            if let Some(&edge) = self.insets.get(&monitor.bounds) {
+                state::release_autohide_edge(monitor.bounds, &mut target, edge);
+            }
             for bar in current.iter().filter(|bar| bar.monitor == monitor.bounds) {
                 let reclaimed = state::reclaimed_work(monitor.bounds, target, bar.rect);
                 // The dock's app bar owns its strip; reclaiming would erase it.
@@ -801,15 +819,29 @@ impl TaskbarHider {
                     target = reclaimed;
                 }
             }
+            // Some apps can enter fullscreen composition when maximized over
+            // the whole monitor. Keep one pixel free at the dock's edge.
+            let inset = self
+                .autohide
+                .as_ref()
+                .filter(|_| autohide_bounds.is_none_or(|bounds| bounds == monitor.bounds))
+                .map(|dock| dock.edge)
+                .filter(|&edge| state::reserve_autohide_edge(monitor.bounds, &mut target, edge));
             if target != monitor.work {
                 println!("reclaim work area {:?} -> {:?}", monitor.work, target);
                 set_work(target)?;
-                if !monitors()?
+            }
+            if let Some(edge) = inset {
+                self.insets.insert(monitor.bounds, edge);
+            } else {
+                self.insets.remove(&monitor.bounds);
+            }
+            if target != monitor.work
+                && !monitors()?
                     .iter()
                     .any(|m| m.bounds == monitor.bounds && m.work == target)
-                {
-                    return Err(failure("SPI_SETWORKAREA did not take effect"));
-                }
+            {
+                return Err(failure("SPI_SETWORKAREA did not take effect"));
             }
         }
         let primary = monitor_info(unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) })?;
