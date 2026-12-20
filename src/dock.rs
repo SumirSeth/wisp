@@ -4723,8 +4723,10 @@ impl State {
         self.items
             .sort_by_key(|item| order.iter().position(|key| *key == item.key));
         self.project_buttons();
-        if let Some(lift) = &mut self.lift {
-            lift.id = LiftId::Section(logic::Section::Apps);
+        // Every app lifts while the group is carried, held or not.
+        match &mut self.lift {
+            Some(lift) => lift.id = LiftId::Section(logic::Section::Apps),
+            None => self.begin_lift(),
         }
         self.place();
         unsafe {
