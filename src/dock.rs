@@ -462,13 +462,13 @@ struct Press {
     /// When the press began, so a drag can tell a swipe from a held reorder.
     started: Instant,
     dragging: bool,
-    /// A press on a compact card that offers a swipe.
+    /// A press on a card that offers a swipe.
     swipe: Option<SwipePress>,
     order: Vec<Option<String>>,
     pins: Vec<AppEntry>,
 }
 
-/// A press on a compact card that can swipe, until it becomes one.
+/// A press on a card that can swipe, until it becomes one.
 #[derive(Clone, Copy)]
 struct SwipePress {
     id: crate::plugins::SectionKey,
@@ -4526,15 +4526,12 @@ impl State {
             }
             PressTarget::Section(self.row_layout().section_at(x, scale))
         };
-        // A compact card that offers a swipe follows the pointer instead of
+        // A card that offers a swipe follows the pointer instead of
         // reordering, unless the press is held first. See `drag_to`.
         let swipe = self.hit_part(lp).and_then(|part| match part {
             logic::Part::Plugin(id, 0) => {
                 let view = self.plugins.view(id)?;
                 let card = view.body.card.as_ref()?;
-                if card.layout != wisp_plugin_api::CardLayout::Compact {
-                    return None;
-                }
                 let actions = card.swipe?;
                 (actions.previous.is_some() || actions.next.is_some()).then_some(SwipePress {
                     id,

@@ -39,7 +39,7 @@ const CARD: usize = 1
     + (1 + ICON)
     + 3
     + 3
-    + (1 + (1 + 2) + (1 + 2))
+    + (1 + 1 + (1 + 2) + (1 + 2))
     + 1
     + GRAPH
     + 1
@@ -746,9 +746,15 @@ impl<'a> Input<'a> {
         if !self.boolean()? {
             return Ok(None);
         }
+        let kind = match self.byte()? {
+            0 => SwipeKind::Tracks,
+            1 => SwipeKind::Items,
+            _ => return Err(Error::Tag),
+        };
         Ok(Some(Swipe {
             previous: self.optional_short()?,
             next: self.optional_short()?,
+            kind,
         }))
     }
 
@@ -1190,6 +1196,10 @@ impl Output<'_> {
     fn swipe(&mut self, swipe: Option<Swipe>) -> Result<(), Error> {
         self.byte(u8::from(swipe.is_some()))?;
         if let Some(swipe) = swipe {
+            self.byte(match swipe.kind {
+                SwipeKind::Tracks => 0,
+                SwipeKind::Items => 1,
+            })?;
             self.optional_short(swipe.previous)?;
             self.optional_short(swipe.next)?;
         }
@@ -1725,18 +1735,25 @@ mod proofs {
         let swipe = Swipe {
             previous: kani::any::<bool>().then(kani::any),
             next: kani::any::<bool>().then(kani::any),
+            kind: if kani::any::<bool>() {
+                SwipeKind::Tracks
+            } else {
+                SwipeKind::Items
+            },
         };
-        let mut bytes = [0; 7];
+        let mut bytes = [0; 8];
         let mut output = Output {
             bytes: &mut bytes,
             written: 0,
         };
         output.swipe(Some(swipe)).ok().unwrap();
         assert!(
-            output.written == 3 + 2 * usize::from(swipe.previous.is_some()) + 2 * usize::from(swipe.next.is_some())
+            output.written == 4 + 2 * usize::from(swipe.previous.is_some()) + 2 * usize::from(swipe.next.is_some())
         );
         let mut at = 0;
         assert!(bytes[at] == 1);
+        at += 1;
+        assert!(bytes[at] == u8::from(swipe.kind == SwipeKind::Items));
         at += 1;
         for value in [swipe.previous, swipe.next] {
             assert!(bytes[at] == u8::from(value.is_some()));
@@ -1753,27 +1770,31 @@ mod proofs {
     #[kani::unwind(4)]
     fn card_swipe_decode() {
         let flag: u8 = kani::any();
+        let kind: u8 = kani::any();
         let previous: u16 = kani::any();
         let next: u16 = kani::any();
-        let mut bytes = [0; 7];
+        let mut bytes = [0; 8];
         bytes[0] = flag;
-        bytes[1] = 1;
-        bytes[2..4].copy_from_slice(&previous.to_le_bytes());
-        bytes[4] = 1;
-        bytes[5..7].copy_from_slice(&next.to_le_bytes());
+        bytes[1] = kind;
+        bytes[2] = 1;
+        bytes[3..5].copy_from_slice(&previous.to_le_bytes());
+        bytes[5] = 1;
+        bytes[6..8].copy_from_slice(&next.to_le_bytes());
         let mut input = Input(&bytes);
         match input.swipe() {
             Ok(swipe) => {
                 assert!(flag < 2);
                 match swipe {
                     Some(swipe) => {
-                        assert!(flag == 1 && swipe.previous == Some(previous) && swipe.next == Some(next));
+                        assert!(flag == 1 && kind < 2);
+                        assert!(swipe.previous == Some(previous) && swipe.next == Some(next));
+                        assert!(swipe.kind == if kind == 0 { SwipeKind::Tracks } else { SwipeKind::Items });
                         assert!(input.0.is_empty());
                     }
-                    None => assert!(flag == 0 && input.0.len() == 6),
+                    None => assert!(flag == 0 && input.0.len() == 7),
                 }
             }
-            Err(error) => assert!(flag > 1 && error == Error::Tag),
+            Err(error) => assert!(error == Error::Tag && (flag > 1 || kind > 1)),
         }
     }
 

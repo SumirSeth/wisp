@@ -1,4 +1,4 @@
-//! A compact card's swipe: a sideways drag that skips a track.
+//! A card's swipe: a sideways drag that runs its previous or next action.
 //!
 //! Pure decisions only. `Dock` feeds the pointer travel and hold time in, and
 //! draws what [`look`] describes. Keeping them here makes the threshold, the
@@ -13,7 +13,7 @@ use wisp_plugin_api::Swipe;
 /// skip. Below it the cover returns to rest.
 pub const THRESHOLD: f32 = 0.4;
 
-/// How long a press on a swippable card waits before a drag reorders its
+/// How long a press on a swipeable card waits before a drag reorders its
 /// section instead. A quick drag is a swipe; press, hold, then drag to reorder.
 pub const REORDER_HOLD: Duration = Duration::from_millis(400);
 
@@ -70,23 +70,35 @@ pub fn action(skip: Skip, swipe: &Swipe) -> Option<u16> {
     }
 }
 
+/// The chevron an [`SwipeKind::Items`] card shows for `skip`, pointing toward
+/// the content the swipe brings in. Along a bottom dock Previous comes from the
+/// left and Next from the right; down a side they come from above and below.
+pub fn chevron(skip: Skip, vertical: bool) -> &'static str {
+    match (skip, vertical) {
+        (Skip::Previous, false) => "\u{E76B}",
+        (Skip::Next, false) => "\u{E76C}",
+        (Skip::Previous, true) => "\u{E70E}",
+        (Skip::Next, true) => "\u{E70D}",
+    }
+}
+
 /// Whether a release at `delta` has crossed [`THRESHOLD`] of `slot`.
 pub fn crossed(delta: f32, slot: f32) -> bool {
     slot > 0.0 && delta.abs() >= THRESHOLD * slot
 }
 
-/// How the cover and the glyph behind it look at `delta`.
+/// How the card and the glyph behind it look at `delta`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Look {
-    /// The cover's offset from rest, kept inside its own slot.
+    /// The card's offset from rest, kept inside its slot.
     pub offset: f32,
-    /// The cover's opacity: it fades as it leaves.
+    /// The card's opacity: it fades as it leaves.
     pub cover: f32,
     /// The peeking glyph's opacity: it fades in as the cover uncovers it.
     pub glyph: f32,
 }
 
-/// Samples the cover and glyph for a drag of `delta` in a slot of `slot` DIPs.
+/// Samples the card and glyph for a drag of `delta` in a slot of `slot` DIPs.
 pub fn look(delta: f32, slot: f32) -> Look {
     if slot <= 0.0 {
         return Look {
@@ -112,6 +124,7 @@ mod tests {
         Swipe {
             previous: Some(1),
             next: Some(2),
+            kind: wisp_plugin_api::SwipeKind::Tracks,
         }
     }
 
@@ -144,6 +157,7 @@ mod tests {
         let next_only = Swipe {
             previous: None,
             next: Some(2),
+            ..both()
         };
         assert_eq!(skip(10.0, false, &next_only), None);
         assert_eq!(skip(-10.0, false, &next_only), Some(Skip::Next));
@@ -151,6 +165,14 @@ mod tests {
         assert_eq!(action(Skip::Previous, &both()), Some(1));
         assert_eq!(action(Skip::Next, &next_only), Some(2));
         assert_eq!(action(Skip::Previous, &next_only), None);
+    }
+
+    #[test]
+    fn item_chevrons_point_the_way_the_content_comes_in() {
+        assert_eq!(chevron(Skip::Previous, false), "\u{E76B}");
+        assert_eq!(chevron(Skip::Next, false), "\u{E76C}");
+        assert_eq!(chevron(Skip::Previous, true), "\u{E70E}");
+        assert_eq!(chevron(Skip::Next, true), "\u{E70D}");
     }
 
     #[test]
