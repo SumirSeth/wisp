@@ -12,6 +12,9 @@ use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Ole::DROPEFFECT_NONE;
 use windows::Win32::System::Power::*;
+use windows::Win32::System::RemoteDesktop::{
+    NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification, WTSUnRegisterSessionNotification,
+};
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::*;
@@ -801,8 +804,12 @@ impl Launcher {
         }
         // Windows needs the tray icon before it can show notifications.
         tray::add(self.hwnd, self.tray_icon, &self.tooltip());
+        // Unlocking is a free signal to reinstall a Win key hook Windows dropped.
+        unsafe {
+            let _ = WTSRegisterSessionNotification(self.hwnd, NOTIFY_FOR_THIS_SESSION);
+        }
         if !capture::active() {
-            self.sync_win_key();
+            self.sync_win_key(true);
         }
         if !capture::active() || util::perf::hook_on("WISP_CAPTURE_HOTKEY") {
             self.register_dock_hotkey(true);
@@ -971,7 +978,7 @@ impl Launcher {
         self.sync_reserve();
     }
 
-    fn sync_win_key(&mut self) {
+    fn sync_win_key(&mut self, report_errors: bool) {
         let options = (self.config.win_key, self.config.win_number_keys);
         if self.win_key_hook.as_ref().is_some_and(|hook| hook.options != options) {
             self.win_key_hook = None;
@@ -979,10 +986,21 @@ impl Launcher {
         if (options.0 || options.1) && self.win_key_hook.is_none() && !capture::active() {
             match crate::win_key::Hook::install(self.hwnd, WM_HOTKEY, options) {
                 Ok(hook) => self.win_key_hook = Some(hook),
-                Err(error) => tray::notify(self.hwnd, "Could not enable Win key", &error.to_string(), true),
+                Err(error) if report_errors => {
+                    tray::notify(self.hwnd, "Could not enable Win key", &error.to_string(), true)
+                }
+                Err(_) => {}
             }
             tray::set_tip(self.hwnd, &self.tooltip());
         }
+    }
+
+    /// Reinstalls the Win key hook after the desktop changed. Windows silently
+    /// removes a low-level hook that misses its timeout, and nothing tells the
+    /// app, so a fresh hook is the only way back.
+    fn restart_win_key(&mut self) {
+        self.win_key_hook = None;
+        self.sync_win_key(false);
     }
 
     fn reload_config_if_changed(&mut self) {
@@ -1023,7 +1041,7 @@ impl Launcher {
         self.taskbar_failures = 0;
         self.sync_shell();
         self.apply_theme();
-        self.sync_win_key();
+        self.sync_win_key(true);
         self.register_dock_hotkey(true);
         self.register_hotkey(true);
         // Search files again with the new settings.
@@ -3947,6 +3965,7 @@ impl Launcher {
             space.close();
         }
         unsafe {
+            let _ = WTSUnRegisterSessionNotification(self.hwnd);
             let _ = UnregisterHotKey(Some(self.hwnd), HOTKEY_ID);
             let _ = UnregisterHotKey(Some(self.hwnd), DOCK_HOTKEY_ID);
         }
@@ -4022,6 +4041,10 @@ fn replay_pending_messages() {
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if msg == WM_WTSSESSION_CHANGE && wparam.0 == WTS_SESSION_UNLOCK as usize {
+        with_launcher_or_requeue(hwnd, msg, wparam, lparam, Launcher::restart_win_key);
+        return LRESULT(0);
+    }
     if msg == WM_POWERBROADCAST && wparam.0 == PBT_APMRESUMEAUTOMATIC as usize {
         // The theme filter below only passes battery-saver power broadcasts.
         unsafe {
@@ -4032,6 +4055,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 LPARAM(0),
             );
         }
+        with_launcher(|l| l.restart_win_key());
         return LRESULT(1);
     }
     // The brightness payload is valid only during this call, before broadcast filtering or deferral.
@@ -4551,11 +4575,13 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             }
             with_launcher(|l| {
                 l.on_taskbar_message(msg);
-                if msg == WM_DISPLAYCHANGE
-                    && !l.visible
-                    && let Some(dock) = &mut l.dock
-                {
-                    dock.refresh();
+                if msg == WM_DISPLAYCHANGE {
+                    l.restart_win_key();
+                    if !l.visible
+                        && let Some(dock) = &mut l.dock
+                    {
+                        dock.refresh();
+                    }
                 }
             });
         }
@@ -4633,6 +4659,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                 l.updates.notify(l.hwnd);
                 // The new Explorer shows its taskbar again.
                 l.on_taskbar_message(m);
+                l.restart_win_key();
             });
         }
         _ => {}
