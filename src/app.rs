@@ -41,7 +41,7 @@ use crate::{hotkey, launch, system, tray, util};
 
 use crate::messages::{
     WM_APP_COMMANDS, WM_APP_FILES, WM_APP_FRAME, WM_APP_INDEX, WM_APP_NOW_LEVEL, WM_APP_PREVIEW, WM_APP_QUIT,
-    WM_APP_RELOAD, WM_APP_SHOW, WM_DOCK_NUMBER, WM_DOCK_SPACE_PLACED, WM_PLUGIN_RESULTS,
+    WM_APP_RELOAD, WM_APP_SHOW, WM_DOCK_NUMBER, WM_DOCK_SPACE_PLACED, WM_LAUNCHER_BEHIND, WM_PLUGIN_RESULTS,
 };
 
 /// Drives the scripted capture of the dock and the launcher.
@@ -368,6 +368,9 @@ pub fn run() -> Result<()> {
             win_key_hook: None,
             tray_icon: small_icon,
             palette: Palette::new(true, true),
+            base_palette: Palette::new(true, true),
+            behind: crate::theme::Behind::any(),
+            behind_reader: Default::default(),
             dark: true,
             material: None,
             renderer,
@@ -532,6 +535,10 @@ struct Launcher {
     win_key_hook: Option<crate::win_key::Hook>,
     tray_icon: HICON,
     palette: Palette,
+    /// The palette before what is behind the launcher fitted it.
+    base_palette: Palette,
+    behind: crate::theme::Behind,
+    behind_reader: crate::theme::BehindReader,
     dark: bool,
     material: Option<crate::theme::MaterialKey>,
     renderer: Renderer,
@@ -1501,7 +1508,18 @@ impl Launcher {
         }
         self.material = Some(key);
         // Use the dock's persistent material and color in either launcher placement.
-        self.palette = crate::theme::apply_backdrop(self.hwnd, dark, self.config.backdrop, true, tint);
+        self.base_palette = crate::theme::apply_backdrop(self.hwnd, dark, self.config.backdrop, true, tint);
+        self.palette = crate::theme::fitted(&self.base_palette, &self.behind);
+        self.invalidate();
+    }
+
+    /// Fits the launcher to the latest reading of the screen behind it.
+    fn take_behind(&mut self) {
+        let Some(behind) = self.behind_reader.take() else {
+            return;
+        };
+        self.behind = behind;
+        self.palette = crate::theme::fitted(&self.base_palette, &self.behind);
         self.invalidate();
     }
 
@@ -1626,6 +1644,11 @@ impl Launcher {
         }
         self.last_mouse = cursor_pos();
         self.wheel = Wheel::default();
+        // Read what the launcher will cover while it is not there yet.
+        if !self.visible && crate::theme::contrast_mode() == "auto" {
+            self.behind_reader
+                .read(self.launcher_rect(), self.hwnd, WM_LAUNCHER_BEHIND);
+        }
         self.visible = true;
         // The launcher takes the dock's place while it is open.
         if let Some(dock) = &mut self.dock
@@ -4905,6 +4928,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     | WM_APP_COMMANDS
                     | WM_APP_NOW_LEVEL
                     | WM_APP_PREVIEW
+                    | WM_LAUNCHER_BEHIND
                     | WM_APP_FRAME
                     | update_notice::MESSAGE
                     | crate::channel::NATIVE_SETTINGS_MESSAGE
@@ -5115,6 +5139,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             sync_frames();
         }
         WM_APP_PREVIEW => with_launcher_or_requeue(hwnd, msg, wparam, lparam, |l| l.on_preview(wparam.0)),
+        WM_LAUNCHER_BEHIND => with_launcher_or_requeue(hwnd, msg, wparam, lparam, Launcher::take_behind),
         WM_TIMER if wparam.0 == PREVIEW_TIMER => {
             with_launcher(|l| l.on_preview(preview::host::WAITED));
         }

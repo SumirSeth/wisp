@@ -103,8 +103,13 @@ fn text_contrast(percent: u32) -> f32 {
     MARGIN * (3.0 - percent.min(100) as f32 / 100.0)
 }
 
-/// Quieter text, such as the date, keeps about three quarters as much.
+/// Quieter text, such as the date, keeps about three quarters as much
+/// while the fill is fitted.
 const SUBTEXT_SHARE: f32 = 0.73;
+/// Quieter inks then move toward the text color until they reach 3:1 on
+/// screen: small grey text needs more than the fill alone gives, and a
+/// darker ink costs the glass nothing.
+const QUIET_INK_CONTRAST: f32 = 3.0 * 1.15;
 
 /// `top` at its own opacity over the opaque `below`, as one opaque color.
 fn flatten(top: D2D1_COLOR_F, below: D2D1_COLOR_F) -> D2D1_COLOR_F {
@@ -130,6 +135,81 @@ fn readable(palette: &Palette, behind: D2D1_COLOR_F, alpha: f32, text: f32) -> b
     let lum = luminance(surface);
     contrast(luminance(flatten(palette.text, surface)), lum) >= text
         && contrast(luminance(flatten(palette.subtext, surface)), lum) >= text * SUBTEXT_SHARE
+}
+
+/// `ink` moved toward `text` just far enough to keep `target` over the
+/// opaque `surface`, or `text` itself when nothing less does.
+fn toward_text(ink: D2D1_COLOR_F, text: D2D1_COLOR_F, surface: D2D1_COLOR_F, target: f32) -> D2D1_COLOR_F {
+    let lum = luminance(surface);
+    let lerp = |a: f32, b: f32, t: f32| a + (b - a) * t;
+    (0..=10)
+        .map(|step| {
+            let t = step as f32 / 10.0;
+            D2D1_COLOR_F {
+                r: lerp(ink.r, text.r, t),
+                g: lerp(ink.g, text.g, t),
+                b: lerp(ink.b, text.b, t),
+                a: lerp(ink.a, text.a, t),
+            }
+        })
+        .find(|candidate| contrast(luminance(flatten(*candidate, surface)), lum) >= target)
+        .unwrap_or(text)
+}
+
+/// Reads the screen behind a hidden surface on a thread, so the surface
+/// shows meanwhile, and keeps the latest reading for its window to take.
+#[derive(Default)]
+pub struct BehindReader {
+    asked: u64,
+    ready: std::sync::Arc<std::sync::Mutex<Option<(u64, Behind)>>>,
+}
+
+impl BehindReader {
+    /// Starts reading `rect`. Reading the screen waits about 7 ms for
+    /// Windows to compose a frame. `msg` is posted to `hwnd` once it is done.
+    pub fn read(&mut self, rect: windows::Win32::Foundation::RECT, hwnd: windows::Win32::Foundation::HWND, msg: u32) {
+        use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+        self.asked += 1;
+        let (asked, ready, hwnd) = (self.asked, self.ready.clone(), hwnd.0 as isize);
+        std::thread::spawn(move || {
+            let Some(behind) = sample_behind(rect) else {
+                return;
+            };
+            *ready.lock().unwrap_or_else(|e| e.into_inner()) = Some((asked, behind));
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                    Some(HWND(hwnd as *mut _)),
+                    msg,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        });
+    }
+
+    /// The reading last asked for, once it is ready. Older ones are stale.
+    pub fn take(&mut self) -> Option<Behind> {
+        let reading = self.ready.lock().unwrap_or_else(|e| e.into_inner()).take();
+        reading
+            .filter(|(asked, _)| *asked == self.asked)
+            .map(|(_, behind)| behind)
+    }
+}
+
+/// How surfaces fit their fill: `off`, `floor` (any backdrop) or `auto`
+/// (what was read behind them), from WISP_CONTRAST. Read once.
+pub fn contrast_mode() -> &'static str {
+    static MODE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    MODE.get_or_init(|| std::env::var("WISP_CONTRAST").unwrap_or_else(|_| "auto".into()))
+}
+
+/// `base` fitted to `behind`, as `contrast_mode` asks.
+pub fn fitted(base: &Palette, behind: &Behind) -> Palette {
+    match contrast_mode() {
+        "off" => *base,
+        "floor" => base.over(&Behind::any()),
+        _ => base.over(behind),
+    }
 }
 
 /// The least fill opacity that keeps `palette` readable over the color
@@ -193,20 +273,20 @@ impl Behind {
     }
 
     /// The least fill that suits `SHARE` of the backdrop, given the fill
-    /// each color needs.
-    fn floor(&self, need: impl Fn(u32) -> f32) -> f32 {
-        let mut needs: Vec<(f32, u32)> = self.0.iter().map(|&(rgb, count)| (need(rgb), count)).collect();
+    /// each color needs, and the color that decided it.
+    fn floor(&self, need: impl Fn(u32) -> f32) -> (f32, Option<u32>) {
+        let mut needs: Vec<(f32, u32, u32)> = self.0.iter().map(|&(rgb, count)| (need(rgb), count, rgb)).collect();
         needs.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let total: u32 = needs.iter().map(|&(_, count)| count).sum();
+        let total: u32 = needs.iter().map(|&(_, count, _)| count).sum();
         let enough = (total as f32 * Self::SHARE).ceil() as u32;
         let mut seen = 0;
-        for (fill, count) in needs {
+        for (fill, count, rgb) in needs {
             seen += count;
             if seen >= enough {
-                return fill;
+                return (fill, Some(rgb));
             }
         }
-        0.0
+        (0.0, None)
     }
 }
 
@@ -218,12 +298,27 @@ impl Palette {
     /// readable over most of `behind`. An opaque fill is left as it is.
     pub fn over(&self, behind: &Behind) -> Palette {
         let mut palette = *self;
+        let text = text_contrast(transparency());
+        let (floor, decided_by) = behind.floor(|rgb| fill_floor(self, rgba(rgb, 1.0), text));
         if self.background.a < 1.0 {
-            let text = text_contrast(transparency());
-            let floor = behind.floor(|rgb| fill_floor(self, rgba(rgb, 1.0), text));
             // Like Apple's dimming under clear glass, it adds at most a light
             // layer, so a see-through setting stays see-through.
             palette.background.a = self.background.a.max(floor.min(self.background.a + Self::MOST_ADDED));
+        }
+        // Where the capped fill still leaves the quieter inks faint, they move
+        // toward the text color, as Apple's vibrant labels follow what is
+        // behind them.
+        if let Some(rgb) = decided_by {
+            let surface = flatten(palette.background, rgba(rgb, 1.0));
+            let quiet = QUIET_INK_CONTRAST;
+            for ink in [
+                &mut palette.subtext,
+                &mut palette.placeholder,
+                &mut palette.icon,
+                &mut palette.indicator,
+            ] {
+                *ink = toward_text(*ink, palette.text, surface, quiet);
+            }
         }
         palette.edge = palette.edge_over(behind);
         palette
@@ -1023,6 +1118,18 @@ mod tests {
         // Against a contrasting backdrop, none.
         assert_eq!(dark.over(&Behind::of([0x3070C0])).edge, None);
         assert_eq!(light.over(&Behind::of([0x202020])).edge, None);
+    }
+
+    #[test]
+    fn quiet_inks_darken_where_the_fill_cannot() {
+        // A clear light fill over black: the fill is capped, so the date and
+        // icons move toward the text color instead.
+        let mut palette = Palette::new(false, true);
+        palette.background.a = 0.0;
+        let fitted = palette.over(&Behind::of([0x000000]));
+        assert!(luminance(fitted.subtext) < luminance(palette.subtext));
+        // Over white the light theme's inks stay as they are.
+        assert_eq!(palette.over(&Behind::of([0xFFFFFF])).subtext.r, palette.subtext.r);
     }
 
     #[test]

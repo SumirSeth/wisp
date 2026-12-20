@@ -643,8 +643,7 @@ struct State {
     behind: crate::theme::Behind,
     /// Which reading of the screen is the latest asked for, and where a
     /// reading lands when the thread that takes it is done.
-    behind_asked: u64,
-    behind_ready: std::sync::Arc<std::sync::Mutex<Option<(u64, crate::theme::Behind)>>>,
+    behind_reader: crate::theme::BehindReader,
     backdrop: Backdrop,
     /// The user's dock color, kept so system theme changes reapply it.
     tint: Option<Tint>,
@@ -1156,8 +1155,7 @@ impl Dock {
             palette: Palette::new(true, true),
             base_palette: Palette::new(true, true),
             behind: crate::theme::Behind::any(),
-            behind_asked: 0,
-            behind_ready: Default::default(),
+            behind_reader: Default::default(),
             backdrop: Backdrop::Acrylic,
             tint: None,
             dark: true,
@@ -3563,20 +3561,9 @@ impl State {
         self.publish_minimize_target(monitor, self.resting_rect(), self.dpi, self.scroll, self.row_layout());
     }
 
-    /// How the prototype fits the fill: `off`, `floor` (any backdrop) or
-    /// `auto` (what was seen behind). Read once.
-    fn contrast_mode() -> &'static str {
-        static MODE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-        MODE.get_or_init(|| std::env::var("WISP_CONTRAST").unwrap_or_else(|_| "auto".into()))
-    }
-
     /// The palette with its fill thick enough for what is behind the dock.
     fn fitted_palette(&self) -> Palette {
-        match Self::contrast_mode() {
-            "off" => self.base_palette,
-            "floor" => self.base_palette.over(&crate::theme::Behind::any()),
-            _ => self.base_palette.over(&self.behind),
-        }
+        crate::theme::fitted(&self.base_palette, &self.behind)
     }
 
     /// Looks at where the dock rests while it is not there, so the fill can
@@ -3585,7 +3572,7 @@ impl State {
     /// and the dock slides in meanwhile; the reading lands within the slide's
     /// first frames, while the dock is still mostly off screen.
     fn sample_behind(&mut self) {
-        if Self::contrast_mode() != "auto" {
+        if crate::theme::contrast_mode() != "auto" {
             return;
         }
         let mut window = RECT::default();
@@ -3601,24 +3588,12 @@ impl State {
             right: self.left + (window.right - window.left),
             bottom: self.top + (window.bottom - window.top),
         };
-        self.behind_asked += 1;
-        let (asked, ready, hwnd) = (self.behind_asked, self.behind_ready.clone(), self.hwnd.0 as isize);
-        std::thread::spawn(move || {
-            let Some(behind) = crate::theme::sample_behind(rest) else {
-                return;
-            };
-            *ready.lock().unwrap_or_else(|e| e.into_inner()) = Some((asked, behind));
-            unsafe {
-                let _ = PostMessageW(Some(HWND(hwnd as *mut _)), WM_DOCK_BEHIND, WPARAM(0), LPARAM(0));
-            }
-        });
+        self.behind_reader.read(rest, self.hwnd, WM_DOCK_BEHIND);
     }
 
     /// Fits the fill to the latest reading of the screen behind the dock.
     fn take_behind(&mut self) {
-        let reading = self.behind_ready.lock().unwrap_or_else(|e| e.into_inner()).take();
-        // An older reading than the one last asked for is stale.
-        let Some((_, behind)) = reading.filter(|(asked, _)| *asked == self.behind_asked) else {
+        let Some(behind) = self.behind_reader.take() else {
             return;
         };
         crate::util::perf::event("sample_behind");
