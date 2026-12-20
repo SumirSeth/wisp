@@ -22,22 +22,22 @@ impl State {
     }
 
     /// The clock's card or a plugin section's hover card, above its part.
-    pub(super) fn show_card(&mut self) {
+    fn show_card(&mut self, swap: bool) -> bool {
         let Some(part) = self.card_part() else {
-            return;
+            return false;
         };
         let Some(anchor) = self.part_rect(part) else {
-            return;
+            return false;
         };
         let now = Instant::now();
         let card = match self.tip_target {
             Some(tray::Tip::Clock) => Card::Clock(calendar::card(&self.clock_zones)),
             Some(tray::Tip::Plugin(id, _)) => {
                 let Some(view) = self.plugins.view(id) else {
-                    return;
+                    return false;
                 };
                 let Some(hover) = view.body.hover.as_ref() else {
-                    return;
+                    return false;
                 };
                 let shown = match &self.card {
                     Some(Card::Hover(old)) => old.continues(id, hover.title.as_str()).unwrap_or(now),
@@ -51,11 +51,11 @@ impl State {
                     view.body.card.as_ref().is_some_and(|card| card.art.is_some()),
                     hover,
                 ) else {
-                    return;
+                    return false;
                 };
                 Card::Hover(layout)
             }
-            _ => return,
+            _ => return false,
         };
         let (width, height) = match &card {
             Card::Clock(card) => render::Renderer::measure_card(card),
@@ -80,16 +80,23 @@ impl State {
             self.card_aim.record(cursor, now, scale);
         }
         self.card = Some(card);
-        self.show_tip_at(x, y, width, height);
+        self.show_tip_at(x, y, width, height, swap);
         self.refresh_card_anim();
+        true
     }
 
-    /// Shows the tip popup and starts or continues its reveal.
-    pub(super) fn show_tip_at(&mut self, x: i32, y: i32, width: i32, height: i32) {
+    /// Shows the tip popup and starts or continues its reveal. A `swap`
+    /// replaces a shown popup at full opacity instead.
+    pub(super) fn show_tip_at(&mut self, x: i32, y: i32, width: i32, height: i32, swap: bool) {
         let now = Instant::now();
-        let animate = self.animations_enabled;
-        self.tip_reveal
-            .present(self.tip, (x, y, self.edge), (width, height), self.dpi, now, animate);
+        if swap {
+            self.tip_reveal
+                .swap(self.tip, (x, y, self.edge), (width, height), self.dpi, now);
+        } else {
+            let animate = self.animations_enabled;
+            self.tip_reveal
+                .present(self.tip, (x, y, self.edge), (width, height), self.dpi, now, animate);
+        }
         if self.tip_reveal.active() {
             self.request_frame();
         }
@@ -167,24 +174,57 @@ impl State {
                 .aiming_at_edge(now, anchor, popup, self.scale(), self.edge)
     }
 
-    /// The pointer rests on `target`; its tooltip follows after a moment.
+    /// The pointer rests on `target`; its tooltip follows after a moment, or
+    /// at once while another hover popup is showing.
     pub(super) fn hover_tip(&mut self, target: Option<tray::Tip>) {
+        let now = Instant::now();
+        let over = target.is_some() || self.hover.is_some() || self.hover_part.is_some();
+        let entry = self.hover_entry(now, over);
         // The open flyout already shows what the chevron's tooltip offers.
         let target = target.filter(|&t| !(t == tray::Tip::Chevron && self.flyout_open));
         // Beside an icon's menu, a tooltip would raise the dock's popups,
         // flyout included, above the menu. Steam's menu opens slowly, so a
         // small move after the right-click was enough to bury it.
         let target = target.filter(|t| !(matches!(t, tray::Tip::Flyout(_)) && self.flyout_menu.is_some()));
-        if self.tip_target == target || self.held {
+        // A shown tooltip still has to settle when the pointer reaches an
+        // item with none of its own.
+        let resting = self.tip_target == target && (target.is_some() || !self.tip_showing(now));
+        if resting || self.held {
             return;
         }
-        self.hide_tip();
-        self.tip_target = target;
-        if target.is_some() {
+        let Some(target) = target else {
+            if entry.wait || over {
+                self.hide_tip();
+            } else if self.tip_showing(now) {
+                // Keep it through the grace period, so a gap or a divider
+                // between items does not cool the hover.
+                self.tip_target = None;
+                if let Some(ms) = self.hover_warmth.remaining_ms(now) {
+                    unsafe {
+                        let _ = SetTimer(Some(self.hwnd), TIP_TIMER, ms, None);
+                    }
+                }
+            }
+            return;
+        };
+        if entry.wait {
+            self.hide_tip();
+            self.tip_target = Some(target);
             self.hide_windows();
             unsafe {
-                SetTimer(Some(self.hwnd), TIP_TIMER, TIP_MS, None);
+                let _ = SetTimer(Some(self.hwnd), TIP_TIMER, TIP_MS, None);
             }
+            return;
+        }
+        // The shown popup takes the new item's content: no wait, no fade.
+        // The desktop pill shares the popup and outranks a tooltip, so it goes.
+        if self.desktop_pill.is_some() {
+            self.hide_tip();
+        }
+        self.tip_target = Some(target);
+        self.hide_windows();
+        if !self.show_tip_with(!entry.fade) {
+            self.hide_tip();
         }
     }
 
@@ -220,7 +260,12 @@ impl State {
     }
 
     /// Shows the tooltip above what the pointer rests on.
-    pub(super) fn show_tip(&mut self) {
+    pub(super) fn show_tip(&mut self) -> bool {
+        self.show_tip_with(false)
+    }
+
+    /// Shows the tooltip, swapping a shown one at full opacity when `swap`.
+    fn show_tip_with(&mut self, swap: bool) -> bool {
         if matches!(self.tip_target, Some(tray::Tip::Status(_)))
             && self.visible
             && self.revealed
@@ -234,8 +279,7 @@ impl State {
             let _ = KillTimer(Some(self.hwnd), TIP_TIMER);
         }
         if self.card_part().is_some() {
-            self.show_card();
-            return;
+            return self.show_card(swap);
         }
         self.card = None;
         self.card_hover = None;
@@ -248,9 +292,9 @@ impl State {
                 self.part_rect(part),
             ),
             Some(tray::Tip::Chevron) => ("Show hidden icons".to_string(), self.part_rect(logic::Part::Chevron)),
-            Some(tray::Tip::Clock) => return,
+            Some(tray::Tip::Clock) => return false,
             // A section's buttons are their own label; the section's tooltip names the whole section.
-            Some(tray::Tip::Plugin(_, index)) if index > 0 => return,
+            Some(tray::Tip::Plugin(_, index)) if index > 0 => return false,
             Some(tray::Tip::Plugin(id, index)) => (
                 self.plugins
                     .view(id)
@@ -272,11 +316,11 @@ impl State {
                     .unwrap_or_default(),
                 self.cell_rect(&self.flyout_geometry(), self.flyout_window_rect(), i),
             ),
-            None => return,
+            None => return false,
         };
         let text = text.trim().to_string();
         let Some(anchor) = anchor.filter(|_| !text.is_empty()) else {
-            return;
+            return false;
         };
         let scale = self.scale();
         let info = self.window_monitor_info().unwrap_or_default();
@@ -295,7 +339,7 @@ impl State {
         let text_space = wide as f32 / scale - if beside_dock { 2.0 * render::TIP_PAD.0 } else { 0.0 };
         if beside_dock && text_space < 1.0 {
             self.hide_tip();
-            return;
+            return false;
         }
         let max_width = if self.edge.vertical() {
             text_space.max(1.0 / scale).min(TIP_MAX)
@@ -303,7 +347,7 @@ impl State {
             TIP_MAX
         };
         let Ok((width, height)) = self.tip_renderer.measure_tip(&text, max_width) else {
-            return;
+            return false;
         };
         let width = (width * scale).ceil() as i32;
         let height = (height * scale).ceil() as i32;
@@ -314,7 +358,7 @@ impl State {
         };
         if beside_dock && height <= 0 {
             self.hide_tip();
-            return;
+            return false;
         }
         let (x, y) = if !self.edge.vertical() {
             let x = ((anchor.left + anchor.right - width) / 2)
@@ -336,6 +380,7 @@ impl State {
             self.popup_origin(anchor, width, height, gap, bounds)
         };
         self.tip_text = text;
-        self.show_tip_at(x, y, width, height);
+        self.show_tip_at(x, y, width, height, swap);
+        true
     }
 }

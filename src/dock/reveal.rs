@@ -101,6 +101,43 @@ impl Reveal {
         clear_alpha(hwnd);
     }
 
+    /// Shows `hwnd` at rest, fully and without a reveal: it replaces a popup
+    /// that was already showing.
+    pub fn swap(
+        &mut self,
+        hwnd: HWND,
+        rest: (i32, i32, logic::Edge),
+        (width, height): (i32, i32),
+        dpi: u32,
+        now: Instant,
+    ) {
+        self.settle_shown(rest);
+        clear_alpha(hwnd);
+        let (x, y) = self.position(dpi, now).unwrap_or((rest.0, rest.1));
+        unsafe {
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_TOPMOST),
+                x,
+                y,
+                width,
+                height,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+            let _ = InvalidateRect(Some(hwnd), None, false);
+        }
+    }
+
+    /// Ends any reveal at `rest`, fully shown.
+    fn settle_shown(&mut self, rest: (i32, i32, logic::Edge)) {
+        self.rest = Some(rest);
+        self.target = 1.0;
+        self.running = false;
+        self.amount.jump(1.0);
+        self.alpha = 255;
+        self.layered = false;
+    }
+
     /// Shows `hwnd` above other topmost windows at `rest` and starts or
     /// continues its reveal. The alpha is set before the window shows, so a
     /// popup never shows a frame at full opacity.
@@ -304,6 +341,23 @@ mod tests {
         assert!(reveal.done(middle + crate::motion::QUICK));
         reveal.show(middle + crate::motion::QUICK, (0, 0, logic::Edge::Bottom));
         assert!(!reveal.hiding());
+    }
+
+    #[test]
+    fn a_swap_lands_full_without_frames() {
+        let now = Instant::now();
+        let mut reveal = Reveal::default();
+        reveal.show(now, (0, 0, logic::Edge::Bottom));
+        let rest = (10, 20, logic::Edge::Left);
+        reveal.settle_shown(rest);
+        assert_eq!(reveal.amount(now), 1.0);
+        assert!(!reveal.active());
+        assert!(!reveal.hiding());
+        assert_eq!(reveal.rest(), Some(rest));
+        // It can still hide from there, as a popup leaving the dock does.
+        reveal.hide(now);
+        assert!(reveal.hiding());
+        assert!(reveal.active());
     }
 
     #[test]

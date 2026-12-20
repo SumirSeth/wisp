@@ -13,6 +13,9 @@ impl State {
             self.button_at(slot)
                 .is_some_and(|button| self.show_button_windows(button))
         });
+        let now = Instant::now();
+        let over = slot.is_some() || self.hover.is_some() || self.hover_part.is_some();
+        let entry = self.hover_entry(now, over);
         if self.windows_slot == slot {
             // Returning to the same icon during a fade out should keep it open.
             if slot.is_some() {
@@ -20,15 +23,33 @@ impl State {
             }
             return;
         }
-        let shown = self.windows_slot.is_some();
-        self.hide_windows();
-        self.windows_slot = slot;
-        if slot.is_some() {
+        let Some(slot) = slot else {
+            if entry.wait || over {
+                self.hide_windows();
+            } else if self.windows_showing(now) {
+                // Keep it through the grace period, so a gap or a divider
+                // between items does not cool the hover.
+                if let Some(ms) = self.hover_warmth.remaining_ms(now) {
+                    unsafe {
+                        let _ = SetTimer(Some(self.hwnd), WINDOWS_HIDE_TIMER, ms, None);
+                    }
+                }
+            }
+            return;
+        };
+        if entry.wait {
+            let shown = self.windows_slot.is_some();
+            self.hide_windows();
+            self.windows_slot = Some(slot);
             self.hide_tip();
             unsafe {
                 let _ = SetTimer(Some(self.hwnd), WINDOWS_TIMER, if shown { 0 } else { TIP_MS }, None);
             }
+            return;
         }
+        // The shown list takes the new icon's windows: rebuild it in place.
+        self.windows_slot = Some(slot);
+        self.show_windows(true);
     }
 
     pub(super) fn sync_name_hook(&mut self) {
@@ -158,8 +179,9 @@ impl State {
         }
     }
 
-    /// Draws the hovered app's windows above its icon.
-    pub(super) fn show_windows(&mut self) {
+    /// Draws the hovered app's windows above its icon, swapping a shown list
+    /// at full opacity when `swap`.
+    pub(super) fn show_windows(&mut self, swap: bool) {
         unsafe {
             let _ = KillTimer(Some(self.hwnd), WINDOWS_TIMER);
         }
@@ -181,7 +203,7 @@ impl State {
         self.windows_hover = None;
         self.windows_close_hover = None;
         self.sync_name_hook();
-        self.layout_windows(slot, rows, targets);
+        self.layout_windows(slot, rows, targets, swap);
         self.windows_aim.clear();
         if let Some(cursor) = cursor_pos() {
             self.record_windows_aim(cursor, Instant::now());
@@ -230,18 +252,19 @@ impl State {
                 *row = button.item.window_row(window);
             }
             if rows != self.windows_rows {
-                self.layout_windows(slot, rows, self.windows_targets.clone());
+                self.layout_windows(slot, rows, self.windows_targets.clone(), false);
             }
             return;
         }
         let targets: Vec<_> = button.windows().iter().map(|window| window.hwnd).collect();
         let rows = button.window_rows();
         // Re-layout cached registrations as sources resize or become minimized.
-        self.layout_windows(slot, rows, targets);
+        self.layout_windows(slot, rows, targets, false);
     }
 
-    /// Measures and places the list after its row text changes.
-    fn layout_windows(&mut self, slot: usize, mut rows: Vec<String>, mut targets: Vec<isize>) {
+    /// Measures and places the list after its row text changes. A `swap`
+    /// replaces a shown list at full opacity instead of revealing it.
+    fn layout_windows(&mut self, slot: usize, mut rows: Vec<String>, mut targets: Vec<isize>, swap: bool) {
         let scale = self.scale();
         let thumbnails = self.window_list_mode == WindowListMode::Thumbnails;
         let Some(info) = self.window_monitor_info() else {
@@ -331,15 +354,20 @@ impl State {
             anchor.top - gap - height
         };
         let now = Instant::now();
-        let animate = self.animations_enabled;
-        self.windows_reveal.present(
-            self.windows,
-            (x, rest_top, self.edge),
-            (width, height),
-            self.dpi,
-            now,
-            animate,
-        );
+        if swap {
+            self.windows_reveal
+                .swap(self.windows, (x, rest_top, self.edge), (width, height), self.dpi, now);
+        } else {
+            let animate = self.animations_enabled;
+            self.windows_reveal.present(
+                self.windows,
+                (x, rest_top, self.edge),
+                (width, height),
+                self.dpi,
+                now,
+                animate,
+            );
+        }
         if thumbnails {
             // A resize can move tiles beneath a stationary pointer.
             if self.windows_hover.is_some()
