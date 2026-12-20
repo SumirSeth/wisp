@@ -694,7 +694,9 @@ pub fn dispatch(args: &[String]) -> Result<bool, String> {
         // Installing from an elevated copy of another account would put Wisp
         // in that account's profile, where the person who downloaded it cannot use it.
         Launch::OfferInstall if another_user => {
-            notice_another_user(&paths)?;
+            if !notice_another_user(&paths)? {
+                return Ok(true);
+            }
             return paths.run_in_place(started);
         }
         Launch::OfferInstall => match confirm_install(&paths)? {
@@ -1003,21 +1005,22 @@ enum Choice {
     Cancel,
 }
 
-/// Says why this elevated copy will not install, and then opens Wisp.
-fn notice_another_user(paths: &Locations) -> Result<(), String> {
+/// Says why this elevated copy will not install, and returns whether the
+/// person chose to open Wisp in place. Cancel or closing opens nothing.
+fn notice_another_user(paths: &Locations) -> Result<bool, String> {
     if paths.test_root.is_some() {
         eprintln!("{ANOTHER_USER}");
-        return Ok(());
+        return Ok(test_install_choice() == CONFIRM);
     }
     let message = HSTRING::from(ANOTHER_USER);
-    dialog(
+    Ok(dialog(
         w!("Install Wisp"),
         PCWSTR(message.as_ptr()),
         w!("Open Wisp"),
         PCWSTR::null(),
         PCWSTR::null(),
-    )?;
-    Ok(())
+    )?
+    .0 == CONFIRM)
 }
 
 fn confirm_install(paths: &Locations) -> Result<Choice, String> {

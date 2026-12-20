@@ -328,6 +328,15 @@ fn another_account_never_installs_for_that_account() {
     assert_eq!(test.log(), ["start"]);
     assert!(!test.installed.exists() && !test.registered());
 
+    // Cancel or closing the notice opens nothing.
+    let output = test
+        .command(&test.download, "cancel", &[])
+        .env("WISP_INSTALL_TEST_OTHER_USER", "1")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(test.log(), ["start"]);
+
     // A newer copy does not replace the install of the account it was opened from either.
     test.run(&test.download, "accept", &[]);
     test.wait_for_log(&["start", "start"]);
