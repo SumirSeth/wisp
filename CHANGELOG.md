@@ -13,6 +13,7 @@ User-facing changes in each release. Each release on GitHub lists these notes an
 ### Fixes
 
 - WPF apps and installers, such as Discord's, no longer crash on startup while **Hide the taskbar** is on. (#240, by @Web-Zhaba, fixes #239)
+- ProtonVPN's tray icon no longer appears and then disappears after you close and reopen ProtonVPN. (fixes #235, reported by @RyoKokutou)
 - Search continues resizing from its current height when results change again, without extending the opening fade. (#218, by @lukas0711)
 
 ## 0.11.1 - 2026-12-18
