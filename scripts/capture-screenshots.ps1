@@ -11,7 +11,7 @@
 # -Plugins enables packages staged under target/capture-data/wisp-demo/plugins.
 # -PluginSettings appends plugin settings TOML, such as a [plugin-settings] table.
 # The 'now' state opens the Now surface.
-param([string]$Prefix = 'shot', [string]$Demo = 'target\release\examples\launcher_demo.exe', [string]$Phase = 'now', [string[]]$Themes = @('dark','light'), [int[]]$Dpis = @(96,120), [string[]]$States = @('dock','launcher'), [ValidateSet('pattern','wallpaper','image')][string]$Backdrop = 'pattern', [string]$Image = '', [switch]$Mock, [string]$Query = '', [int]$WaitSeconds = 3, [int]$Slowdown = 4, [int]$Transparency = -1, [string]$DockPart = '', [string[]]$Plugins = @(), [string]$PluginSettings = '')
+param([string]$Prefix = 'shot', [string]$Demo = 'target\release\examples\launcher_demo.exe', [string]$Phase = 'now', [string[]]$Themes = @('dark','light'), [int[]]$Dpis = @(96,120), [string[]]$States = @('dock','launcher'), [ValidateSet('pattern','wallpaper','image')][string]$Backdrop = 'pattern', [string]$Image = '', [switch]$Mock, [string]$Query = '', [int]$WaitSeconds = 3, [int]$Slowdown = 4, [int]$Transparency = -1, [string]$DockPart = '', [string[]]$Plugins = @(), [string]$PluginSettings = '', [switch]$Strip)
 $ErrorActionPreference = 'Stop'
 New-Item -ItemType Directory -Force 'target\shots' | Out-Null
 Add-Type -AssemblyName System.Windows.Forms,System.Drawing
@@ -122,6 +122,19 @@ try {
    Remove-Item Env:\WISP_CAPTURE_QUERY -ErrorAction SilentlyContinue
   } else { Remove-Item Env:\WISP_CAPTURE_SCENARIO -ErrorAction SilentlyContinue }
   $arg = if($state.StartsWith('results') -or $state -eq 'launcher' -or $state.StartsWith('morph')) { '--show' } else { '--capture' }
+  if ($Strip) {
+   # Records a held dock state slowed down, for a reveal's frames.
+   $env:WISP_CAPTURE_SLOWDOWN="$Slowdown"
+   $env:WISP_CAPTURE_DURATION_MS="$(($WaitSeconds + 3) * 1000)"
+   $dir=Join-Path $PWD "target\shots\strip-$Prefix-$state-$theme-$dpi"
+   Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue
+   $p=Start-Process $Demo -ArgumentList $arg -PassThru -WindowStyle Hidden -RedirectStandardError (Join-Path $PWD "target\shots\$Prefix-$Phase-$state-$theme-$dpi.log")
+   Start-Sleep -Milliseconds 250
+   $count=[ReelRecorder]::Record($screen.Left, $screen.Bottom-700, $screen.Width, 700, $Slowdown*1200, 40, $dir)
+   $p.WaitForExit()
+   Write-Output "$dir ($count frames)"
+   continue
+  }
   $env:WISP_CAPTURE_DURATION_MS="$($WaitSeconds * 1000 + 1500)"
   $p=Start-Process $Demo -ArgumentList $arg -PassThru -WindowStyle Hidden -RedirectStandardError (Join-Path $PWD "target\shots\$Prefix-$Phase-$state-$theme-$dpi.log")
   $until=[DateTime]::UtcNow.AddSeconds($WaitSeconds)
