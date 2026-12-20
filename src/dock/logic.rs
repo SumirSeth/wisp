@@ -2246,6 +2246,17 @@ pub enum Part {
 }
 
 impl Part {
+    /// The section this part belongs to.
+    pub fn section(self) -> Section {
+        match self {
+            Self::Chevron | Self::Tray(_) => Section::Tray,
+            Self::Status => Section::Status,
+            Self::Icon(item) => Section::Icon(item),
+            Self::Clock => Section::Clock,
+            Self::Plugin(id, _) => Section::Plugin(id),
+        }
+    }
+
     pub fn width(self, edge: Edge) -> f32 {
         if edge.vertical() {
             return match self {
@@ -4158,6 +4169,17 @@ mod tests {
         // Turning back starts over.
         assert_eq!(wheel_desktop(-100, 30), (None, 30));
     }
+    #[test]
+    fn a_part_names_the_section_it_sits_in() {
+        assert_eq!(Part::Chevron.section(), Section::Tray);
+        assert_eq!(Part::Tray(2).section(), Section::Tray);
+        assert_eq!(Part::Status.section(), Section::Status);
+        assert_eq!(Part::Icon(StatusItem::Wifi).section(), Section::Icon(StatusItem::Wifi));
+        assert_eq!(Part::Clock.section(), Section::Clock);
+        let id = crate::plugins::SectionKey::parse("plugin:notes@wisp/main").unwrap();
+        assert_eq!(Part::Plugin(id, 1).section(), Section::Plugin(id));
+    }
+
     #[test]
     fn tray_sits_between_apps_and_status() {
         let tray: Vec<_> = parts(Some(TrayLayout {

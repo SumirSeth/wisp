@@ -1,9 +1,18 @@
 //! Short, interruptible collection-item transitions.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+/// How long a press on a reorderable dock item waits before it lifts.
+pub const REORDER_HOLD: Duration = Duration::from_millis(500);
 
 /// How small a new item starts. Enough to read as growing in, not popping.
 const ENTER_SCALE: f32 = 0.6;
+
+/// Whether a drag that has started lifts its item: a swipeable card only once
+/// the hold has made it a reorder, anything else as soon as it moves.
+pub fn lifts_on_drag(swipeable: bool, held: bool) -> bool {
+    !swipeable || held
+}
 
 pub fn zoom(opacity: f32) -> f32 {
     ENTER_SCALE + (1.0 - ENTER_SCALE) * opacity.clamp(0.0, 1.0)
@@ -321,5 +330,13 @@ mod tests {
         assert_eq!(zoom(0.0), ENTER_SCALE);
         assert!(zoom(0.5) > ENTER_SCALE && zoom(0.5) < 1.0);
         assert_eq!(zoom(1.0), 1.0);
+    }
+
+    #[test]
+    fn a_swipeable_card_lifts_only_after_the_hold() {
+        assert!(lifts_on_drag(false, false));
+        assert!(lifts_on_drag(false, true));
+        assert!(!lifts_on_drag(true, false));
+        assert!(lifts_on_drag(true, true));
     }
 }

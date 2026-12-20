@@ -7,15 +7,12 @@
 
 use std::time::Duration;
 
+use super::motion::REORDER_HOLD;
 use wisp_plugin_api::Swipe;
 
 /// The share of the card's slot a drag must cross, on release, to run its
 /// skip. Below it the cover returns to rest.
 pub const THRESHOLD: f32 = 0.4;
-
-/// How long a press on a swipeable card waits before a drag reorders its
-/// section instead. A quick drag is a swipe; press, hold, then drag to reorder.
-pub const REORDER_HOLD: Duration = Duration::from_millis(500);
 
 /// How much a held card grows while it waits to be reordered.
 pub const LIFT: f32 = 0.04;

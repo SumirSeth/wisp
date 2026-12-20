@@ -147,9 +147,9 @@ const CARD_ANIM_MS: u32 = 50;
 /// A playing timeline still updates under reduced motion, once a second.
 const CARD_ANIM_REDUCED_MS: u32 = 1000;
 /// Fires once when a held press on a swipeable card may reorder.
-const SWIPE_HOLD_TIMER: usize = 116;
+const LIFT_TIMER: usize = 116;
 /// The last timer ID handled by the dock's wndproc.
-const LAST_TIMER: usize = SWIPE_HOLD_TIMER;
+const LAST_TIMER: usize = LIFT_TIMER;
 const REFRESH_TIMER: usize = 101;
 /// WM_REFRESH's wParam when only other apps' windows changed.
 const REFRESH_WINDOWS: usize = 1;
@@ -457,6 +457,15 @@ enum PressTarget {
     Section(logic::Section),
 }
 
+/// What a held press lifts: an app slot or a dock part, or a part-less section
+/// such as the launcher.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum LiftId {
+    App(String),
+    Part(logic::Part),
+    Section(logic::Section),
+}
+
 struct Press {
     target: PressTarget,
     sections: Vec<logic::Section>,
@@ -466,6 +475,8 @@ struct Press {
     dragging: bool,
     /// A press on a card that offers a swipe.
     swipe: Option<SwipePress>,
+    /// What this press lifts once held or dragged.
+    lift: Option<LiftId>,
     order: Vec<Option<String>>,
     pins: Vec<AppEntry>,
 }
@@ -488,9 +499,9 @@ struct SwipeSettle {
     offset: crate::motion::Tween,
 }
 
-/// A held card lifting while it waits to be reordered.
+/// A held item lifting while it waits to be reordered.
 struct Lift {
-    id: crate::plugins::SectionKey,
+    id: LiftId,
     level: crate::motion::Tween,
 }
 
@@ -2422,8 +2433,6 @@ impl State {
                     .map(|settle| (settle.id, settle.offset.value(now)))
             })
             .filter(|_| self.animations_enabled);
-        // A held card lifts even with reduced motion, so it is not filtered.
-        let lift = self.lift.as_ref().map(|lift| (lift.id, lift.level.value(now)));
         let State {
             renderer,
             order,
@@ -2451,8 +2460,10 @@ impl State {
             tray_exits,
             inline,
             flyout_open,
+            lift,
             ..
         } = self;
+        let lift = lift.as_ref().map(|lift| (&lift.id, lift.level.value(now)));
         let frame = &render::Frame {
             now,
             layout: logic::RowLayout {
@@ -4533,6 +4544,7 @@ impl State {
         }
         let scale = self.layout_scale();
         let x = self.along_coord(lp) as f32 * 96.0 / self.dpi as f32;
+        let part = self.hit_part(lp);
         let target = if let Some(item) = self.hit(lp).and_then(|slot| self.item_at(slot)) {
             if item.is_uac {
                 return;
@@ -4540,14 +4552,14 @@ impl State {
             PressTarget::App(item.app.id.clone())
         } else {
             // Notification icons keep their app-owned click behavior.
-            if matches!(self.hit_part(lp), Some(logic::Part::Tray(_))) {
+            if matches!(part, Some(logic::Part::Tray(_))) {
                 return;
             }
             PressTarget::Section(self.row_layout().section_at(x, scale))
         };
         // A card that offers a swipe follows the pointer instead of
         // reordering, unless the press is held first. See `drag_to`.
-        let swipe = self.hit_part(lp).and_then(|part| match part {
+        let swipe = part.and_then(|part| match part {
             logic::Part::Plugin(id, 0) => {
                 let view = self.plugins.view(id)?;
                 let card = view.body.card.as_ref()?;
@@ -4562,6 +4574,16 @@ impl State {
             }
             _ => None,
         });
+        // Every reorderable item can lift: an app by its ID, a dock part by
+        // itself, or a part-less section by its key.
+        let lift = match &target {
+            PressTarget::App(id) => Some(LiftId::App(id.clone())),
+            PressTarget::Section(section) => Some(match part {
+                Some(part) => LiftId::Part(part),
+                None => LiftId::Section(*section),
+            }),
+        };
+        let holds = lift.is_some();
         self.press = Some(Press {
             target,
             sections: self.order.clone(),
@@ -4569,16 +4591,17 @@ impl State {
             started: Instant::now(),
             dragging: false,
             swipe,
+            lift,
             order: self.items.iter().map(|item| item.key.clone()).collect(),
             pins: self.pinned.clone(),
         });
         unsafe {
             SetCapture(self.hwnd);
-            if swipe.is_some() {
+            if holds {
                 SetTimer(
                     Some(self.hwnd),
-                    SWIPE_HOLD_TIMER,
-                    swipe::REORDER_HOLD.as_millis() as u32,
+                    LIFT_TIMER,
+                    motion::REORDER_HOLD.as_millis() as u32,
                     None,
                 );
             }
@@ -4608,7 +4631,8 @@ impl State {
             // lifts the card and keeps the dock's press-and-drag reordering.
             let gesture = swipe::gesture(travel as f32, threshold as f32, press.started.elapsed());
             let swiping = press.swipe.is_some() && gesture == swipe::Gesture::Swipe;
-            let lifting = press.swipe.is_some() && gesture == swipe::Gesture::Reorder;
+            let lifting = press.lift.is_some()
+                && motion::lifts_on_drag(press.swipe.is_some(), gesture == swipe::Gesture::Reorder);
             if travel.abs() < threshold {
                 return false;
             }
@@ -4629,7 +4653,7 @@ impl State {
             self.start_slide(0.0);
             if swiping {
                 unsafe {
-                    let _ = KillTimer(Some(self.hwnd), SWIPE_HOLD_TIMER);
+                    let _ = KillTimer(Some(self.hwnd), LIFT_TIMER);
                     let _ = InvalidateRect(Some(self.hwnd), None, false);
                 }
                 return true;
@@ -4717,7 +4741,7 @@ impl State {
             return false;
         };
         unsafe {
-            let _ = KillTimer(Some(self.hwnd), SWIPE_HOLD_TIMER);
+            let _ = KillTimer(Some(self.hwnd), LIFT_TIMER);
             if GetCapture() == self.hwnd {
                 let _ = ReleaseCapture();
             }
@@ -4817,21 +4841,17 @@ impl State {
         }
     }
 
-    /// Starts the lift that shows a held card can be reordered. Reduced motion
+    /// Starts the lift that shows a held item can be reordered. Reduced motion
     /// shows it at once.
     fn begin_lift(&mut self) {
         if self.lift.is_some() {
             return;
         }
-        let Some(id) = self
-            .press
-            .as_ref()
-            .and_then(|press| press.swipe.as_ref().map(|drag| drag.id))
-        else {
+        let Some(id) = self.press.as_ref().and_then(|press| press.lift.clone()) else {
             return;
         };
         unsafe {
-            let _ = KillTimer(Some(self.hwnd), SWIPE_HOLD_TIMER);
+            let _ = KillTimer(Some(self.hwnd), LIFT_TIMER);
         }
         let now = Instant::now();
         let level = if self.animations_enabled {
@@ -4848,7 +4868,7 @@ impl State {
         }
     }
 
-    /// Settles a lifted card back after release or cancel.
+    /// Settles a lifted item back after release or cancel.
     fn lower_lift(&mut self) {
         let Some(lift) = &mut self.lift else {
             return;
@@ -5275,12 +5295,11 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
                     s.step_card_anim();
                     return LRESULT(0);
                 }
-                WM_TIMER if wp.0 == SWIPE_HOLD_TIMER => {
-                    let _ = KillTimer(Some(hwnd), SWIPE_HOLD_TIMER);
-                    if s.press
-                        .as_ref()
-                        .is_some_and(|press| !press.dragging && press.swipe.is_some())
-                    {
+                WM_TIMER if wp.0 == LIFT_TIMER => {
+                    let _ = KillTimer(Some(hwnd), LIFT_TIMER);
+                    if s.press.as_ref().is_some_and(|press| {
+                        !press.dragging && press.lift.is_some() && press.started.elapsed() >= motion::REORDER_HOLD
+                    }) {
                         s.begin_lift();
                     }
                     return LRESULT(0);

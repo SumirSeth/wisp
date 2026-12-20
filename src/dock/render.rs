@@ -258,8 +258,8 @@ pub struct Frame<'a> {
     pub flyout_open: bool,
     /// The dragged card's offset, in DIPs, while it is dragged or settling.
     pub swipe: Option<(crate::plugins::SectionKey, f32)>,
-    /// The held card's lift, from 0 at rest to 1 raised, while a reorder waits.
-    pub lift: Option<(crate::plugins::SectionKey, f32)>,
+    /// The held item's lift, from 0 at rest to 1 raised, while a reorder waits.
+    pub lift: Option<(&'a super::LiftId, f32)>,
 }
 
 /// The notification-area flyout.
@@ -411,6 +411,31 @@ fn create_formats(dw: &IDWriteFactory, text: PCWSTR, display: PCWSTR, icons: PCW
 }
 
 impl Frame<'_> {
+    /// The lift level of an app slot, by its app ID.
+    fn lift_app(&self, id: &str) -> f32 {
+        match self.lift {
+            Some((super::LiftId::App(lifted), level)) if lifted == id => level,
+            _ => 0.0,
+        }
+    }
+
+    /// The lift level of a dock part, matched directly or by its section.
+    fn lift_part(&self, part: logic::Part) -> f32 {
+        match self.lift {
+            Some((super::LiftId::Part(lifted), level)) if *lifted == part => level,
+            Some((super::LiftId::Section(lifted), level)) if *lifted == part.section() => level,
+            _ => 0.0,
+        }
+    }
+
+    /// The lift level of a part-less section, such as the launcher.
+    fn lift_section(&self, section: logic::Section) -> f32 {
+        match self.lift {
+            Some((super::LiftId::Section(lifted), level)) if *lifted == section => level,
+            _ => 0.0,
+        }
+    }
+
     /// Down a side, draws a compact part (the chevron or a tray icon) that
     /// runs `run` DIPs from `along`: its bottom-dock tile centre lands on the
     /// part's centre, `left` lands on `cross`.
@@ -2199,11 +2224,14 @@ unsafe fn draw(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
             let icon_rect = frame.snap_rect(left, top, right, bottom);
             let Some(button) = button else {
                 // A quiet search affordance leaves the accent to the running indicator.
+                let lifted = begin_lift(target, frame, frame.lift_section(logic::Section::Launcher), icon_rect);
                 target.brush.SetColor(&p.icon);
                 text(&target.rt, &target.brush, &formats.search, "\u{E721}", icon_rect);
+                end_lift(target, lifted);
                 continue;
             };
             let item = button.item;
+            let lifted = begin_lift(target, frame, frame.lift_app(item.app.id.as_str()), icon_rect);
             let icon = if item.is_uac {
                 frame.shield.as_ref().map(|pixels| (None, pixels))
             } else {
@@ -2225,6 +2253,7 @@ unsafe fn draw(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
                 let initial = initial(&item.app.name);
                 text(&target.rt, &target.brush, &formats.letter, initial.as_str(), icon_rect);
             }
+            end_lift(target, lifted);
             if labelled {
                 let padding = super::presenter::PADDING * frame.layout_scale;
                 let label_left = right + padding;
@@ -2816,46 +2845,11 @@ fn draw_graph_cached(
     Ok(())
 }
 
-/// A plugin's card, lifted while a held press waits to be reordered.
-#[allow(clippy::too_many_arguments)]
-fn draw_plugin_card(
-    target: &mut Target,
-    formats: &Formats,
-    frame: &Frame,
-    id: crate::plugins::SectionKey,
-    view: &crate::plugins::View,
-    card: &wisp_plugin_api::Card,
-    left: f32,
-    right: f32,
-) -> Result<()> {
-    let lift = frame.lift.filter(|(key, _)| *key == id).map_or(0.0, |(_, level)| level);
-    if lift <= 0.0 {
-        return draw_card(target, formats, frame, id, view, card, left, right);
-    }
-    let mut base = Matrix3x2::identity();
-    unsafe { target.rt.GetTransform(&mut base) };
-    let center = card_center(frame, left, right);
-    let scale = super::swipe::lift_scale(lift);
-    unsafe {
-        target.rt.SetTransform(
-            &(base
-                * Matrix3x2::translation(-center.X, -center.Y)
-                * Matrix3x2::scale(scale, scale)
-                * Matrix3x2::translation(center.X, center.Y)),
-        );
-    }
-    let compact = card.layout == wisp_plugin_api::CardLayout::Compact;
-    draw_lift_shadow(target, frame, lift_area(frame, left, right, compact), lift);
-    let drawn = draw_card(target, formats, frame, id, view, card, left, right);
-    unsafe { target.rt.SetTransform(&base) };
-    drawn
-}
-
 /// A plugin's card: its image, then a title over a quieter second line. Down
 /// a side only the image fits. While a swipe drags it, the card follows the
 /// pointer inside its slot and fades, uncovering the glyph behind it.
 #[allow(clippy::too_many_arguments)]
-fn draw_card(
+fn draw_plugin_card(
     target: &mut Target,
     formats: &Formats,
     frame: &Frame,
@@ -2937,11 +2931,35 @@ fn swipe_look(frame: &Frame, id: crate::plugins::SectionKey) -> super::swipe::Lo
     super::swipe::look(offset, frame.app_icon_size)
 }
 
-/// The point a lifted card scales around: the middle of its part.
-fn card_center(frame: &Frame, left: f32, right: f32) -> Vector2 {
-    Vector2 {
-        X: (left + right) / 2.0,
-        Y: (TILE_TOP + TILE_BOTTOM) / 2.0 * frame.layout_scale,
+/// Starts drawing a lifted item: a soft shadow under `area`, then its scale
+/// around the area's centre. Returns the transform to restore.
+fn begin_lift(target: &mut Target, frame: &Frame, level: f32, area: D2D_RECT_F) -> Option<Matrix3x2> {
+    if level <= 0.0 {
+        return None;
+    }
+    let mut base = Matrix3x2::identity();
+    unsafe { target.rt.GetTransform(&mut base) };
+    let center = Vector2 {
+        X: (area.left + area.right) / 2.0,
+        Y: (area.top + area.bottom) / 2.0,
+    };
+    let scale = super::swipe::lift_scale(level);
+    unsafe {
+        target.rt.SetTransform(
+            &(base
+                * Matrix3x2::translation(-center.X, -center.Y)
+                * Matrix3x2::scale(scale, scale)
+                * Matrix3x2::translation(center.X, center.Y)),
+        );
+    }
+    draw_lift_shadow(target, frame, area, level);
+    Some(base)
+}
+
+/// Restores the transform after [`begin_lift`].
+fn end_lift(target: &mut Target, base: Option<Matrix3x2>) {
+    if let Some(base) = base {
+        unsafe { target.rt.SetTransform(&base) };
     }
 }
 
@@ -3528,6 +3546,7 @@ fn draw_status(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
         let part_width = frame.layout.part_width(part, frame.layout_scale);
         let left = along;
         let right = left + part_width;
+        let lift = frame.lift_part(part);
         // Down a side the chevron and tray icons keep their compact run, so
         // their highlight is only as tall as that run.
         let compact = frame.edge.vertical() && matches!(part, Part::Chevron | Part::Tray(_));
@@ -3571,21 +3590,31 @@ fn draw_status(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
         }
         match part {
             Part::Chevron => {
-                unsafe { target.brush.SetColor(&p.icon) };
-                let glyph = chevron_glyph(frame.flyout_open, frame.edge);
                 let area = rect(
                     left,
                     TILE_TOP * frame.layout_scale,
                     right,
                     TILE_BOTTOM * frame.layout_scale,
                 );
+                let lifted = begin_lift(target, frame, lift, area);
+                unsafe { target.brush.SetColor(&p.icon) };
+                let glyph = chevron_glyph(frame.flyout_open, frame.edge);
                 text(&target.rt, &target.brush, &formats.chevron, glyph, area);
+                end_lift(target, lifted);
                 continue;
             }
             Part::Tray(_) => {
                 if let Some((shown, _)) = tray_icon_at {
                     let middle = (TILE_TOP + TILE_BOTTOM) / 2.0 * frame.layout_scale;
+                    let area = rect(
+                        left,
+                        TILE_TOP * frame.layout_scale,
+                        right,
+                        TILE_BOTTOM * frame.layout_scale,
+                    );
+                    let lifted = begin_lift(target, frame, lift, area);
                     tray_icon(target, frame.dpi, shown, (left + right) / 2.0, middle, opacity, 1.0)?;
+                    end_lift(target, lifted);
                 }
                 continue;
             }
@@ -3593,6 +3622,23 @@ fn draw_status(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
                 let Some(view) = frame.plugins.view(id) else {
                     continue;
                 };
+                let card_compact = index == 0
+                    && view
+                        .body
+                        .card
+                        .as_ref()
+                        .is_some_and(|card| card.layout == wisp_plugin_api::CardLayout::Compact);
+                let area = if index == 0 && view.body.card.is_some() {
+                    lift_area(frame, left, right, card_compact)
+                } else {
+                    rect(
+                        left,
+                        TILE_TOP * frame.layout_scale,
+                        right,
+                        TILE_BOTTOM * frame.layout_scale,
+                    )
+                };
+                let lifted = begin_lift(target, frame, lift, area);
                 if frame.plugins.attention(id) {
                     tile(target, frame, left, right, &attention_tile_color(p, 1.0, 1.0));
                 }
@@ -3649,10 +3695,22 @@ fn draw_status(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
                     };
                     draw_badge(target, formats, frame, badge, right, top)?;
                 }
+                end_lift(target, lifted);
                 continue;
             }
             _ => {}
         }
+        let lifted = begin_lift(
+            target,
+            frame,
+            lift,
+            rect(
+                left,
+                TILE_TOP * frame.layout_scale,
+                right,
+                TILE_BOTTOM * frame.layout_scale,
+            ),
+        );
         let (rt, brush) = (&target.rt, &target.brush);
         let upper = rect(left, UPPER.0 * frame.layout_scale, right, UPPER.1 * frame.layout_scale);
         let lower = rect(left, LOWER.0 * frame.layout_scale, right, LOWER.1 * frame.layout_scale);
@@ -3861,6 +3919,7 @@ fn draw_status(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
                 Part::Chevron | Part::Tray(_) | Part::Plugin(..) => {}
             }
         }
+        end_lift(target, lifted);
     }
     if let Some(base) = frame.layout.section_left(logic::Section::Tray, frame.layout_scale) {
         let chevron = frame.layout.tray.map_or(0.0, |tray| tray.chevron_width(frame.edge));
