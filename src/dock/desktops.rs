@@ -4,6 +4,7 @@
 //! Windows' own shortcut, Ctrl+Win+Left or Right, because the COM interface
 //! for it is undocumented and changes between Windows builds.
 
+use std::sync::atomic::{AtomicIsize, Ordering};
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_BINARY, RRF_RT_REG_SZ, RegGetValueW};
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_LCONTROL, VK_LEFT, VK_LWIN, VK_RIGHT};
 use windows::core::{HSTRING, PCWSTR, w};
@@ -16,6 +17,47 @@ pub struct Desktops {
     pub current: usize,
     /// Each desktop's name, or "Desktop n" if the user never named it.
     pub names: Vec<String>,
+}
+
+/// The window told when the shown desktop changes.
+static WATCHER: AtomicIsize = AtomicIsize::new(0);
+
+/// Posts `msg` to `hwnd` whenever another desktop shows. Windows has no
+/// documented notice for it, but Explorer writes the shown desktop to the
+/// registry, so a thread waits on that key. One thread serves the latest
+/// window for the life of the process.
+pub fn watch(hwnd: windows::Win32::Foundation::HWND, msg: u32) {
+    use windows::Win32::Foundation::{HWND, LPARAM, WAIT_OBJECT_0, WPARAM};
+    use windows::Win32::System::Registry::{
+        HKEY, KEY_NOTIFY, KEY_READ, REG_NOTIFY_CHANGE_LAST_SET, RegNotifyChangeKeyValue, RegOpenKeyExW,
+    };
+    use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
+    if WATCHER.swap(hwnd.0 as isize, Ordering::Relaxed) != 0 {
+        return;
+    }
+    std::thread::spawn(move || unsafe {
+        let mut key = HKEY::default();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, KEY, None, KEY_NOTIFY | KEY_READ, &mut key).is_err() {
+            return;
+        }
+        let Ok(event) = CreateEventW(None, false, false, None) else {
+            return;
+        };
+        let mut shown = reg_binary(KEY, w!("CurrentVirtualDesktop"));
+        loop {
+            if RegNotifyChangeKeyValue(key, false, REG_NOTIFY_CHANGE_LAST_SET, Some(event), true).is_err()
+                || WaitForSingleObject(event, INFINITE) != WAIT_OBJECT_0
+            {
+                return;
+            }
+            let now = reg_binary(KEY, w!("CurrentVirtualDesktop"));
+            if now != shown {
+                shown = now;
+                let target = HWND(WATCHER.load(Ordering::Relaxed) as *mut _);
+                let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(Some(target), msg, WPARAM(0), LPARAM(0));
+            }
+        }
+    });
 }
 
 /// Reads the desktops. With one desktop, Explorer may not have written the list yet.

@@ -55,6 +55,8 @@ pub const WM_PLUGIN_RESULTS: u32 = WM_APP + 35;
 pub const WM_DOCK_BEHIND: u32 = WM_APP + 36;
 /// A reading of the screen behind the hidden launcher is ready.
 pub const WM_LAUNCHER_BEHIND: u32 = WM_APP + 37;
+/// The shown virtual desktop changed, so the dock reads beside itself again.
+pub const WM_DOCK_DESKTOP: u32 = WM_APP + 38;
 pub const WM_TASKBAR_SHOW: u32 = WM_APP + 40;
 pub const WM_RECOVERY_DONE: u32 = WM_APP + 41;
 /// The taskbar thread finished a job.
@@ -103,6 +105,7 @@ mod tests {
             WM_PLUGIN_RESULTS,
             WM_DOCK_BEHIND,
             WM_LAUNCHER_BEHIND,
+            WM_DOCK_DESKTOP,
             WM_FLYOUT_MENU,
             WM_TASKBAR_SHOW,
             WM_RECOVERY_DONE,

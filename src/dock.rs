@@ -127,7 +127,7 @@ use crate::messages::WM_RADIOS;
 use crate::messages::WM_REFRESH;
 pub use crate::messages::WM_SHOW_LAUNCHER;
 pub use crate::messages::WM_SHOW_NOW;
-use crate::messages::{WM_DOCK_BEHIND, WM_DOCK_DODGE, WM_DOCK_NUMBER, WM_DOCK_STATUS};
+use crate::messages::{WM_DOCK_BEHIND, WM_DOCK_DESKTOP, WM_DOCK_DODGE, WM_DOCK_NUMBER, WM_DOCK_STATUS};
 /// The tray host's icons changed.
 use crate::messages::{WM_PLUGIN_RESULTS, WM_PLUGINS_CHANGED, WM_TRAY_CHANGED};
 /// Shows a notification icon's tooltip after a short hover.
@@ -160,6 +160,9 @@ const STRIP_MOST: Duration = Duration::from_millis(400);
 /// A second reading follows each first one, after window and desktop
 /// animations Windows plays on its own have ended.
 const STRIP_AGAIN_MS: u32 = 350;
+/// A desktop switch slides the old desktop away first, so its reading waits
+/// longer.
+const STRIP_DESKTOP_MS: u32 = 300;
 /// The last timer ID handled by the dock's wndproc.
 const LAST_TIMER: usize = STRIP_TIMER;
 const REFRESH_TIMER: usize = 101;
@@ -966,6 +969,7 @@ pub(crate) fn retain_message(msg: u32) -> bool {
             | WM_REFRESH
             | WM_ARTWORK
             | WM_DOCK_BEHIND
+            | WM_DOCK_DESKTOP
             | WM_DOCK_STATUS
             | WM_DOCK_NUMBER
             | WM_TRAY_CHANGED
@@ -1412,6 +1416,7 @@ impl Dock {
             }
         }
         EVENT_TARGET.with(|target| target.set(hwnd));
+        desktops::watch(hwnd, WM_DOCK_DESKTOP);
         crate::commands::audio::notify_level_changes(hwnd, WM_DOCK_STATUS);
         arm_clock(hwnd);
         remember_foreground(unsafe { GetForegroundWindow() });
@@ -1527,6 +1532,7 @@ impl Dock {
                     | WM_REFRESH
                     | WM_ARTWORK
                     | WM_DOCK_BEHIND
+                    | WM_DOCK_DESKTOP
                     | WM_DOCK_STATUS
                     | WM_TRAY_CHANGED
                     | WM_PLUGINS_CHANGED
@@ -5585,6 +5591,12 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
                 }
                 WM_TIMER if wp.0 == POLL_TIMER => {
                     s.poll((*pointer).modal.get() > 0);
+                    return LRESULT(0);
+                }
+                WM_DOCK_DESKTOP => {
+                    STRIP_SINCE.with(|cell| cell.set(None));
+                    STRIP_AGAIN.with(|cell| cell.set(false));
+                    SetTimer(Some(hwnd), STRIP_TIMER, STRIP_DESKTOP_MS, None);
                     return LRESULT(0);
                 }
                 WM_TIMER if wp.0 == STRIP_TIMER => {
