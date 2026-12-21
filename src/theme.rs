@@ -203,16 +203,58 @@ pub fn contrast_mode() -> &'static str {
     MODE.get_or_init(|| std::env::var("WISP_CONTRAST").unwrap_or_else(|_| "auto".into()))
 }
 
-/// Whether a surface wears the dark glass: always in the dark theme, and in
-/// the light one where light text reads better over most of what is behind
-/// it. A white layer lifts a dark backdrop like fog; a dark one dims it like
-/// tinted glass, so colors keep their depth.
-pub fn wears_dark(dark: bool, backdrop: crate::config::Backdrop, tint: Option<Tint>, behind: &Behind) -> bool {
-    dark || (tint.is_none()
+/// Whether a light surface wears the dusk glass: where light text reads
+/// better over most of what is behind it. A white layer lifts a dark backdrop
+/// like fog; a dim one keeps its depth, as tinted glass does.
+pub fn wears_dusk(dark: bool, backdrop: crate::config::Backdrop, tint: Option<Tint>, behind: &Behind) -> bool {
+    !dark
+        && tint.is_none()
         && backdrop != crate::config::Backdrop::Solid
         && transparency_available()
         && contrast_mode() == "auto"
-        && behind.mostly_dark())
+        && behind.mostly_dark()
+}
+
+/// The light theme's glass for dark backdrops: a smoky grey with light text,
+/// lighter than the dark theme's. It keeps the light blur beneath, so moving
+/// between the two glasses changes only the fill and inks, which fade.
+pub fn dusk(light: &Palette) -> Palette {
+    let rgb = 0x4A4953;
+    let mut palette = Palette::new(true, true);
+    palette.background = rgba(rgb, light.background.a);
+    palette.background_solid = rgba(mix(rgb, 0x1F1E24, 0.5), 1.0);
+    palette.acrylic_tint = light.acrylic_tint;
+    palette.update_match_text();
+    palette
+}
+
+/// A fade from one palette to the next, so a surface whose glass changes
+/// eases into it instead of jumping.
+pub struct GlassFade {
+    from: Palette,
+    to: Palette,
+    start: std::time::Instant,
+}
+
+impl GlassFade {
+    const MS: f32 = 180.0;
+    /// How often a fading surface repaints.
+    pub const TICK_MS: u32 = 15;
+
+    pub fn new(from: Palette, to: Palette) -> Self {
+        Self {
+            from,
+            to,
+            start: std::time::Instant::now(),
+        }
+    }
+
+    /// The palette to draw now, and whether the fade has finished.
+    pub fn now(&self) -> (Palette, bool) {
+        let t = (self.start.elapsed().as_secs_f32() * 1000.0 / Self::MS).min(1.0);
+        let eased = t * t * (3.0 - 2.0 * t);
+        (Palette::between(&self.from, &self.to, eased), t >= 1.0)
+    }
 }
 
 /// `base` fitted to `behind`, as `contrast_mode` asks.
@@ -562,7 +604,7 @@ enum Accent {
     Blur,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct Palette {
     pub background: D2D1_COLOR_F,
     pub text: D2D1_COLOR_F,
@@ -591,6 +633,42 @@ pub struct Palette {
 }
 
 impl Palette {
+    /// The palette `t` of the way from `from` to `to`, for a fade between them.
+    pub fn between(from: &Palette, to: &Palette, t: f32) -> Palette {
+        let t = t.clamp(0.0, 1.0);
+        let lerp = |a: D2D1_COLOR_F, b: D2D1_COLOR_F| D2D1_COLOR_F {
+            r: a.r + (b.r - a.r) * t,
+            g: a.g + (b.g - a.g) * t,
+            b: a.b + (b.b - a.b) * t,
+            a: a.a + (b.a - a.a) * t,
+        };
+        let clear = |color: D2D1_COLOR_F| D2D1_COLOR_F { a: 0.0, ..color };
+        Palette {
+            background: lerp(from.background, to.background),
+            text: lerp(from.text, to.text),
+            subtext: lerp(from.subtext, to.subtext),
+            placeholder: lerp(from.placeholder, to.placeholder),
+            row_selected: lerp(from.row_selected, to.row_selected),
+            divider: lerp(from.divider, to.divider),
+            accent: lerp(from.accent, to.accent),
+            match_text: lerp(from.match_text, to.match_text),
+            text_selection: lerp(from.text_selection, to.text_selection),
+            tile: lerp(from.tile, to.tile),
+            scrollbar: lerp(from.scrollbar, to.scrollbar),
+            icon: lerp(from.icon, to.icon),
+            indicator: lerp(from.indicator, to.indicator),
+            warning: lerp(from.warning, to.warning),
+            background_solid: lerp(from.background_solid, to.background_solid),
+            acrylic_tint: to.acrylic_tint,
+            edge: match (from.edge, to.edge) {
+                (None, None) => None,
+                (Some(a), None) => Some(lerp(a, clear(a))),
+                (None, Some(b)) => Some(lerp(clear(b), b)),
+                (Some(a), Some(b)) => Some(lerp(a, b)),
+            },
+        }
+    }
+
     pub fn settings(dark: bool, highlight: Option<u32>) -> Self {
         let mut p = Self::new(dark, false);
         p.background = rgba(if dark { 0x151514 } else { 0xEFEEEA }, 1.);

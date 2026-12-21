@@ -88,6 +88,8 @@ const PREVIEW_UNSAID: u8 = 10;
 const PREVIEW_TUCK: f32 = 12.0;
 /// Watches where the focus is while the preview has it.
 const FOCUS_TIMER: usize = 7;
+/// Steps a fade between glasses.
+const GLASS_TIMER: usize = 8;
 const FOCUS_MS: u32 = 60;
 const TASKBAR_ATTEMPTS: u32 = 5;
 /// File results shown after apps, and for a query that starts with `?`.
@@ -369,6 +371,7 @@ pub fn run() -> Result<()> {
             tray_icon: small_icon,
             palette: Palette::new(true, true),
             base_palette: Palette::new(true, true),
+            glass_fade: None,
             behind: crate::theme::Behind::any(),
             behind_reader: Default::default(),
             dark: true,
@@ -537,6 +540,7 @@ struct Launcher {
     palette: Palette,
     /// The palette before what is behind the launcher fitted it.
     base_palette: Palette,
+    glass_fade: Option<crate::theme::GlassFade>,
     behind: crate::theme::Behind,
     behind_reader: crate::theme::BehindReader,
     dark: bool,
@@ -1505,18 +1509,46 @@ impl Launcher {
         self.apply_material();
     }
 
-    /// Wears the theme's glass, or the dark glass where the light theme's
-    /// would wash out what is behind the launcher.
     fn apply_material(&mut self) {
         let tint = self.config.dock_tint();
-        let dark = crate::theme::wears_dark(self.dark, self.config.backdrop, tint, &self.behind);
-        let key = crate::theme::MaterialKey::new(dark, self.config.backdrop, tint);
-        if self.material != Some(key) {
-            self.material = Some(key);
-            // Use the dock's persistent material and color in either launcher placement.
-            self.base_palette = crate::theme::apply_backdrop(self.hwnd, dark, self.config.backdrop, true, tint);
+        let key = crate::theme::MaterialKey::new(self.dark, self.config.backdrop, tint);
+        if self.material == Some(key) {
+            return;
         }
-        self.palette = crate::theme::fitted(&self.base_palette, &self.behind);
+        self.material = Some(key);
+        // Use the dock's persistent material and color in either launcher placement.
+        self.base_palette = crate::theme::apply_backdrop(self.hwnd, self.dark, self.config.backdrop, true, tint);
+        self.glass_fade = None;
+        self.palette = self.fitted_palette();
+        self.invalidate();
+    }
+
+    /// The theme's glass, or the light theme's dusk glass where white would
+    /// wash out what is behind the launcher, fitted to it.
+    fn fitted_palette(&self) -> Palette {
+        let tint = self.config.dock_tint();
+        if crate::theme::wears_dusk(self.dark, self.config.backdrop, tint, &self.behind) {
+            crate::theme::fitted(&crate::theme::dusk(&self.base_palette), &self.behind)
+        } else {
+            crate::theme::fitted(&self.base_palette, &self.behind)
+        }
+    }
+
+    fn step_glass(&mut self) {
+        let Some(fade) = &self.glass_fade else {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), GLASS_TIMER);
+            }
+            return;
+        };
+        let (palette, done) = fade.now();
+        self.palette = palette;
+        if done {
+            self.glass_fade = None;
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), GLASS_TIMER);
+            }
+        }
         self.invalidate();
     }
 
@@ -1526,7 +1558,20 @@ impl Launcher {
             return;
         };
         self.behind = behind;
-        self.apply_material();
+        let target = self.fitted_palette();
+        if target == self.palette {
+            return;
+        }
+        if self.visible && crate::theme::animations_enabled() {
+            self.glass_fade = Some(crate::theme::GlassFade::new(self.palette, target));
+            unsafe {
+                SetTimer(Some(self.hwnd), GLASS_TIMER, crate::theme::GlassFade::TICK_MS, None);
+            }
+        } else {
+            self.glass_fade = None;
+            self.palette = target;
+        }
+        self.invalidate();
     }
 
     fn toggle(&mut self) {
@@ -5351,6 +5396,9 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
         }
         WM_TIMER if wparam.0 == SURFACE_TIMER => {
             with_launcher(Launcher::surface_tick);
+        }
+        WM_TIMER if wparam.0 == GLASS_TIMER => {
+            with_launcher(Launcher::step_glass);
         }
         WM_TIMER if wparam.0 == CARET_TIMER => {
             with_launcher(|l| {

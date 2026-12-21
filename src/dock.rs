@@ -148,8 +148,13 @@ const CARD_ANIM_MS: u32 = 50;
 const CARD_ANIM_REDUCED_MS: u32 = 1000;
 /// Fires once when a held press on a swipeable card may reorder.
 const LIFT_TIMER: usize = 116;
+/// Steps a fade between glasses.
+const GLASS_TIMER: usize = 117;
+/// Reads beside the dock once a newly active window has settled.
+const STRIP_TIMER: usize = 118;
+const STRIP_MS: u32 = 250;
 /// The last timer ID handled by the dock's wndproc.
-const LAST_TIMER: usize = LIFT_TIMER;
+const LAST_TIMER: usize = STRIP_TIMER;
 const REFRESH_TIMER: usize = 101;
 /// WM_REFRESH's wParam when only other apps' windows changed.
 const REFRESH_WINDOWS: usize = 1;
@@ -639,6 +644,7 @@ struct State {
     palette: Palette,
     /// The palette before `behind` thickened its fill.
     base_palette: Palette,
+    glass_fade: Option<crate::theme::GlassFade>,
     /// What was last seen where the dock rests, which sets how thick its fill must be.
     behind: crate::theme::Behind,
     /// Which reading of the screen is the latest asked for, and where a
@@ -1154,6 +1160,7 @@ impl Dock {
             app_exits: Vec::new(),
             palette: Palette::new(true, true),
             base_palette: Palette::new(true, true),
+            glass_fade: None,
             behind: crate::theme::Behind::any(),
             behind_reader: Default::default(),
             backdrop: Backdrop::Acrylic,
@@ -2545,16 +2552,15 @@ impl State {
     }
 
     fn apply_material(&mut self, dark: bool, backdrop: Backdrop, tint: Option<Tint>) {
-        self.backdrop = backdrop;
-        self.tint = tint;
-        self.dark = dark;
-        let dark = crate::theme::wears_dark(dark, backdrop, tint, &self.behind);
         let key = crate::theme::MaterialKey::new(dark, backdrop, tint);
         if self.material == Some(key) {
-            self.palette = self.fitted_palette();
             return;
         }
         self.material = Some(key);
+        self.backdrop = backdrop;
+        self.tint = tint;
+        self.dark = dark;
+        self.glass_fade = None;
         self.base_palette = crate::theme::apply_backdrop(self.hwnd, dark, backdrop, true, tint);
         self.palette = self.fitted_palette();
         // Popups over the dock (flyouts, tooltips, window lists) wear the same color.
@@ -3565,7 +3571,56 @@ impl State {
 
     /// The palette with its fill thick enough for what is behind the dock.
     fn fitted_palette(&self) -> Palette {
-        crate::theme::fitted(&self.base_palette, &self.behind)
+        if crate::theme::wears_dusk(self.dark, self.backdrop, self.tint, &self.behind) {
+            crate::theme::fitted(&crate::theme::dusk(&self.base_palette), &self.behind)
+        } else {
+            crate::theme::fitted(&self.base_palette, &self.behind)
+        }
+    }
+
+    /// Fits the palette again, fading to it while the dock shows.
+    fn refit(&mut self) {
+        let target = self.fitted_palette();
+        let shown = unsafe { IsWindowVisible(self.hwnd).as_bool() };
+        if target == self.palette {
+            return;
+        }
+        if shown && self.animations_enabled {
+            self.glass_fade = Some(crate::theme::GlassFade::new(self.palette, target));
+            unsafe {
+                SetTimer(Some(self.hwnd), GLASS_TIMER, crate::theme::GlassFade::TICK_MS, None);
+            }
+        } else {
+            self.glass_fade = None;
+            self.palette = target;
+        }
+        self.repaint_surfaces();
+    }
+
+    fn step_glass(&mut self) {
+        let Some(fade) = &self.glass_fade else {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), GLASS_TIMER);
+            }
+            return;
+        };
+        let (palette, done) = fade.now();
+        self.palette = palette;
+        if done {
+            self.glass_fade = None;
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), GLASS_TIMER);
+            }
+        }
+        self.repaint_surfaces();
+    }
+
+    fn repaint_surfaces(&self) {
+        for hwnd in [self.hwnd, self.flyout, self.tip, self.windows] {
+            unsafe {
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+        }
     }
 
     /// Looks at where the dock rests while it is not there, so the fill can
@@ -3593,6 +3648,45 @@ impl State {
         self.behind_reader.read(rest, self.hwnd, WM_DOCK_BEHIND);
     }
 
+    /// While the dock shows, a reading of the screen would see the dock
+    /// itself, so it reads the strip beside it, toward the middle of the
+    /// screen: what is there usually runs on behind the dock.
+    fn read_strip(&mut self) {
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), STRIP_TIMER);
+        }
+        if crate::theme::contrast_mode() != "auto"
+            || !unsafe { IsWindowVisible(self.hwnd).as_bool() }
+            || self.slide_value() < 1.0
+        {
+            return;
+        }
+        let mut dock = RECT::default();
+        unsafe {
+            let _ = GetWindowRect(self.hwnd, &mut dock);
+        }
+        let gap = (8 * self.dpi / 96) as i32;
+        let (width, height) = (dock.right - dock.left, dock.bottom - dock.top);
+        let strip = match self.edge {
+            logic::Edge::Bottom => RECT {
+                top: dock.top - gap - height,
+                bottom: dock.top - gap,
+                ..dock
+            },
+            logic::Edge::Left => RECT {
+                left: dock.right + gap,
+                right: dock.right + gap + width,
+                ..dock
+            },
+            logic::Edge::Right => RECT {
+                left: dock.left - gap - width,
+                right: dock.left - gap,
+                ..dock
+            },
+        };
+        self.behind_reader.read(strip, self.hwnd, WM_DOCK_BEHIND);
+    }
+
     /// Fits the fill to the latest reading of the screen behind the dock.
     fn take_behind(&mut self) {
         let Some(behind) = self.behind_reader.take() else {
@@ -3600,10 +3694,7 @@ impl State {
         };
         crate::util::perf::event("sample_behind");
         self.behind = behind;
-        self.apply_material(self.dark, self.backdrop, self.tint);
-        unsafe {
-            let _ = InvalidateRect(Some(self.hwnd), None, false);
-        }
+        self.refit();
     }
 
     fn place(&mut self) {
@@ -5263,6 +5354,16 @@ unsafe extern "system" fn window_event(
     if event == EVENT_SYSTEM_FOREGROUND {
         remember_foreground(hwnd);
         track_foreground();
+        let mut pid = 0;
+        unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+        if pid != 0 && pid != std::process::id() {
+            EVENT_TARGET.with(|target| unsafe {
+                let target = target.get();
+                if !target.is_invalid() {
+                    SetTimer(Some(target), STRIP_TIMER, STRIP_MS, None);
+                }
+            });
+        }
     } else {
         if !matches!(
             event,
@@ -5440,6 +5541,14 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
                 }
                 WM_TIMER if wp.0 == POLL_TIMER => {
                     s.poll((*pointer).modal.get() > 0);
+                    return LRESULT(0);
+                }
+                WM_TIMER if wp.0 == STRIP_TIMER => {
+                    s.read_strip();
+                    return LRESULT(0);
+                }
+                WM_TIMER if wp.0 == GLASS_TIMER => {
+                    s.step_glass();
                     return LRESULT(0);
                 }
                 WM_DOCK_WAKE => {
