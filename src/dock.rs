@@ -168,6 +168,8 @@ const STRIP_DESKTOP_MS: u32 = 300;
 /// since a tab switch or a scrolled page changes it without moving anything.
 const LEAK_TIMER: usize = STRIP_TIMER + 1;
 const LEAK_POLL_MS: u32 = 500;
+/// The slowest the leak poll gets while what covers the edge holds still.
+const LEAK_POLL_MAX_MS: u32 = 2000;
 const DESKTOP_GLASS_TIMER: usize = LEAK_TIMER + 1;
 const LAST_TIMER: usize = DESKTOP_GLASS_TIMER;
 const REFRESH_TIMER: usize = 101;
@@ -672,6 +674,8 @@ struct State {
     /// reading lands when the thread that takes it is done.
     behind_reader: crate::theme::BehindReader,
     leak_poll: bool,
+    /// The leak poll's current interval: it slows while the light holds.
+    leak_poll_ms: u32,
     desktop_glass_pending: bool,
     deferred_material: Option<(bool, Backdrop, Option<Tint>)>,
     glass_paused: bool,
@@ -1194,6 +1198,7 @@ impl Dock {
             behind: crate::theme::Behind::any(),
             behind_reader: Default::default(),
             leak_poll: false,
+            leak_poll_ms: LEAK_POLL_MS,
             desktop_glass_pending: false,
             deferred_material: None,
             glass_paused: false,
@@ -3904,6 +3909,7 @@ impl State {
         if self.leak_poll == poll {
             return;
         }
+        self.leak_poll_ms = LEAK_POLL_MS;
         self.leak_poll = unsafe {
             if poll {
                 SetTimer(Some(self.hwnd), LEAK_TIMER, LEAK_POLL_MS, None) != 0
@@ -3912,6 +3918,26 @@ impl State {
                 false
             }
         };
+    }
+
+    /// Polls again soon after the light changed, and ever more slowly,
+    /// down to `LEAK_POLL_MAX_MS`, while it holds: a window that sits still
+    /// near the dock costs a screen read every two seconds, not two a second.
+    fn pace_leak_poll(&mut self, changed: bool) {
+        if !self.leak_poll {
+            return;
+        }
+        let next = if changed {
+            LEAK_POLL_MS
+        } else {
+            (self.leak_poll_ms * 2).min(LEAK_POLL_MAX_MS)
+        };
+        if next != self.leak_poll_ms {
+            self.leak_poll_ms = next;
+            unsafe {
+                SetTimer(Some(self.hwnd), LEAK_TIMER, next, None);
+            }
+        }
     }
 
     fn desktop_glass_changed(&mut self) {
@@ -4058,7 +4084,9 @@ impl State {
         let leak_changed = edge.is_some_and(|light| {
             self.set_leak_poll(light.covered && GLASS_BOUNDS.get().is_some_and(|bounds| bounds.band.is_some()));
             let old = std::mem::replace(&mut self.leak_read, light.leak);
-            old != light.leak
+            let changed = old != light.leak;
+            self.pace_leak_poll(changed);
+            changed
         });
         if backdrop_changed || leak_changed || self.glass_paused && edge.is_some() {
             self.refit(backdrop_changed);
