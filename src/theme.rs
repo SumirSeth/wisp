@@ -270,7 +270,7 @@ pub struct GlassFade {
 }
 
 impl GlassFade {
-    const MS: f32 = 320.0;
+    const MS: f32 = 288.0;
     /// How often a fading surface repaints.
     pub const TICK_MS: u32 = 15;
 
