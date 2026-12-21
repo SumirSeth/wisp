@@ -289,7 +289,7 @@ impl Leak {
     /// a sixth of `REACH` deep.
     pub const DEPTH: usize = 6;
     /// How far past the dock's edge light still reaches it, in pixels at 96 DPI.
-    pub const REACH: i32 = 72;
+    pub const REACH: i32 = 120;
 
     /// The leak from rows of screen pixels, `0x00RRGGBB`, one per stretch,
     /// nearest the dock first. Light further off reaches the dock weaker.
@@ -305,6 +305,26 @@ impl Leak {
                     *stretch = [color.r, color.g, color.b, strength];
                 }
             }
+        }
+        leak
+    }
+
+    /// Whether `other` differs enough to fade to: content scrolling past
+    /// the edge changes the light a little all the time.
+    pub fn differs(&self, other: &Leak) -> bool {
+        const NOTICE: f32 = 0.08;
+        self.0.iter().zip(other.0).any(|(a, b)| {
+            let strength = (a[3] - b[3]).abs();
+            let color = (0..3).map(|i| (a[i] - b[i]).abs()).fold(0.0, f32::max) * a[3].max(b[3]);
+            strength > NOTICE || color > NOTICE
+        })
+    }
+
+    /// This leak with every strength times `by`.
+    pub fn scaled(&self, by: f32) -> Leak {
+        let mut leak = *self;
+        for stretch in &mut leak.0 {
+            stretch[3] *= by;
         }
         leak
     }
@@ -378,31 +398,24 @@ pub fn contrast_mode() -> &'static str {
 }
 
 /// Whether a light surface wears the dusk glass over `behind`.
-pub fn wears_dusk(
-    dark: bool,
-    backdrop: crate::config::Backdrop,
-    tint: Option<Tint>,
-    light: &Palette,
-    behind: &Behind,
-) -> bool {
+pub fn wears_dusk(dark: bool, backdrop: crate::config::Backdrop, tint: Option<Tint>, behind: &Behind) -> bool {
     !dark
         && tint.is_none()
         && backdrop != crate::config::Backdrop::Solid
         && transparency_available()
         && contrast_mode() == "auto"
-        && dusk_suits(light, behind)
+        && dusk_suits(behind)
 }
 
-/// Whether the dusk glass keeps more of `behind` showing than the light one:
-/// each needs some fill for its text to read, and the glass needing less wins.
-/// A white layer lifts a dark or deep backdrop like fog, while a dim one keeps
-/// its depth, as tinted glass does. The light glass is kept unless dusk needs
-/// clearly less, so a backdrop between the two does not flip back and forth.
-fn dusk_suits(light: &Palette, behind: &Behind) -> bool {
-    const KEEP_THEME: f32 = 0.08;
-    let text = text_contrast(transparency());
-    let need = |palette: &Palette| behind.floor(|rgb| fill_floor(palette, rgba(rgb, 1.0), text)).0;
-    need(&dusk(light)) + KEEP_THEME < need(light)
+/// Whether the dusk glass suits `behind` better than the light one.
+fn dusk_suits(behind: &Behind) -> bool {
+    // Light glass over a darker backdrop fogs it: the text may still read,
+    // but the glass turns a milky tint of what is behind. So dusk is worn
+    // where most of the backdrop, `MOST`, sits below a mid tone; the fill
+    // is then fitted to the backdrop's brightest parts as usual.
+    const MOST: f32 = 0.6;
+    const MID_TONE: f32 = 0.3;
+    behind.share(MOST, |rgb| luminance(rgba(rgb, 1.0))).0 < MID_TONE
 }
 
 /// The light theme's glass for dark backdrops: a smoky grey with light text,
@@ -522,10 +535,17 @@ impl Behind {
     /// The least fill that suits `SHARE` of the backdrop, given the fill
     /// each color needs, and the color that decided it.
     fn floor(&self, need: impl Fn(u32) -> f32) -> (f32, Option<u32>) {
+        self.share(Self::SHARE, need)
+    }
+
+    /// The value of `of` that `share` of the backdrop stays at or under,
+    /// and the color it belongs to.
+    fn share(&self, share: f32, of: impl Fn(u32) -> f32) -> (f32, Option<u32>) {
+        let need = of;
         let mut needs: Vec<(f32, u32, u32)> = self.0.iter().map(|&(rgb, count)| (need(rgb), count, rgb)).collect();
         needs.sort_by(|a, b| a.0.total_cmp(&b.0));
         let total: u32 = needs.iter().map(|&(_, count, _)| count).sum();
-        let enough = (total as f32 * Self::SHARE).ceil() as u32;
+        let enough = (total as f32 * share).ceil() as u32;
         let mut seen = 0;
         for (fill, count, rgb) in needs {
             seen += count;
@@ -1446,15 +1466,14 @@ mod tests {
 
     #[test]
     fn light_mode_wears_dusk_where_its_white_would_fog_the_backdrop() {
-        let light = Palette::new(false, true);
         for deep in [0x0D1117, 0x1E3A8A, 0x2F6FD6] {
-            assert!(dusk_suits(&light, &Behind::of([deep])), "{deep:06X}");
+            assert!(dusk_suits(&Behind::of([deep])), "{deep:06X}");
         }
         for pale in [0xFFFFFF, 0xB9D3F0, 0x8FC6C8] {
-            assert!(!dusk_suits(&light, &Behind::of([pale])), "{pale:06X}");
+            assert!(!dusk_suits(&Behind::of([pale])), "{pale:06X}");
         }
         // Black and white alike stays with the theme.
-        assert!(!dusk_suits(&light, &Behind::any()));
+        assert!(!dusk_suits(&Behind::any()));
     }
 
     #[test]

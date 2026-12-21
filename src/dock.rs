@@ -3610,26 +3610,29 @@ impl State {
 
     /// The palette with its fill thick enough for what is behind the dock.
     fn fitted_palette(&self) -> Palette {
-        if crate::theme::wears_dusk(self.dark, self.backdrop, self.tint, &self.base_palette, &self.behind) {
+        if crate::theme::wears_dusk(self.dark, self.backdrop, self.tint, &self.behind) {
             crate::theme::fitted(&crate::theme::dusk(&self.base_palette), &self.behind)
         } else {
             crate::theme::fitted(&self.base_palette, &self.behind)
         }
     }
 
-    /// Light glass shows the light of a bright window just past its edge;
-    /// dusk and dark glass, under light text, do not.
+    /// The light of a bright window just past the dock's edge. Dusk and
+    /// dark glass, under light text, show it at two thirds strength so the text
+    /// keeps its contrast.
     fn fitted_leak(&self) -> crate::theme::Leak {
-        let light_glass = !self.dark
-            && self.tint.is_none()
+        let glass = self.tint.is_none()
             && self.backdrop != crate::config::Backdrop::Solid
             && crate::theme::transparency_available()
-            && crate::theme::contrast_mode() == "auto"
-            && !crate::theme::wears_dusk(self.dark, self.backdrop, self.tint, &self.base_palette, &self.behind);
-        if light_glass {
-            self.leak_read
+            && crate::theme::contrast_mode() == "auto";
+        if !glass {
+            return crate::theme::Leak::default();
+        }
+        let light_text = self.dark || crate::theme::wears_dusk(self.dark, self.backdrop, self.tint, &self.behind);
+        if light_text {
+            self.leak_read.scaled(0.65)
         } else {
-            crate::theme::Leak::default()
+            self.leak_read
         }
     }
 
@@ -3776,7 +3779,7 @@ impl State {
         };
         crate::util::perf::event("sample_behind");
         self.behind = behind;
-        if let Some(leak) = edge {
+        if let Some(leak) = edge.filter(|leak| leak.differs(&self.leak_read)) {
             self.leak_read = leak;
         }
         self.refit();
@@ -5577,7 +5580,7 @@ fn strip_ring(dock: RECT, screen: RECT, dpi: u32) -> Vec<RECT> {
 
 thread_local! {
     /// Windows near the dock, so a move away from it counts too.
-    static NEAR_DOCK: RefCell<Vec<isize>> = const { RefCell::new(Vec::new()) };
+    static NEAR_DOCK: RefCell<Vec<(isize, RECT)>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Whether `window` comes close enough to `dock` to show in its blur.
@@ -5592,7 +5595,7 @@ fn near_dock(window: RECT, dock: RECT) -> bool {
 /// follows even when the first one takes them away.
 fn note_near_dock(dock: RECT) {
     unsafe extern "system" fn each(hwnd: HWND, lp: LPARAM) -> windows::core::BOOL {
-        let (dock, near) = unsafe { &mut *(lp.0 as *mut (RECT, Vec<isize>)) };
+        let (dock, near) = unsafe { &mut *(lp.0 as *mut (RECT, Vec<(isize, RECT)>)) };
         let mut rect = RECT::default();
         let mut pid = 0;
         unsafe {
@@ -5602,7 +5605,7 @@ fn note_near_dock(dock: RECT) {
                 && GetWindowRect(hwnd, &mut rect).is_ok()
                 && near_dock(rect, *dock)
             {
-                near.push(hwnd.0 as isize);
+                near.push((hwnd.0 as isize, rect));
             }
         }
         windows::core::BOOL(1)
@@ -5636,15 +5639,25 @@ unsafe extern "system" fn nearby_moved(_: HWINEVENTHOOK, _: u32, hwnd: HWND, obj
     }
     let id = hwnd.0 as isize;
     let near = near_dock(window, dock);
-    let was_near = NEAR_DOCK.with(|known| {
+    // Some apps report moves that change nothing; only a real change of
+    // place or size near the dock can change what shows behind it.
+    let (was_near, moved) = NEAR_DOCK.with(|known| {
         let mut known = known.borrow_mut();
-        let was = known.contains(&id);
-        if near && !was {
-            known.push(id);
+        match known.iter_mut().find(|(known, _)| *known == id) {
+            Some((_, rect)) => {
+                let moved = *rect != window;
+                *rect = window;
+                (true, moved)
+            }
+            None => {
+                if near {
+                    known.push((id, window));
+                }
+                (false, true)
+            }
         }
-        was
     });
-    if near || was_near {
+    if (near || was_near) && moved {
         schedule_strip();
     }
 }
@@ -6791,7 +6804,7 @@ mod tests {
             bottom: 1070,
         };
         let band = edge_band(dock, screen, logic::Edge::Bottom, 96).unwrap();
-        assert_eq!((band.rect.top, band.rect.bottom, band.near_first), (926, 998, false));
+        assert_eq!((band.rect.top, band.rect.bottom, band.near_first), (878, 998, false));
         let side = RECT {
             left: 0,
             top: 300,
@@ -6799,7 +6812,7 @@ mod tests {
             bottom: 800,
         };
         let band = edge_band(side, screen, logic::Edge::Left, 96).unwrap();
-        assert_eq!((band.rect.left, band.rect.right, band.near_first), (72, 144, true));
+        assert_eq!((band.rect.left, band.rect.right, band.near_first), (72, 192, true));
         let off = RECT {
             left: 0,
             top: 0,
