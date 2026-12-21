@@ -522,14 +522,14 @@ pub fn follow_dock_glass(hwnd: windows::Win32::Foundation::HWND, msg: u32) {
 
 /// Whether the dusk glass suits `behind` better than the light one.
 fn dusk_suits(behind: &Behind, was_dusk: bool) -> bool {
-    // Light glass over a darker backdrop fogs it: the text may still read,
+    // Light glass over a dark backdrop fogs it: the text may still read,
     // but the glass turns a milky tint of what is behind. So dusk is worn
-    // where most of the backdrop, `MOST`, sits below a mid tone; the fill
-    // is then fitted to the backdrop's brightest parts as usual. A backdrop
-    // near the line keeps the glass it has, so it does not flip back and forth.
+    // only where most of the backdrop, `MOST`, is dark, such as near black
+    // or navy; mid tones keep the light glass. A backdrop near the line
+    // keeps the glass it has, so it does not flip back and forth.
     const MOST: f32 = 0.6;
-    let mid_tone = if was_dusk { 0.36 } else { 0.3 };
-    behind.share(MOST, |rgb| luminance(rgba(rgb, 1.0))).0 < mid_tone
+    let dark = if was_dusk { 0.13 } else { 0.1 };
+    behind.share(MOST, |rgb| luminance(rgba(rgb, 1.0))).0 < dark
 }
 
 /// The light theme's glass for dark backdrops: a smoky grey with light text,
@@ -1882,16 +1882,17 @@ mod tests {
 
     #[test]
     fn light_mode_wears_dusk_where_its_white_would_fog_the_backdrop() {
-        for deep in [0x0D1117, 0x1E3A8A, 0x2F6FD6] {
+        for deep in [0x0D1117, 0x1E3A8A, 0x1B2B4D] {
             assert!(dusk_suits(&Behind::of([deep]), false), "{deep:06X}");
         }
-        for pale in [0xFFFFFF, 0xB9D3F0, 0x8FC6C8] {
+        // Mid tones, such as a bright blue, keep the light glass.
+        for pale in [0xFFFFFF, 0xB9D3F0, 0x8FC6C8, 0x2F6FD6] {
             assert!(!dusk_suits(&Behind::of([pale]), false), "{pale:06X}");
         }
         // Black and white alike stays with the theme.
         assert!(!dusk_suits(&Behind::any(), false));
         // A backdrop near the line keeps whichever glass it has.
-        let between = Behind::of([0x9C9C9C]);
+        let between = Behind::of([0x5E5E5E]);
         assert!(dusk_suits(&between, true));
         assert!(!dusk_suits(&between, false));
     }
