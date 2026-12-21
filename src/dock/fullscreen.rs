@@ -174,6 +174,7 @@ unsafe extern "system" fn foreground_moved(
     if object != OBJID_WINDOW.0 || child != 0 || hwnd != unsafe { GetForegroundWindow() } {
         return;
     }
+    super::schedule_strip();
     let target = EVENT_TARGET.with(Cell::get);
     if target.is_invalid() {
         return;

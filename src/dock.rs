@@ -152,7 +152,14 @@ const LIFT_TIMER: usize = 116;
 const GLASS_TIMER: usize = 117;
 /// Reads beside the dock once a newly active window has settled.
 const STRIP_TIMER: usize = 118;
-const STRIP_MS: u32 = 250;
+/// How long the screen must settle before the strip is read.
+const STRIP_MS: u32 = 120;
+/// A steady stream of changes, such as a dragged window, still gets a
+/// reading this often.
+const STRIP_MOST: Duration = Duration::from_millis(400);
+/// A second reading follows each first one, after window and desktop
+/// animations Windows plays on its own have ended.
+const STRIP_AGAIN_MS: u32 = 350;
 /// The last timer ID handled by the dock's wndproc.
 const LAST_TIMER: usize = STRIP_TIMER;
 const REFRESH_TIMER: usize = 101;
@@ -1412,6 +1419,8 @@ impl Dock {
         for (first, last) in [
             (EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE),
             (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
+            // Minimizing and restoring changes what shows beside the dock.
+            (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
             // Windows on other desktops are cloaked, so switching desktops changes the apps.
             (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED),
         ] {
@@ -3655,9 +3664,17 @@ impl State {
         unsafe {
             let _ = KillTimer(Some(self.hwnd), STRIP_TIMER);
         }
+        STRIP_SINCE.with(|cell| cell.set(None));
+        if !STRIP_AGAIN.with(|cell| cell.replace(true)) {
+            unsafe {
+                SetTimer(Some(self.hwnd), STRIP_TIMER, STRIP_AGAIN_MS, None);
+            }
+        } else {
+            STRIP_AGAIN.with(|cell| cell.set(false));
+        }
         if crate::theme::contrast_mode() != "auto"
             || !unsafe { IsWindowVisible(self.hwnd).as_bool() }
-            || self.slide_value() < 1.0
+            || self.slide_value() > 0.0
         {
             return;
         }
@@ -5345,6 +5362,10 @@ unsafe extern "system" fn window_event(
     _: u32,
 ) {
     forward_flyout_menu_event(event, hwnd, object, child);
+    if matches!(event, EVENT_SYSTEM_MINIMIZESTART | EVENT_SYSTEM_MINIMIZEEND) {
+        schedule_strip();
+        return;
+    }
     // IsWindow cannot distinguish a new window that reused a destroyed HWND.
     RECENT_FOREGROUND.with(|recent| {
         recent
@@ -5356,13 +5377,10 @@ unsafe extern "system" fn window_event(
         track_foreground();
         let mut pid = 0;
         unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
-        if pid != 0 && pid != std::process::id() {
-            EVENT_TARGET.with(|target| unsafe {
-                let target = target.get();
-                if !target.is_invalid() {
-                    SetTimer(Some(target), STRIP_TIMER, STRIP_MS, None);
-                }
-            });
+        // An empty desktop leaves no window in front, which changes what
+        // shows beside the dock all the same.
+        if pid != std::process::id() {
+            schedule_strip();
         }
     } else {
         if !matches!(
@@ -5396,12 +5414,38 @@ unsafe extern "system" fn window_event(
             });
         }
     }
+    schedule_strip();
     EVENT_TARGET.with(|target| unsafe {
         let hwnd = target.get();
         if !hwnd.is_invalid() {
             let _ = PostMessageW(Some(hwnd), WM_REFRESH, WPARAM(REFRESH_WINDOWS), LPARAM(0));
         }
     });
+}
+
+thread_local! {
+    /// When the wait for the screen to settle began.
+    static STRIP_SINCE: Cell<Option<Instant>> = const { Cell::new(None) };
+    /// Whether the pending reading is the second after a change.
+    static STRIP_AGAIN: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Reads beside the dock once the screen settles: each change restarts the
+/// wait, up to `STRIP_MOST`. The reading itself skips a hidden dock.
+fn schedule_strip() {
+    let target = EVENT_TARGET.with(Cell::get);
+    if target.is_invalid() {
+        return;
+    }
+    STRIP_AGAIN.with(|cell| cell.set(false));
+    let now = Instant::now();
+    let since = STRIP_SINCE.with(|cell| *cell.get().get_or_insert(now));
+    STRIP_SINCE.with(|cell| cell.set(Some(since)));
+    if now.duration_since(since) < STRIP_MOST {
+        unsafe {
+            SetTimer(Some(target), STRIP_TIMER, STRIP_MS, None);
+        }
+    }
 }
 
 /// Records the window that generated the event, even if focus moved again.
