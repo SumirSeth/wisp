@@ -178,6 +178,8 @@ struct Reading {
 pub struct EdgeBand {
     pub rect: windows::Win32::Foundation::RECT,
     pub vertical: bool,
+    /// Whether the band's first pixels, top or left, lie nearest the dock.
+    pub near_first: bool,
 }
 
 impl BehindReader {
@@ -210,12 +212,29 @@ impl BehindReader {
                 return;
             }
             let edge = edge.and_then(|band| {
+                let (stretches, depth) = (LEAK_STRETCHES as i32, Leak::DEPTH as i32);
                 let (w, h) = if band.vertical {
-                    (1, LEAK_STRETCHES as i32)
+                    (depth, stretches)
                 } else {
-                    (LEAK_STRETCHES as i32, 1)
+                    (stretches, depth)
                 };
-                grab_screen(band.rect, w, h).map(|row| Leak::of(&row))
+                let pixels = grab_screen(band.rect, w, h)?;
+                // Steps away from the dock, nearest first, each a row of stretches.
+                let steps: Vec<Vec<u32>> = (0..depth)
+                    .map(|step| {
+                        let at = if band.near_first { step } else { depth - 1 - step };
+                        (0..stretches)
+                            .map(|i| {
+                                pixels[if band.vertical {
+                                    i * depth + at
+                                } else {
+                                    at * stretches + i
+                                } as usize]
+                            })
+                            .collect()
+                    })
+                    .collect();
+                Some(Leak::of(&steps))
             });
             let behind = Behind(colors);
             let mut slot = ready.lock().unwrap_or_else(|e| e.into_inner());
@@ -262,17 +281,30 @@ pub struct Leak(pub [[f32; 4]; LEAK_STRETCHES]);
 
 impl Leak {
     /// How strongly the brightest light covers the glass at its edge.
-    const MOST: f32 = 0.5;
+    const MOST: f32 = 0.6;
     /// How much of the light is left at the far side of the dock.
     const FAR: f32 = 0.18;
 
-    /// The leak from a row of screen pixels, `0x00RRGGBB`, one per stretch.
-    pub fn of(row: &[u32]) -> Self {
+    /// How many steps away from the dock the light is read, each one
+    /// a sixth of `REACH` deep.
+    pub const DEPTH: usize = 6;
+    /// How far past the dock's edge light still reaches it, in pixels at 96 DPI.
+    pub const REACH: i32 = 72;
+
+    /// The leak from rows of screen pixels, `0x00RRGGBB`, one per stretch,
+    /// nearest the dock first. Light further off reaches the dock weaker.
+    pub fn of(steps: &[Vec<u32>]) -> Self {
         let mut leak = Self::default();
-        for (stretch, &pixel) in leak.0.iter_mut().zip(row) {
-            let color = rgba(pixel & 0xFF_FFFF, 1.0);
-            let t = ((luminance(color) - 0.45) / 0.4).clamp(0.0, 1.0);
-            *stretch = [color.r, color.g, color.b, t * t * (3.0 - 2.0 * t) * Self::MOST];
+        for (step, row) in steps.iter().enumerate() {
+            let falloff = 1.0 - 0.45 * step as f32 / (Self::DEPTH - 1) as f32;
+            for (stretch, &pixel) in leak.0.iter_mut().zip(row) {
+                let color = rgba(pixel & 0xFF_FFFF, 1.0);
+                let t = ((luminance(color) - 0.45) / 0.4).clamp(0.0, 1.0);
+                let strength = t * t * (3.0 - 2.0 * t) * Self::MOST * falloff;
+                if strength > stretch[3] {
+                    *stretch = [color.r, color.g, color.b, strength];
+                }
+            }
         }
         leak
     }
@@ -1054,7 +1086,16 @@ fn composition_accent(hwnd: windows::Win32::Foundation::HWND, accent: Accent, pa
 /// briefly changing the blur's flags does, without a visible flash.
 pub fn refresh_blur(hwnd: windows::Win32::Foundation::HWND, backdrop: crate::config::Backdrop, palette: &Palette) {
     if backdrop != crate::config::Backdrop::Solid && transparency_available() {
-        set_accent(hwnd, Accent::Blur, palette, &[2, 0]);
+        // The flag shows the tint over the blur; a clear tint keeps a frame
+        // composed between the two calls looking the same.
+        let clear = Palette {
+            acrylic_tint: D2D1_COLOR_F {
+                a: 0.0,
+                ..palette.acrylic_tint
+            },
+            ..*palette
+        };
+        set_accent(hwnd, Accent::Blur, &clear, &[2, 0]);
     }
 }
 
@@ -1377,10 +1418,20 @@ mod tests {
     fn only_bright_things_leak_and_a_leak_fades_in_without_changing_color() {
         let mut row = [0x1E3A8A; LEAK_STRETCHES];
         row[0] = 0xFFFFFF;
-        let leak = Leak::of(&row);
+        let leak = Leak::of(&[row.to_vec()]);
         assert_eq!(leak.0[0], [1.0, 1.0, 1.0, Leak::MOST]);
         assert!(leak.0[1..].iter().all(|stretch| stretch[3] == 0.0));
-        assert!(Leak::of(&[0x1E3A8A; LEAK_STRETCHES]).is_none());
+        assert!(Leak::of(&[vec![0x1E3A8A; LEAK_STRETCHES]]).is_none());
+        // Light further off reaches the dock weaker, and the nearest wins.
+        let far = Leak::of(&[
+            vec![0x1E3A8A; LEAK_STRETCHES],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            row.to_vec(),
+        ]);
+        assert!((far.0[0][3] - Leak::MOST * 0.55).abs() < 1e-6);
         let half = <Leak as Blend>::between(&Leak::default(), &leak, 0.5);
         assert_eq!(half.0[0], [1.0, 1.0, 1.0, Leak::MOST / 2.0]);
         // Strongest at the edge it comes from, a little left at the far side.

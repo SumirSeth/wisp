@@ -3714,17 +3714,21 @@ impl State {
             let _ = KillTimer(Some(self.hwnd), STRIP_TIMER);
         }
         STRIP_SINCE.with(|cell| cell.set(None));
-        if !STRIP_AGAIN.with(|cell| cell.replace(true)) {
+        let settled = STRIP_AGAIN.with(|cell| cell.replace(true));
+        if !settled {
             unsafe {
                 SetTimer(Some(self.hwnd), STRIP_TIMER, STRIP_AGAIN_MS, None);
             }
         } else {
             STRIP_AGAIN.with(|cell| cell.set(false));
         }
-        // Windows can keep a stale image of a window that moved past the
-        // dock's edge in its blur, so the blur is redone once things settle.
         if unsafe { IsWindowVisible(self.hwnd).as_bool() } {
-            crate::theme::refresh_blur(self.hwnd, self.backdrop, &self.palette);
+            // Windows can keep a stale image of a window that moved past the
+            // dock's edge in its blur. Redoing it once things have settled,
+            // and not on every reading, keeps it from flickering.
+            if settled {
+                crate::theme::refresh_blur(self.hwnd, self.backdrop, &self.palette);
+            }
             let mut dock = RECT::default();
             unsafe {
                 let _ = GetWindowRect(self.hwnd, &mut dock);
@@ -5491,14 +5495,15 @@ unsafe extern "system" fn window_event(
 /// past its inner side, within `screen`.
 fn edge_band(dock: RECT, screen: RECT, edge: logic::Edge, dpi: u32) -> Option<crate::theme::EdgeBand> {
     let gap = (2 * dpi / 96) as i32;
-    let reach = (20 * dpi / 96) as i32;
-    let (rect, vertical) = match edge {
+    let reach = crate::theme::Leak::REACH * dpi as i32 / 96;
+    let (rect, vertical, near_first) = match edge {
         logic::Edge::Bottom => (
             RECT {
                 top: dock.top - gap - reach,
                 bottom: dock.top - gap,
                 ..dock
             },
+            false,
             false,
         ),
         logic::Edge::Left => (
@@ -5508,6 +5513,7 @@ fn edge_band(dock: RECT, screen: RECT, edge: logic::Edge, dpi: u32) -> Option<cr
                 ..dock
             },
             true,
+            true,
         ),
         logic::Edge::Right => (
             RECT {
@@ -5516,6 +5522,7 @@ fn edge_band(dock: RECT, screen: RECT, edge: logic::Edge, dpi: u32) -> Option<cr
                 ..dock
             },
             true,
+            false,
         ),
     };
     let rect = RECT {
@@ -5524,7 +5531,11 @@ fn edge_band(dock: RECT, screen: RECT, edge: logic::Edge, dpi: u32) -> Option<cr
         right: rect.right.min(screen.right),
         bottom: rect.bottom.min(screen.bottom),
     };
-    (rect.right > rect.left && rect.bottom > rect.top).then_some(crate::theme::EdgeBand { rect, vertical })
+    (rect.right > rect.left && rect.bottom > rect.top).then_some(crate::theme::EdgeBand {
+        rect,
+        vertical,
+        near_first,
+    })
 }
 
 /// The thin ring just around `dock`, within `screen`, as up to four strips.
@@ -6780,7 +6791,7 @@ mod tests {
             bottom: 1070,
         };
         let band = edge_band(dock, screen, logic::Edge::Bottom, 96).unwrap();
-        assert_eq!((band.rect.top, band.rect.bottom, band.vertical), (978, 998, false));
+        assert_eq!((band.rect.top, band.rect.bottom, band.near_first), (926, 998, false));
         let side = RECT {
             left: 0,
             top: 300,
@@ -6788,7 +6799,7 @@ mod tests {
             bottom: 800,
         };
         let band = edge_band(side, screen, logic::Edge::Left, 96).unwrap();
-        assert_eq!((band.rect.left, band.rect.right, band.vertical), (72, 92, true));
+        assert_eq!((band.rect.left, band.rect.right, band.near_first), (72, 144, true));
         let off = RECT {
             left: 0,
             top: 0,
