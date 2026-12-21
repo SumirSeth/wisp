@@ -835,9 +835,10 @@ fn edge_windows(band: RECT, windows: &mut Vec<RECT>) {
                 return BOOL(0);
             }
             if pid == std::process::id()
-                || ["Progman", "WorkerW"]
+                || ["Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"]
                     .iter()
                     .any(|name| name.encode_utf16().eq(class[..len].iter().copied()))
+                || !casts_light(hwnd)
             {
                 return BOOL(1);
             }
@@ -869,6 +870,30 @@ fn edge_windows(band: RECT, windows: &mut Vec<RECT>) {
     unsafe {
         let _ = EnumWindows(Some(visit), LPARAM(&raw mut found as isize));
     }
+}
+
+/// Whether a window shows anything of its own. Overlays such as NVIDIA's
+/// cover the whole screen while fully clear, and tool windows (glow frames,
+/// tooltips, popups) come and go around real windows: counting them would
+/// light the dock from whatever lies beneath them, wherever it is.
+fn casts_light(hwnd: HWND) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::*;
+    unsafe {
+        let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        if ex & (WS_EX_TOOLWINDOW.0 | WS_EX_TRANSPARENT.0) != 0 {
+            return false;
+        }
+        if ex & WS_EX_LAYERED.0 != 0 {
+            let (mut alpha, mut flags) = (255u8, LAYERED_WINDOW_ATTRIBUTES_FLAGS(0));
+            if GetLayeredWindowAttributes(hwnd, None, Some(&mut alpha), Some(&mut flags)).is_ok()
+                && flags.contains(LWA_ALPHA)
+                && alpha < 16
+            {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// Splits the union of the window frames into disjoint strips, so overlapping
