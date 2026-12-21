@@ -22,9 +22,8 @@ impl State {
     pub(super) fn start_slide(&mut self, to: f32) {
         if to > 0.5 {
             self.hide_windows();
-            self.behind_reader.cancel();
         }
-        self.stop_glass_reads();
+        self.pause_glass();
         crate::util::perf::event("slide_begin");
         if !self.animations_enabled {
             self.slide = None;

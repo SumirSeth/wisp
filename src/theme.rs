@@ -260,9 +260,16 @@ impl BehindReader {
             work.busy = true;
             drop(work);
 
+            let obsolete = || {
+                let work = lock.lock().unwrap_or_else(|e| e.into_inner());
+                work.stopped || work.asked != request.asked
+            };
             let by_size = request.rects.len() > 1;
             let mut colors = Vec::new();
             for rect in request.rects {
+                if obsolete() {
+                    break;
+                }
                 let read = if by_size {
                     sample_by_size(rect)
                 } else {
@@ -272,7 +279,7 @@ impl BehindReader {
                     colors.extend(read);
                 }
             }
-            let edge = request.edge.and_then(read_edge);
+            let edge = request.edge.filter(|_| !obsolete()).and_then(read_edge);
 
             work = lock.lock().unwrap_or_else(|e| e.into_inner());
             work.busy = false;
@@ -990,6 +997,7 @@ fn grab_screen(rect: windows::Win32::Foundation::RECT, w: i32, h: i32) -> Option
             .and_then(|bitmap| {
                 let old = SelectObject(memory, bitmap.into());
                 SetStretchBltMode(memory, HALFTONE);
+                crate::util::perf::background_event("stretch_blt");
                 let copied = StretchBlt(
                     memory,
                     0,
@@ -1492,6 +1500,7 @@ fn set_accent(hwnd: windows::Win32::Foundation::HWND, accent: Accent, palette: &
         let Ok(module) = GetModuleHandleW(w!("user32.dll")) else {
             return false;
         };
+        let _span = crate::util::perf::Span::new("composition_accent");
         let Some(proc) = GetProcAddress(module, s!("SetWindowCompositionAttribute")) else {
             return false;
         };
@@ -1762,6 +1771,7 @@ fn rim(
         let stops = rt
             .CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
             .ok()?;
+        crate::util::perf::event("rim_brush_create");
         rt.CreateLinearGradientBrush(&D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES::default(), None, &stops)
             .ok()
     }

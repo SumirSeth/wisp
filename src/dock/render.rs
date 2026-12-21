@@ -1414,6 +1414,7 @@ impl Renderer {
                 height: client.bottom.max(1) as u32,
             };
             if self.target.is_none() {
+                crate::util::perf::event("dock_target_create");
                 let rt = self.shared.factory.CreateHwndRenderTarget(
                     &D2D1_RENDER_TARGET_PROPERTIES {
                         r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
@@ -2041,6 +2042,7 @@ fn leak_bitmap(
     let data = pixels.as_ptr().cast();
     unsafe {
         if let Some(bitmap) = cached {
+            crate::util::perf::event("leak_bitmap_update");
             bitmap.CopyFromMemory(None, data, pitch)?;
             return Ok(bitmap);
         }
@@ -2052,6 +2054,7 @@ fn leak_bitmap(
             dpiX: 96.0,
             dpiY: 96.0,
         };
+        crate::util::perf::event("leak_bitmap_create");
         rt.CreateBitmap(
             D2D_SIZE_U {
                 width: width as u32,

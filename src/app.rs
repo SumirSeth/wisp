@@ -90,6 +90,9 @@ const PREVIEW_TUCK: f32 = 12.0;
 const FOCUS_TIMER: usize = 7;
 /// Steps a fade between glasses.
 const GLASS_TIMER: usize = 8;
+/// Gives a finished morph time to stay at rest before reading beside it.
+const GLASS_READ_TIMER: usize = 9;
+const GLASS_SETTLE_MS: u32 = 120;
 const FOCUS_MS: u32 = 60;
 const TASKBAR_ATTEMPTS: u32 = 5;
 /// File results shown after apps, and for a query that starts with `?`.
@@ -1495,6 +1498,9 @@ impl Launcher {
     }
 
     fn apply_theme(&mut self) {
+        if self.morph.is_some() {
+            return;
+        }
         let dark = match self.config.theme {
             Theme::Dark => true,
             Theme::Light => false,
@@ -1540,6 +1546,7 @@ impl Launcher {
     }
 
     fn step_glass(&mut self) {
+        let _span = util::perf::Span::new("launcher_glass_tick");
         let Some(fade) = &self.glass_fade else {
             unsafe {
                 let _ = KillTimer(Some(self.hwnd), GLASS_TIMER);
@@ -1560,6 +1567,10 @@ impl Launcher {
     /// Fits the launcher to the latest reading of the screen behind it, or
     /// to the dock's glass once that changed.
     fn take_behind(&mut self) {
+        let _span = util::perf::Span::new("launcher_fit");
+        if self.morph.is_some() {
+            return;
+        }
         if let Some(behind) = self.behind_reader.take() {
             self.behind = behind;
         }
@@ -1583,6 +1594,37 @@ impl Launcher {
             if self.visible {
                 self.invalidate();
             }
+        }
+    }
+
+    fn pause_glass(&mut self) {
+        self.behind_reader.cancel();
+        self.glass_fade = None;
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), GLASS_TIMER);
+            let _ = KillTimer(Some(self.hwnd), GLASS_READ_TIMER);
+        }
+    }
+
+    fn read_settled_glass(&mut self) {
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), GLASS_READ_TIMER);
+        }
+        if self.morph.is_some() || !self.visible {
+            return;
+        }
+        let Some(material) = self.material else { return };
+        if crate::theme::contrast_mode() != "auto" || !material.adaptive_glass() {
+            self.take_behind();
+            return;
+        }
+        let rect = self.launcher_rect();
+        let monitor = unsafe { MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST) };
+        if let Some(info) = dock::monitor_info(monitor) {
+            let ring = dock::strip_ring(rect, info.rcMonitor, self.dpi);
+            self.behind_reader.read_all(ring, None, self.hwnd, WM_LAUNCHER_BEHIND);
+        } else {
+            self.take_behind();
         }
     }
 
@@ -1676,6 +1718,13 @@ impl Launcher {
         }
         let should_morph =
             self.unified() && (self.morph.is_some() || self.dock.as_ref().is_some_and(Dock::mostly_visible));
+        if should_morph
+            && self.morph.is_none()
+            && !self.visible
+            && let Some(palette) = self.dock.as_ref().and_then(Dock::painted_palette)
+        {
+            self.palette = palette;
+        }
         self.morphed = should_morph;
         let from = if self.unified() {
             let rect = self.outline.unwrap_or_else(|| self.current_rect());
@@ -1708,7 +1757,7 @@ impl Launcher {
         self.last_mouse = cursor_pos();
         self.wheel = Wheel::default();
         // Read what the launcher will cover while it is not there yet.
-        if !self.visible {
+        if !self.visible && !should_morph {
             self.take_behind();
             if crate::theme::contrast_mode() == "auto" {
                 self.behind_reader
@@ -1759,7 +1808,7 @@ impl Launcher {
         self.trim_file_icons();
         self.clear_plugin_query();
         self.visible = false;
-        self.behind_reader.cancel();
+        self.pause_glass();
         // Ready by the next open.
         preview::look_for_previewer();
         if let Some(open) = &mut self.surface {
@@ -1776,7 +1825,7 @@ impl Launcher {
             let from = self.outline.unwrap_or_else(|| self.current_rect());
             self.set_collapsed_style(true);
             unsafe {
-                if GetForegroundWindow() == self.hwnd && !self.previous_foreground.is_invalid() {
+                if !capture::active() && GetForegroundWindow() == self.hwnd && !self.previous_foreground.is_invalid() {
                     let _ = SetForegroundWindow(self.previous_foreground);
                 }
                 let _ = KillTimer(Some(self.hwnd), CARET_TIMER);
@@ -2107,6 +2156,7 @@ impl Launcher {
     }
 
     fn begin_morph(&mut self, from: RECT, to: RECT, opening: bool, from_opacity: f32) {
+        self.pause_glass();
         util::perf::event("morph_begin");
         // The live blur stays on while the window grows or shrinks: plain
         // composition blur keeps up with the resize, so the surface looks the
@@ -2134,6 +2184,11 @@ impl Launcher {
                 && let Some(dock) = &mut self.dock
             {
                 dock.surface_rect(rect, true);
+            }
+            if self.visible || !self.animations_enabled {
+                unsafe {
+                    SetTimer(Some(self.hwnd), GLASS_READ_TIMER, GLASS_SETTLE_MS, None);
+                }
             }
         } else {
             self.outline = None;
@@ -4920,6 +4975,7 @@ fn replay_pending_messages() {
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let _trace_timer = (msg == WM_TIMER).then(|| util::perf::Span::new("launcher_wm_timer"));
     if msg == WM_POWERBROADCAST && wparam.0 == PBT_APMRESUMEAUTOMATIC as usize {
         // The theme filter below only passes battery-saver power broadcasts.
         unsafe {
@@ -5413,6 +5469,9 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
         WM_TIMER if wparam.0 == SURFACE_TIMER => {
             with_launcher(Launcher::surface_tick);
         }
+        WM_TIMER if wparam.0 == GLASS_READ_TIMER => {
+            with_launcher_or_requeue(hwnd, msg, wparam, lparam, Launcher::read_settled_glass);
+        }
         WM_TIMER if wparam.0 == GLASS_TIMER => {
             with_launcher(Launcher::step_glass);
         }
@@ -5436,7 +5495,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                 l.apply_theme();
                 l.sync_motion();
                 if let Some(dock) = &l.dock {
-                    dock.on_broadcast(msg, wparam);
+                    dock.on_broadcast(msg, wparam, l.morph.is_some());
                 }
                 if msg == WM_POWERBROADCAST {
                     l.commands.refresh();
@@ -5452,7 +5511,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             with_launcher(|l| {
                 l.sync_motion();
                 if let Some(dock) = &l.dock {
-                    dock.on_broadcast(msg, wparam);
+                    dock.on_broadcast(msg, wparam, l.morph.is_some());
                 }
                 // Other settings that get this far are the dock's alone.
                 if wparam.0 == SPI_SETWORKAREA.0 as usize {

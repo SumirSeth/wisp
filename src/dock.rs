@@ -673,6 +673,8 @@ struct State {
     behind_reader: crate::theme::BehindReader,
     leak_poll: bool,
     desktop_glass_pending: bool,
+    deferred_material: Option<(bool, Backdrop, Option<Tint>)>,
+    glass_paused: bool,
     backdrop: Backdrop,
     /// The user's dock color, kept so system theme changes reapply it.
     tint: Option<Tint>,
@@ -1193,6 +1195,8 @@ impl Dock {
             behind_reader: Default::default(),
             leak_poll: false,
             desktop_glass_pending: false,
+            deferred_material: None,
+            glass_paused: false,
             backdrop: Backdrop::Acrylic,
             tint: None,
             dark: true,
@@ -1552,9 +1556,18 @@ impl Dock {
     /// dock on the owner's window has no window of its own to hear one, so it
     /// would miss animation effects turning off and the battery's changes.
     /// A dock with its own window hears the broadcast itself.
-    pub fn on_broadcast(&self, msg: u32, wp: WPARAM) {
-        if self.shared {
-            // The broadcast's text is the sender's and may be gone by now.
+    pub fn on_broadcast(&self, msg: u32, wp: WPARAM, morphing: bool) {
+        if !self.shared {
+            return;
+        }
+        if morphing {
+            // The launcher applies both materials when the morph ends.
+            self.update(Some("broadcast_during_morph"), move |s| match msg {
+                WM_POWERBROADCAST => s.update_status(),
+                WM_SETTINGCHANGE => s.sync_animations(),
+                _ => {}
+            });
+        } else {
             self.dispatch(msg, wp, LPARAM(0));
         }
     }
@@ -1578,6 +1591,10 @@ impl Dock {
                     | WM_DOCK_WAKE
                     | WM_CLOSE_FLYOUT
             )
+    }
+
+    pub fn painted_palette(&self) -> Option<Palette> {
+        self.state.try_borrow().ok().map(|state| state.palette)
     }
 
     pub fn mostly_visible(&self) -> bool {
@@ -2264,6 +2281,8 @@ impl Drop for Dock {
         GLASS_BOUNDS.set(None);
         NEAR_DOCK.with(|near| near.borrow_mut().clear());
         STRIP_SINCE.set(None);
+        STRIP_LAST.set(None);
+        STRIP_FULL.set(false);
         STRIP_AGAIN.set(false);
         BLUR_STALE.set(false);
         RECENT_FOREGROUND.with(|recent| recent.borrow_mut().clear());
@@ -2613,6 +2632,10 @@ impl State {
     }
 
     fn apply_material(&mut self, dark: bool, backdrop: Backdrop, tint: Option<Tint>) {
+        if self.slide.is_some() {
+            self.deferred_material = Some((dark, backdrop, tint));
+            return;
+        }
         let key = crate::theme::MaterialKey::new(dark, backdrop, tint);
         if self.material == Some(key) {
             return;
@@ -2626,6 +2649,7 @@ impl State {
                 let _ = KillTimer(Some(self.hwnd), GLASS_TIMER);
             }
         }
+        self.glass_paused = false;
         self.base_palette = crate::theme::apply_backdrop(self.hwnd, dark, backdrop, true, tint);
         self.dusk = false;
         self.palette = self.fitted_palette();
@@ -3005,9 +3029,7 @@ impl State {
         self.hide_windows();
         self.hover_warmth.clear();
         self.stop_slide();
-        self.stop_glass_reads();
-        self.behind_reader.cancel();
-        self.finish_glass_fade();
+        self.pause_glass();
         self.attention_pulse = false;
         self.radio_worker.hide();
         self.edge_previous = None;
@@ -3361,9 +3383,6 @@ impl State {
             return;
         }
         let hidden = !self.revealed && self.slide.is_none();
-        if hidden {
-            self.sample_behind();
-        }
         self.revealed = true;
         if hidden && !self.attention.is_empty() {
             self.scroll_to_attention = true;
@@ -3721,6 +3740,10 @@ impl State {
     }
 
     fn step_glass(&mut self) {
+        let _span = crate::util::perf::Span::new("dock_step_glass");
+        if self.glass_paused || self.slide.is_some() || self.suspended || !self.revealed {
+            return;
+        }
         let Some(fade) = &self.glass_fade else {
             unsafe {
                 let _ = KillTimer(Some(self.hwnd), GLASS_TIMER);
@@ -3788,33 +3811,40 @@ impl State {
         }
     }
 
-    /// Looks at where the dock rests while it is not there, so the fill can
-    /// be only as thick as what shows behind it needs. Reading the screen
-    /// waits about 7 ms for Windows to compose a frame, so a thread does it
-    /// and the dock slides in meanwhile; the reading lands within the slide's
-    /// first frames, while the dock is still mostly off screen.
-    fn sample_behind(&mut self) {
-        if crate::theme::contrast_mode() != "auto" {
+    fn pause_glass(&mut self) {
+        self.stop_glass_reads();
+        self.behind_reader.cancel();
+        if self.glass_fade.is_some() && !self.glass_paused {
+            self.glass_paused = true;
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), GLASS_TIMER);
+            }
+        }
+    }
+
+    fn resume_glass(&mut self) {
+        if !std::mem::take(&mut self.glass_paused) {
             return;
         }
-        let mut window = RECT::default();
-        unsafe {
-            if IsWindowVisible(self.hwnd).as_bool() && self.slide_value() < 1.0 {
-                return;
+        if let Some(fade) = self.glass_fade.take() {
+            let (palette, leak) = *fade.to();
+            if self.animations_enabled
+                && unsafe { SetTimer(Some(self.hwnd), GLASS_TIMER, crate::theme::GlassFade::TICK_MS, None) } != 0
+            {
+                self.glass_fade = Some(crate::theme::Fade::new((self.palette, self.leak), (palette, leak)));
+            } else {
+                self.show_glass(palette, leak);
             }
-            let _ = GetWindowRect(self.hwnd, &mut window);
         }
-        let rest = RECT {
-            left: self.left,
-            top: self.top,
-            right: self.left + (window.right - window.left),
-            bottom: self.top + (window.bottom - window.top),
-        };
-        let edge = self.edge_band(rest);
-        self.behind_reader.read_all(vec![rest], edge, self.hwnd, WM_DOCK_BEHIND);
     }
 
     fn sync_glass_reads(&mut self) {
+        if self.slide.is_none()
+            && !self.suspended
+            && let Some((dark, backdrop, tint)) = self.deferred_material.take()
+        {
+            self.apply_material(dark, backdrop, tint);
+        }
         if crate::theme::contrast_mode() != "auto"
             || !self.visible
             || !self.revealed
@@ -3854,6 +3884,8 @@ impl State {
     fn stop_glass_reads(&mut self) {
         GLASS_BOUNDS.set(None);
         STRIP_SINCE.set(None);
+        STRIP_LAST.set(None);
+        STRIP_FULL.set(false);
         STRIP_AGAIN.set(false);
         self.desktop_glass_pending = false;
         BLUR_STALE.set(false);
@@ -3897,39 +3929,55 @@ impl State {
             && let Some(bounds) = GLASS_BOUNDS.get()
         {
             note_near_dock(bounds);
-            self.read_strip(true);
+            self.read_strip(true, true, false);
         }
     }
 
     fn strip_elapsed(&mut self) {
+        let _span = crate::util::perf::Span::new("dock_strip_elapsed");
         let pending = STRIP_SINCE.replace(None).is_some();
+        let moving = STRIP_LAST
+            .replace(None)
+            .is_some_and(|last| last.elapsed() < Duration::from_millis(STRIP_MS as u64 / 2));
         let settled = STRIP_AGAIN.replace(false);
+        let full = STRIP_FULL.replace(false);
         unsafe {
             let _ = KillTimer(Some(self.hwnd), STRIP_TIMER);
         }
         if !self.desktop_glass_pending && (pending || settled) && GLASS_BOUNDS.get().is_some() {
-            self.read_strip(settled);
+            self.read_strip(settled, full, moving);
         }
     }
 
     /// Reads a thin ring around the dock, where the same backdrop is visible.
-    fn read_strip(&mut self, settled: bool) {
+    fn read_strip(&mut self, settled: bool, full: bool, moving: bool) {
         let Some(bounds) = GLASS_BOUNDS.get() else { return };
         if self.own_popup_out() {
             self.set_leak_poll(false);
             return;
         }
+        self.resume_glass();
         if !settled {
-            STRIP_SINCE.set(None);
-            STRIP_AGAIN.set(unsafe { SetTimer(Some(self.hwnd), STRIP_TIMER, STRIP_AGAIN_MS, None) != 0 });
+            let again = unsafe { SetTimer(Some(self.hwnd), STRIP_TIMER, STRIP_AGAIN_MS, None) != 0 };
+            STRIP_AGAIN.set(again);
+            STRIP_FULL.set(again && full);
         }
         // Windows can keep an old window in the blur until it is refreshed.
         if settled && BLUR_STALE.replace(false) {
             crate::theme::refresh_blur(self.hwnd, self.backdrop, &self.palette);
         }
-        let ring = strip_ring(bounds.dock, bounds.screen, bounds.dpi);
+        // During a drag keep the light following the window. Fit the full
+        // ring after it settles, when the Windows blur can catch up too.
+        let ring = if full && !moving {
+            strip_ring(bounds.dock, bounds.screen, bounds.dpi)
+        } else {
+            Vec::new()
+        };
         if bounds.band.is_none() {
             self.set_leak_poll(false);
+            if ring.is_empty() {
+                return;
+            }
         }
         self.behind_reader
             .read_all(ring, bounds.band, self.hwnd, WM_DOCK_BEHIND);
@@ -3937,6 +3985,7 @@ impl State {
 
     /// A stationary window can change its content without a window event.
     fn poll_leak(&mut self) {
+        let _span = crate::util::perf::Span::new("dock_poll_leak");
         if !self.leak_poll {
             return;
         }
@@ -3967,22 +4016,13 @@ impl State {
                 .any(|&hwnd| unsafe { IsWindowVisible(hwnd).as_bool() })
     }
 
-    /// The band just past the inner edge of the dock at `dock`, whose light
-    /// leaks onto it. None while one of the dock's own popups sits there,
-    /// since it would read that instead.
-    fn edge_band(&self, dock: RECT) -> Option<crate::theme::EdgeBand> {
-        if !self.leak_enabled() || self.own_popup_out() {
-            return None;
-        }
-        edge_band(dock, self.monitor_bounds, self.edge, self.dpi)
-    }
-
     /// Fits the fill to the latest reading of the screen behind the dock.
     fn take_behind(&mut self) {
+        let _span = crate::util::perf::Span::new("dock_take_behind");
         let Some((behind, edge)) = self.behind_reader.take_with_edge() else {
             return;
         };
-        if self.own_popup_out() {
+        if self.slide.is_some() || self.suspended || self.own_popup_out() {
             self.set_leak_poll(false);
             return;
         }
@@ -4186,13 +4226,6 @@ impl State {
         }
         if unsafe { IsWindowVisible(self.tip) }.as_bool() {
             self.show_tip();
-        }
-        if self.revealed
-            && self.slide.is_none()
-            && !self.behind_reader.busy()
-            && !unsafe { IsWindowVisible(self.hwnd).as_bool() }
-        {
-            self.sample_behind();
         }
         self.sync_glass_reads();
         self.publish_rects();
@@ -5573,7 +5606,7 @@ fn window_aumid(hwnd: HWND) -> Option<String> {
 }
 
 /// A monitor's bounds and work area.
-fn monitor_info(monitor: HMONITOR) -> Option<MONITORINFO> {
+pub(super) fn monitor_info(monitor: HMONITOR) -> Option<MONITORINFO> {
     let mut info = MONITORINFO {
         cbSize: size_of::<MONITORINFO>() as u32,
         ..Default::default()
@@ -5778,7 +5811,7 @@ fn edge_band(dock: RECT, screen: RECT, edge: logic::Edge, dpi: u32) -> Option<cr
 }
 
 /// The thin ring just around `dock`, within `screen`, as up to four strips.
-fn strip_ring(dock: RECT, screen: RECT, dpi: u32) -> Vec<RECT> {
+pub(super) fn strip_ring(dock: RECT, screen: RECT, dpi: u32) -> Vec<RECT> {
     let gap = (3 * dpi / 96) as i32;
     let thick = (6 * dpi / 96) as i32;
     [
@@ -5823,6 +5856,14 @@ struct GlassBounds {
 }
 
 impl GlassBounds {
+    fn touches_strip(self, window: RECT) -> bool {
+        let reach = (9 * self.dpi / 96) as i32;
+        window.left < self.dock.right + reach
+            && window.right > self.dock.left - reach
+            && window.top < self.dock.bottom + reach
+            && window.bottom > self.dock.top - reach
+    }
+
     fn near(self, window: RECT) -> bool {
         near_dock(window, self.dock)
             || self.band.is_some_and(|band| {
@@ -5883,19 +5924,22 @@ const BLUR_REACH: i32 = 48;
 /// A window moved. Only one near the dock, or one that just was, matters:
 /// the cursor and every other move return after a comparison or two.
 unsafe extern "system" fn nearby_moved(_: HWINEVENTHOOK, _: u32, hwnd: HWND, object: i32, child: i32, _: u32, _: u32) {
+    let _span = crate::util::perf::Span::new("nearby_moved");
     if object != OBJID_WINDOW.0 || child != 0 || hwnd.is_invalid() {
         return;
     }
     let Some(bounds) = GLASS_BOUNDS.get() else { return };
-    if unsafe { GetAncestor(hwnd, GA_ROOT) } != hwnd {
-        return;
-    }
     let mut window = RECT::default();
     if unsafe { GetWindowRect(hwnd, &mut window) }.is_err() {
         return;
     }
     let id = hwnd.0 as isize;
     let near = bounds.near(window);
+    if (!near && !NEAR_DOCK.with(|known| known.borrow().iter().any(|(prev, _)| *prev == id)))
+        || unsafe { GetAncestor(hwnd, GA_ROOT) } != hwnd
+    {
+        return;
+    }
     // Some apps report moves that change nothing; only a real change of
     // place or size near the dock can change what shows behind it.
     let previous = NEAR_DOCK.with(|known| {
@@ -5919,7 +5963,7 @@ unsafe extern "system" fn nearby_moved(_: HWINEVENTHOOK, _: u32, hwnd: HWND, obj
         if near_dock(window, bounds.dock) || previous.is_some_and(|old| near_dock(old, bounds.dock)) {
             BLUR_STALE.set(true);
         }
-        schedule_strip();
+        schedule_glass(bounds.touches_strip(window) || previous.is_some_and(|old| bounds.touches_strip(old)));
     }
 }
 
@@ -5960,6 +6004,9 @@ fn blur_stale_if_near(hwnd: HWND, gone: bool) -> bool {
 thread_local! {
     /// When the wait for the screen to settle began.
     static STRIP_SINCE: Cell<Option<Instant>> = const { Cell::new(None) };
+    static STRIP_LAST: Cell<Option<Instant>> = const { Cell::new(None) };
+    /// Whether any pending change reached the fill sampling strips.
+    static STRIP_FULL: Cell<bool> = const { Cell::new(false) };
     /// Whether the pending reading is the second after a change.
     static STRIP_AGAIN: Cell<bool> = const { Cell::new(false) };
     /// Whether a window moved, appeared or went near the dock since its
@@ -5970,16 +6017,22 @@ thread_local! {
 /// Reads beside the dock once the screen settles: each change restarts the
 /// wait, up to `STRIP_MOST`. The reading itself skips a hidden dock.
 fn schedule_strip() {
-    let target = EVENT_TARGET.with(Cell::get);
+    schedule_glass(true);
+}
+
+fn schedule_glass(full: bool) {
+    let target = EVENT_TARGET.get();
     if target.is_invalid() || GLASS_BOUNDS.get().is_none() {
         return;
     }
-    STRIP_AGAIN.set(false);
     let now = Instant::now();
     let since = STRIP_SINCE.get().unwrap_or(now);
     if now.duration_since(since) < STRIP_MOST && unsafe { SetTimer(Some(target), STRIP_TIMER, STRIP_MS, None) } != 0 {
         STRIP_SINCE.set(Some(since));
+        STRIP_AGAIN.set(false);
     }
+    STRIP_LAST.set(Some(now));
+    STRIP_FULL.set(STRIP_FULL.get() || full);
 }
 
 /// Records the window that generated the event, even if focus moved again.
@@ -5995,6 +6048,7 @@ fn remember_foreground(hwnd: HWND) {
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let _trace_timer = (msg == WM_TIMER).then(|| crate::util::perf::Span::new("dock_wm_timer"));
     unsafe {
         let Some(filtered) = crate::theme::filter_broadcast(msg, wp, lp) else {
             return DefWindowProcW(hwnd, msg, wp, lp);

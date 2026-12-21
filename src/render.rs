@@ -752,6 +752,7 @@ impl Renderer {
                 },
                 presentOptions: D2D1_PRESENT_OPTIONS_IMMEDIATELY,
             };
+            crate::util::perf::event("launcher_target_create");
             let rt = self.d2d.CreateHwndRenderTarget(&props, &hwnd_props)?;
             rt.SetDpi(self.dpi, self.dpi);
             // Use grayscale text antialiasing because ClearType needs an opaque background.
