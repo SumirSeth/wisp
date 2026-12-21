@@ -2613,7 +2613,7 @@ impl State {
         self.palette = self.fitted_palette();
         self.dusk = !dark && self.palette.text.r > 0.5;
         self.leak = self.fitted_leak();
-        crate::theme::dock_glass_changed(Some(self.dusk));
+        crate::theme::dock_glass_changed(Some((key, self.palette)));
         // Popups over the dock (flyouts, tooltips, window lists) wear the same color.
         for hwnd in [self.flyout, self.tip, self.windows] {
             crate::theme::apply_backdrop(hwnd, dark, backdrop, true, tint);
@@ -3656,10 +3656,7 @@ impl State {
 
     /// Fits the palette again, fading to it while the dock shows.
     fn refit(&mut self) {
-        let target = (self.fitted_palette(), self.fitted_leak());
-        self.dusk = !self.dark && target.0.text.r > 0.5;
-        // The launcher wears whichever glass the dock does.
-        crate::theme::dock_glass_changed(Some(self.dusk));
+        let mut target = (self.fitted_palette(), self.fitted_leak());
         let shown = unsafe { IsWindowVisible(self.hwnd).as_bool() };
         // Measured against where a running fade is headed, so a reading that
         // changes nothing visible neither restarts it nor starts another.
@@ -3667,9 +3664,17 @@ impl State {
             .glass_fade
             .as_ref()
             .map_or((self.palette, self.leak), |fade| *fade.to());
-        if target.0.close_to(&palette) && !target.1.differs(&leak) {
+        if target.0.close_to(&palette) {
+            target.0 = palette;
+        }
+        if !target.1.differs(&leak) {
+            target.1 = leak;
+        }
+        if target == (palette, leak) {
             return;
         }
+        self.dusk = !self.dark && target.0.text.r > 0.5;
+        crate::theme::dock_glass_changed(self.material.map(|key| (key, target.0)));
         if shown && self.animations_enabled {
             self.glass_fade = Some(crate::theme::Fade::new((self.palette, self.leak), target));
             unsafe {

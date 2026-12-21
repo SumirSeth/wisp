@@ -1240,6 +1240,7 @@ impl Launcher {
                         dock.restore_plugins(plugins);
                     }
                     self.dock = Some(dock);
+                    crate::theme::follow_dock_glass(self.hwnd, WM_LAUNCHER_BEHIND);
                 }
                 Err(e) => {
                     tray::notify(self.hwnd, "Could not show the dock", &e.message(), true);
@@ -1523,19 +1524,21 @@ impl Launcher {
         self.invalidate();
     }
 
-    /// The dock's glass, or with no dock the one the same rules pick for
-    /// what is behind the launcher, fitted to what is behind it.
+    /// The dock's settled glass, or the glass fitted here with no dock.
     fn fitted_palette(&self) -> Palette {
-        let tint = self.config.dock_tint();
-        let dusk = crate::theme::dock_wears_dusk().unwrap_or_else(|| {
-            crate::theme::wears_dusk(
-                self.dark,
-                self.config.backdrop,
-                tint,
-                &self.behind,
-                !self.dark && self.palette.text.r > 0.5,
-            )
-        });
+        if let Some(palette) = self
+            .material
+            .and_then(|material| crate::theme::dock_palette(material, &self.behind))
+        {
+            return palette;
+        }
+        let dusk = crate::theme::wears_dusk(
+            self.dark,
+            self.config.backdrop,
+            self.config.dock_tint(),
+            &self.behind,
+            !self.dark && self.palette.text.r > 0.5,
+        );
         if dusk {
             crate::theme::fitted(&crate::theme::dusk(&self.base_palette), &self.behind)
         } else {
@@ -1568,7 +1571,7 @@ impl Launcher {
             self.behind = behind;
         }
         let target = self.fitted_palette();
-        if target == self.palette {
+        if target == self.glass_fade.as_ref().map_or(self.palette, |fade| *fade.to()) {
             return;
         }
         if self.visible && crate::theme::animations_enabled() {
@@ -1705,10 +1708,12 @@ impl Launcher {
         self.last_mouse = cursor_pos();
         self.wheel = Wheel::default();
         // Read what the launcher will cover while it is not there yet.
-        if !self.visible && crate::theme::contrast_mode() == "auto" {
-            crate::theme::follow_dock_glass(self.hwnd, WM_LAUNCHER_BEHIND);
-            self.behind_reader
-                .read(self.launcher_rect(), self.hwnd, WM_LAUNCHER_BEHIND);
+        if !self.visible {
+            self.take_behind();
+            if crate::theme::contrast_mode() == "auto" {
+                self.behind_reader
+                    .read(self.launcher_rect(), self.hwnd, WM_LAUNCHER_BEHIND);
+            }
         }
         self.visible = true;
         // The launcher takes the dock's place while it is open.

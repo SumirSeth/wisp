@@ -423,21 +423,25 @@ pub fn contrast_mode() -> &'static str {
     MODE.get_or_init(|| std::env::var("WISP_CONTRAST").unwrap_or_else(|_| "auto".into()))
 }
 
-/// The dock's glass, for the launcher to wear too: 0 when there is no dock,
-/// 1 for its theme's own glass, 2 for dusk.
-static DOCK_GLASS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+/// The settled dock palette and its material, for the launcher to wear too.
+static DOCK_GLASS: std::sync::Mutex<Option<(MaterialKey, Palette)>> = std::sync::Mutex::new(None);
 /// The window, and its message, told when the dock's glass changes.
 static GLASS_FOLLOWER: std::sync::Mutex<Option<(isize, u32)>> = std::sync::Mutex::new(None);
 
-/// Records the glass the dock wears, None once it is gone, and tells the
-/// follower when that changed.
-pub fn dock_glass_changed(dusk: Option<bool>) {
-    use std::sync::atomic::Ordering;
-    let glass = dusk.map_or(0, |dusk| if dusk { 2 } else { 1 });
-    if DOCK_GLASS.swap(glass, Ordering::Relaxed) == glass {
+pub fn dock_glass_changed(glass: Option<(MaterialKey, Palette)>) {
+    let mut current = DOCK_GLASS.lock().unwrap_or_else(|e| e.into_inner());
+    let changed = match (*current, glass) {
+        (Some((old_key, old)), Some((key, palette))) => old_key != key || !old.close_to(&palette),
+        (None, None) => false,
+        _ => true,
+    };
+    *current = glass;
+    drop(current);
+    if !changed {
         return;
     }
-    if let Some((hwnd, msg)) = *GLASS_FOLLOWER.lock().unwrap_or_else(|e| e.into_inner()) {
+    let mut follower = GLASS_FOLLOWER.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((hwnd, msg)) = *follower {
         unsafe {
             let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
                 Some(windows::Win32::Foundation::HWND(hwnd as *mut _)),
@@ -447,14 +451,20 @@ pub fn dock_glass_changed(dusk: Option<bool>) {
             );
         }
     }
+    if glass.is_none() {
+        *follower = None;
+    }
 }
 
-/// Whether the dock wears dusk, or None with no dock.
-pub fn dock_wears_dusk() -> Option<bool> {
-    match DOCK_GLASS.load(std::sync::atomic::Ordering::Relaxed) {
-        0 => None,
-        glass => Some(glass == 2),
-    }
+pub fn dock_palette(material: MaterialKey, behind: &Behind) -> Option<Palette> {
+    let (key, palette) = (*DOCK_GLASS.lock().unwrap_or_else(|e| e.into_inner()))?;
+    (key == material).then(|| {
+        if material.2.is_none() && material.3 && contrast_mode() == "auto" {
+            palette.with_readable_fill(behind)
+        } else {
+            palette
+        }
+    })
 }
 
 /// Posts `msg` to `hwnd` whenever the dock's glass changes.
@@ -613,6 +623,21 @@ impl Behind {
         total > 0 && matching * 2 >= total
     }
 
+    fn readable_share(&self, palette: &Palette, text: f32) -> bool {
+        let total: u32 = self.0.iter().map(|&(_, count)| count).sum();
+        let allowed = total - (total as f32 * Self::SHARE).ceil() as u32;
+        let mut unreadable = 0;
+        for &(rgb, count) in &self.0 {
+            if !readable(palette, rgba(rgb, 1.0), palette.background.a, text) {
+                unreadable += count;
+                if unreadable > allowed {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
     /// The least fill that suits `SHARE` of the backdrop, given the fill
     /// each color needs, and the color that decided it.
     fn floor(&self, need: impl Fn(u32) -> f32) -> (f32, Option<u32>) {
@@ -641,6 +666,16 @@ impl Behind {
 impl Palette {
     /// The most opacity fitting may add to the fill the slider gives.
     const MOST_ADDED: f32 = 0.35;
+
+    /// Keeps the dock's colors, raising only the fill opacity when needed.
+    fn with_readable_fill(mut self, behind: &Behind) -> Self {
+        let text = text_contrast(transparency());
+        if self.background.a < 1.0 && !behind.readable_share(&self, text) {
+            let (floor, _) = behind.floor(|rgb| fill_floor(&self, rgba(rgb, 1.0), text));
+            self.background.a = self.background.a.max(floor);
+        }
+        self
+    }
 
     /// This palette with its fill thickened just enough that text stays
     /// readable over most of `behind`. An opaque fill is left as it is.
@@ -1567,6 +1602,28 @@ mod tests {
             let text = text_contrast(transparency());
             assert!(fitted >= Palette::MOST_ADDED - 1e-6 || readable(&palette, worst, fitted, text));
         }
+    }
+
+    #[test]
+    fn launcher_keeps_the_dock_palette_except_for_a_needed_fill_floor() {
+        let mut dock = Palette::new(true, true);
+        dock.background.a = 0.15;
+        dock.edge = Some(rgba(0xABCDEF, 0.2));
+        assert!(dock.with_readable_fill(&Behind::of([0x000000])) == dock);
+
+        let bright = Behind::of([0xFFFFFF]);
+        let fitted = dock.with_readable_fill(&bright);
+        let floor = fitted.background.a;
+        let text = text_contrast(transparency());
+        assert!(floor > dock.background.a);
+        assert!(readable(&fitted, rgba(0xFFFFFF, 1.0), floor, text));
+        assert!(!readable(&fitted, rgba(0xFFFFFF, 1.0), floor - 0.0001, text));
+        assert!(
+            Palette {
+                background: dock.background,
+                ..fitted
+            } == dock
+        );
     }
 
     #[test]
