@@ -169,7 +169,15 @@ pub struct BehindReader {
 struct Reading {
     asked: u64,
     behind: Behind,
-    edge: Option<Leak>,
+    edge: Option<EdgeLight>,
+}
+
+/// The light read along the dock's inner edge, and whether any window sat
+/// there to give it: with none, only the wallpaper shows, which never leaks.
+#[derive(Clone, Copy)]
+pub struct EdgeLight {
+    pub leak: Leak,
+    pub covered: bool,
 }
 
 /// Where the dock's inner edge looks: the band just past it, and whether
@@ -227,22 +235,28 @@ impl BehindReader {
                     (stretches, depth)
                 };
                 let pixels = grab_screen(band.rect, w, h)?;
-                // Steps away from the dock, nearest first, each a row of stretches.
-                let steps: Vec<Vec<u32>> = (0..depth)
+                let (left, top) = (band.rect.left as f32, band.rect.top as f32);
+                let cell_w = (band.rect.right - band.rect.left) as f32 / w as f32;
+                let cell_h = (band.rect.bottom - band.rect.top) as f32 / h as f32;
+                // Steps away from the dock, nearest first, each a row of
+                // stretches: a window's color, or None where the wallpaper shows.
+                let steps: Vec<Vec<Option<u32>>> = (0..depth)
                     .map(|step| {
                         let at = if band.near_first { step } else { depth - 1 - step };
                         (0..stretches)
                             .map(|i| {
-                                pixels[if band.vertical {
-                                    i * depth + at
-                                } else {
-                                    at * stretches + i
-                                } as usize]
+                                let (x, y) = if band.vertical { (at, i) } else { (i, at) };
+                                let center = (left + (x as f32 + 0.5) * cell_w, top + (y as f32 + 0.5) * cell_h);
+                                window_at(center).then(|| pixels[(y * w + x) as usize])
                             })
                             .collect()
                     })
                     .collect();
-                Some(Leak::of(&steps))
+                let covered = steps.iter().flatten().any(Option::is_some);
+                Some(EdgeLight {
+                    leak: Leak::of(&steps),
+                    covered,
+                })
             });
             let behind = Behind(colors);
             let mut slot = ready.lock().unwrap_or_else(|e| e.into_inner());
@@ -270,7 +284,7 @@ impl BehindReader {
     }
 
     /// `take`, with the light along the dock's inner edge if it was read.
-    pub fn take_with_edge(&mut self) -> Option<(Behind, Option<Leak>)> {
+    pub fn take_with_edge(&mut self) -> Option<(Behind, Option<EdgeLight>)> {
         let reading = self.ready.lock().unwrap_or_else(|e| e.into_inner()).take();
         reading
             .filter(|reading| reading.asked == self.asked)
@@ -299,15 +313,19 @@ impl Leak {
     /// How far past the dock's edge light still reaches it, in pixels at 96 DPI.
     pub const REACH: i32 = 120;
 
-    /// The leak from rows of screen pixels, `0x00RRGGBB`, one per stretch,
-    /// nearest the dock first. Light further off reaches the dock weaker.
-    pub fn of(steps: &[Vec<u32>]) -> Self {
+    /// The leak from rows of a window's pixels, `0x00RRGGBB`, one per
+    /// stretch, nearest the dock first, None where no window shows. Light
+    /// further off reaches the dock weaker. A color glows by its strongest
+    /// channel, so a vivid red leaks as well as white; a dark window barely.
+    pub fn of(steps: &[Vec<Option<u32>>]) -> Self {
         let mut leak = Self::default();
         for (step, row) in steps.iter().enumerate() {
             let falloff = 1.0 - 0.45 * step as f32 / (Self::DEPTH - 1) as f32;
-            for (stretch, &pixel) in leak.0.iter_mut().zip(row) {
+            for (stretch, pixel) in leak.0.iter_mut().zip(row) {
+                let Some(pixel) = pixel else { continue };
                 let color = rgba(pixel & 0xFF_FFFF, 1.0);
-                let t = ((luminance(color) - 0.45) / 0.4).clamp(0.0, 1.0);
+                let glow = color.r.max(color.g).max(color.b);
+                let t = ((glow - 0.25) / 0.6).clamp(0.0, 1.0);
                 let strength = t * t * (3.0 - 2.0 * t) * Self::MOST * falloff;
                 if strength > stretch[3] {
                     *stretch = [color.r, color.g, color.b, strength];
@@ -644,6 +662,39 @@ pub fn sample_behind(rect: windows::Win32::Foundation::RECT) -> Option<Behind> {
     Some(Behind::of(pixels.iter().map(|&px| {
         step(px >> 16 & 0xFF) << 16 | step(px >> 8 & 0xFF) << 8 | step(px & 0xFF)
     })))
+}
+
+/// Whether another app's window, not the wallpaper, shows at `point`.
+fn window_at((x, y): (f32, f32)) -> bool {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::UI::WindowsAndMessaging::*;
+    unsafe {
+        let hit = WindowFromPoint(POINT {
+            x: x as i32,
+            y: y as i32,
+        });
+        if hit.is_invalid() {
+            return false;
+        }
+        let root = GetAncestor(hit, GA_ROOT);
+        let mut pid = 0;
+        GetWindowThreadProcessId(root, Some(&mut pid));
+        let mut class = [0u16; 16];
+        let len = GetClassNameW(root, &mut class) as usize;
+        let class = String::from_utf16_lossy(&class[..len]);
+        pid != std::process::id() && class != "Progman" && class != "WorkerW" && !stands_in_for_wallpaper(root)
+    }
+}
+
+/// Captures stand a window in for the wallpaper, named by WISP_CAPTURE_WALL.
+#[cfg(feature = "perf-trace")]
+fn stands_in_for_wallpaper(root: windows::Win32::Foundation::HWND) -> bool {
+    std::env::var("WISP_CAPTURE_WALL").is_ok_and(|wall| wall.parse() == Ok(root.0 as isize))
+}
+
+#[cfg(not(feature = "perf-trace"))]
+fn stands_in_for_wallpaper(_: windows::Win32::Foundation::HWND) -> bool {
+    false
 }
 
 /// `sample_behind`, one sample for every 12 pixels along each side.
@@ -1458,20 +1509,24 @@ mod tests {
 
     #[test]
     fn only_bright_things_leak_and_a_leak_fades_in_without_changing_color() {
-        let mut row = [0x1E3A8A; LEAK_STRETCHES];
+        let mut row = [0x202020; LEAK_STRETCHES];
         row[0] = 0xFFFFFF;
-        let leak = Leak::of(&[row.to_vec()]);
+        let leak = Leak::of(&[row.iter().map(|&px| Some(px)).collect()]);
         assert_eq!(leak.0[0], [1.0, 1.0, 1.0, Leak::MOST]);
         assert!(leak.0[1..].iter().all(|stretch| stretch[3] == 0.0));
-        assert!(Leak::of(&[vec![0x1E3A8A; LEAK_STRETCHES]]).is_none());
+        // A dark window barely glows; the wallpaper never leaks, however bright.
+        assert!(Leak::of(&[vec![Some(0x202020); LEAK_STRETCHES]]).is_none());
+        assert!(Leak::of(&[vec![None; LEAK_STRETCHES]]).is_none());
+        // A vivid red leaks as strongly as white.
+        assert_eq!(Leak::of(&[vec![Some(0xFF0000)]]).0[0], [1.0, 0.0, 0.0, Leak::MOST]);
         // Light further off reaches the dock weaker, and the nearest wins.
         let far = Leak::of(&[
-            vec![0x1E3A8A; LEAK_STRETCHES],
+            vec![None; LEAK_STRETCHES],
             vec![],
             vec![],
             vec![],
             vec![],
-            row.to_vec(),
+            row.iter().map(|&px| Some(px)).collect(),
         ]);
         assert!((far.0[0][3] - Leak::MOST * 0.55).abs() < 1e-6);
         let half = <Leak as Blend>::between(&Leak::default(), &leak, 0.5);

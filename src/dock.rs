@@ -164,7 +164,11 @@ const STRIP_AGAIN_MS: u32 = 350;
 /// longer.
 const STRIP_DESKTOP_MS: u32 = 300;
 /// The last timer ID handled by the dock's wndproc.
-const LAST_TIMER: usize = STRIP_TIMER;
+/// Looks again at the light past the dock's edge while a window sits there,
+/// since a tab switch or a scrolled page changes it without moving anything.
+const LEAK_TIMER: usize = STRIP_TIMER + 1;
+const LEAK_POLL_MS: u32 = 500;
+const LAST_TIMER: usize = LEAK_TIMER;
 const REFRESH_TIMER: usize = 101;
 /// WM_REFRESH's wParam when only other apps' windows changed.
 const REFRESH_WINDOWS: usize = 1;
@@ -3745,10 +3749,18 @@ impl State {
             }
             note_near_dock(dock);
         }
+        self.read_ring();
+    }
+
+    /// Reads the ring around the shown dock, and the light past its edge.
+    fn read_ring(&mut self) {
         if crate::theme::contrast_mode() != "auto"
             || !unsafe { IsWindowVisible(self.hwnd).as_bool() }
             || self.slide_value() > 0.0
         {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), LEAK_TIMER);
+            }
             return;
         }
         let mut dock = RECT::default();
@@ -3786,8 +3798,17 @@ impl State {
         };
         crate::util::perf::event("sample_behind");
         self.behind = behind;
-        if let Some(leak) = edge.filter(|leak| leak.differs(&self.leak_read)) {
-            self.leak_read = leak;
+        if let Some(light) = edge {
+            if light.leak.differs(&self.leak_read) {
+                self.leak_read = light.leak;
+            }
+            unsafe {
+                if light.covered {
+                    SetTimer(Some(self.hwnd), LEAK_TIMER, LEAK_POLL_MS, None);
+                } else {
+                    let _ = KillTimer(Some(self.hwnd), LEAK_TIMER);
+                }
+            }
         }
         self.refit();
     }
@@ -5863,6 +5884,10 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
                 }
                 WM_TIMER if wp.0 == STRIP_TIMER => {
                     s.read_strip();
+                    return LRESULT(0);
+                }
+                WM_TIMER if wp.0 == LEAK_TIMER => {
+                    s.read_ring();
                     return LRESULT(0);
                 }
                 WM_TIMER if wp.0 == GLASS_TIMER => {
