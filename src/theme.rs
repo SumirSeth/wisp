@@ -168,13 +168,30 @@ impl BehindReader {
     /// Starts reading `rect`. Reading the screen waits about 7 ms for
     /// Windows to compose a frame. `msg` is posted to `hwnd` once it is done.
     pub fn read(&mut self, rect: windows::Win32::Foundation::RECT, hwnd: windows::Win32::Foundation::HWND, msg: u32) {
+        self.read_all(vec![rect], hwnd, msg);
+    }
+
+    /// `read` over several rectangles, counted as one backdrop.
+    pub fn read_all(
+        &mut self,
+        rects: Vec<windows::Win32::Foundation::RECT>,
+        hwnd: windows::Win32::Foundation::HWND,
+        msg: u32,
+    ) {
         use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
         self.asked += 1;
         let (asked, ready, hwnd) = (self.asked, self.ready.clone(), hwnd.0 as isize);
         std::thread::spawn(move || {
-            let Some(behind) = sample_behind(rect) else {
+            let mut colors = Vec::new();
+            for rect in rects {
+                if let Some(Behind(read)) = sample_behind(rect) {
+                    colors.extend(read);
+                }
+            }
+            if colors.is_empty() {
                 return;
-            };
+            }
+            let behind = Behind(colors);
             *ready.lock().unwrap_or_else(|e| e.into_inner()) = Some((asked, behind));
             unsafe {
                 let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
@@ -203,16 +220,32 @@ pub fn contrast_mode() -> &'static str {
     MODE.get_or_init(|| std::env::var("WISP_CONTRAST").unwrap_or_else(|_| "auto".into()))
 }
 
-/// Whether a light surface wears the dusk glass: where light text reads
-/// better over most of what is behind it. A white layer lifts a dark backdrop
-/// like fog; a dim one keeps its depth, as tinted glass does.
-pub fn wears_dusk(dark: bool, backdrop: crate::config::Backdrop, tint: Option<Tint>, behind: &Behind) -> bool {
+/// Whether a light surface wears the dusk glass over `behind`.
+pub fn wears_dusk(
+    dark: bool,
+    backdrop: crate::config::Backdrop,
+    tint: Option<Tint>,
+    light: &Palette,
+    behind: &Behind,
+) -> bool {
     !dark
         && tint.is_none()
         && backdrop != crate::config::Backdrop::Solid
         && transparency_available()
         && contrast_mode() == "auto"
-        && behind.mostly_dark()
+        && dusk_suits(light, behind)
+}
+
+/// Whether the dusk glass keeps more of `behind` showing than the light one:
+/// each needs some fill for its text to read, and the glass needing less wins.
+/// A white layer lifts a dark or deep backdrop like fog, while a dim one keeps
+/// its depth, as tinted glass does. The light glass is kept unless dusk needs
+/// clearly less, so a backdrop between the two does not flip back and forth.
+fn dusk_suits(light: &Palette, behind: &Behind) -> bool {
+    const KEEP_THEME: f32 = 0.08;
+    let text = text_contrast(transparency());
+    let need = |palette: &Palette| behind.floor(|rgb| fill_floor(palette, rgba(rgb, 1.0), text)).0;
+    need(&dusk(light)) + KEEP_THEME < need(light)
 }
 
 /// The light theme's glass for dark backdrops: a smoky grey with light text,
@@ -324,19 +357,6 @@ impl Behind {
             .map(|&(_, count)| count)
             .sum();
         total > 0 && matching * 2 >= total
-    }
-
-    /// Whether light text reads better than dark over more than half of the
-    /// backdrop: below 0.18 relative luminance, white has the higher contrast.
-    pub fn mostly_dark(&self) -> bool {
-        let total: u32 = self.0.iter().map(|&(_, count)| count).sum();
-        let dark: u32 = self
-            .0
-            .iter()
-            .filter(|&&(rgb, _)| luminance(rgba(rgb, 1.0)) < 0.18)
-            .map(|&(_, count)| count)
-            .sum();
-        dark * 2 > total
     }
 
     /// The least fill that suits `SHARE` of the backdrop, given the fill
@@ -1203,12 +1223,16 @@ mod tests {
     }
 
     #[test]
-    fn a_backdrop_is_dark_where_white_text_reads_better_over_most_of_it() {
-        assert!(Behind::of([0x0D1117, 0x0D1117, 0xE6EDF3]).mostly_dark());
-        assert!(Behind::of([0x1E3A8A]).mostly_dark());
-        assert!(!Behind::of([0x8FC6C8]).mostly_dark());
-        // Half and half stays with the theme.
-        assert!(!Behind::any().mostly_dark());
+    fn light_mode_wears_dusk_where_its_white_would_fog_the_backdrop() {
+        let light = Palette::new(false, true);
+        for deep in [0x0D1117, 0x1E3A8A, 0x2F6FD6] {
+            assert!(dusk_suits(&light, &Behind::of([deep])), "{deep:06X}");
+        }
+        for pale in [0xFFFFFF, 0xB9D3F0, 0x8FC6C8] {
+            assert!(!dusk_suits(&light, &Behind::of([pale])), "{pale:06X}");
+        }
+        // Black and white alike stays with the theme.
+        assert!(!dusk_suits(&light, &Behind::any()));
     }
 
     #[test]

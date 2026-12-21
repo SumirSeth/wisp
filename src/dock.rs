@@ -3586,7 +3586,7 @@ impl State {
 
     /// The palette with its fill thick enough for what is behind the dock.
     fn fitted_palette(&self) -> Palette {
-        if crate::theme::wears_dusk(self.dark, self.backdrop, self.tint, &self.behind) {
+        if crate::theme::wears_dusk(self.dark, self.backdrop, self.tint, &self.base_palette, &self.behind) {
             crate::theme::fitted(&crate::theme::dusk(&self.base_palette), &self.behind)
         } else {
             crate::theme::fitted(&self.base_palette, &self.behind)
@@ -3663,9 +3663,9 @@ impl State {
         self.behind_reader.read(rest, self.hwnd, WM_DOCK_BEHIND);
     }
 
-    /// While the dock shows, a reading of the screen would see the dock
-    /// itself, so it reads the strip beside it, toward the middle of the
-    /// screen: what is there usually runs on behind the dock.
+    /// While the dock shows, a reading of its own place would see the dock
+    /// itself, so it reads a thin ring around its edge instead: what shows
+    /// there runs on behind it, while a window further off does not count.
     fn read_strip(&mut self) {
         unsafe {
             let _ = KillTimer(Some(self.hwnd), STRIP_TIMER);
@@ -3688,26 +3688,12 @@ impl State {
         unsafe {
             let _ = GetWindowRect(self.hwnd, &mut dock);
         }
-        let gap = (8 * self.dpi / 96) as i32;
-        let (width, height) = (dock.right - dock.left, dock.bottom - dock.top);
-        let strip = match self.edge {
-            logic::Edge::Bottom => RECT {
-                top: dock.top - gap - height,
-                bottom: dock.top - gap,
-                ..dock
-            },
-            logic::Edge::Left => RECT {
-                left: dock.right + gap,
-                right: dock.right + gap + width,
-                ..dock
-            },
-            logic::Edge::Right => RECT {
-                left: dock.left - gap - width,
-                right: dock.left - gap,
-                ..dock
-            },
+        let monitor = unsafe { MonitorFromRect(&dock, MONITOR_DEFAULTTONEAREST) };
+        let Some(screen) = monitor_info(monitor).map(|info| info.rcMonitor) else {
+            return;
         };
-        self.behind_reader.read(strip, self.hwnd, WM_DOCK_BEHIND);
+        let ring = strip_ring(dock, screen, self.dpi);
+        self.behind_reader.read_all(ring, self.hwnd, WM_DOCK_BEHIND);
     }
 
     /// Fits the fill to the latest reading of the screen behind the dock.
@@ -5429,6 +5415,43 @@ unsafe extern "system" fn window_event(
     });
 }
 
+/// The thin ring just around `dock`, within `screen`, as up to four strips.
+fn strip_ring(dock: RECT, screen: RECT, dpi: u32) -> Vec<RECT> {
+    let gap = (3 * dpi / 96) as i32;
+    let thick = (6 * dpi / 96) as i32;
+    [
+        RECT {
+            top: dock.top - gap - thick,
+            bottom: dock.top - gap,
+            ..dock
+        },
+        RECT {
+            top: dock.bottom + gap,
+            bottom: dock.bottom + gap + thick,
+            ..dock
+        },
+        RECT {
+            left: dock.left - gap - thick,
+            right: dock.left - gap,
+            ..dock
+        },
+        RECT {
+            left: dock.right + gap,
+            right: dock.right + gap + thick,
+            ..dock
+        },
+    ]
+    .into_iter()
+    .map(|strip| RECT {
+        left: strip.left.max(screen.left),
+        top: strip.top.max(screen.top),
+        right: strip.right.min(screen.right),
+        bottom: strip.bottom.min(screen.bottom),
+    })
+    .filter(|strip| strip.right > strip.left && strip.bottom > strip.top)
+    .collect()
+}
+
 thread_local! {
     /// When the wait for the screen to settle began.
     static STRIP_SINCE: Cell<Option<Instant>> = const { Cell::new(None) };
@@ -6532,6 +6555,28 @@ mod tests {
         assert_eq!(queue.pop(), Some(0x4040));
         assert_eq!(queue.pop(), Some(0x6060));
         assert_eq!(queue.pop(), None);
+    }
+
+    #[test]
+    fn the_strip_ring_hugs_the_dock_and_stays_on_screen() {
+        let screen = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        let dock = RECT {
+            left: 700,
+            top: 990,
+            right: 1220,
+            bottom: 1070,
+        };
+        let ring = strip_ring(dock, screen, 96);
+        assert_eq!(ring.len(), 4);
+        assert_eq!((ring[0].top, ring[0].bottom), (981, 987));
+        // A dock flush with the screen's bottom has nothing below it to read.
+        let flush = RECT { bottom: 1080, ..dock };
+        assert_eq!(strip_ring(flush, screen, 96).len(), 3);
     }
 
     #[test]
