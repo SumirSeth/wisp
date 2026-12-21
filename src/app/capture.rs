@@ -37,6 +37,7 @@ pub(super) fn start(l: &mut Launcher) {
     let scenario = util::perf::hook("WISP_CAPTURE_SCENARIO");
     let scenario = scenario.as_deref();
     if !matches!(scenario, Some("hidden" | "reel"))
+        && util::perf::hook("WISP_PERF_SCENARIO").as_deref() != Some("idle-passive")
         && let Some(dock) = &mut l.dock
     {
         dock.hold(

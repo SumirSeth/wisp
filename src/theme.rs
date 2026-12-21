@@ -183,11 +183,27 @@ struct ReadWork {
     ready: Option<Reading>,
     stopped: bool,
     busy: bool,
+    spare: Behind,
+}
+
+impl ReadWork {
+    fn keep_buffer(&mut self, mut behind: Behind) {
+        if behind.0.capacity() > self.spare.0.capacity() {
+            behind.0.clear();
+            self.spare = behind;
+        }
+    }
+
+    fn clear_ready(&mut self) {
+        if let Some(behind) = self.ready.take().and_then(|reading| reading.behind) {
+            self.keep_buffer(behind);
+        }
+    }
 }
 
 struct ReadRequest {
     asked: u64,
-    rects: Vec<RECT>,
+    rects: [Option<RECT>; 4],
     edge: Option<EdgeBand>,
     hwnd: isize,
     msg: u32,
@@ -216,17 +232,19 @@ pub struct EdgeBand {
     pub vertical: bool,
     /// Whether the band's first pixels, top or left, lie nearest the dock.
     pub near_first: bool,
+    /// The distance in physical pixels before clipping at the monitor.
+    pub reach: i32,
 }
 
 impl BehindReader {
     /// Reads a surface while it is out of the way and posts `msg` when ready.
     pub fn read(&mut self, rect: RECT, hwnd: HWND, msg: u32) {
-        self.read_all(vec![rect], None, hwnd, msg);
+        self.read_all([Some(rect), None, None, None], None, hwnd, msg);
     }
 
     /// Reads several rectangles as one backdrop, and the edge when given.
     /// An empty set of rectangles reads only the edge.
-    pub fn read_all(&mut self, rects: Vec<RECT>, edge: Option<EdgeBand>, hwnd: HWND, msg: u32) {
+    pub fn read_all(&mut self, rects: [Option<RECT>; 4], edge: Option<EdgeBand>, hwnd: HWND, msg: u32) {
         let (lock, wake) = &**self.work.get_or_insert_with(|| {
             let work = Arc::new((Mutex::new(ReadWork::default()), Condvar::new()));
             let reader = work.clone();
@@ -236,7 +254,7 @@ impl BehindReader {
         self.asked += 1;
         let mut work = lock.lock().unwrap_or_else(|e| e.into_inner());
         work.asked = self.asked;
-        work.ready = None;
+        work.clear_ready();
         work.pending = Some(ReadRequest {
             asked: self.asked,
             rects,
@@ -248,6 +266,7 @@ impl BehindReader {
     }
 
     fn run((lock, wake): &(Mutex<ReadWork>, Condvar)) {
+        let mut sampler = ScreenSampler::default();
         let mut work = lock.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             work = wake
@@ -258,37 +277,39 @@ impl BehindReader {
             }
             let Some(request) = work.pending.take() else { continue };
             work.busy = true;
+            let mut colors = std::mem::take(&mut work.spare);
             drop(work);
+            colors.0.clear();
 
             let obsolete = || {
                 let work = lock.lock().unwrap_or_else(|e| e.into_inner());
                 work.stopped || work.asked != request.asked
             };
-            let by_size = request.rects.len() > 1;
-            let mut colors = Vec::new();
-            for rect in request.rects {
+            // Every read uses the same edge capture, before any fill work.
+            let edge = request.edge.filter(|_| !obsolete()).and_then(|band| sampler.edge(band));
+            let by_size = request.rects.iter().flatten().count() > 1;
+            for rect in request.rects.into_iter().flatten() {
                 if obsolete() {
                     break;
                 }
-                let read = if by_size {
-                    sample_by_size(rect)
-                } else {
-                    sample_behind(rect)
-                };
-                if let Some(Behind(read)) = read {
-                    colors.extend(read);
-                }
+                sampler.backdrop(rect, by_size, &mut colors);
             }
-            let edge = request.edge.filter(|_| !obsolete()).and_then(read_edge);
 
             work = lock.lock().unwrap_or_else(|e| e.into_inner());
             work.busy = false;
             if work.stopped || work.asked != request.asked {
+                work.keep_buffer(colors);
                 continue;
             }
+            let behind = if colors.0.is_empty() {
+                work.keep_buffer(colors);
+                None
+            } else {
+                Some(colors)
+            };
             work.ready = Some(Reading {
                 asked: request.asked,
-                behind: (!colors.is_empty()).then_some(Behind(colors)),
+                behind,
                 edge,
             });
             unsafe {
@@ -300,7 +321,7 @@ impl BehindReader {
                 )
                 .is_err()
                 {
-                    work.ready = None;
+                    work.clear_ready();
                 }
             }
         }
@@ -313,13 +334,19 @@ impl BehindReader {
         })
     }
 
+    pub fn recycle(&self, behind: Behind) {
+        if let Some((lock, _)) = self.work.as_deref() {
+            lock.lock().unwrap_or_else(|e| e.into_inner()).keep_buffer(behind);
+        }
+    }
+
     pub fn cancel(&mut self) {
         if let Some((lock, _)) = self.work.as_deref() {
             let mut work = lock.lock().unwrap_or_else(|e| e.into_inner());
             self.asked += 1;
             work.asked = self.asked;
             work.pending = None;
-            work.ready = None;
+            work.clear_ready();
         }
     }
 
@@ -364,25 +391,23 @@ impl Leak {
     /// How much of the light is left at the far side of the dock.
     const FAR: f32 = 0.18;
 
-    /// How many steps away from the dock the light is read, each one
-    /// a sixth of `REACH` deep.
-    pub const DEPTH: usize = 6;
+    /// Number of sampling cells away from the dock.
+    const DEPTH: usize = 6;
     /// How far past the dock's edge light still reaches it, in pixels at 96 DPI.
-    pub const REACH: i32 = 120;
+    pub const REACH: i32 = 200;
 
-    /// The leak from rows of a window's pixels, `0x00RRGGBB`, one per
-    /// stretch, nearest the dock first, None where no window shows. Light
-    /// further off reaches the dock weaker. A color glows by its strongest
-    /// channel, so a vivid red leaks as well as white; a dark window barely.
-    pub fn of(steps: &[[(u32, f32); LEAK_STRETCHES]; Self::DEPTH]) -> Self {
+    /// The leak from RGB samples and their distance-weighted coverage.
+    fn of(steps: &[[(u32, f32); LEAK_STRETCHES]; Self::DEPTH]) -> Self {
         let mut leak = Self::default();
-        for (step, row) in steps.iter().enumerate() {
-            let falloff = 1.0 - 0.45 * step as f32 / (Self::DEPTH - 1) as f32;
-            for (stretch, &(pixel, covered)) in leak.0.iter_mut().zip(row) {
-                let color = rgba(pixel & 0xFF_FFFF, 1.0);
+        for row in steps {
+            for (stretch, &(pixel, weight)) in leak.0.iter_mut().zip(row) {
+                if weight == 0.0 {
+                    continue;
+                }
+                let color = rgba(pixel, 1.0);
                 let glow = color.r.max(color.g).max(color.b);
                 let t = ((glow - 0.25) / 0.6).clamp(0.0, 1.0);
-                let strength = t * t * (3.0 - 2.0 * t) * Self::MOST * falloff * covered;
+                let strength = t * t * (3.0 - 2.0 * t) * Self::MOST * weight;
                 if strength > stretch[3] {
                     *stretch = [color.r, color.g, color.b, strength];
                 }
@@ -391,15 +416,13 @@ impl Leak {
         leak
     }
 
-    /// Whether `other` differs enough to fade to: content scrolling past
-    /// the edge changes the light a little all the time.
+    /// Compares the rendered light at the inner edge, where its changes
+    /// are most apparent. Invisible steps in a reading need no fade.
     pub fn differs(&self, other: &Leak) -> bool {
-        const NOTICE: f32 = 0.08;
-        self.0.iter().zip(other.0).any(|(a, b)| {
-            let strength = (a[3] - b[3]).abs();
-            let color = (0..3).map(|i| (a[i] - b[i]).abs()).fold(0.0, f32::max) * a[3].max(b[3]);
-            strength > NOTICE || color > NOTICE
-        })
+        self.0
+            .iter()
+            .zip(other.0)
+            .any(|(&a, b)| leak_pixel(a, 1.0) != leak_pixel(b, 1.0))
     }
 
     /// This leak with every strength times `by`.
@@ -421,13 +444,17 @@ impl Leak {
         let last = (rows.len().max(2) - 1) as f32;
         for (row, pixels) in rows.iter_mut().enumerate() {
             let reach = 1.0 - (1.0 - Self::FAR) * row as f32 / last;
-            for (pixel, [r, g, b, strength]) in pixels.iter_mut().zip(self.0) {
-                let a = strength * reach;
-                let byte = |c: f32| (c * a * 255.0).round() as u32;
-                *pixel = ((a * 255.0).round() as u32) << 24 | byte(r) << 16 | byte(g) << 8 | byte(b);
+            for (pixel, color) in pixels.iter_mut().zip(self.0) {
+                *pixel = leak_pixel(color, reach);
             }
         }
     }
+}
+
+fn leak_pixel([r, g, b, strength]: [f32; 4], reach: f32) -> u32 {
+    let a = strength * reach;
+    let byte = |c: f32| (c * a * 255.0).round() as u32;
+    ((a * 255.0).round() as u32) << 24 | byte(r) << 16 | byte(g) << 8 | byte(b)
 }
 
 /// What can fade from one look to the next.
@@ -624,7 +651,7 @@ fn fill_floor(palette: &Palette, behind: D2D1_COLOR_F, text: f32, from: f32) -> 
 /// The colors that show behind a surface, with how often each shows.
 /// Saturated colors mix with the fill darker than a grey of the same
 /// luminance, so the fill is fitted to the colors themselves.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Behind(Vec<(u32, u64)>);
 
 impl Behind {
@@ -637,31 +664,26 @@ impl Behind {
         Self(vec![(0x000000, 1), (0xFFFFFF, 1)])
     }
 
-    /// The colors in `pixels`, counted.
-    pub fn of(pixels: impl IntoIterator<Item = u32>) -> Self {
-        let mut pixels: Vec<u32> = pixels.into_iter().map(|rgb| rgb & 0xFF_FFFF).collect();
+    /// Counts colors in sorted order. A strip's samples together have the
+    /// weight of its physical area, even when its sample grid was capped.
+    fn add_samples(&mut self, pixels: &mut [u32], area: u64) {
         pixels.sort_unstable();
-        let mut counted: Vec<(u32, u64)> = Vec::new();
-        for rgb in pixels {
-            match counted.last_mut() {
-                Some((last, count)) if *last == rgb => *count += 1,
-                _ => counted.push((rgb, 1)),
-            }
-        }
-        Self(counted)
-    }
-
-    /// Gives the samples their share of the rectangle's area, even when
-    /// the sample grid was capped. The weights still add up to the area.
-    fn by_area(pixels: Vec<u32>, area: u64) -> Self {
-        let samples = pixels.len() as u64;
-        let mut behind = Self::of(pixels);
+        let total = pixels.len() as u64;
         let mut seen = 0;
-        for (_, count) in &mut behind.0 {
-            let next = seen + *count;
-            *count = next * area / samples - seen * area / samples;
+        for run in pixels.chunk_by(|a, b| a == b) {
+            let next = seen + run.len() as u64;
+            let weight = next * area / total - seen * area / total;
+            self.0.push((run[0], weight));
             seen = next;
         }
+    }
+
+    #[cfg(test)]
+    pub fn of(pixels: impl IntoIterator<Item = u32>) -> Self {
+        let mut pixels: Vec<_> = pixels.into_iter().map(|rgb| rgb & 0xFF_FFFF).collect();
+        let mut behind = Self::default();
+        let area = pixels.len() as u64;
+        behind.add_samples(&mut pixels, area);
         behind
     }
 
@@ -787,28 +809,14 @@ impl Palette {
     }
 }
 
-/// Reads the screen inside `rect` and reports the colors there, in 4-bit
-/// steps so a gradient is a few dozen colors, not hundreds.
-/// The caller makes sure its own window is not there. Protected video reads
-/// as black, which only errs toward a thicker fill for dark text.
-pub fn sample_behind(rect: windows::Win32::Foundation::RECT) -> Option<Behind> {
-    // Round toward the middle grey, so a step never makes a color more
-    // extreme than it was.
-    let step = |c: u32| if c >= 0x80 { c & 0xF0 } else { (c | 0x0F).min(0xFF) };
-    let pixels = grab_screen(rect, 48, 6)?;
-    Some(Behind::of(pixels.iter().map(|&px| {
-        step(px >> 16 & 0xFF) << 16 | step(px >> 8 & 0xFF) << 8 | step(px & 0xFF)
-    })))
-}
-
 /// The visible window frames that can light the edge band.
-fn edge_windows(band: RECT) -> Vec<RECT> {
+fn edge_windows(band: RECT, windows: &mut Vec<RECT>) {
     use windows::Win32::Graphics::Dwm::*;
     use windows::Win32::UI::WindowsAndMessaging::*;
     use windows::core::BOOL;
 
     unsafe extern "system" fn visit(hwnd: HWND, data: LPARAM) -> BOOL {
-        let (band, windows) = unsafe { &mut *(data.0 as *mut (RECT, Vec<RECT>)) };
+        let (band, windows) = unsafe { &mut *(data.0 as *mut (RECT, &mut Vec<RECT>)) };
         let mut bounds = RECT::default();
         let mut overlap = RECT::default();
         unsafe {
@@ -823,11 +831,13 @@ fn edge_windows(band: RECT) -> Vec<RECT> {
             GetWindowThreadProcessId(hwnd, Some(&mut pid));
             let mut class = [0u16; 16];
             let len = GetClassNameW(hwnd, &mut class) as usize;
+            if stands_in_for_wallpaper(hwnd) {
+                return BOOL(0);
+            }
             if pid == std::process::id()
                 || ["Progman", "WorkerW"]
                     .iter()
                     .any(|name| name.encode_utf16().eq(class[..len].iter().copied()))
-                || stands_in_for_wallpaper(hwnd)
             {
                 return BOOL(1);
             }
@@ -854,102 +864,139 @@ fn edge_windows(band: RECT) -> Vec<RECT> {
         BOOL(1)
     }
 
-    let mut found = (band, Vec::new());
+    windows.clear();
+    let mut found = (band, windows);
     unsafe {
         let _ = EnumWindows(Some(visit), LPARAM(&raw mut found as isize));
     }
-    found.1
 }
 
 /// Splits the union of the window frames into disjoint strips, so overlapping
 /// windows only count once.
-fn covered_rects(windows: &[RECT], mut add: impl FnMut(RECT)) {
-    if let [window] = windows {
-        add(*window);
-        return;
-    }
-    let mut edges: Vec<_> = windows.iter().flat_map(|r| [r.left, r.right]).collect();
-    edges.sort_unstable();
-    edges.dedup();
-    let mut spans = Vec::new();
-    for pair in edges.windows(2) {
-        let (left, right) = (pair[0], pair[1]);
-        spans.clear();
-        spans.extend(
-            windows
-                .iter()
-                .filter(|r| r.left <= left && r.right >= right)
-                .map(|r| (r.top, r.bottom)),
-        );
-        spans.sort_unstable();
-        let mut bottom = i32::MIN;
-        for &(top, end) in &spans {
-            if end > bottom {
-                add(RECT {
-                    left,
-                    right,
-                    top: top.max(bottom),
-                    bottom: end,
-                });
-                bottom = end;
+#[derive(Default)]
+struct Coverage {
+    edges: Vec<i32>,
+    spans: Vec<(i32, i32)>,
+}
+
+impl Coverage {
+    fn visit(&mut self, windows: &[RECT], mut add: impl FnMut(RECT)) {
+        if let [window] = windows {
+            add(*window);
+            return;
+        }
+        let Self { edges, spans } = self;
+        edges.clear();
+        edges.extend(windows.iter().flat_map(|r| [r.left, r.right]));
+        edges.sort_unstable();
+        edges.dedup();
+        for pair in edges.windows(2) {
+            let (left, right) = (pair[0], pair[1]);
+            spans.clear();
+            spans.extend(
+                windows
+                    .iter()
+                    .filter(|r| r.left <= left && r.right >= right)
+                    .map(|r| (r.top, r.bottom)),
+            );
+            spans.sort_unstable();
+            let mut bottom = i32::MIN;
+            for &(top, end) in spans.iter() {
+                if end > bottom {
+                    add(RECT {
+                        left,
+                        right,
+                        top: top.max(bottom),
+                        bottom: end,
+                    });
+                    bottom = end;
+                }
             }
         }
     }
 }
 
-fn read_edge(band: EdgeBand) -> Option<EdgeLight> {
-    let windows = edge_windows(band.rect);
-    if windows.is_empty() {
-        return Some(EdgeLight {
-            leak: Leak::default(),
-            covered: false,
-        });
-    }
+#[derive(Clone, Copy, Default)]
+struct EdgeSample {
+    weight: f32,
+    strongest: f32,
+    point: (f32, f32),
+}
+
+fn edge_leak(band: EdgeBand, windows: &[RECT], coverage: &mut Coverage, color_at: impl Fn(f32, f32) -> u32) -> Leak {
     let (stretches, depth) = (LEAK_STRETCHES, Leak::DEPTH);
     let (w, h) = if band.vertical {
         (depth, stretches)
     } else {
         (stretches, depth)
     };
-    let pixels = grab_screen(band.rect, w as i32, h as i32)?;
-    let (left, top) = (band.rect.left, band.rect.top);
-    let cell_w = (band.rect.right - left) as f32 / w as f32;
-    let cell_h = (band.rect.bottom - top) as f32 / h as f32;
-    let mut cells = [[(0, 0.0); LEAK_STRETCHES]; Leak::DEPTH];
-    let location = |step, stretch| {
-        let at = if band.near_first { step } else { depth - 1 - step };
-        if band.vertical { (at, stretch) } else { (stretch, at) }
+    let (left, top) = (band.rect.left as f32, band.rect.top as f32);
+    let cell_w = (band.rect.right as f32 - left) / w as f32;
+    let cell_h = (band.rect.bottom as f32 - top) / h as f32;
+    let mut cells = [[EdgeSample::default(); LEAK_STRETCHES]; Leak::DEPTH];
+
+    // Map every covered fragment to physical cells. Averaging the falloff
+    // over its depth lets a moving edge fade smoothly across cell boundaries.
+    let integral = |d: f32| {
+        let t = (d / band.reach as f32).clamp(0.0, 1.0);
+        t - t.powi(3) + 0.5 * t.powi(4)
     };
-    covered_rects(&windows, |rect| {
-        let overlap = |cell: usize, size: f32, near, far| {
-            let start = cell as f32 * size;
-            ((start + size).min(far) - start.max(near)).max(0.0) / size
-        };
+    coverage.visit(windows, |rect| {
         for (step, row) in cells.iter_mut().enumerate() {
-            for (stretch, (_, covered)) in row.iter_mut().enumerate() {
-                let (x, y) = location(step, stretch);
-                *covered += overlap(x, cell_w, (rect.left - left) as f32, (rect.right - left) as f32)
-                    * overlap(y, cell_h, (rect.top - top) as f32, (rect.bottom - top) as f32);
+            let at = if band.near_first { step } else { depth - 1 - step };
+            for (stretch, cell) in row.iter_mut().enumerate() {
+                let (x, y) = if band.vertical { (at, stretch) } else { (stretch, at) };
+                let x0 = (left + x as f32 * cell_w).max(rect.left as f32);
+                let x1 = (left + (x + 1) as f32 * cell_w).min(rect.right as f32);
+                let y0 = (top + y as f32 * cell_h).max(rect.top as f32);
+                let y1 = (top + (y + 1) as f32 * cell_h).min(rect.bottom as f32);
+                if x1 <= x0 || y1 <= y0 {
+                    continue;
+                }
+                let (start, end, axis_start, axis_end, along) = if band.vertical {
+                    (x0, x1, left, band.rect.right as f32, y1 - y0)
+                } else {
+                    (y0, y1, top, band.rect.bottom as f32, x1 - x0)
+                };
+                let (near, far) = if band.near_first {
+                    (start - axis_start, end - axis_start)
+                } else {
+                    (axis_end - end, axis_end - start)
+                };
+                let weight = along * (integral(far) - integral(near)) * band.reach as f32 / (cell_w * cell_h);
+                cell.weight += weight;
+                if weight > cell.strongest {
+                    cell.strongest = weight;
+                    cell.point = ((x0 + x1) / 2.0, (y0 + y1) / 2.0);
+                }
             }
         }
     });
-    for (step, row) in cells.iter_mut().enumerate() {
-        for (stretch, (color, covered)) in row.iter_mut().enumerate() {
-            let (x, y) = location(step, stretch);
-            *color = pixels[y * w + x];
-            *covered = covered.min(1.0);
-        }
-    }
-    Some(EdgeLight {
-        leak: Leak::of(&cells),
-        covered: true,
-    })
+    Leak::of(&cells.map(|row| {
+        row.map(|cell| {
+            if cell.weight > 0.0 {
+                (color_at(cell.point.0, cell.point.1), cell.weight.min(1.0))
+            } else {
+                (0, 0.0)
+            }
+        })
+    }))
+}
+
+#[cfg(test)]
+pub(crate) fn solid_edge_scene(band: EdgeBand, windows: &[RECT], pixel: u32) -> Leak {
+    edge_leak(band, windows, &mut Coverage::default(), |_, _| pixel)
 }
 
 /// Captures stand a window in for the wallpaper, named by WISP_CAPTURE_WALL.
 #[cfg(feature = "perf-trace")]
 fn stands_in_for_wallpaper(root: windows::Win32::Foundation::HWND) -> bool {
-    std::env::var("WISP_CAPTURE_WALL").is_ok_and(|wall| wall.parse() == Ok(root.0 as isize))
+    static WALL: std::sync::OnceLock<Option<isize>> = std::sync::OnceLock::new();
+    *WALL.get_or_init(|| {
+        std::env::var("WISP_CAPTURE_WALL")
+            .ok()
+            .and_then(|wall| wall.parse().ok())
+    }) == Some(root.0 as isize)
 }
 
 #[cfg(not(feature = "perf-trace"))]
@@ -957,69 +1004,203 @@ fn stands_in_for_wallpaper(_: windows::Win32::Foundation::HWND) -> bool {
     false
 }
 
-/// `sample_behind`, one sample for every 12 pixels along each side.
-fn sample_by_size(rect: windows::Win32::Foundation::RECT) -> Option<Behind> {
-    let cells = |length: i32| (length / 12).clamp(1, 64);
-    let (width, height) = (rect.right - rect.left, rect.bottom - rect.top);
-    let pixels = grab_screen(rect, cells(width), cells(height))?;
-    let area = width as u64 * height as u64;
-    Some(Behind::by_area(pixels, area))
+#[derive(Default)]
+struct ScreenSampler {
+    grab: Option<ScreenGrab>,
+    pixels: Vec<u32>,
+    windows: Vec<RECT>,
+    coverage: Coverage,
 }
 
-/// `rect` of the screen, averaged down to `w` by `h` pixels, `0x00RRGGBB`.
-fn grab_screen(rect: windows::Win32::Foundation::RECT, w: i32, h: i32) -> Option<Vec<u32>> {
-    use windows::Win32::Graphics::Gdi::*;
-    let (width, height) = (rect.right - rect.left, rect.bottom - rect.top);
-    if width <= 0 || height <= 0 {
-        return None;
+impl ScreenSampler {
+    fn backdrop(&mut self, rect: RECT, by_size: bool, behind: &mut Behind) {
+        let (width, height) = (rect.right - rect.left, rect.bottom - rect.top);
+        if width <= 0 || height <= 0 {
+            return;
+        }
+        let cells = |length: i32| (length / 12).clamp(1, ScreenGrab::SIDE);
+        let (w, h, area) = if by_size {
+            (cells(width), cells(height), width as u64 * height as u64)
+        } else {
+            (48, 6, 48 * 6)
+        };
+        let Some(grab) = ScreenGrab::prepare(&mut self.grab) else {
+            return;
+        };
+        if !grab.read(rect, w, h) {
+            return;
+        }
+        let step = |c: u32| if c >= 0x80 { c & 0xF0 } else { c | 0x0F };
+        self.pixels.clear();
+        for row in 0..h {
+            for x in 0..w {
+                let rgb = grab.pixel(x, row);
+                self.pixels.push(if by_size {
+                    rgb
+                } else {
+                    step(rgb >> 16) << 16 | step(rgb >> 8 & 0xFF) << 8 | step(rgb & 0xFF)
+                });
+            }
+        }
+        behind.add_samples(&mut self.pixels, area);
     }
-    unsafe {
-        let screen = GetDC(None);
-        if screen.is_invalid() {
+
+    fn edge(&mut self, band: EdgeBand) -> Option<EdgeLight> {
+        edge_windows(band.rect, &mut self.windows);
+        let Some((&first, others)) = self.windows.split_first() else {
+            return Some(EdgeLight {
+                leak: Leak::default(),
+                covered: false,
+            });
+        };
+        // Crop the capture to the contributing windows within the band.
+        // Wallpaper between the dock and a window then cannot dilute a
+        // full-width light, and a tall window costs no more than the band.
+        let windows = others.iter().fold(first, |bounds, rect| RECT {
+            left: bounds.left.min(rect.left),
+            top: bounds.top.min(rect.top),
+            right: bounds.right.max(rect.right),
+            bottom: bounds.bottom.max(rect.bottom),
+        });
+        let bounds = RECT {
+            left: windows.left.max(band.rect.left),
+            top: windows.top.max(band.rect.top),
+            right: windows.right.min(band.rect.right),
+            bottom: windows.bottom.min(band.rect.bottom),
+        };
+        let (width, height) = (bounds.right - bounds.left, bounds.bottom - bounds.top);
+        let (w, h) = if band.vertical {
+            (Leak::DEPTH, LEAK_STRETCHES)
+        } else {
+            (LEAK_STRETCHES, Leak::DEPTH)
+        };
+        let (w, h) = ((w as i32).min(width), (h as i32).min(height));
+        let grab = ScreenGrab::prepare(&mut self.grab)?;
+        if !grab.read(bounds, w, h) {
             return None;
         }
-        let memory = CreateCompatibleDC(Some(screen));
-        let info = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: w,
-                biHeight: -h,
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
+        let leak = edge_leak(band, &self.windows, &mut self.coverage, |x, y| {
+            let index = |pos: f32, start, size, count: i32| {
+                (((pos - start as f32) * count as f32 / size as f32) as i32).clamp(0, count - 1)
+            };
+            grab.pixel(index(x, bounds.left, width, w), index(y, bounds.top, height, h))
+        });
+        #[cfg(feature = "perf-trace")]
+        if crate::util::perf::hook_on("WISP_LEAK_TRACE") {
+            let sample = |x, y| format!("{:06X}", grab.pixel(x, y));
+            eprintln!(
+                "edge {band_rect:?} crop {bounds:?} windows {} rgb {} {} {} glow {:?}",
+                self.windows.len(),
+                sample(0, 0),
+                sample(w / 2, h / 2),
+                sample(w - 1, h - 1),
+                leak.0.map(|cell| (cell[3] * 255.0).round() as u8),
+                band_rect = band.rect,
+            );
+        }
+        Some(EdgeLight { leak, covered: true })
+    }
+}
+
+use windows::Win32::Graphics::Gdi::{HBITMAP, HDC, HGDIOBJ};
+
+/// One top-down DIB per reader, large enough for every sample grid.
+struct ScreenGrab {
+    memory: HDC,
+    bitmap: HBITMAP,
+    previous: HGDIOBJ,
+    bits: *const u32,
+}
+
+impl ScreenGrab {
+    const SIDE: i32 = 64;
+
+    fn prepare(slot: &mut Option<Self>) -> Option<&Self> {
+        if slot.is_none() {
+            *slot = Self::new();
+        }
+        slot.as_ref()
+    }
+
+    fn new() -> Option<Self> {
+        use windows::Win32::Graphics::Gdi::*;
+        unsafe {
+            let memory = CreateCompatibleDC(None);
+            if memory.is_invalid() {
+                return None;
+            }
+            let info = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: Self::SIDE,
+                    biHeight: -Self::SIDE,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
                 ..Default::default()
-            },
-            ..Default::default()
-        };
-        let mut bits = std::ptr::null_mut();
-        let result = CreateDIBSection(Some(memory), &info, DIB_RGB_COLORS, &mut bits, None, 0)
-            .ok()
-            .and_then(|bitmap| {
-                let old = SelectObject(memory, bitmap.into());
-                SetStretchBltMode(memory, HALFTONE);
-                crate::util::perf::background_event("stretch_blt");
-                let copied = StretchBlt(
-                    memory,
-                    0,
-                    0,
-                    w,
-                    h,
-                    Some(screen),
-                    rect.left,
-                    rect.top,
-                    width,
-                    height,
-                    SRCCOPY,
-                )
-                .as_bool();
-                let pixels = copied.then(|| std::slice::from_raw_parts(bits as *const u32, (w * h) as usize).to_vec());
-                SelectObject(memory, old);
-                let _ = DeleteObject(bitmap.into());
-                pixels
-            });
-        let _ = DeleteDC(memory);
-        ReleaseDC(None, screen);
-        result
+            };
+            let mut bits = std::ptr::null_mut();
+            let Ok(bitmap) = CreateDIBSection(Some(memory), &info, DIB_RGB_COLORS, &mut bits, None, 0) else {
+                let _ = DeleteDC(memory);
+                return None;
+            };
+            let previous = SelectObject(memory, bitmap.into());
+            SetStretchBltMode(memory, HALFTONE);
+            let _ = SetBrushOrgEx(memory, 0, 0, None);
+            crate::util::perf::background_event("grab_dib_create");
+            Some(Self {
+                memory,
+                bitmap,
+                previous,
+                bits: bits.cast(),
+            })
+        }
+    }
+
+    fn read(&self, rect: RECT, w: i32, h: i32) -> bool {
+        use windows::Win32::Graphics::Gdi::*;
+        unsafe {
+            let screen = GetDC(None);
+            if screen.is_invalid() {
+                return false;
+            }
+            crate::util::perf::background_event("stretch_blt");
+            let copied = StretchBlt(
+                self.memory,
+                0,
+                0,
+                w,
+                h,
+                Some(screen),
+                rect.left,
+                rect.top,
+                rect.right - rect.left,
+                rect.bottom - rect.top,
+                SRCCOPY,
+            )
+            .as_bool();
+            let _ = GdiFlush();
+            ReleaseDC(None, screen);
+            copied
+        }
+    }
+
+    fn pixel(&self, x: i32, y: i32) -> u32 {
+        debug_assert!((0..Self::SIDE).contains(&x) && (0..Self::SIDE).contains(&y));
+        unsafe { *self.bits.add((y * Self::SIDE + x) as usize) & 0xFF_FFFF }
+    }
+}
+
+impl Drop for ScreenGrab {
+    fn drop(&mut self) {
+        use windows::Win32::Graphics::Gdi::*;
+        unsafe {
+            SelectObject(self.memory, self.previous);
+            let _ = DeleteObject(self.bitmap.into());
+            let _ = DeleteDC(self.memory);
+        }
     }
 }
 
@@ -1720,6 +1901,8 @@ pub fn paint_rim_with(
 #[derive(Default)]
 pub struct Rim {
     brush: Option<windows::Win32::Graphics::Direct2D::ID2D1LinearGradientBrush>,
+    height: f32,
+    opacity: f32,
 }
 
 impl Rim {
@@ -1736,8 +1919,14 @@ impl Rim {
         }
         let brush = self.brush.as_ref()?;
         unsafe {
-            brush.SetEndPoint(windows_numerics::Vector2 { X: 0.0, Y: height });
-            brush.SetOpacity(opacity);
+            if self.height != height {
+                brush.SetEndPoint(windows_numerics::Vector2 { X: 0.0, Y: height });
+                self.height = height;
+            }
+            if self.opacity != opacity {
+                brush.SetOpacity(opacity);
+                self.opacity = opacity;
+            }
         }
         Some(brush)
     }
@@ -1848,9 +2037,9 @@ mod tests {
         cells[0][0] = (0xFF0000, 0.25);
         assert_eq!(Leak::of(&cells).0[0], [1.0, 0.0, 0.0, Leak::MOST * 0.25]);
         // A larger bright window further off can outshine a nearer sliver.
-        cells[Leak::DEPTH - 1][0] = (0xFFFFFF, 1.0);
+        cells[Leak::DEPTH - 1][0] = (0xFFFFFF, 0.5);
         let far = Leak::of(&cells);
-        assert!((far.0[0][3] - Leak::MOST * 0.55).abs() < 1e-6);
+        assert!((far.0[0][3] - Leak::MOST * 0.5).abs() < 1e-6);
         let half = <Leak as Blend>::between(&Leak::default(), &leak, 0.5);
         assert_eq!(half.0[0], [1.0, 1.0, 1.0, Leak::MOST / 2.0]);
         // Strongest at the edge it comes from, a little left at the far side.
@@ -1863,9 +2052,9 @@ mod tests {
 
     #[test]
     fn capped_samples_still_count_by_area() {
-        let mut long = Behind::by_area(vec![0xFFFFFF; 64], 2000);
-        let short = Behind::by_area(vec![0; 50], 100);
-        long.0.extend(short.0);
+        let mut long = Behind::default();
+        long.add_samples(&mut [0xFFFFFF; 64], 2000);
+        long.add_samples(&mut [0; 50], 100);
         assert_eq!(long.floor(|rgb| if rgb == 0 { 1.0 } else { 0.0 }).0, 0.0);
     }
 
@@ -1886,8 +2075,74 @@ mod tests {
             },
         ];
         let mut area = 0;
-        covered_rects(&windows, |r| area += (r.right - r.left) * (r.bottom - r.top));
+        Coverage::default().visit(&windows, |r| area += (r.right - r.left) * (r.bottom - r.top));
         assert_eq!(area, 20 + 12 - 6);
+    }
+
+    #[test]
+    fn full_width_light_reaches_both_ends_and_falls_smoothly_to_zero() {
+        for dpi in [120, 144] {
+            let reach = Leak::REACH * dpi / 96;
+            let band = EdgeBand {
+                rect: RECT {
+                    left: -871,
+                    top: 900 - reach,
+                    right: -228,
+                    bottom: 900,
+                },
+                vertical: false,
+                near_first: false,
+                reach,
+            };
+            let mut last = 1.0;
+            for gap in 0..=reach {
+                let window = RECT {
+                    bottom: band.rect.bottom - gap,
+                    ..band.rect
+                };
+                let leak = solid_edge_scene(band, &[window], 0xFFFFFF);
+                let first = leak.0[0][3];
+                assert!(
+                    leak.0.iter().all(|cell| (cell[3] - first).abs() < 1e-5),
+                    "{dpi} dpi gap {gap}"
+                );
+                assert!(first <= last + 1e-6);
+                if gap == 4 || gap == 40 || gap == 160 {
+                    assert!(first > 0.0);
+                }
+                if gap == reach {
+                    assert!(leak.is_none());
+                }
+                last = first;
+            }
+        }
+    }
+
+    #[test]
+    fn thin_coverage_produces_less_light_and_overlaps_do_not_double_it() {
+        let band = EdgeBand {
+            rect: RECT {
+                left: 0,
+                top: 0,
+                right: 640,
+                bottom: 200,
+            },
+            vertical: false,
+            near_first: false,
+            reach: 200,
+        };
+        let sliver = RECT {
+            left: 1,
+            top: 0,
+            right: 3,
+            bottom: 200,
+        };
+        let thin = solid_edge_scene(band, &[sliver], 0xFFFFFF);
+        let doubled = solid_edge_scene(band, &[sliver, sliver], 0xFFFFFF);
+        let full = solid_edge_scene(band, &[band.rect], 0xFFFFFF);
+        assert_eq!(thin, doubled);
+        assert!(thin.0[0][3] > 0.0 && thin.0[0][3] < full.0[0][3] * 0.06);
+        assert!(thin.0[1..].iter().all(|cell| cell[3] == 0.0));
     }
 
     #[test]

@@ -504,8 +504,17 @@ pub fn run() -> Result<()> {
         let mut msg = MSG::default();
         loop {
             sync_frames();
-            if GetMessageW(&mut msg, None, 0, 0).0 <= 0 {
+            let next = {
+                let _span = util::perf::Span::new("ui_get_message");
+                GetMessageW(&mut msg, None, 0, 0).0
+            };
+            if next <= 0 {
                 break;
+            }
+            match msg.message {
+                WM_TIMER => util::perf::event("ui_timer"),
+                WM_PAINT => util::perf::event("ui_paint"),
+                _ => {}
             }
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
@@ -1572,7 +1581,7 @@ impl Launcher {
             return;
         }
         if let Some(behind) = self.behind_reader.take() {
-            self.behind = behind;
+            self.behind_reader.recycle(std::mem::replace(&mut self.behind, behind));
         }
         let target = self.fitted_palette();
         if target == self.glass_fade.as_ref().map_or(self.palette, |fade| *fade.to()) {

@@ -42,7 +42,7 @@ struct Target {
     brush: ID2D1SolidColorBrush,
     /// The rim's brush, kept from one frame to the next.
     rim: crate::theme::Rim,
-    leak: Option<(logic::Edge, crate::theme::Leak, ID2D1Bitmap)>,
+    leak: Option<LeakBitmap>,
     bitmaps: HashMap<String, (Arc<IconPixels>, ID2D1Bitmap)>,
     shield_bitmap: Option<(Arc<IconPixels>, ID2D1Bitmap)>,
     /// Notification-area icons, by their tray identity.
@@ -526,7 +526,9 @@ impl Renderer {
         self.paint(hwnd, frame.dpi, frame.palette, |target, formats| {
             if let Some(leak) = frame.leak {
                 unsafe { target.rt.Clear(Some(&frame.palette.background)) };
-                light_leak(target, frame.edge, leak);
+                // Dusk and dark glass soften the light beneath their pale text.
+                let ink = ((frame.palette.text.r - 0.15) / 0.75).clamp(0.0, 1.0);
+                light_leak(target, frame.edge, &leak.scaled(1.0 - 0.35 * ink));
                 crate::theme::paint_rim_with(&target.rt, &target.brush, frame.palette, &mut target.rim);
             } else {
                 background(target, frame.palette);
@@ -1976,28 +1978,39 @@ fn tile_span(
 /// How many steps a leak fades over, from the edge it comes from.
 const LEAK_ROWS: usize = 8;
 
-/// Light from past the inner edge, fading across the glass. A few pixels
-/// stretched smoothly over the dock make the gradient.
+const LEAK_PIXELS: usize = crate::theme::LEAK_STRETCHES * LEAK_ROWS;
+
+struct LeakBitmap {
+    edge: logic::Edge,
+    leak: crate::theme::Leak,
+    pixels: [u32; LEAK_PIXELS],
+    bitmap: ID2D1Bitmap,
+}
+
+/// Light from past the inner edge, fading across the glass.
 fn light_leak(target: &mut Target, edge: logic::Edge, leak: &crate::theme::Leak) {
     if target
         .leak
         .as_ref()
-        .is_none_or(|(old_edge, old, _)| *old_edge != edge || old != leak)
+        .is_none_or(|old| old.edge != edge || old.leak != *leak)
     {
-        let cached = target
-            .leak
-            .take()
-            .filter(|(old_edge, _, _)| old_edge.vertical() == edge.vertical())
-            .map(|(_, _, bitmap)| bitmap);
-        target.leak = leak_bitmap(&target.rt, cached, edge, leak)
-            .ok()
-            .map(|bitmap| (edge, *leak, bitmap));
+        let (width, height, pixels) = leak_bitmap_pixels(edge, leak);
+        let cached = target.leak.take().filter(|old| old.edge.vertical() == edge.vertical());
+        target.leak = if cached.as_ref().is_some_and(|old| old.pixels == pixels) {
+            cached.map(|old| LeakBitmap {
+                edge,
+                leak: *leak,
+                ..old
+            })
+        } else {
+            update_leak_bitmap(&target.rt, (edge, *leak), width, height, pixels, cached).ok()
+        };
     }
-    let Some((_, _, bitmap)) = &target.leak else { return };
+    let Some(cached) = &target.leak else { return };
     unsafe {
         let size = target.rt.GetSize();
         target.rt.DrawBitmap(
-            bitmap,
+            &cached.bitmap,
             Some(&D2D_RECT_F {
                 left: 0.0,
                 top: 0.0,
@@ -2011,22 +2024,16 @@ fn light_leak(target: &mut Target, edge: logic::Edge, leak: &crate::theme::Leak)
     }
 }
 
-fn leak_bitmap(
-    rt: &ID2D1HwndRenderTarget,
-    cached: Option<ID2D1Bitmap>,
-    edge: logic::Edge,
-    leak: &crate::theme::Leak,
-) -> Result<ID2D1Bitmap> {
+fn leak_bitmap_pixels(edge: logic::Edge, leak: &crate::theme::Leak) -> (u32, u32, [u32; LEAK_PIXELS]) {
     const ALONG: usize = crate::theme::LEAK_STRETCHES;
     let mut grid = [[0; ALONG]; LEAK_ROWS];
     leak.pixels(&mut grid);
-    let mut turned = [[0; LEAK_ROWS]; ALONG];
-    let (width, height, pixels) = if edge == logic::Edge::Bottom {
-        (ALONG, LEAK_ROWS, grid.as_flattened())
+    let mut pixels = [0; LEAK_PIXELS];
+    if edge == logic::Edge::Bottom {
+        pixels.copy_from_slice(grid.as_flattened());
+        (ALONG as u32, LEAK_ROWS as u32, pixels)
     } else {
-        // The light comes from the right of a dock on the left edge, and
-        // from the left of one on the right.
-        for (y, line) in turned.iter_mut().enumerate() {
+        for (y, line) in pixels.as_chunks_mut::<LEAK_ROWS>().0.iter_mut().enumerate() {
             for (x, pixel) in line.iter_mut().enumerate() {
                 let row = if edge == logic::Edge::Left {
                     LEAK_ROWS - 1 - x
@@ -2036,35 +2043,44 @@ fn leak_bitmap(
                 *pixel = grid[row][y];
             }
         }
-        (LEAK_ROWS, ALONG, turned.as_flattened())
-    };
-    let pitch = (width * 4) as u32;
-    let data = pixels.as_ptr().cast();
-    unsafe {
-        if let Some(bitmap) = cached {
-            crate::util::perf::event("leak_bitmap_update");
-            bitmap.CopyFromMemory(None, data, pitch)?;
-            return Ok(bitmap);
-        }
-        let properties = D2D1_BITMAP_PROPERTIES {
-            pixelFormat: D2D1_PIXEL_FORMAT {
-                format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-            },
-            dpiX: 96.0,
-            dpiY: 96.0,
-        };
-        crate::util::perf::event("leak_bitmap_create");
-        rt.CreateBitmap(
-            D2D_SIZE_U {
-                width: width as u32,
-                height: height as u32,
-            },
-            Some(data),
-            pitch,
-            &properties,
-        )
+        (LEAK_ROWS as u32, ALONG as u32, pixels)
     }
+}
+
+fn update_leak_bitmap(
+    rt: &ID2D1HwndRenderTarget,
+    (edge, leak): (logic::Edge, crate::theme::Leak),
+    width: u32,
+    height: u32,
+    pixels: [u32; LEAK_PIXELS],
+    cached: Option<LeakBitmap>,
+) -> Result<LeakBitmap> {
+    let pitch = width * 4;
+    let data = pixels.as_ptr().cast();
+    let bitmap = unsafe {
+        if let Some(old) = cached {
+            crate::util::perf::event("leak_bitmap_update");
+            old.bitmap.CopyFromMemory(None, data, pitch)?;
+            old.bitmap
+        } else {
+            let properties = D2D1_BITMAP_PROPERTIES {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+            };
+            crate::util::perf::event("leak_bitmap_create");
+            rt.CreateBitmap(D2D_SIZE_U { width, height }, Some(data), pitch, &properties)?
+        }
+    };
+    Ok(LeakBitmap {
+        edge,
+        leak,
+        pixels,
+        bitmap,
+    })
 }
 
 /// DWM rounds the corners and draws the backdrop; this only tints it.
@@ -4070,6 +4086,17 @@ fn attention_tile_color(palette: &Palette, pulse: f32, opacity: f32) -> D2D1_COL
 #[cfg(test)]
 mod own_width_tests {
     use super::*;
+
+    #[test]
+    fn a_full_width_leak_fills_the_bitmap_at_both_ends() {
+        let white = [1.0, 1.0, 1.0, 0.4];
+        let leak = crate::theme::Leak([white; crate::theme::LEAK_STRETCHES]);
+        let (width, height, pixels) = leak_bitmap_pixels(logic::Edge::Bottom, &leak);
+        assert_eq!(width as usize, crate::theme::LEAK_STRETCHES);
+        assert_eq!(height as usize, LEAK_ROWS);
+        assert_ne!(pixels[0], 0);
+        assert!(pixels[..width as usize].iter().all(|&pixel| pixel == pixels[0]));
+    }
 
     #[test]
     fn chevron_glyphs_match_taskbar_and_turn_on_side_edges() {

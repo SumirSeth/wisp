@@ -2279,11 +2279,13 @@ impl Drop for Dock {
         EVENT_TARGET.with(|target| target.set(HWND::default()));
         self.desktop_watch = None;
         GLASS_BOUNDS.set(None);
+        GLASS_FOREGROUND_NEAR.set(false);
         NEAR_DOCK.with(|near| near.borrow_mut().clear());
         STRIP_SINCE.set(None);
         STRIP_LAST.set(None);
         STRIP_FULL.set(false);
         STRIP_AGAIN.set(false);
+        STRIP_EDGE_AGAIN.set(false);
         BLUR_STALE.set(false);
         RECENT_FOREGROUND.with(|recent| recent.borrow_mut().clear());
         if let Ok(mut s) = self.state.try_borrow_mut() {
@@ -2654,7 +2656,7 @@ impl State {
         self.dusk = false;
         self.palette = self.fitted_palette();
         self.dusk = !dark && self.palette.text.r > 0.5;
-        self.leak = self.fitted_leak(&self.palette);
+        self.leak = self.fitted_leak();
         if !self.leak_enabled() {
             self.set_leak_poll(false);
         }
@@ -3677,18 +3679,11 @@ impl State {
         self.material.is_some_and(|key| key.adaptive_glass() && key.5 != 0) && crate::theme::contrast_mode() == "auto"
     }
 
-    /// The light of a bright window just past the dock's edge. Dusk and
-    /// dark glass, under light text, show it at two thirds strength so the text
-    /// keeps its contrast.
-    fn fitted_leak(&self, palette: &Palette) -> crate::theme::Leak {
-        if !self.leak_enabled() {
-            return crate::theme::Leak::default();
-        }
-        let light_text = palette.text.r > 0.5;
-        if light_text {
-            self.leak_read.scaled(0.65)
-        } else {
+    fn fitted_leak(&self) -> crate::theme::Leak {
+        if self.leak_enabled() {
             self.leak_read
+        } else {
+            crate::theme::Leak::default()
         }
     }
 
@@ -3707,7 +3702,7 @@ impl State {
             palette
         };
         let fitted = if fitted.close_to(&palette) { palette } else { fitted };
-        let light = self.fitted_leak(&fitted);
+        let light = self.fitted_leak();
         let target = (
             fitted,
             if light.differs(&leak) || light.is_none() != leak.is_none() {
@@ -3717,15 +3712,17 @@ impl State {
             },
         );
         if target == (palette, leak) {
+            self.resume_glass();
             return;
         }
         if target.0 != palette {
             self.dusk = !self.dark && target.0.text.r > 0.5;
             crate::theme::dock_glass_changed(self.material.map(|key| (key, target.0)));
         }
+        let paused = std::mem::take(&mut self.glass_paused);
         if shown
             && self.animations_enabled
-            && (self.glass_fade.is_some()
+            && ((!paused && self.glass_fade.is_some())
                 || unsafe { SetTimer(Some(self.hwnd), GLASS_TIMER, crate::theme::GlassFade::TICK_MS, None) } != 0)
         {
             self.glass_fade = Some(crate::theme::Fade::new((self.palette, self.leak), target));
@@ -3883,10 +3880,12 @@ impl State {
 
     fn stop_glass_reads(&mut self) {
         GLASS_BOUNDS.set(None);
+        GLASS_FOREGROUND_NEAR.set(false);
         STRIP_SINCE.set(None);
         STRIP_LAST.set(None);
         STRIP_FULL.set(false);
         STRIP_AGAIN.set(false);
+        STRIP_EDGE_AGAIN.set(false);
         self.desktop_glass_pending = false;
         BLUR_STALE.set(false);
         self.set_leak_poll(false);
@@ -3929,7 +3928,7 @@ impl State {
             && let Some(bounds) = GLASS_BOUNDS.get()
         {
             note_near_dock(bounds);
-            self.read_strip(true, true, false);
+            self.read_strip(true, true, false, true);
         }
     }
 
@@ -3941,26 +3940,32 @@ impl State {
             .is_some_and(|last| last.elapsed() < Duration::from_millis(STRIP_MS as u64 / 2));
         let settled = STRIP_AGAIN.replace(false);
         let full = STRIP_FULL.replace(false);
+        let edge_again = STRIP_EDGE_AGAIN.replace(false);
         unsafe {
             let _ = KillTimer(Some(self.hwnd), STRIP_TIMER);
         }
         if !self.desktop_glass_pending && (pending || settled) && GLASS_BOUNDS.get().is_some() {
-            self.read_strip(settled, full, moving);
+            self.read_strip(
+                settled,
+                full,
+                moving,
+                !settled || edge_again || self.behind_reader.busy(),
+            );
         }
     }
 
     /// Reads a thin ring around the dock, where the same backdrop is visible.
-    fn read_strip(&mut self, settled: bool, full: bool, moving: bool) {
+    fn read_strip(&mut self, settled: bool, full: bool, moving: bool, read_edge: bool) {
         let Some(bounds) = GLASS_BOUNDS.get() else { return };
         if self.own_popup_out() {
             self.set_leak_poll(false);
             return;
         }
-        self.resume_glass();
-        if !settled {
+        if !settled && (moving || BLUR_STALE.get()) {
             let again = unsafe { SetTimer(Some(self.hwnd), STRIP_TIMER, STRIP_AGAIN_MS, None) != 0 };
             STRIP_AGAIN.set(again);
             STRIP_FULL.set(again && full);
+            STRIP_EDGE_AGAIN.set(again && moving);
         }
         // Windows can keep an old window in the blur until it is refreshed.
         if settled && BLUR_STALE.replace(false) {
@@ -3968,19 +3973,25 @@ impl State {
         }
         // During a drag keep the light following the window. Fit the full
         // ring after it settles, when the Windows blur can catch up too.
-        let ring = if full && !moving {
-            strip_ring(bounds.dock, bounds.screen, bounds.dpi)
-        } else {
-            Vec::new()
+        let read = GlassRead {
+            fill: full && !moving,
+            edge: read_edge,
         };
-        if bounds.band.is_none() {
+        self.read_glass(bounds, read);
+    }
+
+    fn read_glass(&mut self, bounds: GlassBounds, read: GlassRead) {
+        let (ring, edge) = read.plan(bounds);
+        if read.edge && edge.is_none() {
             self.set_leak_poll(false);
-            if ring.is_empty() {
-                return;
+            if !self.leak_read.is_none() || self.glass_paused {
+                self.leak_read = crate::theme::Leak::default();
+                self.refit(false);
             }
         }
-        self.behind_reader
-            .read_all(ring, bounds.band, self.hwnd, WM_DOCK_BEHIND);
+        if ring.iter().any(Option::is_some) || edge.is_some() {
+            self.behind_reader.read_all(ring, edge, self.hwnd, WM_DOCK_BEHIND);
+        }
     }
 
     /// A stationary window can change its content without a window event.
@@ -3989,8 +4000,7 @@ impl State {
         if !self.leak_poll {
             return;
         }
-        let edge = GLASS_BOUNDS.get().and_then(|bounds| bounds.band);
-        let Some(edge) = edge else {
+        let Some(bounds) = GLASS_BOUNDS.get().filter(|bounds| bounds.band.is_some()) else {
             self.set_leak_poll(false);
             return;
         };
@@ -4003,8 +4013,13 @@ impl State {
             && !STRIP_AGAIN.get()
             && !self.behind_reader.busy()
         {
-            self.behind_reader
-                .read_all(Vec::new(), Some(edge), self.hwnd, WM_DOCK_BEHIND);
+            self.read_glass(
+                bounds,
+                GlassRead {
+                    fill: false,
+                    edge: true,
+                },
+            );
         }
     }
 
@@ -4028,21 +4043,19 @@ impl State {
         }
         let backdrop_changed = behind.is_some_and(|behind| {
             if self.behind == behind {
+                self.behind_reader.recycle(behind);
                 return false;
             }
             crate::util::perf::event("sample_behind");
-            self.behind = behind;
+            self.behind_reader.recycle(std::mem::replace(&mut self.behind, behind));
             true
         });
-        let mut leak_changed = false;
-        if let Some(light) = edge {
+        let leak_changed = edge.is_some_and(|light| {
             self.set_leak_poll(light.covered && GLASS_BOUNDS.get().is_some_and(|bounds| bounds.band.is_some()));
-            leak_changed = light.leak.differs(&self.leak_read) || (!light.covered && !self.leak_read.is_none());
-            if leak_changed {
-                self.leak_read = light.leak;
-            }
-        }
-        if backdrop_changed || leak_changed {
+            let old = std::mem::replace(&mut self.leak_read, light.leak);
+            old != light.leak
+        });
+        if backdrop_changed || leak_changed || self.glass_paused && edge.is_some() {
             self.refit(backdrop_changed);
         }
     }
@@ -5714,7 +5727,13 @@ unsafe extern "system" fn window_event(
         unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
         // An empty desktop leaves no window in front, which changes what
         // shows beside the dock all the same.
-        pid != std::process::id()
+        if pid == std::process::id() {
+            false
+        } else {
+            let near = blur_stale_if_near(hwnd, false);
+            let was_near = GLASS_FOREGROUND_NEAR.replace(near);
+            near || was_near
+        }
     } else {
         if !matches!(
             event,
@@ -5807,11 +5826,12 @@ fn edge_band(dock: RECT, screen: RECT, edge: logic::Edge, dpi: u32) -> Option<cr
         rect,
         vertical,
         near_first,
+        reach,
     })
 }
 
 /// The thin ring just around `dock`, within `screen`, as up to four strips.
-pub(super) fn strip_ring(dock: RECT, screen: RECT, dpi: u32) -> Vec<RECT> {
+pub(super) fn strip_ring(dock: RECT, screen: RECT, dpi: u32) -> [Option<RECT>; 4] {
     let gap = (3 * dpi / 96) as i32;
     let thick = (6 * dpi / 96) as i32;
     [
@@ -5836,15 +5856,32 @@ pub(super) fn strip_ring(dock: RECT, screen: RECT, dpi: u32) -> Vec<RECT> {
             ..dock
         },
     ]
-    .into_iter()
-    .map(|strip| RECT {
-        left: strip.left.max(screen.left),
-        top: strip.top.max(screen.top),
-        right: strip.right.min(screen.right),
-        bottom: strip.bottom.min(screen.bottom),
+    .map(|strip| {
+        let rect = RECT {
+            left: strip.left.max(screen.left),
+            top: strip.top.max(screen.top),
+            right: strip.right.min(screen.right),
+            bottom: strip.bottom.min(screen.bottom),
+        };
+        (rect.right > rect.left && rect.bottom > rect.top).then_some(rect)
     })
-    .filter(|strip| strip.right > strip.left && strip.bottom > strip.top)
-    .collect()
+}
+
+#[derive(Clone, Copy)]
+struct GlassRead {
+    fill: bool,
+    edge: bool,
+}
+
+impl GlassRead {
+    fn plan(self, bounds: GlassBounds) -> ([Option<RECT>; 4], Option<crate::theme::EdgeBand>) {
+        let ring = if self.fill {
+            strip_ring(bounds.dock, bounds.screen, bounds.dpi)
+        } else {
+            [None; 4]
+        };
+        (ring, bounds.band.filter(|_| self.edge))
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -5879,6 +5916,7 @@ impl GlassBounds {
 thread_local! {
     /// Where a visible, resting dock can read the glass around it.
     static GLASS_BOUNDS: Cell<Option<GlassBounds>> = const { Cell::new(None) };
+    static GLASS_FOREGROUND_NEAR: Cell<bool> = const { Cell::new(false) };
     /// Windows near the dock, so a move away from it counts too.
     static NEAR_DOCK: RefCell<Vec<(isize, RECT)>> = const { RefCell::new(Vec::new()) };
 }
@@ -5895,7 +5933,7 @@ fn near_dock(window: RECT, dock: RECT) -> bool {
 /// follows even when the first one takes them away.
 fn note_near_dock(bounds: GlassBounds) {
     unsafe extern "system" fn each(hwnd: HWND, lp: LPARAM) -> windows::core::BOOL {
-        let (bounds, near) = unsafe { &mut *(lp.0 as *mut (GlassBounds, Vec<(isize, RECT)>)) };
+        let (bounds, near) = unsafe { &mut *(lp.0 as *mut (GlassBounds, &mut Vec<(isize, RECT)>)) };
         let mut rect = RECT::default();
         let mut pid = 0;
         unsafe {
@@ -5910,11 +5948,14 @@ fn note_near_dock(bounds: GlassBounds) {
         }
         windows::core::BOOL(1)
     }
-    let mut found = (bounds, Vec::new());
-    unsafe {
-        let _ = EnumWindows(Some(each), LPARAM(&mut found as *mut _ as isize));
-    }
-    NEAR_DOCK.with(|near| *near.borrow_mut() = found.1);
+    NEAR_DOCK.with(|near| {
+        let mut near = near.borrow_mut();
+        near.clear();
+        let mut found = (bounds, &mut *near);
+        unsafe {
+            let _ = EnumWindows(Some(each), LPARAM(&mut found as *mut _ as isize));
+        }
+    });
 }
 
 /// How far around the dock a moving window can reach into its blur, in
@@ -5935,26 +5976,21 @@ unsafe extern "system" fn nearby_moved(_: HWINEVENTHOOK, _: u32, hwnd: HWND, obj
     }
     let id = hwnd.0 as isize;
     let near = bounds.near(window);
-    if (!near && !NEAR_DOCK.with(|known| known.borrow().iter().any(|(prev, _)| *prev == id)))
-        || unsafe { GetAncestor(hwnd, GA_ROOT) } != hwnd
-    {
-        return;
-    }
-    // Some apps report moves that change nothing; only a real change of
-    // place or size near the dock can change what shows behind it.
+    // Known entries are top-level windows. Check ancestry only when a
+    // window first enters the band, and search the cache once per event.
     let previous = NEAR_DOCK.with(|known| {
         let mut known = known.borrow_mut();
         if let Some(index) = known.iter().position(|(known, _)| *known == id) {
-            let old = known[index].1;
             if near {
-                known[index].1 = window;
+                Some(std::mem::replace(&mut known[index].1, window))
             } else {
-                known.swap_remove(index);
+                Some(known.swap_remove(index).1)
             }
-            Some(old)
         } else {
-            if near {
+            if near && unsafe { GetAncestor(hwnd, GA_ROOT) } == hwnd {
                 known.push((id, window));
+            } else {
+                return Some(window);
             }
             None
         }
@@ -6009,6 +6045,7 @@ thread_local! {
     static STRIP_FULL: Cell<bool> = const { Cell::new(false) };
     /// Whether the pending reading is the second after a change.
     static STRIP_AGAIN: Cell<bool> = const { Cell::new(false) };
+    static STRIP_EDGE_AGAIN: Cell<bool> = const { Cell::new(false) };
     /// Whether a window moved, appeared or went near the dock since its
     /// blur was last redone.
     static BLUR_STALE: Cell<bool> = const { Cell::new(false) };
@@ -7007,6 +7044,64 @@ mod tests {
     }
 
     #[test]
+    fn drag_poll_settle_and_return_sample_the_same_edge() {
+        for dpi in [120, 144] {
+            let dock = RECT {
+                left: -870,
+                top: 890,
+                right: -229,
+                bottom: 980,
+            };
+            let screen = RECT {
+                left: -1920,
+                top: 0,
+                right: 0,
+                bottom: 1000,
+            };
+            let restored = || edge_band(dock, screen, logic::Edge::Bottom, dpi);
+            let bounds = GlassBounds {
+                dock,
+                screen,
+                band: restored(),
+                dpi,
+            };
+            let drag_or_poll = GlassRead {
+                fill: false,
+                edge: true,
+            };
+            let settle_or_return = GlassRead { fill: true, edge: true };
+            let (drag_ring, drag_band) = drag_or_poll.plan(bounds);
+            let (settle_ring, settle_band) = settle_or_return.plan(bounds);
+            let (_, return_band) = settle_or_return.plan(GlassBounds {
+                band: restored(),
+                ..bounds
+            });
+            assert!(drag_ring.into_iter().flatten().next().is_none());
+            assert_eq!(settle_ring.into_iter().flatten().count(), 4);
+            let sample = |band: crate::theme::EdgeBand| {
+                let window = RECT {
+                    bottom: band.rect.bottom - 40,
+                    ..band.rect
+                };
+                crate::theme::solid_edge_scene(band, &[window], 0xFFFFFF)
+            };
+            let drag = sample(drag_band.unwrap());
+            assert_eq!(drag, sample(settle_band.unwrap()));
+            assert_eq!(drag, sample(return_band.unwrap()));
+            assert!(drag.0.iter().all(|cell| cell[3] > 0.0));
+            assert!(
+                GlassRead {
+                    fill: true,
+                    edge: false
+                }
+                .plan(bounds)
+                .1
+                .is_none()
+            );
+        }
+    }
+
+    #[test]
     fn number_shortcuts_count_full_app_order() {
         let apps = logic::pinned_first([1, 2], (2..=10).collect(), |a, b| a == b);
         let visible = &apps[2..5];
@@ -7139,12 +7234,12 @@ mod tests {
             right: 1220,
             bottom: 1070,
         };
-        let ring = strip_ring(dock, screen, 96);
+        let ring: Vec<_> = strip_ring(dock, screen, 96).into_iter().flatten().collect();
         assert_eq!(ring.len(), 4);
         assert_eq!((ring[0].top, ring[0].bottom), (981, 987));
         // A dock flush with the screen's bottom has nothing below it to read.
         let flush = RECT { bottom: 1080, ..dock };
-        assert_eq!(strip_ring(flush, screen, 96).len(), 3);
+        assert_eq!(strip_ring(flush, screen, 96).into_iter().flatten().count(), 3);
     }
 
     #[test]
@@ -7162,7 +7257,7 @@ mod tests {
             bottom: 1070,
         };
         let band = edge_band(dock, screen, logic::Edge::Bottom, 96).unwrap();
-        assert_eq!((band.rect.top, band.rect.bottom, band.near_first), (878, 998, false));
+        assert_eq!((band.rect.top, band.rect.bottom, band.near_first), (798, 998, false));
         let side = RECT {
             left: 0,
             top: 300,
@@ -7170,7 +7265,7 @@ mod tests {
             bottom: 800,
         };
         let band = edge_band(side, screen, logic::Edge::Left, 96).unwrap();
-        assert_eq!((band.rect.left, band.rect.right, band.near_first), (72, 192, true));
+        assert_eq!((band.rect.left, band.rect.right, band.near_first), (72, 272, true));
         let off = RECT {
             left: 0,
             top: 0,
