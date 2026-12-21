@@ -3678,6 +3678,14 @@ impl State {
         } else {
             STRIP_AGAIN.with(|cell| cell.set(false));
         }
+        // Windows redoes the blur under the dock only when the dock presents
+        // a frame, so a window that moved past its edge leaves a smear of
+        // itself until the dock draws again.
+        if unsafe { IsWindowVisible(self.hwnd).as_bool() } {
+            unsafe {
+                let _ = InvalidateRect(Some(self.hwnd), None, false);
+            }
+        }
         if crate::theme::contrast_mode() != "auto"
             || !unsafe { IsWindowVisible(self.hwnd).as_bool() }
             || self.slide_value() > 0.0
