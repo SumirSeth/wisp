@@ -1445,6 +1445,22 @@ impl Dock {
             }
             dock.hooks.push(hook);
         }
+        // Any app's window moving past the dock, active or not, can leave a
+        // smear in its blur.
+        let hook = unsafe {
+            SetWinEventHook(
+                EVENT_OBJECT_LOCATIONCHANGE,
+                EVENT_OBJECT_LOCATIONCHANGE,
+                None,
+                Some(nearby_moved),
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+            )
+        };
+        if !hook.is_invalid() {
+            dock.hooks.push(hook);
+        }
         dock.apply_theme(true, Backdrop::Acrylic, None);
         dock.refresh();
         Ok(dock)
@@ -3660,6 +3676,7 @@ impl State {
             right: self.left + (window.right - window.left),
             bottom: self.top + (window.bottom - window.top),
         };
+        note_near_dock(rest);
         self.behind_reader.read(rest, self.hwnd, WM_DOCK_BEHIND);
     }
 
@@ -3685,6 +3702,11 @@ impl State {
             unsafe {
                 let _ = InvalidateRect(Some(self.hwnd), None, false);
             }
+            let mut dock = RECT::default();
+            unsafe {
+                let _ = GetWindowRect(self.hwnd, &mut dock);
+            }
+            note_near_dock(dock);
         }
         if crate::theme::contrast_mode() != "auto"
             || !unsafe { IsWindowVisible(self.hwnd).as_bool() }
@@ -5458,6 +5480,80 @@ fn strip_ring(dock: RECT, screen: RECT, dpi: u32) -> Vec<RECT> {
     })
     .filter(|strip| strip.right > strip.left && strip.bottom > strip.top)
     .collect()
+}
+
+thread_local! {
+    /// Windows near the dock, so a move away from it counts too.
+    static NEAR_DOCK: RefCell<Vec<isize>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Whether `window` comes close enough to `dock` to show in its blur.
+fn near_dock(window: RECT, dock: RECT) -> bool {
+    window.left < dock.right + BLUR_REACH
+        && window.right > dock.left - BLUR_REACH
+        && window.top < dock.bottom + BLUR_REACH
+        && window.bottom > dock.top - BLUR_REACH
+}
+
+/// Notes the other apps' windows near `dock`, whose moves `nearby_moved`
+/// follows even when the first one takes them away.
+fn note_near_dock(dock: RECT) {
+    unsafe extern "system" fn each(hwnd: HWND, lp: LPARAM) -> windows::core::BOOL {
+        let (dock, near) = unsafe { &mut *(lp.0 as *mut (RECT, Vec<isize>)) };
+        let mut rect = RECT::default();
+        let mut pid = 0;
+        unsafe {
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if pid != std::process::id()
+                && IsWindowVisible(hwnd).as_bool()
+                && GetWindowRect(hwnd, &mut rect).is_ok()
+                && near_dock(rect, *dock)
+            {
+                near.push(hwnd.0 as isize);
+            }
+        }
+        windows::core::BOOL(1)
+    }
+    let mut found = (dock, Vec::new());
+    unsafe {
+        let _ = EnumWindows(Some(each), LPARAM(&mut found as *mut _ as isize));
+    }
+    NEAR_DOCK.with(|near| *near.borrow_mut() = found.1);
+}
+
+/// How far around the dock a moving window can reach into its blur, in
+/// physical pixels.
+const BLUR_REACH: i32 = 48;
+
+/// A window moved. Only one near the dock, or one that just was, matters:
+/// the cursor and every other move return after a comparison or two.
+unsafe extern "system" fn nearby_moved(_: HWINEVENTHOOK, _: u32, hwnd: HWND, object: i32, child: i32, _: u32, _: u32) {
+    if object != OBJID_WINDOW.0 || child != 0 || hwnd.is_invalid() {
+        return;
+    }
+    let target = EVENT_TARGET.with(Cell::get);
+    if target.is_invalid() || unsafe { GetAncestor(hwnd, GA_ROOT) } != hwnd {
+        return;
+    }
+    let (mut window, mut dock) = (RECT::default(), RECT::default());
+    unsafe {
+        if GetWindowRect(hwnd, &mut window).is_err() || GetWindowRect(target, &mut dock).is_err() {
+            return;
+        }
+    }
+    let id = hwnd.0 as isize;
+    let near = near_dock(window, dock);
+    let was_near = NEAR_DOCK.with(|known| {
+        let mut known = known.borrow_mut();
+        let was = known.contains(&id);
+        if near && !was {
+            known.push(id);
+        }
+        was
+    });
+    if near || was_near {
+        schedule_strip();
+    }
 }
 
 thread_local! {
