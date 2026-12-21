@@ -2656,7 +2656,7 @@ impl State {
         self.dusk = false;
         self.palette = self.fitted_palette();
         self.dusk = !dark && self.palette.text.r > 0.5;
-        self.leak = self.fitted_leak();
+        self.leak = self.fitted_leak(&self.palette);
         if !self.leak_enabled() {
             self.set_leak_poll(false);
         }
@@ -3679,11 +3679,16 @@ impl State {
         self.material.is_some_and(|key| key.adaptive_glass() && key.5 != 0) && crate::theme::contrast_mode() == "auto"
     }
 
-    fn fitted_leak(&self) -> crate::theme::Leak {
-        if self.leak_enabled() {
-            self.leak_read
-        } else {
+    /// The light of a bright window just past the dock's edge. Dusk and
+    /// dark glass, under light text, show it at two thirds strength so the
+    /// text keeps its contrast.
+    fn fitted_leak(&self, palette: &Palette) -> crate::theme::Leak {
+        if !self.leak_enabled() {
             crate::theme::Leak::default()
+        } else if palette.text.r > 0.5 {
+            self.leak_read.scaled(0.65)
+        } else {
+            self.leak_read
         }
     }
 
@@ -3702,7 +3707,7 @@ impl State {
             palette
         };
         let fitted = if fitted.close_to(&palette) { palette } else { fitted };
-        let light = self.fitted_leak();
+        let light = self.fitted_leak(&fitted);
         let target = (
             fitted,
             if light.differs(&leak) || light.is_none() != leak.is_none() {

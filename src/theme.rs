@@ -935,11 +935,12 @@ fn edge_leak(band: EdgeBand, windows: &[RECT], coverage: &mut Coverage, color_at
     let cell_h = (band.rect.bottom as f32 - top) / h as f32;
     let mut cells = [[EdgeSample::default(); LEAK_STRETCHES]; Leak::DEPTH];
 
-    // Map every covered fragment to physical cells. Averaging the falloff
-    // over its depth lets a moving edge fade smoothly across cell boundaries.
-    let integral = |d: f32| {
+    // Map every covered fragment to physical cells. A cell glows by the
+    // falloff at its nearest covered point, so the light follows a window's
+    // distance exactly, and fades smoothly as its edge crosses cells.
+    let falloff = |d: f32| {
         let t = (d / band.reach as f32).clamp(0.0, 1.0);
-        t - t.powi(3) + 0.5 * t.powi(4)
+        1.0 - t * t * (3.0 - 2.0 * t)
     };
     coverage.visit(windows, |rect| {
         for (step, row) in cells.iter_mut().enumerate() {
@@ -954,16 +955,16 @@ fn edge_leak(band: EdgeBand, windows: &[RECT], coverage: &mut Coverage, color_at
                     continue;
                 }
                 let (start, end, axis_start, axis_end, along) = if band.vertical {
-                    (x0, x1, left, band.rect.right as f32, y1 - y0)
+                    (x0, x1, left, band.rect.right as f32, (y1 - y0) / cell_h)
                 } else {
-                    (y0, y1, top, band.rect.bottom as f32, x1 - x0)
+                    (y0, y1, top, band.rect.bottom as f32, (x1 - x0) / cell_w)
                 };
-                let (near, far) = if band.near_first {
-                    (start - axis_start, end - axis_start)
+                let near = if band.near_first {
+                    start - axis_start
                 } else {
-                    (axis_end - end, axis_end - start)
+                    axis_end - end
                 };
-                let weight = along * (integral(far) - integral(near)) * band.reach as f32 / (cell_w * cell_h);
+                let weight = along * falloff(near);
                 cell.weight += weight;
                 if weight > cell.strongest {
                     cell.strongest = weight;
@@ -2022,6 +2023,36 @@ mod tests {
     fn an_opaque_fill_is_left_alone() {
         let palette = Palette::new(true, false);
         assert_eq!(palette.over(&Behind::any()).background.a, 1.0);
+    }
+
+    #[test]
+    fn a_leak_follows_the_distance_of_the_nearest_window() {
+        // A band 200 px deep below a full-width white window, the dock below.
+        let band = EdgeBand {
+            rect: RECT {
+                left: 0,
+                top: 0,
+                right: 320,
+                bottom: 200,
+            },
+            vertical: false,
+            near_first: false,
+            reach: 200,
+        };
+        let strength = |gap: i32| {
+            let window = RECT {
+                bottom: 200 - gap,
+                ..band.rect
+            };
+            solid_edge_scene(band, &[window], 0xFFFFFF).0[0][3]
+        };
+        for (gap, falloff) in [(0, 1.0), (50, 0.84375), (100, 0.5), (150, 0.15625)] {
+            assert!((strength(gap) - Leak::MOST * falloff).abs() < 1e-4, "{gap}");
+        }
+        // It strengthens steadily as the window nears.
+        let steps: Vec<f32> = (0..=200).step_by(10).map(strength).collect();
+        assert!(steps.windows(2).all(|pair| pair[0] >= pair[1]));
+        assert_eq!(strength(200), 0.0);
     }
 
     #[test]
