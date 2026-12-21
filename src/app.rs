@@ -1526,24 +1526,17 @@ impl Launcher {
 
     /// The dock's settled glass, or the glass fitted here with no dock.
     fn fitted_palette(&self) -> Palette {
-        if let Some(palette) = self
-            .material
-            .and_then(|material| crate::theme::dock_palette(material, &self.behind))
-        {
-            return palette;
-        }
-        let dusk = crate::theme::wears_dusk(
-            self.dark,
-            self.config.backdrop,
-            self.config.dock_tint(),
-            &self.behind,
-            !self.dark && self.palette.text.r > 0.5,
-        );
-        if dusk {
-            crate::theme::fitted(&crate::theme::dusk(&self.base_palette), &self.behind)
-        } else {
-            crate::theme::fitted(&self.base_palette, &self.behind)
-        }
+        let Some(material) = self.material else {
+            return self.base_palette;
+        };
+        crate::theme::dock_palette(material, &self.behind).unwrap_or_else(|| {
+            crate::theme::fitted(
+                &self.base_palette,
+                &self.behind,
+                material,
+                !self.dark && self.palette.text.r > 0.5,
+            )
+        })
     }
 
     fn step_glass(&mut self) {
@@ -1574,16 +1567,23 @@ impl Launcher {
         if target == self.glass_fade.as_ref().map_or(self.palette, |fade| *fade.to()) {
             return;
         }
-        if self.visible && crate::theme::animations_enabled() {
+        if self.visible
+            && crate::theme::animations_enabled()
+            && (self.glass_fade.is_some()
+                || unsafe { SetTimer(Some(self.hwnd), GLASS_TIMER, crate::theme::GlassFade::TICK_MS, None) } != 0)
+        {
             self.glass_fade = Some(crate::theme::GlassFade::new(self.palette, target));
-            unsafe {
-                SetTimer(Some(self.hwnd), GLASS_TIMER, crate::theme::GlassFade::TICK_MS, None);
-            }
         } else {
-            self.glass_fade = None;
+            if self.glass_fade.take().is_some() {
+                unsafe {
+                    let _ = KillTimer(Some(self.hwnd), GLASS_TIMER);
+                }
+            }
             self.palette = target;
+            if self.visible {
+                self.invalidate();
+            }
         }
-        self.invalidate();
     }
 
     fn toggle(&mut self) {
@@ -1759,6 +1759,7 @@ impl Launcher {
         self.trim_file_icons();
         self.clear_plugin_query();
         self.visible = false;
+        self.behind_reader.cancel();
         // Ready by the next open.
         preview::look_for_previewer();
         if let Some(open) = &mut self.surface {

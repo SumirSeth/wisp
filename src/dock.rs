@@ -168,7 +168,8 @@ const STRIP_DESKTOP_MS: u32 = 300;
 /// since a tab switch or a scrolled page changes it without moving anything.
 const LEAK_TIMER: usize = STRIP_TIMER + 1;
 const LEAK_POLL_MS: u32 = 500;
-const LAST_TIMER: usize = LEAK_TIMER;
+const DESKTOP_GLASS_TIMER: usize = LEAK_TIMER + 1;
+const LAST_TIMER: usize = DESKTOP_GLASS_TIMER;
 const REFRESH_TIMER: usize = 101;
 /// WM_REFRESH's wParam when only other apps' windows changed.
 const REFRESH_WINDOWS: usize = 1;
@@ -670,6 +671,8 @@ struct State {
     /// Which reading of the screen is the latest asked for, and where a
     /// reading lands when the thread that takes it is done.
     behind_reader: crate::theme::BehindReader,
+    leak_poll: bool,
+    desktop_glass_pending: bool,
     backdrop: Backdrop,
     /// The user's dock color, kept so system theme changes reapply it.
     tint: Option<Tint>,
@@ -1127,6 +1130,7 @@ pub struct Dock {
     popups: Vec<HWND>,
     state: Box<StateCell>,
     hooks: Vec<HWINEVENTHOOK>,
+    desktop_watch: Option<desktops::Watch>,
     autohide: Cell<bool>,
     locked: Cell<bool>,
     app_icon_size: Cell<f32>,
@@ -1187,6 +1191,8 @@ impl Dock {
             dusk: false,
             behind: crate::theme::Behind::any(),
             behind_reader: Default::default(),
+            leak_poll: false,
+            desktop_glass_pending: false,
             backdrop: Backdrop::Acrylic,
             tint: None,
             dark: true,
@@ -1364,6 +1370,7 @@ impl Dock {
             popups: Vec::new(),
             state,
             hooks: Vec::new(),
+            desktop_watch: None,
             autohide: Cell::new(true),
             locked: Cell::new(false),
             app_icon_size: Cell::new(logic::DEFAULT_APP_ICON_SIZE),
@@ -1429,7 +1436,7 @@ impl Dock {
             }
         }
         EVENT_TARGET.with(|target| target.set(hwnd));
-        desktops::watch(hwnd, WM_DOCK_DESKTOP);
+        dock.desktop_watch = desktops::Watch::new(hwnd, WM_DOCK_DESKTOP);
         crate::commands::audio::notify_level_changes(hwnd, WM_DOCK_STATUS);
         arm_clock(hwnd);
         remember_foreground(unsafe { GetForegroundWindow() });
@@ -2253,11 +2260,18 @@ impl Drop for Dock {
         crate::minimize::clear();
         crate::theme::dock_glass_changed(None);
         EVENT_TARGET.with(|target| target.set(HWND::default()));
+        self.desktop_watch = None;
+        GLASS_BOUNDS.set(None);
+        NEAR_DOCK.with(|near| near.borrow_mut().clear());
+        STRIP_SINCE.set(None);
+        STRIP_AGAIN.set(false);
+        BLUR_STALE.set(false);
         RECENT_FOREGROUND.with(|recent| recent.borrow_mut().clear());
         if let Ok(mut s) = self.state.try_borrow_mut() {
             if s.win_number_keys {
                 crate::win_key::DOCK_SLOTS.store(0, Ordering::Relaxed);
             }
+            s.behind_reader.cancel();
             s.finish_press(false);
             s.listen(false);
             s.presenter = None;
@@ -2607,12 +2621,20 @@ impl State {
         self.backdrop = backdrop;
         self.tint = tint;
         self.dark = dark;
-        self.glass_fade = None;
+        if self.glass_fade.take().is_some() {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), GLASS_TIMER);
+            }
+        }
         self.base_palette = crate::theme::apply_backdrop(self.hwnd, dark, backdrop, true, tint);
         self.dusk = false;
         self.palette = self.fitted_palette();
         self.dusk = !dark && self.palette.text.r > 0.5;
-        self.leak = self.fitted_leak();
+        self.leak = self.fitted_leak(&self.palette);
+        if !self.leak_enabled() {
+            self.set_leak_poll(false);
+        }
+        self.sync_glass_reads();
         crate::theme::dock_glass_changed(Some((key, self.palette)));
         // Popups over the dock (flyouts, tooltips, window lists) wear the same color.
         for hwnd in [self.flyout, self.tip, self.windows] {
@@ -2636,6 +2658,7 @@ impl State {
         }
         if !enabled {
             self.stop_hover_tick();
+            self.finish_glass_fade();
             self.attention_pulse = false;
             self.app_motion.clear();
             self.app_exits.clear();
@@ -2940,6 +2963,7 @@ impl State {
                 self.attention_pulse = false;
             }
             let _ = ShowWindow(self.hwnd, if shown { SW_SHOWNOACTIVATE } else { SW_HIDE });
+            self.sync_glass_reads();
             if unchanged && !labels_changed && !active_changed && !attention_changed && !scrolled && shown && was_shown
             {
                 // Nothing to draw: the same apps, windows and status.
@@ -2981,6 +3005,9 @@ impl State {
         self.hide_windows();
         self.hover_warmth.clear();
         self.stop_slide();
+        self.stop_glass_reads();
+        self.behind_reader.cancel();
+        self.finish_glass_fade();
         self.attention_pulse = false;
         self.radio_worker.hide();
         self.edge_previous = None;
@@ -3620,33 +3647,25 @@ impl State {
         self.publish_minimize_target(monitor, self.resting_rect(), self.dpi, self.scroll, self.row_layout());
     }
 
-    /// Whether the dock wears, or is fading to, the dusk glass.
-    fn wearing_dusk(&self) -> bool {
-        self.dusk
-    }
-
     /// The palette with its fill thick enough for what is behind the dock.
     fn fitted_palette(&self) -> Palette {
-        if crate::theme::wears_dusk(self.dark, self.backdrop, self.tint, &self.behind, self.wearing_dusk()) {
-            crate::theme::fitted(&crate::theme::dusk(&self.base_palette), &self.behind)
-        } else {
-            crate::theme::fitted(&self.base_palette, &self.behind)
-        }
+        self.material.map_or(self.base_palette, |material| {
+            crate::theme::fitted(&self.base_palette, &self.behind, material, self.dusk)
+        })
+    }
+
+    fn leak_enabled(&self) -> bool {
+        self.material.is_some_and(|key| key.adaptive_glass() && key.5 != 0) && crate::theme::contrast_mode() == "auto"
     }
 
     /// The light of a bright window just past the dock's edge. Dusk and
     /// dark glass, under light text, show it at two thirds strength so the text
     /// keeps its contrast.
-    fn fitted_leak(&self) -> crate::theme::Leak {
-        let glass = self.tint.is_none()
-            && self.backdrop != crate::config::Backdrop::Solid
-            && crate::theme::transparency_available()
-            && crate::theme::contrast_mode() == "auto";
-        if !glass {
+    fn fitted_leak(&self, palette: &Palette) -> crate::theme::Leak {
+        if !self.leak_enabled() {
             return crate::theme::Leak::default();
         }
-        let light_text = self.dark
-            || crate::theme::wears_dusk(self.dark, self.backdrop, self.tint, &self.behind, self.wearing_dusk());
+        let light_text = palette.text.r > 0.5;
         if light_text {
             self.leak_read.scaled(0.65)
         } else {
@@ -3655,36 +3674,50 @@ impl State {
     }
 
     /// Fits the palette again, fading to it while the dock shows.
-    fn refit(&mut self) {
-        let mut target = (self.fitted_palette(), self.fitted_leak());
-        let shown = unsafe { IsWindowVisible(self.hwnd).as_bool() };
+    fn refit(&mut self, backdrop_changed: bool) {
+        let shown = self.visible && !self.suspended && unsafe { IsWindowVisible(self.hwnd).as_bool() };
         // Measured against where a running fade is headed, so a reading that
         // changes nothing visible neither restarts it nor starts another.
         let (palette, leak) = self
             .glass_fade
             .as_ref()
             .map_or((self.palette, self.leak), |fade| *fade.to());
-        if target.0.close_to(&palette) {
-            target.0 = palette;
-        }
-        if !target.1.differs(&leak) {
-            target.1 = leak;
-        }
+        let fitted = if backdrop_changed {
+            self.fitted_palette()
+        } else {
+            palette
+        };
+        let fitted = if fitted.close_to(&palette) { palette } else { fitted };
+        let light = self.fitted_leak(&fitted);
+        let target = (
+            fitted,
+            if light.differs(&leak) || light.is_none() != leak.is_none() {
+                light
+            } else {
+                leak
+            },
+        );
         if target == (palette, leak) {
             return;
         }
-        self.dusk = !self.dark && target.0.text.r > 0.5;
-        crate::theme::dock_glass_changed(self.material.map(|key| (key, target.0)));
-        if shown && self.animations_enabled {
-            self.glass_fade = Some(crate::theme::Fade::new((self.palette, self.leak), target));
-            unsafe {
-                SetTimer(Some(self.hwnd), GLASS_TIMER, crate::theme::GlassFade::TICK_MS, None);
-            }
-        } else {
-            self.glass_fade = None;
-            (self.palette, self.leak) = target;
+        if target.0 != palette {
+            self.dusk = !self.dark && target.0.text.r > 0.5;
+            crate::theme::dock_glass_changed(self.material.map(|key| (key, target.0)));
         }
-        self.repaint_surfaces();
+        if shown
+            && self.animations_enabled
+            && (self.glass_fade.is_some()
+                || unsafe { SetTimer(Some(self.hwnd), GLASS_TIMER, crate::theme::GlassFade::TICK_MS, None) } != 0)
+        {
+            self.glass_fade = Some(crate::theme::Fade::new((self.palette, self.leak), target));
+        } else {
+            if self.glass_fade.take().is_some() {
+                unsafe {
+                    let _ = KillTimer(Some(self.hwnd), GLASS_TIMER);
+                }
+            }
+            self.show_glass(target.0, target.1);
+        }
     }
 
     fn step_glass(&mut self) {
@@ -3695,21 +3728,62 @@ impl State {
             return;
         };
         let ((palette, leak), done) = fade.now();
-        self.palette = palette;
-        self.leak = leak;
+        self.show_glass(palette, leak);
         if done {
             self.glass_fade = None;
             unsafe {
                 let _ = KillTimer(Some(self.hwnd), GLASS_TIMER);
             }
         }
-        self.repaint_surfaces();
     }
 
-    fn repaint_surfaces(&self) {
-        for hwnd in [self.hwnd, self.flyout, self.tip, self.windows] {
+    fn finish_glass_fade(&mut self) {
+        if let Some(fade) = self.glass_fade.take() {
             unsafe {
-                let _ = InvalidateRect(Some(hwnd), None, false);
+                let _ = KillTimer(Some(self.hwnd), GLASS_TIMER);
+            }
+            let (palette, leak) = *fade.to();
+            self.show_glass(palette, leak);
+        }
+    }
+
+    fn show_glass(&mut self, palette: Palette, leak: crate::theme::Leak) {
+        let old = std::mem::replace(&mut self.palette, palette);
+        let old_leak = std::mem::replace(&mut self.leak, leak);
+        unsafe {
+            if (old != palette || old_leak != leak)
+                && self.visible
+                && !self.suspended
+                && IsWindowVisible(self.hwnd).as_bool()
+            {
+                let _ = InvalidateRect(Some(self.hwnd), None, false);
+            }
+            if old == palette {
+                return;
+            }
+            let glass = palette.glass_colors_changed(&old);
+            let changed = crate::theme::visible_color_changed;
+            for hwnd in [self.flyout, self.tip, self.windows] {
+                if !IsWindowVisible(hwnd).as_bool() {
+                    continue;
+                }
+                let selected = changed(old.row_selected, palette.row_selected);
+                let text = changed(old.text, palette.text);
+                let changed = if hwnd == self.flyout {
+                    self.flyout_hover.is_some() && selected
+                } else if hwnd == self.windows {
+                    text || selected || changed(old.warning, palette.warning)
+                } else {
+                    text || self.card.is_some()
+                        && (selected
+                            || changed(old.subtext, palette.subtext)
+                            || changed(old.accent, palette.accent)
+                            || changed(old.divider, palette.divider)
+                            || changed(old.background_solid, palette.background_solid))
+                };
+                if glass || changed {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
             }
         }
     }
@@ -3736,73 +3810,153 @@ impl State {
             right: self.left + (window.right - window.left),
             bottom: self.top + (window.bottom - window.top),
         };
-        note_near_dock(rest);
         let edge = self.edge_band(rest);
         self.behind_reader.read_all(vec![rest], edge, self.hwnd, WM_DOCK_BEHIND);
     }
 
-    /// While the dock shows, a reading of its own place would see the dock
-    /// itself, so it reads a thin ring around its edge instead: what shows
-    /// there runs on behind it, while a window further off does not count.
-    fn read_strip(&mut self) {
+    fn sync_glass_reads(&mut self) {
+        if crate::theme::contrast_mode() != "auto"
+            || !self.visible
+            || !self.revealed
+            || self.suspended
+            || self.slide.is_some()
+            || !unsafe { IsWindowVisible(self.hwnd).as_bool() }
+        {
+            if GLASS_BOUNDS.get().is_some() {
+                self.stop_glass_reads();
+                self.behind_reader.cancel();
+            }
+            return;
+        }
+        let dock = self.resting_rect();
+        let screen = self.monitor_bounds;
+        let band = self
+            .leak_enabled()
+            .then(|| edge_band(dock, screen, self.edge, self.dpi))
+            .flatten();
+        let bounds = GlassBounds {
+            dock,
+            screen,
+            band,
+            dpi: self.dpi,
+        };
+        let previous = GLASS_BOUNDS.replace(Some(bounds));
+        if previous != Some(bounds) {
+            if previous.is_some() {
+                self.behind_reader.cancel();
+            }
+            self.set_leak_poll(false);
+            note_near_dock(bounds);
+            schedule_strip();
+        }
+    }
+
+    fn stop_glass_reads(&mut self) {
+        GLASS_BOUNDS.set(None);
+        STRIP_SINCE.set(None);
+        STRIP_AGAIN.set(false);
+        self.desktop_glass_pending = false;
+        BLUR_STALE.set(false);
+        self.set_leak_poll(false);
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), STRIP_TIMER);
+            let _ = KillTimer(Some(self.hwnd), DESKTOP_GLASS_TIMER);
+        }
+    }
+
+    fn set_leak_poll(&mut self, poll: bool) {
+        if self.leak_poll == poll {
+            return;
+        }
+        self.leak_poll = unsafe {
+            if poll {
+                SetTimer(Some(self.hwnd), LEAK_TIMER, LEAK_POLL_MS, None) != 0
+            } else {
+                let _ = KillTimer(Some(self.hwnd), LEAK_TIMER);
+                false
+            }
+        };
+    }
+
+    fn desktop_glass_changed(&mut self) {
+        if GLASS_BOUNDS.get().is_none() {
+            return;
+        }
+        self.behind_reader.cancel();
+        self.set_leak_poll(false);
+        BLUR_STALE.set(true);
+        self.desktop_glass_pending =
+            unsafe { SetTimer(Some(self.hwnd), DESKTOP_GLASS_TIMER, STRIP_DESKTOP_MS, None) != 0 };
+    }
+
+    fn read_desktop_glass(&mut self) {
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), DESKTOP_GLASS_TIMER);
+        }
+        if std::mem::take(&mut self.desktop_glass_pending)
+            && let Some(bounds) = GLASS_BOUNDS.get()
+        {
+            note_near_dock(bounds);
+            self.read_strip(true);
+        }
+    }
+
+    fn strip_elapsed(&mut self) {
+        let pending = STRIP_SINCE.replace(None).is_some();
+        let settled = STRIP_AGAIN.replace(false);
         unsafe {
             let _ = KillTimer(Some(self.hwnd), STRIP_TIMER);
         }
-        STRIP_SINCE.with(|cell| cell.set(None));
-        let settled = STRIP_AGAIN.with(|cell| cell.replace(true));
-        if !settled {
-            unsafe {
-                SetTimer(Some(self.hwnd), STRIP_TIMER, STRIP_AGAIN_MS, None);
-            }
-        } else {
-            STRIP_AGAIN.with(|cell| cell.set(false));
+        if !self.desktop_glass_pending && (pending || settled) && GLASS_BOUNDS.get().is_some() {
+            self.read_strip(settled);
         }
-        if unsafe { IsWindowVisible(self.hwnd).as_bool() } {
-            // Windows can keep a stale image of a window that moved past the
-            // dock's edge in its blur. It is redone once things settle, and
-            // only after a window near the dock changed, since each redo can
-            // show for a frame.
-            if settled && self.slide_value() <= 0.0 && !self.suspended && BLUR_STALE.with(|stale| stale.replace(false))
-            {
-                crate::theme::refresh_blur(self.hwnd, self.backdrop, &self.palette);
-            }
-            let mut dock = RECT::default();
-            unsafe {
-                let _ = GetWindowRect(self.hwnd, &mut dock);
-            }
-            note_near_dock(dock);
-        }
-        self.read_ring();
     }
 
-    /// Reads the ring around the shown dock, and the light past its edge.
-    fn read_ring(&mut self) {
-        if crate::theme::contrast_mode() != "auto"
-            || !unsafe { IsWindowVisible(self.hwnd).as_bool() }
-            || self.slide_value() > 0.0
-            || self.suspended
-        {
-            unsafe {
-                let _ = KillTimer(Some(self.hwnd), LEAK_TIMER);
-            }
-            return;
-        }
-        // A tooltip, flyout or window list just past the dock would be read
-        // as what is behind it; wait until it is gone.
+    /// Reads a thin ring around the dock, where the same backdrop is visible.
+    fn read_strip(&mut self, settled: bool) {
+        let Some(bounds) = GLASS_BOUNDS.get() else { return };
         if self.own_popup_out() {
+            self.set_leak_poll(false);
             return;
         }
-        let mut dock = RECT::default();
-        unsafe {
-            let _ = GetWindowRect(self.hwnd, &mut dock);
+        if !settled {
+            STRIP_SINCE.set(None);
+            STRIP_AGAIN.set(unsafe { SetTimer(Some(self.hwnd), STRIP_TIMER, STRIP_AGAIN_MS, None) != 0 });
         }
-        let monitor = unsafe { MonitorFromRect(&dock, MONITOR_DEFAULTTONEAREST) };
-        let Some(screen) = monitor_info(monitor).map(|info| info.rcMonitor) else {
+        // Windows can keep an old window in the blur until it is refreshed.
+        if settled && BLUR_STALE.replace(false) {
+            crate::theme::refresh_blur(self.hwnd, self.backdrop, &self.palette);
+        }
+        let ring = strip_ring(bounds.dock, bounds.screen, bounds.dpi);
+        if bounds.band.is_none() {
+            self.set_leak_poll(false);
+        }
+        self.behind_reader
+            .read_all(ring, bounds.band, self.hwnd, WM_DOCK_BEHIND);
+    }
+
+    /// A stationary window can change its content without a window event.
+    fn poll_leak(&mut self) {
+        if !self.leak_poll {
+            return;
+        }
+        let edge = GLASS_BOUNDS.get().and_then(|bounds| bounds.band);
+        let Some(edge) = edge else {
+            self.set_leak_poll(false);
             return;
         };
-        let ring = strip_ring(dock, screen, self.dpi);
-        let edge = self.edge_band(dock);
-        self.behind_reader.read_all(ring, edge, self.hwnd, WM_DOCK_BEHIND);
+        if self.own_popup_out() {
+            self.set_leak_poll(false);
+            return;
+        }
+        if !self.desktop_glass_pending
+            && STRIP_SINCE.get().is_none()
+            && !STRIP_AGAIN.get()
+            && !self.behind_reader.busy()
+        {
+            self.behind_reader
+                .read_all(Vec::new(), Some(edge), self.hwnd, WM_DOCK_BEHIND);
+        }
     }
 
     /// Whether one of the dock's own popups shows beside it.
@@ -3817,12 +3971,10 @@ impl State {
     /// leaks onto it. None while one of the dock's own popups sits there,
     /// since it would read that instead.
     fn edge_band(&self, dock: RECT) -> Option<crate::theme::EdgeBand> {
-        if self.own_popup_out() {
+        if !self.leak_enabled() || self.own_popup_out() {
             return None;
         }
-        let monitor = unsafe { MonitorFromRect(&dock, MONITOR_DEFAULTTONEAREST) };
-        let screen = monitor_info(monitor)?.rcMonitor;
-        edge_band(dock, screen, self.edge, self.dpi)
+        edge_band(dock, self.monitor_bounds, self.edge, self.dpi)
     }
 
     /// Fits the fill to the latest reading of the screen behind the dock.
@@ -3830,21 +3982,29 @@ impl State {
         let Some((behind, edge)) = self.behind_reader.take_with_edge() else {
             return;
         };
-        crate::util::perf::event("sample_behind");
-        self.behind = behind;
+        if self.own_popup_out() {
+            self.set_leak_poll(false);
+            return;
+        }
+        let backdrop_changed = behind.is_some_and(|behind| {
+            if self.behind == behind {
+                return false;
+            }
+            crate::util::perf::event("sample_behind");
+            self.behind = behind;
+            true
+        });
+        let mut leak_changed = false;
         if let Some(light) = edge {
-            if light.leak.differs(&self.leak_read) {
+            self.set_leak_poll(light.covered && GLASS_BOUNDS.get().is_some_and(|bounds| bounds.band.is_some()));
+            leak_changed = light.leak.differs(&self.leak_read) || (!light.covered && !self.leak_read.is_none());
+            if leak_changed {
                 self.leak_read = light.leak;
             }
-            unsafe {
-                if light.covered {
-                    SetTimer(Some(self.hwnd), LEAK_TIMER, LEAK_POLL_MS, None);
-                } else {
-                    let _ = KillTimer(Some(self.hwnd), LEAK_TIMER);
-                }
-            }
         }
-        self.refit();
+        if backdrop_changed || leak_changed {
+            self.refit(backdrop_changed);
+        }
     }
 
     fn place(&mut self) {
@@ -4027,7 +4187,14 @@ impl State {
         if unsafe { IsWindowVisible(self.tip) }.as_bool() {
             self.show_tip();
         }
-        self.sample_behind();
+        if self.revealed
+            && self.slide.is_none()
+            && !self.behind_reader.busy()
+            && !unsafe { IsWindowVisible(self.hwnd).as_bool() }
+        {
+            self.sample_behind();
+        }
+        self.sync_glass_reads();
         self.publish_rects();
     }
 
@@ -5496,8 +5663,9 @@ unsafe extern "system" fn window_event(
 ) {
     forward_flyout_menu_event(event, hwnd, object, child);
     if matches!(event, EVENT_SYSTEM_MINIMIZESTART | EVENT_SYSTEM_MINIMIZEEND) {
-        blur_stale_if_near(hwnd);
-        schedule_strip();
+        if blur_stale_if_near(hwnd, event == EVENT_SYSTEM_MINIMIZESTART) {
+            schedule_strip();
+        }
         return;
     }
     // IsWindow cannot distinguish a new window that reused a destroyed HWND.
@@ -5506,16 +5674,14 @@ unsafe extern "system" fn window_event(
             .borrow_mut()
             .forget_destroyed(hwnd.0 as isize, event, object, child)
     });
-    if event == EVENT_SYSTEM_FOREGROUND {
+    let sample = if event == EVENT_SYSTEM_FOREGROUND {
         remember_foreground(hwnd);
         track_foreground();
         let mut pid = 0;
         unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
         // An empty desktop leaves no window in front, which changes what
         // shows beside the dock all the same.
-        if pid != std::process::id() {
-            schedule_strip();
-        }
+        pid != std::process::id()
     } else {
         if !matches!(
             event,
@@ -5547,11 +5713,15 @@ unsafe extern "system" fn window_event(
                 }
             });
         }
+        event != EVENT_OBJECT_NAMECHANGE
+            && blur_stale_if_near(
+                hwnd,
+                matches!(event, EVENT_OBJECT_DESTROY | EVENT_OBJECT_HIDE | EVENT_OBJECT_CLOAKED),
+            )
+    };
+    if sample {
+        schedule_strip();
     }
-    if event != EVENT_SYSTEM_FOREGROUND {
-        blur_stale_if_near(hwnd);
-    }
-    schedule_strip();
     EVENT_TARGET.with(|target| unsafe {
         let hwnd = target.get();
         if !hwnd.is_invalid() {
@@ -5644,7 +5814,30 @@ fn strip_ring(dock: RECT, screen: RECT, dpi: u32) -> Vec<RECT> {
     .collect()
 }
 
+#[derive(Clone, Copy, PartialEq)]
+struct GlassBounds {
+    dock: RECT,
+    screen: RECT,
+    band: Option<crate::theme::EdgeBand>,
+    dpi: u32,
+}
+
+impl GlassBounds {
+    fn near(self, window: RECT) -> bool {
+        near_dock(window, self.dock)
+            || self.band.is_some_and(|band| {
+                let rect = band.rect;
+                window.left < rect.right
+                    && window.right > rect.left
+                    && window.top < rect.bottom
+                    && window.bottom > rect.top
+            })
+    }
+}
+
 thread_local! {
+    /// Where a visible, resting dock can read the glass around it.
+    static GLASS_BOUNDS: Cell<Option<GlassBounds>> = const { Cell::new(None) };
     /// Windows near the dock, so a move away from it counts too.
     static NEAR_DOCK: RefCell<Vec<(isize, RECT)>> = const { RefCell::new(Vec::new()) };
 }
@@ -5659,9 +5852,9 @@ fn near_dock(window: RECT, dock: RECT) -> bool {
 
 /// Notes the other apps' windows near `dock`, whose moves `nearby_moved`
 /// follows even when the first one takes them away.
-fn note_near_dock(dock: RECT) {
+fn note_near_dock(bounds: GlassBounds) {
     unsafe extern "system" fn each(hwnd: HWND, lp: LPARAM) -> windows::core::BOOL {
-        let (dock, near) = unsafe { &mut *(lp.0 as *mut (RECT, Vec<(isize, RECT)>)) };
+        let (bounds, near) = unsafe { &mut *(lp.0 as *mut (GlassBounds, Vec<(isize, RECT)>)) };
         let mut rect = RECT::default();
         let mut pid = 0;
         unsafe {
@@ -5669,14 +5862,14 @@ fn note_near_dock(dock: RECT) {
             if pid != std::process::id()
                 && IsWindowVisible(hwnd).as_bool()
                 && GetWindowRect(hwnd, &mut rect).is_ok()
-                && near_dock(rect, *dock)
+                && bounds.near(rect)
             {
                 near.push((hwnd.0 as isize, rect));
             }
         }
         windows::core::BOOL(1)
     }
-    let mut found = (dock, Vec::new());
+    let mut found = (bounds, Vec::new());
     unsafe {
         let _ = EnumWindows(Some(each), LPARAM(&mut found as *mut _ as isize));
     }
@@ -5693,54 +5886,75 @@ unsafe extern "system" fn nearby_moved(_: HWINEVENTHOOK, _: u32, hwnd: HWND, obj
     if object != OBJID_WINDOW.0 || child != 0 || hwnd.is_invalid() {
         return;
     }
-    let target = EVENT_TARGET.with(Cell::get);
-    if target.is_invalid() || unsafe { GetAncestor(hwnd, GA_ROOT) } != hwnd {
+    let Some(bounds) = GLASS_BOUNDS.get() else { return };
+    if unsafe { GetAncestor(hwnd, GA_ROOT) } != hwnd {
         return;
     }
-    let (mut window, mut dock) = (RECT::default(), RECT::default());
-    unsafe {
-        if GetWindowRect(hwnd, &mut window).is_err() || GetWindowRect(target, &mut dock).is_err() {
-            return;
-        }
+    let mut window = RECT::default();
+    if unsafe { GetWindowRect(hwnd, &mut window) }.is_err() {
+        return;
     }
     let id = hwnd.0 as isize;
-    let near = near_dock(window, dock);
+    let near = bounds.near(window);
     // Some apps report moves that change nothing; only a real change of
     // place or size near the dock can change what shows behind it.
-    let (was_near, moved) = NEAR_DOCK.with(|known| {
+    let previous = NEAR_DOCK.with(|known| {
         let mut known = known.borrow_mut();
-        match known.iter_mut().find(|(known, _)| *known == id) {
-            Some((_, rect)) => {
-                let moved = *rect != window;
-                *rect = window;
-                (true, moved)
+        if let Some(index) = known.iter().position(|(known, _)| *known == id) {
+            let old = known[index].1;
+            if near {
+                known[index].1 = window;
+            } else {
+                known.swap_remove(index);
             }
-            None => {
-                if near {
-                    known.push((id, window));
-                }
-                (false, true)
+            Some(old)
+        } else {
+            if near {
+                known.push((id, window));
             }
+            None
         }
     });
-    if (near || was_near) && moved {
-        BLUR_STALE.with(|stale| stale.set(true));
+    if previous != Some(window) && (near || previous.is_some()) {
+        if near_dock(window, bounds.dock) || previous.is_some_and(|old| near_dock(old, bounds.dock)) {
+            BLUR_STALE.set(true);
+        }
         schedule_strip();
     }
 }
 
-/// Marks the dock's blur for redoing when `hwnd`, shown, hidden or
-/// minimized, is or was near the dock. A window elsewhere cannot smear it.
-fn blur_stale_if_near(hwnd: HWND) {
-    let target = EVENT_TARGET.with(Cell::get);
-    let (mut window, mut dock) = (RECT::default(), RECT::default());
-    let near = unsafe {
-        GetWindowRect(hwnd, &mut window).is_ok() && GetWindowRect(target, &mut dock).is_ok() && near_dock(window, dock)
-    };
-    let was_near = NEAR_DOCK.with(|known| known.borrow().iter().any(|(known, _)| *known == hwnd.0 as isize));
-    if near || was_near {
-        BLUR_STALE.with(|stale| stale.set(true));
+/// Marks the blur when a window shows or disappears near the dock, and
+/// returns whether either the blur or the light past it needs a reading.
+fn blur_stale_if_near(hwnd: HWND, gone: bool) -> bool {
+    let Some(bounds) = GLASS_BOUNDS.get() else { return false };
+    let mut window = RECT::default();
+    let known_rect = unsafe { GetWindowRect(hwnd, &mut window).is_ok() };
+    let near = known_rect && bounds.near(window);
+    let previous = NEAR_DOCK.with(|known| {
+        let mut known = known.borrow_mut();
+        let id = hwnd.0 as isize;
+        let index = known.iter().position(|(old, _)| *old == id);
+        if gone {
+            return index.map(|index| known.swap_remove(index).1);
+        }
+        if let Some(index) = index {
+            let old = known[index].1;
+            if near {
+                known[index].1 = window;
+            } else if known_rect {
+                known.swap_remove(index);
+            }
+            return Some(old);
+        }
+        if near {
+            known.push((id, window));
+        }
+        None
+    });
+    if (known_rect && near_dock(window, bounds.dock)) || previous.is_some_and(|old| near_dock(old, bounds.dock)) {
+        BLUR_STALE.set(true);
     }
+    near || previous.is_some()
 }
 
 thread_local! {
@@ -5757,17 +5971,14 @@ thread_local! {
 /// wait, up to `STRIP_MOST`. The reading itself skips a hidden dock.
 fn schedule_strip() {
     let target = EVENT_TARGET.with(Cell::get);
-    if target.is_invalid() {
+    if target.is_invalid() || GLASS_BOUNDS.get().is_none() {
         return;
     }
-    STRIP_AGAIN.with(|cell| cell.set(false));
+    STRIP_AGAIN.set(false);
     let now = Instant::now();
-    let since = STRIP_SINCE.with(|cell| *cell.get().get_or_insert(now));
-    STRIP_SINCE.with(|cell| cell.set(Some(since)));
-    if now.duration_since(since) < STRIP_MOST {
-        unsafe {
-            SetTimer(Some(target), STRIP_TIMER, STRIP_MS, None);
-        }
+    let since = STRIP_SINCE.get().unwrap_or(now);
+    if now.duration_since(since) < STRIP_MOST && unsafe { SetTimer(Some(target), STRIP_TIMER, STRIP_MS, None) } != 0 {
+        STRIP_SINCE.set(Some(since));
     }
 }
 
@@ -5911,17 +6122,19 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
                     return LRESULT(0);
                 }
                 WM_DOCK_DESKTOP => {
-                    STRIP_SINCE.with(|cell| cell.set(None));
-                    STRIP_AGAIN.with(|cell| cell.set(false));
-                    SetTimer(Some(hwnd), STRIP_TIMER, STRIP_DESKTOP_MS, None);
+                    s.desktop_glass_changed();
+                    return LRESULT(0);
+                }
+                WM_TIMER if wp.0 == DESKTOP_GLASS_TIMER => {
+                    s.read_desktop_glass();
                     return LRESULT(0);
                 }
                 WM_TIMER if wp.0 == STRIP_TIMER => {
-                    s.read_strip();
+                    s.strip_elapsed();
                     return LRESULT(0);
                 }
                 WM_TIMER if wp.0 == LEAK_TIMER => {
-                    s.read_ring();
+                    s.poll_leak();
                     return LRESULT(0);
                 }
                 WM_TIMER if wp.0 == GLASS_TIMER => {
@@ -6304,6 +6517,9 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
 /// The flyout and the tooltip, which share the dock's state.
 unsafe extern "system" fn popup_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
+        if msg == WM_WINDOWPOSCHANGED && (*(lp.0 as *const WINDOWPOS)).flags.contains(SWP_HIDEWINDOW) {
+            schedule_strip();
+        }
         let pointer = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const StateCell;
         if let Some(cell) = pointer.as_ref() {
             if cell.try_borrow_mut().is_err() {

@@ -22,7 +22,9 @@ impl State {
     pub(super) fn start_slide(&mut self, to: f32) {
         if to > 0.5 {
             self.hide_windows();
+            self.behind_reader.cancel();
         }
+        self.stop_glass_reads();
         crate::util::perf::event("slide_begin");
         if !self.animations_enabled {
             self.slide = None;
@@ -34,6 +36,7 @@ impl State {
                     let _ = ShowWindow(self.hwnd, SW_HIDE);
                 }
             }
+            self.sync_glass_reads();
             return;
         }
         self.slide_from = self.slide_value();
@@ -103,9 +106,7 @@ impl State {
             self.publish_rects();
             // Readings asked for while it slid were put off; look again
             // now that it rests, and let the blur behind it catch up.
-            if self.revealed {
-                super::schedule_strip();
-            }
+            self.sync_glass_reads();
         }
         if crate::util::perf::hook_on("WISP_FRAME_TIMING") {
             eprintln!(

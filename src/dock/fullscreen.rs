@@ -152,6 +152,8 @@ pub(super) fn track_foreground() {
 }
 
 pub(super) fn untrack_foreground() {
+    FOREGROUND_FULLSCREEN.set(false);
+    LAST_FULLSCREEN.set(HWND::default());
     let (hook, _) = FOREGROUND_HOOK.with(|cell| cell.replace((HWINEVENTHOOK::default(), 0)));
     if !hook.is_invalid() {
         unsafe {

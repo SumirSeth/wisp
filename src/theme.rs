@@ -1,4 +1,6 @@
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 
 use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
 
@@ -76,6 +78,16 @@ fn rgba(hex: u32, a: f32) -> D2D1_COLOR_F {
         b: (hex & 0xFF) as f32 / 255.0,
         a,
     }
+}
+
+/// Colors as they appear on the 8-bit, premultiplied render target.
+pub fn visible_color_changed(a: D2D1_COLOR_F, b: D2D1_COLOR_F) -> bool {
+    let packed = |c: D2D1_COLOR_F| [c.r * c.a, c.g * c.a, c.b * c.a, c.a].map(|v| (v * 255.0).round() as u8);
+    packed(a) != packed(b)
+}
+
+fn rim_opacity(text: D2D1_COLOR_F) -> f32 {
+    1.0 - 0.64 * ((text.r - 0.1) / 0.85).clamp(0.0, 1.0)
 }
 
 fn luminance(color: D2D1_COLOR_F) -> f32 {
@@ -161,14 +173,30 @@ fn toward_text(ink: D2D1_COLOR_F, text: D2D1_COLOR_F, surface: D2D1_COLOR_F, tar
 #[derive(Default)]
 pub struct BehindReader {
     asked: u64,
-    ready: std::sync::Arc<std::sync::Mutex<Option<Reading>>>,
+    work: Option<Arc<(Mutex<ReadWork>, Condvar)>>,
 }
 
-/// One reading of the screen: the colors behind a surface, and the light
-/// along the dock's inner edge when it was asked for.
+#[derive(Default)]
+struct ReadWork {
+    asked: u64,
+    pending: Option<ReadRequest>,
+    ready: Option<Reading>,
+    stopped: bool,
+    busy: bool,
+}
+
+struct ReadRequest {
+    asked: u64,
+    rects: Vec<RECT>,
+    edge: Option<EdgeBand>,
+    hwnd: isize,
+    msg: u32,
+}
+
+/// One reading of the screen, with either part optional.
 struct Reading {
     asked: u64,
-    behind: Behind,
+    behind: Option<Behind>,
     edge: Option<EdgeLight>,
 }
 
@@ -182,7 +210,7 @@ pub struct EdgeLight {
 
 /// Where the dock's inner edge looks: the band just past it, and whether
 /// that band runs down the screen rather than across.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct EdgeBand {
     pub rect: windows::Win32::Foundation::RECT,
     pub vertical: bool,
@@ -191,30 +219,50 @@ pub struct EdgeBand {
 }
 
 impl BehindReader {
-    /// Starts reading `rect`. Reading the screen waits about 7 ms for
-    /// Windows to compose a frame. `msg` is posted to `hwnd` once it is done.
-    pub fn read(&mut self, rect: windows::Win32::Foundation::RECT, hwnd: windows::Win32::Foundation::HWND, msg: u32) {
+    /// Reads a surface while it is out of the way and posts `msg` when ready.
+    pub fn read(&mut self, rect: RECT, hwnd: HWND, msg: u32) {
         self.read_all(vec![rect], None, hwnd, msg);
     }
 
-    /// `read` over several rectangles, counted as one backdrop, and the
-    /// light along `edge` when given.
-    pub fn read_all(
-        &mut self,
-        rects: Vec<windows::Win32::Foundation::RECT>,
-        edge: Option<EdgeBand>,
-        hwnd: windows::Win32::Foundation::HWND,
-        msg: u32,
-    ) {
-        use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    /// Reads several rectangles as one backdrop, and the edge when given.
+    /// An empty set of rectangles reads only the edge.
+    pub fn read_all(&mut self, rects: Vec<RECT>, edge: Option<EdgeBand>, hwnd: HWND, msg: u32) {
+        let (lock, wake) = &**self.work.get_or_insert_with(|| {
+            let work = Arc::new((Mutex::new(ReadWork::default()), Condvar::new()));
+            let reader = work.clone();
+            std::thread::spawn(move || Self::run(&reader));
+            work
+        });
         self.asked += 1;
-        let (asked, ready, hwnd) = (self.asked, self.ready.clone(), hwnd.0 as isize);
-        std::thread::spawn(move || {
+        let mut work = lock.lock().unwrap_or_else(|e| e.into_inner());
+        work.asked = self.asked;
+        work.ready = None;
+        work.pending = Some(ReadRequest {
+            asked: self.asked,
+            rects,
+            edge,
+            hwnd: hwnd.0 as isize,
+            msg,
+        });
+        wake.notify_one();
+    }
+
+    fn run((lock, wake): &(Mutex<ReadWork>, Condvar)) {
+        let mut work = lock.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            work = wake
+                .wait_while(work, |work| !work.stopped && work.pending.is_none())
+                .unwrap_or_else(|e| e.into_inner());
+            if work.stopped {
+                return;
+            }
+            let Some(request) = work.pending.take() else { continue };
+            work.busy = true;
+            drop(work);
+
+            let by_size = request.rects.len() > 1;
             let mut colors = Vec::new();
-            // Several strips count by their size, so a short strip beside
-            // the dock weighs no more than its share of the ring.
-            let by_size = rects.len() > 1;
-            for rect in rects {
+            for rect in request.rects {
                 let read = if by_size {
                     sample_by_size(rect)
                 } else {
@@ -224,71 +272,73 @@ impl BehindReader {
                     colors.extend(read);
                 }
             }
-            if colors.is_empty() {
-                return;
+            let edge = request.edge.and_then(read_edge);
+
+            work = lock.lock().unwrap_or_else(|e| e.into_inner());
+            work.busy = false;
+            if work.stopped || work.asked != request.asked {
+                continue;
             }
-            let edge = edge.and_then(|band| {
-                let (stretches, depth) = (LEAK_STRETCHES as i32, Leak::DEPTH as i32);
-                let (w, h) = if band.vertical {
-                    (depth, stretches)
-                } else {
-                    (stretches, depth)
-                };
-                let pixels = grab_screen(band.rect, w, h)?;
-                let (left, top) = (band.rect.left as f32, band.rect.top as f32);
-                let cell_w = (band.rect.right - band.rect.left) as f32 / w as f32;
-                let cell_h = (band.rect.bottom - band.rect.top) as f32 / h as f32;
-                // Steps away from the dock, nearest first, each a row of
-                // stretches: a window's color, or None where the wallpaper shows.
-                let steps: Vec<Vec<Option<u32>>> = (0..depth)
-                    .map(|step| {
-                        let at = if band.near_first { step } else { depth - 1 - step };
-                        (0..stretches)
-                            .map(|i| {
-                                let (x, y) = if band.vertical { (at, i) } else { (i, at) };
-                                let center = (left + (x as f32 + 0.5) * cell_w, top + (y as f32 + 0.5) * cell_h);
-                                window_at(center).then(|| pixels[(y * w + x) as usize])
-                            })
-                            .collect()
-                    })
-                    .collect();
-                let covered = steps.iter().flatten().any(Option::is_some);
-                Some(EdgeLight {
-                    leak: Leak::of(&steps),
-                    covered,
-                })
+            work.ready = Some(Reading {
+                asked: request.asked,
+                behind: (!colors.is_empty()).then_some(Behind(colors)),
+                edge,
             });
-            let behind = Behind(colors);
-            let mut slot = ready.lock().unwrap_or_else(|e| e.into_inner());
-            // Readings run on their own threads, so an older one can finish
-            // after a newer one: it must not take the newer one's place.
-            if slot.as_ref().is_some_and(|newer| newer.asked > asked) {
-                return;
-            }
-            *slot = Some(Reading { asked, behind, edge });
-            drop(slot);
             unsafe {
-                let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
-                    Some(HWND(hwnd as *mut _)),
-                    msg,
+                if windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                    Some(HWND(request.hwnd as *mut _)),
+                    request.msg,
                     WPARAM(0),
                     LPARAM(0),
-                );
+                )
+                .is_err()
+                {
+                    work.ready = None;
+                }
             }
-        });
+        }
     }
 
-    /// The reading last asked for, once it is ready. Older ones are stale.
+    pub fn busy(&self) -> bool {
+        self.work.as_ref().is_some_and(|work| {
+            let work = work.0.lock().unwrap_or_else(|e| e.into_inner());
+            work.busy || work.pending.is_some() || work.ready.is_some()
+        })
+    }
+
+    pub fn cancel(&mut self) {
+        if let Some((lock, _)) = self.work.as_deref() {
+            let mut work = lock.lock().unwrap_or_else(|e| e.into_inner());
+            self.asked += 1;
+            work.asked = self.asked;
+            work.pending = None;
+            work.ready = None;
+        }
+    }
+
     pub fn take(&mut self) -> Option<Behind> {
-        self.take_with_edge().map(|(behind, _)| behind)
+        self.take_with_edge().and_then(|(behind, _)| behind)
     }
 
-    /// `take`, with the light along the dock's inner edge if it was read.
-    pub fn take_with_edge(&mut self) -> Option<(Behind, Option<EdgeLight>)> {
-        let reading = self.ready.lock().unwrap_or_else(|e| e.into_inner()).take();
-        reading
-            .filter(|reading| reading.asked == self.asked)
-            .map(|reading| (reading.behind, reading.edge))
+    pub fn take_with_edge(&mut self) -> Option<(Option<Behind>, Option<EdgeLight>)> {
+        let reading = self
+            .work
+            .as_ref()?
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .ready
+            .take()?;
+        (reading.asked == self.asked).then_some((reading.behind, reading.edge))
+    }
+}
+
+impl Drop for BehindReader {
+    fn drop(&mut self) {
+        if let Some((lock, wake)) = self.work.as_deref() {
+            lock.lock().unwrap_or_else(|e| e.into_inner()).stopped = true;
+            wake.notify_one();
+        }
     }
 }
 
@@ -317,16 +367,15 @@ impl Leak {
     /// stretch, nearest the dock first, None where no window shows. Light
     /// further off reaches the dock weaker. A color glows by its strongest
     /// channel, so a vivid red leaks as well as white; a dark window barely.
-    pub fn of(steps: &[Vec<Option<u32>>]) -> Self {
+    pub fn of(steps: &[[(u32, f32); LEAK_STRETCHES]; Self::DEPTH]) -> Self {
         let mut leak = Self::default();
         for (step, row) in steps.iter().enumerate() {
             let falloff = 1.0 - 0.45 * step as f32 / (Self::DEPTH - 1) as f32;
-            for (stretch, pixel) in leak.0.iter_mut().zip(row) {
-                let Some(pixel) = pixel else { continue };
+            for (stretch, &(pixel, covered)) in leak.0.iter_mut().zip(row) {
                 let color = rgba(pixel & 0xFF_FFFF, 1.0);
                 let glow = color.r.max(color.g).max(color.b);
                 let t = ((glow - 0.25) / 0.6).clamp(0.0, 1.0);
-                let strength = t * t * (3.0 - 2.0 * t) * Self::MOST * falloff;
+                let strength = t * t * (3.0 - 2.0 * t) * Self::MOST * falloff * covered;
                 if strength > stretch[3] {
                     *stretch = [color.r, color.g, color.b, strength];
                 }
@@ -361,17 +410,16 @@ impl Leak {
 
     /// Premultiplied BGRA pixels, `LEAK_STRETCHES` wide and `rows` deep,
     /// the first row at the edge the light comes from.
-    pub fn pixels(&self, rows: usize) -> Vec<u32> {
-        let mut pixels = Vec::with_capacity(LEAK_STRETCHES * rows);
-        for row in 0..rows {
-            let reach = 1.0 - (1.0 - Self::FAR) * row as f32 / (rows.max(2) - 1) as f32;
-            for [r, g, b, strength] in self.0 {
+    pub fn pixels(&self, rows: &mut [[u32; LEAK_STRETCHES]]) {
+        let last = (rows.len().max(2) - 1) as f32;
+        for (row, pixels) in rows.iter_mut().enumerate() {
+            let reach = 1.0 - (1.0 - Self::FAR) * row as f32 / last;
+            for (pixel, [r, g, b, strength]) in pixels.iter_mut().zip(self.0) {
                 let a = strength * reach;
                 let byte = |c: f32| (c * a * 255.0).round() as u32;
-                pixels.push(((a * 255.0).round() as u32) << 24 | byte(r) << 16 | byte(g) << 8 | byte(b));
+                *pixel = ((a * 255.0).round() as u32) << 24 | byte(r) << 16 | byte(g) << 8 | byte(b);
             }
         }
-        pixels
     }
 }
 
@@ -459,7 +507,7 @@ pub fn dock_glass_changed(glass: Option<(MaterialKey, Palette)>) {
 pub fn dock_palette(material: MaterialKey, behind: &Behind) -> Option<Palette> {
     let (key, palette) = (*DOCK_GLASS.lock().unwrap_or_else(|e| e.into_inner()))?;
     (key == material).then(|| {
-        if material.2.is_none() && material.3 && contrast_mode() == "auto" {
+        if material.adaptive_glass() && contrast_mode() == "auto" {
             palette.with_readable_fill(behind)
         } else {
             palette
@@ -470,22 +518,6 @@ pub fn dock_palette(material: MaterialKey, behind: &Behind) -> Option<Palette> {
 /// Posts `msg` to `hwnd` whenever the dock's glass changes.
 pub fn follow_dock_glass(hwnd: windows::Win32::Foundation::HWND, msg: u32) {
     *GLASS_FOLLOWER.lock().unwrap_or_else(|e| e.into_inner()) = Some((hwnd.0 as isize, msg));
-}
-
-/// Whether a light surface wears the dusk glass over `behind`.
-pub fn wears_dusk(
-    dark: bool,
-    backdrop: crate::config::Backdrop,
-    tint: Option<Tint>,
-    behind: &Behind,
-    was_dusk: bool,
-) -> bool {
-    !dark
-        && tint.is_none()
-        && backdrop != crate::config::Backdrop::Solid
-        && transparency_available()
-        && contrast_mode() == "auto"
-        && dusk_suits(behind, was_dusk)
 }
 
 /// Whether the dusk glass suits `behind` better than the light one.
@@ -555,21 +587,22 @@ impl<T: Blend> Fade<T> {
 }
 
 /// `base` fitted to `behind`, as `contrast_mode` asks.
-pub fn fitted(base: &Palette, behind: &Behind) -> Palette {
+pub fn fitted(base: &Palette, behind: &Behind, material: MaterialKey, was_dusk: bool) -> Palette {
     match contrast_mode() {
         "off" => *base,
         "floor" => base.over(&Behind::any()),
+        _ if !material.0 && material.adaptive_glass() && dusk_suits(behind, was_dusk) => dusk(base).over(behind),
         _ => base.over(behind),
     }
 }
 
 /// The least fill opacity that keeps `palette` readable over the color
 /// `behind`, or 1 when even an opaque fill cannot.
-fn fill_floor(palette: &Palette, behind: D2D1_COLOR_F, text: f32) -> f32 {
-    if readable(palette, behind, 0.0, text) {
-        return 0.0;
+fn fill_floor(palette: &Palette, behind: D2D1_COLOR_F, text: f32, from: f32) -> f32 {
+    if readable(palette, behind, from, text) {
+        return from;
     }
-    let (mut low, mut high) = (0.0f32, 1.0f32);
+    let (mut low, mut high) = (from, 1.0);
     for _ in 0..16 {
         let mid = (low + high) / 2.0;
         if readable(palette, behind, mid, text) {
@@ -585,7 +618,7 @@ fn fill_floor(palette: &Palette, behind: D2D1_COLOR_F, text: f32) -> f32 {
 /// Saturated colors mix with the fill darker than a grey of the same
 /// luminance, so the fill is fitted to the colors themselves.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Behind(Vec<(u32, u32)>);
+pub struct Behind(Vec<(u32, u64)>);
 
 impl Behind {
     /// The share of the backdrop the fill must suit. The rest, such as a
@@ -601,7 +634,7 @@ impl Behind {
     pub fn of(pixels: impl IntoIterator<Item = u32>) -> Self {
         let mut pixels: Vec<u32> = pixels.into_iter().map(|rgb| rgb & 0xFF_FFFF).collect();
         pixels.sort_unstable();
-        let mut counted: Vec<(u32, u32)> = Vec::new();
+        let mut counted: Vec<(u32, u64)> = Vec::new();
         for rgb in pixels {
             match counted.last_mut() {
                 Some((last, count)) if *last == rgb => *count += 1,
@@ -611,10 +644,24 @@ impl Behind {
         Self(counted)
     }
 
+    /// Gives the samples their share of the rectangle's area, even when
+    /// the sample grid was capped. The weights still add up to the area.
+    fn by_area(pixels: Vec<u32>, area: u64) -> Self {
+        let samples = pixels.len() as u64;
+        let mut behind = Self::of(pixels);
+        let mut seen = 0;
+        for (_, count) in &mut behind.0 {
+            let next = seen + *count;
+            *count = next * area / samples - seen * area / samples;
+            seen = next;
+        }
+        behind
+    }
+
     /// Whether most of the backdrop matches `blends`.
     fn mostly(&self, blends: impl Fn(u32) -> bool) -> bool {
-        let total: u32 = self.0.iter().map(|&(_, count)| count).sum();
-        let matching: u32 = self
+        let total: u64 = self.0.iter().map(|&(_, count)| count).sum();
+        let matching: u64 = self
             .0
             .iter()
             .filter(|&&(rgb, _)| blends(rgb))
@@ -624,8 +671,8 @@ impl Behind {
     }
 
     fn readable_share(&self, palette: &Palette, text: f32) -> bool {
-        let total: u32 = self.0.iter().map(|&(_, count)| count).sum();
-        let allowed = total - (total as f32 * Self::SHARE).ceil() as u32;
+        let total: u64 = self.0.iter().map(|&(_, count)| count).sum();
+        let allowed = total - (total as f32 * Self::SHARE).ceil() as u64;
         let mut unreadable = 0;
         for &(rgb, count) in &self.0 {
             if !readable(palette, rgba(rgb, 1.0), palette.background.a, text) {
@@ -648,10 +695,10 @@ impl Behind {
     /// and the color it belongs to.
     fn share(&self, share: f32, of: impl Fn(u32) -> f32) -> (f32, Option<u32>) {
         let need = of;
-        let mut needs: Vec<(f32, u32, u32)> = self.0.iter().map(|&(rgb, count)| (need(rgb), count, rgb)).collect();
+        let mut needs: Vec<(f32, u64, u32)> = self.0.iter().map(|&(rgb, count)| (need(rgb), count, rgb)).collect();
         needs.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let total: u32 = needs.iter().map(|&(_, count, _)| count).sum();
-        let enough = (total as f32 * share).ceil() as u32;
+        let total: u64 = needs.iter().map(|&(_, count, _)| count).sum();
+        let enough = (total as f32 * share).ceil() as u64;
         let mut seen = 0;
         for (fill, count, rgb) in needs {
             seen += count;
@@ -671,7 +718,7 @@ impl Palette {
     fn with_readable_fill(mut self, behind: &Behind) -> Self {
         let text = text_contrast(transparency());
         if self.background.a < 1.0 && !behind.readable_share(&self, text) {
-            let (floor, _) = behind.floor(|rgb| fill_floor(&self, rgba(rgb, 1.0), text));
+            let (floor, _) = behind.floor(|rgb| fill_floor(&self, rgba(rgb, 1.0), text, self.background.a));
             self.background.a = self.background.a.max(floor);
         }
         self
@@ -682,7 +729,7 @@ impl Palette {
     pub fn over(&self, behind: &Behind) -> Palette {
         let mut palette = *self;
         let text = text_contrast(transparency());
-        let (floor, decided_by) = behind.floor(|rgb| fill_floor(self, rgba(rgb, 1.0), text));
+        let (floor, decided_by) = behind.floor(|rgb| fill_floor(self, rgba(rgb, 1.0), text, 0.0));
         if self.background.a < 1.0 {
             // Like Apple's dimming under clear glass, it adds at most a light
             // layer, so a see-through setting stays see-through.
@@ -747,26 +794,149 @@ pub fn sample_behind(rect: windows::Win32::Foundation::RECT) -> Option<Behind> {
     })))
 }
 
-/// Whether another app's window, not the wallpaper, shows at `point`.
-fn window_at((x, y): (f32, f32)) -> bool {
-    use windows::Win32::Foundation::POINT;
+/// The visible window frames that can light the edge band.
+fn edge_windows(band: RECT) -> Vec<RECT> {
+    use windows::Win32::Graphics::Dwm::*;
     use windows::Win32::UI::WindowsAndMessaging::*;
-    unsafe {
-        let hit = WindowFromPoint(POINT {
-            x: x as i32,
-            y: y as i32,
-        });
-        if hit.is_invalid() {
-            return false;
+    use windows::core::BOOL;
+
+    unsafe extern "system" fn visit(hwnd: HWND, data: LPARAM) -> BOOL {
+        let (band, windows) = unsafe { &mut *(data.0 as *mut (RECT, Vec<RECT>)) };
+        let mut bounds = RECT::default();
+        let mut overlap = RECT::default();
+        unsafe {
+            if !IsWindowVisible(hwnd).as_bool()
+                || IsIconic(hwnd).as_bool()
+                || GetWindowRect(hwnd, &mut bounds).is_err()
+                || !windows::Win32::Graphics::Gdi::IntersectRect(&mut overlap, &bounds, band).as_bool()
+            {
+                return BOOL(1);
+            }
+            let mut pid = 0;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            let mut class = [0u16; 16];
+            let len = GetClassNameW(hwnd, &mut class) as usize;
+            if pid == std::process::id()
+                || ["Progman", "WorkerW"]
+                    .iter()
+                    .any(|name| name.encode_utf16().eq(class[..len].iter().copied()))
+                || stands_in_for_wallpaper(hwnd)
+            {
+                return BOOL(1);
+            }
+            let mut cloaked = 0u32;
+            let _ = DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, (&raw mut cloaked).cast(), 4);
+            if cloaked != 0 {
+                return BOOL(1);
+            }
+            let _ = DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_EXTENDED_FRAME_BOUNDS,
+                (&raw mut bounds).cast(),
+                size_of::<RECT>() as u32,
+            );
+            if windows::Win32::Graphics::Gdi::IntersectRect(&mut overlap, &bounds, band).as_bool() {
+                if overlap == *band {
+                    windows.clear();
+                    windows.push(overlap);
+                    return BOOL(0);
+                }
+                windows.push(overlap);
+            }
         }
-        let root = GetAncestor(hit, GA_ROOT);
-        let mut pid = 0;
-        GetWindowThreadProcessId(root, Some(&mut pid));
-        let mut class = [0u16; 16];
-        let len = GetClassNameW(root, &mut class) as usize;
-        let class = String::from_utf16_lossy(&class[..len]);
-        pid != std::process::id() && class != "Progman" && class != "WorkerW" && !stands_in_for_wallpaper(root)
+        BOOL(1)
     }
+
+    let mut found = (band, Vec::new());
+    unsafe {
+        let _ = EnumWindows(Some(visit), LPARAM(&raw mut found as isize));
+    }
+    found.1
+}
+
+/// Splits the union of the window frames into disjoint strips, so overlapping
+/// windows only count once.
+fn covered_rects(windows: &[RECT], mut add: impl FnMut(RECT)) {
+    if let [window] = windows {
+        add(*window);
+        return;
+    }
+    let mut edges: Vec<_> = windows.iter().flat_map(|r| [r.left, r.right]).collect();
+    edges.sort_unstable();
+    edges.dedup();
+    let mut spans = Vec::new();
+    for pair in edges.windows(2) {
+        let (left, right) = (pair[0], pair[1]);
+        spans.clear();
+        spans.extend(
+            windows
+                .iter()
+                .filter(|r| r.left <= left && r.right >= right)
+                .map(|r| (r.top, r.bottom)),
+        );
+        spans.sort_unstable();
+        let mut bottom = i32::MIN;
+        for &(top, end) in &spans {
+            if end > bottom {
+                add(RECT {
+                    left,
+                    right,
+                    top: top.max(bottom),
+                    bottom: end,
+                });
+                bottom = end;
+            }
+        }
+    }
+}
+
+fn read_edge(band: EdgeBand) -> Option<EdgeLight> {
+    let windows = edge_windows(band.rect);
+    if windows.is_empty() {
+        return Some(EdgeLight {
+            leak: Leak::default(),
+            covered: false,
+        });
+    }
+    let (stretches, depth) = (LEAK_STRETCHES, Leak::DEPTH);
+    let (w, h) = if band.vertical {
+        (depth, stretches)
+    } else {
+        (stretches, depth)
+    };
+    let pixels = grab_screen(band.rect, w as i32, h as i32)?;
+    let (left, top) = (band.rect.left, band.rect.top);
+    let cell_w = (band.rect.right - left) as f32 / w as f32;
+    let cell_h = (band.rect.bottom - top) as f32 / h as f32;
+    let mut cells = [[(0, 0.0); LEAK_STRETCHES]; Leak::DEPTH];
+    let location = |step, stretch| {
+        let at = if band.near_first { step } else { depth - 1 - step };
+        if band.vertical { (at, stretch) } else { (stretch, at) }
+    };
+    covered_rects(&windows, |rect| {
+        let overlap = |cell: usize, size: f32, near, far| {
+            let start = cell as f32 * size;
+            ((start + size).min(far) - start.max(near)).max(0.0) / size
+        };
+        for (step, row) in cells.iter_mut().enumerate() {
+            for (stretch, (_, covered)) in row.iter_mut().enumerate() {
+                let (x, y) = location(step, stretch);
+                *covered += overlap(x, cell_w, (rect.left - left) as f32, (rect.right - left) as f32)
+                    * overlap(y, cell_h, (rect.top - top) as f32, (rect.bottom - top) as f32);
+            }
+        }
+    });
+    for (step, row) in cells.iter_mut().enumerate() {
+        for (stretch, (color, covered)) in row.iter_mut().enumerate() {
+            let (x, y) = location(step, stretch);
+            *color = pixels[y * w + x];
+            *covered = covered.min(1.0);
+        }
+    }
+    Some(EdgeLight {
+        leak: Leak::of(&cells),
+        covered: true,
+    })
 }
 
 /// Captures stand a window in for the wallpaper, named by WISP_CAPTURE_WALL.
@@ -783,8 +953,10 @@ fn stands_in_for_wallpaper(_: windows::Win32::Foundation::HWND) -> bool {
 /// `sample_behind`, one sample for every 12 pixels along each side.
 fn sample_by_size(rect: windows::Win32::Foundation::RECT) -> Option<Behind> {
     let cells = |length: i32| (length / 12).clamp(1, 64);
-    let pixels = grab_screen(rect, cells(rect.right - rect.left), cells(rect.bottom - rect.top))?;
-    Some(Behind::of(pixels))
+    let (width, height) = (rect.right - rect.left, rect.bottom - rect.top);
+    let pixels = grab_screen(rect, cells(width), cells(height))?;
+    let area = width as u64 * height as u64;
+    Some(Behind::by_area(pixels, area))
 }
 
 /// `rect` of the screen, averaged down to `w` by `h` pixels, `0x00RRGGBB`.
@@ -832,13 +1004,10 @@ fn grab_screen(rect: windows::Win32::Foundation::RECT, w: i32, h: i32) -> Option
                     SRCCOPY,
                 )
                 .as_bool();
-                let pixels: Vec<u32> = std::slice::from_raw_parts(bits as *const u32, (w * h) as usize)
-                    .iter()
-                    .map(|px| px & 0xFF_FFFF)
-                    .collect();
+                let pixels = copied.then(|| std::slice::from_raw_parts(bits as *const u32, (w * h) as usize).to_vec());
                 SelectObject(memory, old);
                 let _ = DeleteObject(bitmap.into());
-                copied.then_some(pixels)
+                pixels
             });
         let _ = DeleteDC(memory);
         ReleaseDC(None, screen);
@@ -1005,7 +1174,19 @@ impl Palette {
         near(self.text, other.text)
             && near(self.background, other.background)
             && (self.background.a - other.background.a).abs() < NOTICE
-            && self.edge.is_some() == other.edge.is_some()
+            && near(self.subtext, other.subtext)
+            && near(self.placeholder, other.placeholder)
+            && near(self.icon, other.icon)
+            && near(self.indicator, other.indicator)
+            && self.edge == other.edge
+    }
+
+    pub fn glass_colors_changed(&self, old: &Self) -> bool {
+        let clear = rgba(0, 0.0);
+        visible_color_changed(self.background, old.background)
+            || self.edge.is_some() != old.edge.is_some()
+            || visible_color_changed(self.edge.unwrap_or(clear), old.edge.unwrap_or(clear))
+            || (rim_opacity(self.text) * 255.0).round() != (rim_opacity(old.text) * 255.0).round()
     }
 
     /// The palette `t` of the way from `from` to `to`, for a fade between them.
@@ -1451,29 +1632,43 @@ pub fn paint_background_with(
     palette: &Palette,
     rim: &mut Rim,
 ) {
-    let size = unsafe { rt.GetSize() };
-    let (width, height) = (size.width, size.height);
-    use windows::Win32::Graphics::Direct2D::Common::*;
-    use windows::Win32::Graphics::Direct2D::D2D1_ROUNDED_RECT;
     unsafe {
         // DWM owns the antialiased outer silhouette. Fill through that edge:
         // a second rounded alpha mask exposes the theme acrylic between the
         // independently rasterized curves, especially with an opaque tint.
         rt.Clear(Some(&palette.background));
+    }
+    paint_rim_with(rt, brush, palette, rim);
+}
+
+/// Paints the rim after any light on the glass.
+pub fn paint_rim_with(
+    rt: &windows::Win32::Graphics::Direct2D::ID2D1HwndRenderTarget,
+    brush: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
+    palette: &Palette,
+    rim: &mut Rim,
+) {
+    use windows::Win32::Graphics::Direct2D::Common::*;
+    use windows::Win32::Graphics::Direct2D::D2D1_ROUNDED_RECT;
+    unsafe {
+        let size = rt.GetSize();
+        let (width, height) = (size.width, size.height);
         let (mut dpi, mut dpi_y) = (96.0, 96.0);
         rt.GetDpi(&mut dpi, &mut dpi_y);
         let pixel = 96.0 / dpi;
         // DWMWCP_ROUND uses the native 8-DIP corner for every surface.
         let radius = 8.0;
+        // Leave a full physical pixel between the hairline and DWM's edge.
+        let inset = 1.5 * pixel;
         let rect = D2D1_ROUNDED_RECT {
             rect: D2D_RECT_F {
-                left: pixel / 2.0,
-                top: pixel / 2.0,
-                right: width - pixel / 2.0,
-                bottom: height - pixel / 2.0,
+                left: inset,
+                top: inset,
+                right: width - inset,
+                bottom: height - inset,
             },
-            radiusX: (radius - pixel / 2.0).max(0.0),
-            radiusY: (radius - pixel / 2.0).max(0.0),
+            radiusX: (radius - inset).max(0.0),
+            radiusY: (radius - inset).max(0.0),
         };
         // Where the surface would blend into its backdrop, a hairline marks
         // its edge, and the rim moves one pixel inside it.
@@ -1498,8 +1693,7 @@ pub fn paint_background_with(
         // Lighter glass needs more of it; it eases with the text through a
         // fade between glasses instead of jumping halfway.
         let light_text = palette.text.r > 0.5;
-        let lightness = ((palette.text.r - 0.1) / 0.85).clamp(0.0, 1.0);
-        match rim.brush(rt, lightness, height) {
+        match rim.brush(rt, rim_opacity(palette.text), height) {
             Some(rim) => rt.DrawRoundedRectangle(&rect, rim, pixel, None),
             None => {
                 brush.SetColor(&D2D1_COLOR_F {
@@ -1520,13 +1714,12 @@ pub struct Rim {
 }
 
 impl Rim {
-    /// The brush for a surface `height` DIPs tall whose text is `lightness`
-    /// of the way from dark to light. Light text sits on darker glass, which
-    /// needs about a third as much rim to show the same.
+    /// The brush for a surface `height` DIPs tall. Darker glass needs about
+    /// a third as much rim to show the same.
     fn brush(
         &mut self,
         rt: &windows::Win32::Graphics::Direct2D::ID2D1HwndRenderTarget,
-        lightness: f32,
+        opacity: f32,
         height: f32,
     ) -> Option<&windows::Win32::Graphics::Direct2D::ID2D1LinearGradientBrush> {
         if self.brush.is_none() {
@@ -1535,7 +1728,7 @@ impl Rim {
         let brush = self.brush.as_ref()?;
         unsafe {
             brush.SetEndPoint(windows_numerics::Vector2 { X: 0.0, Y: height });
-            brush.SetOpacity(1.0 - 0.64 * lightness);
+            brush.SetOpacity(opacity);
         }
         Some(brush)
     }
@@ -1634,36 +1827,57 @@ mod tests {
 
     #[test]
     fn only_bright_things_leak_and_a_leak_fades_in_without_changing_color() {
-        let mut row = [0x202020; LEAK_STRETCHES];
-        row[0] = 0xFFFFFF;
-        let leak = Leak::of(&[row.iter().map(|&px| Some(px)).collect()]);
+        let mut cells = [[(0x202020, 1.0); LEAK_STRETCHES]; Leak::DEPTH];
+        assert!(Leak::of(&cells).is_none());
+        cells[0][0] = (0xFFFFFF, 1.0);
+        let leak = Leak::of(&cells);
         assert_eq!(leak.0[0], [1.0, 1.0, 1.0, Leak::MOST]);
         assert!(leak.0[1..].iter().all(|stretch| stretch[3] == 0.0));
-        // A dark window barely glows; the wallpaper never leaks, however bright.
-        assert!(Leak::of(&[vec![Some(0x202020); LEAK_STRETCHES]]).is_none());
-        assert!(Leak::of(&[vec![None; LEAK_STRETCHES]]).is_none());
-        // A vivid red leaks as strongly as white.
-        assert_eq!(Leak::of(&[vec![Some(0xFF0000)]]).0[0], [1.0, 0.0, 0.0, Leak::MOST]);
-        // Light further off reaches the dock weaker, and the nearest wins.
-        let far = Leak::of(&[
-            vec![None; LEAK_STRETCHES],
-            vec![],
-            vec![],
-            vec![],
-            vec![],
-            row.iter().map(|&px| Some(px)).collect(),
-        ]);
+        cells[0][0] = (0xFFFFFF, 0.0);
+        assert!(Leak::of(&cells).is_none());
+        cells[0][0] = (0xFF0000, 0.25);
+        assert_eq!(Leak::of(&cells).0[0], [1.0, 0.0, 0.0, Leak::MOST * 0.25]);
+        // A larger bright window further off can outshine a nearer sliver.
+        cells[Leak::DEPTH - 1][0] = (0xFFFFFF, 1.0);
+        let far = Leak::of(&cells);
         assert!((far.0[0][3] - Leak::MOST * 0.55).abs() < 1e-6);
         let half = <Leak as Blend>::between(&Leak::default(), &leak, 0.5);
         assert_eq!(half.0[0], [1.0, 1.0, 1.0, Leak::MOST / 2.0]);
         // Strongest at the edge it comes from, a little left at the far side.
-        let pixels = leak.pixels(8);
-        assert_eq!(pixels[0] >> 24, (Leak::MOST * 255.0).round() as u32);
-        assert_eq!(
-            pixels[7 * LEAK_STRETCHES] >> 24,
-            (Leak::MOST * Leak::FAR * 255.0).round() as u32
-        );
-        assert_eq!(pixels[1], 0);
+        let mut pixels = [[0; LEAK_STRETCHES]; 8];
+        leak.pixels(&mut pixels);
+        assert_eq!(pixels[0][0] >> 24, (Leak::MOST * 255.0).round() as u32);
+        assert_eq!(pixels[7][0] >> 24, (Leak::MOST * Leak::FAR * 255.0).round() as u32);
+        assert_eq!(pixels[0][1], 0);
+    }
+
+    #[test]
+    fn capped_samples_still_count_by_area() {
+        let mut long = Behind::by_area(vec![0xFFFFFF; 64], 2000);
+        let short = Behind::by_area(vec![0; 50], 100);
+        long.0.extend(short.0);
+        assert_eq!(long.floor(|rgb| if rgb == 0 { 1.0 } else { 0.0 }).0, 0.0);
+    }
+
+    #[test]
+    fn overlapping_frames_count_only_once() {
+        let windows = [
+            RECT {
+                left: 0,
+                top: 0,
+                right: 5,
+                bottom: 4,
+            },
+            RECT {
+                left: 2,
+                top: 2,
+                right: 6,
+                bottom: 5,
+            },
+        ];
+        let mut area = 0;
+        covered_rects(&windows, |r| area += (r.right - r.left) * (r.bottom - r.top));
+        assert_eq!(area, 20 + 12 - 6);
     }
 
     #[test]
@@ -1970,6 +2184,10 @@ pub struct MaterialKey(
 );
 
 impl MaterialKey {
+    pub fn adaptive_glass(self) -> bool {
+        self.2.is_none() && self.1 != crate::config::Backdrop::Solid && self.3
+    }
+
     pub fn new(dark: bool, backdrop: crate::config::Backdrop, tint: Option<Tint>) -> Self {
         Self(
             dark,

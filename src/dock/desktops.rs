@@ -4,8 +4,10 @@
 //! Windows' own shortcut, Ctrl+Win+Left or Right, because the COM interface
 //! for it is undocumented and changes between Windows builds.
 
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::thread::JoinHandle;
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, WAIT_OBJECT_0, WPARAM};
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_BINARY, RRF_RT_REG_SZ, RegGetValueW};
+use windows::Win32::System::Threading::{CreateEventW, INFINITE, SetEvent, WaitForMultipleObjects};
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_LCONTROL, VK_LEFT, VK_LWIN, VK_RIGHT};
 use windows::core::{HSTRING, PCWSTR, w};
 
@@ -19,45 +21,71 @@ pub struct Desktops {
     pub names: Vec<String>,
 }
 
-/// The window told when the shown desktop changes.
-static WATCHER: AtomicIsize = AtomicIsize::new(0);
+/// Watches the registry key Explorer updates when the shown desktop changes.
+pub struct Watch {
+    stop: HANDLE,
+    worker: Option<JoinHandle<()>>,
+}
 
-/// Posts `msg` to `hwnd` whenever another desktop shows. Windows has no
-/// documented notice for it, but Explorer writes the shown desktop to the
-/// registry, so a thread waits on that key. One thread serves the latest
-/// window for the life of the process.
-pub fn watch(hwnd: windows::Win32::Foundation::HWND, msg: u32) {
-    use windows::Win32::Foundation::{HWND, LPARAM, WAIT_OBJECT_0, WPARAM};
-    use windows::Win32::System::Registry::{
-        HKEY, KEY_NOTIFY, KEY_READ, REG_NOTIFY_CHANGE_LAST_SET, RegNotifyChangeKeyValue, RegOpenKeyExW,
-    };
-    use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
-    if WATCHER.swap(hwnd.0 as isize, Ordering::Relaxed) != 0 {
-        return;
+impl Watch {
+    pub fn new(hwnd: HWND, msg: u32) -> Option<Self> {
+        let stop = unsafe { CreateEventW(None, true, false, None) }.ok()?;
+        let mut watch = Self { stop, worker: None };
+        let (stop, target) = (stop.0 as isize, hwnd.0 as isize);
+        watch.worker = Some(
+            std::thread::Builder::new()
+                .spawn(move || {
+                    watch_desktop(HANDLE(stop as *mut _), HWND(target as *mut _), msg);
+                })
+                .ok()?,
+        );
+        Some(watch)
     }
-    std::thread::spawn(move || unsafe {
+}
+
+impl Drop for Watch {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = SetEvent(self.stop);
+        }
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+        unsafe {
+            let _ = CloseHandle(self.stop);
+        }
+    }
+}
+
+fn watch_desktop(stop: HANDLE, target: HWND, msg: u32) {
+    use windows::Win32::System::Registry::{
+        HKEY, KEY_NOTIFY, KEY_READ, REG_NOTIFY_CHANGE_LAST_SET, RegCloseKey, RegNotifyChangeKeyValue, RegOpenKeyExW,
+    };
+    unsafe {
         let mut key = HKEY::default();
         if RegOpenKeyExW(HKEY_CURRENT_USER, KEY, None, KEY_NOTIFY | KEY_READ, &mut key).is_err() {
             return;
         }
         let Ok(event) = CreateEventW(None, false, false, None) else {
+            let _ = RegCloseKey(key);
             return;
         };
         let mut shown = reg_binary(KEY, w!("CurrentVirtualDesktop"));
         loop {
             if RegNotifyChangeKeyValue(key, false, REG_NOTIFY_CHANGE_LAST_SET, Some(event), true).is_err()
-                || WaitForSingleObject(event, INFINITE) != WAIT_OBJECT_0
+                || WaitForMultipleObjects(&[stop, event], false, INFINITE).0 != WAIT_OBJECT_0.0 + 1
             {
-                return;
+                break;
             }
             let now = reg_binary(KEY, w!("CurrentVirtualDesktop"));
             if now != shown {
                 shown = now;
-                let target = HWND(WATCHER.load(Ordering::Relaxed) as *mut _);
                 let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(Some(target), msg, WPARAM(0), LPARAM(0));
             }
         }
-    });
+        let _ = RegCloseKey(key);
+        let _ = CloseHandle(event);
+    }
 }
 
 /// Reads the desktops. With one desktop, Explorer may not have written the list yet.

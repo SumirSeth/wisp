@@ -42,6 +42,7 @@ struct Target {
     brush: ID2D1SolidColorBrush,
     /// The rim's brush, kept from one frame to the next.
     rim: crate::theme::Rim,
+    leak: Option<(logic::Edge, crate::theme::Leak, ID2D1Bitmap)>,
     bitmaps: HashMap<String, (Arc<IconPixels>, ID2D1Bitmap)>,
     shield_bitmap: Option<(Arc<IconPixels>, ID2D1Bitmap)>,
     /// Notification-area icons, by their tray identity.
@@ -523,9 +524,12 @@ impl Renderer {
         self.update_formats(frame.layout_scale)?;
         self.ensure_side_time(frame)?;
         self.paint(hwnd, frame.dpi, frame.palette, |target, formats| {
-            background(target, frame.palette);
             if let Some(leak) = frame.leak {
+                unsafe { target.rt.Clear(Some(&frame.palette.background)) };
                 light_leak(target, frame.edge, leak);
+                crate::theme::paint_rim_with(&target.rt, &target.brush, frame.palette, &mut target.rim);
+            } else {
+                background(target, frame.palette);
             }
             unsafe { draw(target, formats, frame) }.and_then(|()| draw_status(target, formats, frame))
         })
@@ -539,6 +543,7 @@ impl Renderer {
                 factory: self.shared.factory.clone(),
                 brush: unsafe { rt.CreateSolidColorBrush(&frame.palette.text, None)? },
                 rim: crate::theme::Rim::default(),
+                leak: None,
                 bitmaps: HashMap::new(),
                 shield_bitmap: None,
                 tray: HashMap::new(),
@@ -1430,6 +1435,7 @@ impl Renderer {
                     factory: self.shared.factory.clone(),
                     rt,
                     rim: crate::theme::Rim::default(),
+                    leak: None,
                     bitmaps: HashMap::new(),
                     shield_bitmap: None,
                     tray: HashMap::new(),
@@ -1972,50 +1978,25 @@ const LEAK_ROWS: usize = 8;
 /// Light from past the inner edge, fading across the glass. A few pixels
 /// stretched smoothly over the dock make the gradient.
 fn light_leak(target: &mut Target, edge: logic::Edge, leak: &crate::theme::Leak) {
-    let grid = leak.pixels(LEAK_ROWS);
-    let along = crate::theme::LEAK_STRETCHES;
-    let (width, height, pixels) = match edge {
-        logic::Edge::Bottom => (along, LEAK_ROWS, grid),
-        // The light comes from the right of a dock on the left edge, and
-        // from the left of one on the right.
-        logic::Edge::Left | logic::Edge::Right => {
-            let mut turned = vec![0; along * LEAK_ROWS];
-            for y in 0..along {
-                for x in 0..LEAK_ROWS {
-                    let row = if edge == logic::Edge::Left {
-                        LEAK_ROWS - 1 - x
-                    } else {
-                        x
-                    };
-                    turned[y * LEAK_ROWS + x] = grid[row * along + y];
-                }
-            }
-            (LEAK_ROWS, along, turned)
-        }
-    };
+    if target
+        .leak
+        .as_ref()
+        .is_none_or(|(old_edge, old, _)| *old_edge != edge || old != leak)
+    {
+        let cached = target
+            .leak
+            .take()
+            .filter(|(old_edge, _, _)| old_edge.vertical() == edge.vertical())
+            .map(|(_, _, bitmap)| bitmap);
+        target.leak = leak_bitmap(&target.rt, cached, edge, leak)
+            .ok()
+            .map(|bitmap| (edge, *leak, bitmap));
+    }
+    let Some((_, _, bitmap)) = &target.leak else { return };
     unsafe {
-        let properties = D2D1_BITMAP_PROPERTIES {
-            pixelFormat: D2D1_PIXEL_FORMAT {
-                format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-            },
-            dpiX: 96.0,
-            dpiY: 96.0,
-        };
-        let Ok(bitmap) = target.rt.CreateBitmap(
-            D2D_SIZE_U {
-                width: width as u32,
-                height: height as u32,
-            },
-            Some(pixels.as_ptr().cast()),
-            (width * 4) as u32,
-            &properties,
-        ) else {
-            return;
-        };
         let size = target.rt.GetSize();
         target.rt.DrawBitmap(
-            &bitmap,
+            bitmap,
             Some(&D2D_RECT_F {
                 left: 0.0,
                 top: 0.0,
@@ -2026,6 +2007,60 @@ fn light_leak(target: &mut Target, edge: logic::Edge, leak: &crate::theme::Leak)
             D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
             None,
         );
+    }
+}
+
+fn leak_bitmap(
+    rt: &ID2D1HwndRenderTarget,
+    cached: Option<ID2D1Bitmap>,
+    edge: logic::Edge,
+    leak: &crate::theme::Leak,
+) -> Result<ID2D1Bitmap> {
+    const ALONG: usize = crate::theme::LEAK_STRETCHES;
+    let mut grid = [[0; ALONG]; LEAK_ROWS];
+    leak.pixels(&mut grid);
+    let mut turned = [[0; LEAK_ROWS]; ALONG];
+    let (width, height, pixels) = if edge == logic::Edge::Bottom {
+        (ALONG, LEAK_ROWS, grid.as_flattened())
+    } else {
+        // The light comes from the right of a dock on the left edge, and
+        // from the left of one on the right.
+        for (y, line) in turned.iter_mut().enumerate() {
+            for (x, pixel) in line.iter_mut().enumerate() {
+                let row = if edge == logic::Edge::Left {
+                    LEAK_ROWS - 1 - x
+                } else {
+                    x
+                };
+                *pixel = grid[row][y];
+            }
+        }
+        (LEAK_ROWS, ALONG, turned.as_flattened())
+    };
+    let pitch = (width * 4) as u32;
+    let data = pixels.as_ptr().cast();
+    unsafe {
+        if let Some(bitmap) = cached {
+            bitmap.CopyFromMemory(None, data, pitch)?;
+            return Ok(bitmap);
+        }
+        let properties = D2D1_BITMAP_PROPERTIES {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+        };
+        rt.CreateBitmap(
+            D2D_SIZE_U {
+                width: width as u32,
+                height: height as u32,
+            },
+            Some(data),
+            pitch,
+            &properties,
+        )
     }
 }
 
