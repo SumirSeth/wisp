@@ -3608,9 +3608,14 @@ impl State {
         self.publish_minimize_target(monitor, self.resting_rect(), self.dpi, self.scroll, self.row_layout());
     }
 
+    /// Whether the dock wears the dusk glass now: light text in light mode.
+    fn wearing_dusk(&self) -> bool {
+        !self.dark && self.palette.text.r > 0.5
+    }
+
     /// The palette with its fill thick enough for what is behind the dock.
     fn fitted_palette(&self) -> Palette {
-        if crate::theme::wears_dusk(self.dark, self.backdrop, self.tint, &self.behind) {
+        if crate::theme::wears_dusk(self.dark, self.backdrop, self.tint, &self.behind, self.wearing_dusk()) {
             crate::theme::fitted(&crate::theme::dusk(&self.base_palette), &self.behind)
         } else {
             crate::theme::fitted(&self.base_palette, &self.behind)
@@ -3628,7 +3633,8 @@ impl State {
         if !glass {
             return crate::theme::Leak::default();
         }
-        let light_text = self.dark || crate::theme::wears_dusk(self.dark, self.backdrop, self.tint, &self.behind);
+        let light_text = self.dark
+            || crate::theme::wears_dusk(self.dark, self.backdrop, self.tint, &self.behind, self.wearing_dusk());
         if light_text {
             self.leak_read.scaled(0.65)
         } else {
@@ -3727,9 +3733,10 @@ impl State {
         }
         if unsafe { IsWindowVisible(self.hwnd).as_bool() } {
             // Windows can keep a stale image of a window that moved past the
-            // dock's edge in its blur. Redoing it once things have settled,
-            // and not on every reading, keeps it from flickering.
-            if settled {
+            // dock's edge in its blur. It is redone once things settle, and
+            // only after a window near the dock changed, since each redo can
+            // show for a frame.
+            if settled && BLUR_STALE.with(|stale| stale.replace(false)) {
                 crate::theme::refresh_blur(self.hwnd, self.backdrop, &self.palette);
             }
             let mut dock = RECT::default();
@@ -5434,6 +5441,7 @@ unsafe extern "system" fn window_event(
 ) {
     forward_flyout_menu_event(event, hwnd, object, child);
     if matches!(event, EVENT_SYSTEM_MINIMIZESTART | EVENT_SYSTEM_MINIMIZEEND) {
+        blur_stale_if_near(hwnd);
         schedule_strip();
         return;
     }
@@ -5484,6 +5492,9 @@ unsafe extern "system" fn window_event(
                 }
             });
         }
+    }
+    if event != EVENT_SYSTEM_FOREGROUND {
+        blur_stale_if_near(hwnd);
     }
     schedule_strip();
     EVENT_TARGET.with(|target| unsafe {
@@ -5658,7 +5669,22 @@ unsafe extern "system" fn nearby_moved(_: HWINEVENTHOOK, _: u32, hwnd: HWND, obj
         }
     });
     if (near || was_near) && moved {
+        BLUR_STALE.with(|stale| stale.set(true));
         schedule_strip();
+    }
+}
+
+/// Marks the dock's blur for redoing when `hwnd`, shown, hidden or
+/// minimized, is or was near the dock. A window elsewhere cannot smear it.
+fn blur_stale_if_near(hwnd: HWND) {
+    let target = EVENT_TARGET.with(Cell::get);
+    let (mut window, mut dock) = (RECT::default(), RECT::default());
+    let near = unsafe {
+        GetWindowRect(hwnd, &mut window).is_ok() && GetWindowRect(target, &mut dock).is_ok() && near_dock(window, dock)
+    };
+    let was_near = NEAR_DOCK.with(|known| known.borrow().iter().any(|(known, _)| *known == hwnd.0 as isize));
+    if near || was_near {
+        BLUR_STALE.with(|stale| stale.set(true));
     }
 }
 
@@ -5667,6 +5693,9 @@ thread_local! {
     static STRIP_SINCE: Cell<Option<Instant>> = const { Cell::new(None) };
     /// Whether the pending reading is the second after a change.
     static STRIP_AGAIN: Cell<bool> = const { Cell::new(false) };
+    /// Whether a window moved, appeared or went near the dock since its
+    /// blur was last redone.
+    static BLUR_STALE: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Reads beside the dock once the screen settles: each change restarts the

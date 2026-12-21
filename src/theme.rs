@@ -203,8 +203,16 @@ impl BehindReader {
         let (asked, ready, hwnd) = (self.asked, self.ready.clone(), hwnd.0 as isize);
         std::thread::spawn(move || {
             let mut colors = Vec::new();
+            // Several strips count by their size, so a short strip beside
+            // the dock weighs no more than its share of the ring.
+            let by_size = rects.len() > 1;
             for rect in rects {
-                if let Some(Behind(read)) = sample_behind(rect) {
+                let read = if by_size {
+                    sample_by_size(rect)
+                } else {
+                    sample_behind(rect)
+                };
+                if let Some(Behind(read)) = read {
                     colors.extend(read);
                 }
             }
@@ -398,24 +406,31 @@ pub fn contrast_mode() -> &'static str {
 }
 
 /// Whether a light surface wears the dusk glass over `behind`.
-pub fn wears_dusk(dark: bool, backdrop: crate::config::Backdrop, tint: Option<Tint>, behind: &Behind) -> bool {
+pub fn wears_dusk(
+    dark: bool,
+    backdrop: crate::config::Backdrop,
+    tint: Option<Tint>,
+    behind: &Behind,
+    was_dusk: bool,
+) -> bool {
     !dark
         && tint.is_none()
         && backdrop != crate::config::Backdrop::Solid
         && transparency_available()
         && contrast_mode() == "auto"
-        && dusk_suits(behind)
+        && dusk_suits(behind, was_dusk)
 }
 
 /// Whether the dusk glass suits `behind` better than the light one.
-fn dusk_suits(behind: &Behind) -> bool {
+fn dusk_suits(behind: &Behind, was_dusk: bool) -> bool {
     // Light glass over a darker backdrop fogs it: the text may still read,
     // but the glass turns a milky tint of what is behind. So dusk is worn
     // where most of the backdrop, `MOST`, sits below a mid tone; the fill
-    // is then fitted to the backdrop's brightest parts as usual.
+    // is then fitted to the backdrop's brightest parts as usual. A backdrop
+    // near the line keeps the glass it has, so it does not flip back and forth.
     const MOST: f32 = 0.6;
-    const MID_TONE: f32 = 0.3;
-    behind.share(MOST, |rgb| luminance(rgba(rgb, 1.0))).0 < MID_TONE
+    let mid_tone = if was_dusk { 0.36 } else { 0.3 };
+    behind.share(MOST, |rgb| luminance(rgba(rgb, 1.0))).0 < mid_tone
 }
 
 /// The light theme's glass for dark backdrops: a smoky grey with light text,
@@ -629,6 +644,13 @@ pub fn sample_behind(rect: windows::Win32::Foundation::RECT) -> Option<Behind> {
     Some(Behind::of(pixels.iter().map(|&px| {
         step(px >> 16 & 0xFF) << 16 | step(px >> 8 & 0xFF) << 8 | step(px & 0xFF)
     })))
+}
+
+/// `sample_behind`, one sample for every 12 pixels along each side.
+fn sample_by_size(rect: windows::Win32::Foundation::RECT) -> Option<Behind> {
+    let cells = |length: i32| (length / 12).clamp(1, 64);
+    let pixels = grab_screen(rect, cells(rect.right - rect.left), cells(rect.bottom - rect.top))?;
+    Some(Behind::of(pixels))
 }
 
 /// `rect` of the screen, averaged down to `w` by `h` pixels, `0x00RRGGBB`.
@@ -1467,13 +1489,17 @@ mod tests {
     #[test]
     fn light_mode_wears_dusk_where_its_white_would_fog_the_backdrop() {
         for deep in [0x0D1117, 0x1E3A8A, 0x2F6FD6] {
-            assert!(dusk_suits(&Behind::of([deep])), "{deep:06X}");
+            assert!(dusk_suits(&Behind::of([deep]), false), "{deep:06X}");
         }
         for pale in [0xFFFFFF, 0xB9D3F0, 0x8FC6C8] {
-            assert!(!dusk_suits(&Behind::of([pale])), "{pale:06X}");
+            assert!(!dusk_suits(&Behind::of([pale]), false), "{pale:06X}");
         }
         // Black and white alike stays with the theme.
-        assert!(!dusk_suits(&Behind::any()));
+        assert!(!dusk_suits(&Behind::any(), false));
+        // A backdrop near the line keeps whichever glass it has.
+        let between = Behind::of([0x9C9C9C]);
+        assert!(dusk_suits(&between, true));
+        assert!(!dusk_suits(&between, false));
     }
 
     #[test]

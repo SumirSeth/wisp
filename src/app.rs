@@ -1527,7 +1527,13 @@ impl Launcher {
     /// wash out what is behind the launcher, fitted to it.
     fn fitted_palette(&self) -> Palette {
         let tint = self.config.dock_tint();
-        if crate::theme::wears_dusk(self.dark, self.config.backdrop, tint, &self.behind) {
+        if crate::theme::wears_dusk(
+            self.dark,
+            self.config.backdrop,
+            tint,
+            &self.behind,
+            !self.dark && self.palette.text.r > 0.5,
+        ) {
             crate::theme::fitted(&crate::theme::dusk(&self.base_palette), &self.behind)
         } else {
             crate::theme::fitted(&self.base_palette, &self.behind)
