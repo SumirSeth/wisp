@@ -1499,16 +1499,23 @@ impl Launcher {
         crate::theme::set_highlight(self.config.highlight());
         crate::theme::set_transparency(self.config.transparency);
         let tint = self.config.dock_tint();
-        let key = crate::theme::MaterialKey::new(dark, self.config.backdrop, tint);
         if let Some(dock) = &mut self.dock {
             dock.apply_theme(dark, self.config.backdrop, tint);
         }
-        if self.material == Some(key) {
-            return;
+        self.apply_material();
+    }
+
+    /// Wears the theme's glass, or the dark glass where the light theme's
+    /// would wash out what is behind the launcher.
+    fn apply_material(&mut self) {
+        let tint = self.config.dock_tint();
+        let dark = crate::theme::wears_dark(self.dark, self.config.backdrop, tint, &self.behind);
+        let key = crate::theme::MaterialKey::new(dark, self.config.backdrop, tint);
+        if self.material != Some(key) {
+            self.material = Some(key);
+            // Use the dock's persistent material and color in either launcher placement.
+            self.base_palette = crate::theme::apply_backdrop(self.hwnd, dark, self.config.backdrop, true, tint);
         }
-        self.material = Some(key);
-        // Use the dock's persistent material and color in either launcher placement.
-        self.base_palette = crate::theme::apply_backdrop(self.hwnd, dark, self.config.backdrop, true, tint);
         self.palette = crate::theme::fitted(&self.base_palette, &self.behind);
         self.invalidate();
     }
@@ -1519,8 +1526,7 @@ impl Launcher {
             return;
         };
         self.behind = behind;
-        self.palette = crate::theme::fitted(&self.base_palette, &self.behind);
-        self.invalidate();
+        self.apply_material();
     }
 
     fn toggle(&mut self) {

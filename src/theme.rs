@@ -203,6 +203,18 @@ pub fn contrast_mode() -> &'static str {
     MODE.get_or_init(|| std::env::var("WISP_CONTRAST").unwrap_or_else(|_| "auto".into()))
 }
 
+/// Whether a surface wears the dark glass: always in the dark theme, and in
+/// the light one where light text reads better over most of what is behind
+/// it. A white layer lifts a dark backdrop like fog; a dark one dims it like
+/// tinted glass, so colors keep their depth.
+pub fn wears_dark(dark: bool, backdrop: crate::config::Backdrop, tint: Option<Tint>, behind: &Behind) -> bool {
+    dark || (tint.is_none()
+        && backdrop != crate::config::Backdrop::Solid
+        && transparency_available()
+        && contrast_mode() == "auto"
+        && behind.mostly_dark())
+}
+
 /// `base` fitted to `behind`, as `contrast_mode` asks.
 pub fn fitted(base: &Palette, behind: &Behind) -> Palette {
     match contrast_mode() {
@@ -270,6 +282,19 @@ impl Behind {
             .map(|&(_, count)| count)
             .sum();
         total > 0 && matching * 2 >= total
+    }
+
+    /// Whether light text reads better than dark over more than half of the
+    /// backdrop: below 0.18 relative luminance, white has the higher contrast.
+    pub fn mostly_dark(&self) -> bool {
+        let total: u32 = self.0.iter().map(|&(_, count)| count).sum();
+        let dark: u32 = self
+            .0
+            .iter()
+            .filter(|&&(rgb, _)| luminance(rgba(rgb, 1.0)) < 0.18)
+            .map(|&(_, count)| count)
+            .sum();
+        dark * 2 > total
     }
 
     /// The least fill that suits `SHARE` of the backdrop, given the fill
@@ -1097,6 +1122,15 @@ mod tests {
     fn an_opaque_fill_is_left_alone() {
         let palette = Palette::new(true, false);
         assert_eq!(palette.over(&Behind::any()).background.a, 1.0);
+    }
+
+    #[test]
+    fn a_backdrop_is_dark_where_white_text_reads_better_over_most_of_it() {
+        assert!(Behind::of([0x0D1117, 0x0D1117, 0xE6EDF3]).mostly_dark());
+        assert!(Behind::of([0x1E3A8A]).mostly_dark());
+        assert!(!Behind::of([0x8FC6C8]).mostly_dark());
+        // Half and half stays with the theme.
+        assert!(!Behind::any().mostly_dark());
     }
 
     #[test]

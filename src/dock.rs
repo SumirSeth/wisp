@@ -2545,14 +2545,16 @@ impl State {
     }
 
     fn apply_material(&mut self, dark: bool, backdrop: Backdrop, tint: Option<Tint>) {
-        let key = crate::theme::MaterialKey::new(dark, backdrop, tint);
-        if self.material == Some(key) {
-            return;
-        }
-        self.material = Some(key);
         self.backdrop = backdrop;
         self.tint = tint;
         self.dark = dark;
+        let dark = crate::theme::wears_dark(dark, backdrop, tint, &self.behind);
+        let key = crate::theme::MaterialKey::new(dark, backdrop, tint);
+        if self.material == Some(key) {
+            self.palette = self.fitted_palette();
+            return;
+        }
+        self.material = Some(key);
         self.base_palette = crate::theme::apply_backdrop(self.hwnd, dark, backdrop, true, tint);
         self.palette = self.fitted_palette();
         // Popups over the dock (flyouts, tooltips, window lists) wear the same color.
@@ -3598,7 +3600,7 @@ impl State {
         };
         crate::util::perf::event("sample_behind");
         self.behind = behind;
-        self.palette = self.fitted_palette();
+        self.apply_material(self.dark, self.backdrop, self.tint);
         unsafe {
             let _ = InvalidateRect(Some(self.hwnd), None, false);
         }
