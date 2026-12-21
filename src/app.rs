@@ -1523,17 +1523,20 @@ impl Launcher {
         self.invalidate();
     }
 
-    /// The theme's glass, or the light theme's dusk glass where white would
-    /// wash out what is behind the launcher, fitted to it.
+    /// The dock's glass, or with no dock the one the same rules pick for
+    /// what is behind the launcher, fitted to what is behind it.
     fn fitted_palette(&self) -> Palette {
         let tint = self.config.dock_tint();
-        if crate::theme::wears_dusk(
-            self.dark,
-            self.config.backdrop,
-            tint,
-            &self.behind,
-            !self.dark && self.palette.text.r > 0.5,
-        ) {
+        let dusk = crate::theme::dock_wears_dusk().unwrap_or_else(|| {
+            crate::theme::wears_dusk(
+                self.dark,
+                self.config.backdrop,
+                tint,
+                &self.behind,
+                !self.dark && self.palette.text.r > 0.5,
+            )
+        });
+        if dusk {
             crate::theme::fitted(&crate::theme::dusk(&self.base_palette), &self.behind)
         } else {
             crate::theme::fitted(&self.base_palette, &self.behind)
@@ -1558,12 +1561,12 @@ impl Launcher {
         self.invalidate();
     }
 
-    /// Fits the launcher to the latest reading of the screen behind it.
+    /// Fits the launcher to the latest reading of the screen behind it, or
+    /// to the dock's glass once that changed.
     fn take_behind(&mut self) {
-        let Some(behind) = self.behind_reader.take() else {
-            return;
-        };
-        self.behind = behind;
+        if let Some(behind) = self.behind_reader.take() {
+            self.behind = behind;
+        }
         let target = self.fitted_palette();
         if target == self.palette {
             return;
@@ -1703,6 +1706,7 @@ impl Launcher {
         self.wheel = Wheel::default();
         // Read what the launcher will cover while it is not there yet.
         if !self.visible && crate::theme::contrast_mode() == "auto" {
+            crate::theme::follow_dock_glass(self.hwnd, WM_LAUNCHER_BEHIND);
             self.behind_reader
                 .read(self.launcher_rect(), self.hwnd, WM_LAUNCHER_BEHIND);
         }

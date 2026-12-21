@@ -423,6 +423,45 @@ pub fn contrast_mode() -> &'static str {
     MODE.get_or_init(|| std::env::var("WISP_CONTRAST").unwrap_or_else(|_| "auto".into()))
 }
 
+/// The dock's glass, for the launcher to wear too: 0 when there is no dock,
+/// 1 for its theme's own glass, 2 for dusk.
+static DOCK_GLASS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+/// The window, and its message, told when the dock's glass changes.
+static GLASS_FOLLOWER: std::sync::Mutex<Option<(isize, u32)>> = std::sync::Mutex::new(None);
+
+/// Records the glass the dock wears, None once it is gone, and tells the
+/// follower when that changed.
+pub fn dock_glass_changed(dusk: Option<bool>) {
+    use std::sync::atomic::Ordering;
+    let glass = dusk.map_or(0, |dusk| if dusk { 2 } else { 1 });
+    if DOCK_GLASS.swap(glass, Ordering::Relaxed) == glass {
+        return;
+    }
+    if let Some((hwnd, msg)) = *GLASS_FOLLOWER.lock().unwrap_or_else(|e| e.into_inner()) {
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                Some(windows::Win32::Foundation::HWND(hwnd as *mut _)),
+                msg,
+                windows::Win32::Foundation::WPARAM(0),
+                windows::Win32::Foundation::LPARAM(0),
+            );
+        }
+    }
+}
+
+/// Whether the dock wears dusk, or None with no dock.
+pub fn dock_wears_dusk() -> Option<bool> {
+    match DOCK_GLASS.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => None,
+        glass => Some(glass == 2),
+    }
+}
+
+/// Posts `msg` to `hwnd` whenever the dock's glass changes.
+pub fn follow_dock_glass(hwnd: windows::Win32::Foundation::HWND, msg: u32) {
+    *GLASS_FOLLOWER.lock().unwrap_or_else(|e| e.into_inner()) = Some((hwnd.0 as isize, msg));
+}
+
 /// Whether a light surface wears the dusk glass over `behind`.
 pub fn wears_dusk(
     dark: bool,
@@ -488,11 +527,20 @@ impl<T: Blend> Fade<T> {
         }
     }
 
+    /// The look the fade ends on.
+    pub fn to(&self) -> &T {
+        &self.to
+    }
+
     /// The look to draw now, and whether the fade has finished.
     pub fn now(&self) -> (T, bool) {
         let t = (self.start.elapsed().as_secs_f32() * 1000.0 / Self::MS).min(1.0);
+        if t >= 1.0 {
+            // The exact end, so a hairline fading out is gone, not clear.
+            return (self.to, true);
+        }
         let eased = t * t * (3.0 - 2.0 * t);
-        (T::between(&self.from, &self.to, eased), t >= 1.0)
+        (T::between(&self.from, &self.to, eased), false)
     }
 }
 
@@ -910,6 +958,21 @@ pub struct Palette {
 }
 
 impl Palette {
+    /// Whether `other` looks the same at a glance: the same glass and edge,
+    /// and a fill within a few percent. A reading taken while content scrolls
+    /// past moves the fitted fill a little each time; fading to each of those
+    /// would shimmer.
+    pub fn close_to(&self, other: &Palette) -> bool {
+        const NOTICE: f32 = 0.03;
+        let near = |a: D2D1_COLOR_F, b: D2D1_COLOR_F| {
+            (a.r - b.r).abs() < NOTICE && (a.g - b.g).abs() < NOTICE && (a.b - b.b).abs() < NOTICE
+        };
+        near(self.text, other.text)
+            && near(self.background, other.background)
+            && (self.background.a - other.background.a).abs() < NOTICE
+            && self.edge.is_some() == other.edge.is_some()
+    }
+
     /// The palette `t` of the way from `from` to `to`, for a fade between them.
     pub fn between(from: &Palette, to: &Palette, t: f32) -> Palette {
         let t = t.clamp(0.0, 1.0);
@@ -1397,8 +1460,11 @@ pub fn paint_background_with(
             None => rect,
         };
         // A light rim, brightest along the top edge, as if lit from above.
+        // Lighter glass needs more of it; it eases with the text through a
+        // fade between glasses instead of jumping halfway.
         let light_text = palette.text.r > 0.5;
-        match rim.brush(rt, light_text, height) {
+        let lightness = ((palette.text.r - 0.1) / 0.85).clamp(0.0, 1.0);
+        match rim.brush(rt, lightness, height) {
             Some(rim) => rt.DrawRoundedRectangle(&rect, rim, pixel, None),
             None => {
                 brush.SetColor(&D2D1_COLOR_F {
@@ -1415,37 +1481,39 @@ pub fn paint_background_with(
 /// target, so a new target starts with a new `Rim`.
 #[derive(Default)]
 pub struct Rim {
-    /// The brush, and whether it was made for a surface with light text.
-    brush: Option<(bool, windows::Win32::Graphics::Direct2D::ID2D1LinearGradientBrush)>,
+    brush: Option<windows::Win32::Graphics::Direct2D::ID2D1LinearGradientBrush>,
 }
 
 impl Rim {
-    /// The brush for a surface `height` DIPs tall. Only the surface's
-    /// lightness needs a new brush; its height just moves the fade's end.
+    /// The brush for a surface `height` DIPs tall whose text is `lightness`
+    /// of the way from dark to light. Light text sits on darker glass, which
+    /// needs about a third as much rim to show the same.
     fn brush(
         &mut self,
         rt: &windows::Win32::Graphics::Direct2D::ID2D1HwndRenderTarget,
-        light_text: bool,
+        lightness: f32,
         height: f32,
     ) -> Option<&windows::Win32::Graphics::Direct2D::ID2D1LinearGradientBrush> {
-        if self.brush.as_ref().is_none_or(|(made_for, _)| *made_for != light_text) {
-            self.brush = rim(rt, light_text).map(|brush| (light_text, brush));
+        if self.brush.is_none() {
+            self.brush = rim(rt);
         }
-        let (_, brush) = self.brush.as_ref()?;
-        unsafe { brush.SetEndPoint(windows_numerics::Vector2 { X: 0.0, Y: height }) };
+        let brush = self.brush.as_ref()?;
+        unsafe {
+            brush.SetEndPoint(windows_numerics::Vector2 { X: 0.0, Y: height });
+            brush.SetOpacity(1.0 - 0.64 * lightness);
+        }
         Some(brush)
     }
 }
 
-/// White, fading from the top edge to the bottom one. Lighter surfaces need
-/// more of it to show. `Rim::brush` sets where the fade ends.
+/// White, fading from the top edge to the bottom one. `Rim::brush` sets
+/// where the fade ends and how strongly it shows.
 fn rim(
     rt: &windows::Win32::Graphics::Direct2D::ID2D1HwndRenderTarget,
-    light_text: bool,
 ) -> Option<windows::Win32::Graphics::Direct2D::ID2D1LinearGradientBrush> {
     use windows::Win32::Graphics::Direct2D::Common::*;
     use windows::Win32::Graphics::Direct2D::*;
-    let (top, bottom) = if light_text { (0.21, 0.07) } else { (0.58, 0.24) };
+    let (top, bottom) = (0.58, 0.24);
     let white = |a| D2D1_COLOR_F {
         r: 1.0,
         g: 1.0,

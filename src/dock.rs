@@ -663,6 +663,8 @@ struct State {
     leak: crate::theme::Leak,
     /// The light last read along that edge, drawn only on light glass.
     leak_read: crate::theme::Leak,
+    /// The glass last chosen: dusk, or the theme's own.
+    dusk: bool,
     /// What was last seen where the dock rests, which sets how thick its fill must be.
     behind: crate::theme::Behind,
     /// Which reading of the screen is the latest asked for, and where a
@@ -1182,6 +1184,7 @@ impl Dock {
             glass_fade: None,
             leak: crate::theme::Leak::default(),
             leak_read: crate::theme::Leak::default(),
+            dusk: false,
             behind: crate::theme::Behind::any(),
             behind_reader: Default::default(),
             backdrop: Backdrop::Acrylic,
@@ -2248,6 +2251,7 @@ impl Dock {
 impl Drop for Dock {
     fn drop(&mut self) {
         crate::minimize::clear();
+        crate::theme::dock_glass_changed(None);
         EVENT_TARGET.with(|target| target.set(HWND::default()));
         RECENT_FOREGROUND.with(|recent| recent.borrow_mut().clear());
         if let Ok(mut s) = self.state.try_borrow_mut() {
@@ -2605,7 +2609,11 @@ impl State {
         self.dark = dark;
         self.glass_fade = None;
         self.base_palette = crate::theme::apply_backdrop(self.hwnd, dark, backdrop, true, tint);
+        self.dusk = false;
         self.palette = self.fitted_palette();
+        self.dusk = !dark && self.palette.text.r > 0.5;
+        self.leak = self.fitted_leak();
+        crate::theme::dock_glass_changed(Some(self.dusk));
         // Popups over the dock (flyouts, tooltips, window lists) wear the same color.
         for hwnd in [self.flyout, self.tip, self.windows] {
             crate::theme::apply_backdrop(hwnd, dark, backdrop, true, tint);
@@ -3612,9 +3620,9 @@ impl State {
         self.publish_minimize_target(monitor, self.resting_rect(), self.dpi, self.scroll, self.row_layout());
     }
 
-    /// Whether the dock wears the dusk glass now: light text in light mode.
+    /// Whether the dock wears, or is fading to, the dusk glass.
     fn wearing_dusk(&self) -> bool {
-        !self.dark && self.palette.text.r > 0.5
+        self.dusk
     }
 
     /// The palette with its fill thick enough for what is behind the dock.
@@ -3649,8 +3657,17 @@ impl State {
     /// Fits the palette again, fading to it while the dock shows.
     fn refit(&mut self) {
         let target = (self.fitted_palette(), self.fitted_leak());
+        self.dusk = !self.dark && target.0.text.r > 0.5;
+        // The launcher wears whichever glass the dock does.
+        crate::theme::dock_glass_changed(Some(self.dusk));
         let shown = unsafe { IsWindowVisible(self.hwnd).as_bool() };
-        if target == (self.palette, self.leak) {
+        // Measured against where a running fade is headed, so a reading that
+        // changes nothing visible neither restarts it nor starts another.
+        let (palette, leak) = self
+            .glass_fade
+            .as_ref()
+            .map_or((self.palette, self.leak), |fade| *fade.to());
+        if target.0.close_to(&palette) && !target.1.differs(&leak) {
             return;
         }
         if shown && self.animations_enabled {
@@ -3740,7 +3757,8 @@ impl State {
             // dock's edge in its blur. It is redone once things settle, and
             // only after a window near the dock changed, since each redo can
             // show for a frame.
-            if settled && BLUR_STALE.with(|stale| stale.replace(false)) {
+            if settled && self.slide_value() <= 0.0 && !self.suspended && BLUR_STALE.with(|stale| stale.replace(false))
+            {
                 crate::theme::refresh_blur(self.hwnd, self.backdrop, &self.palette);
             }
             let mut dock = RECT::default();
@@ -3757,10 +3775,16 @@ impl State {
         if crate::theme::contrast_mode() != "auto"
             || !unsafe { IsWindowVisible(self.hwnd).as_bool() }
             || self.slide_value() > 0.0
+            || self.suspended
         {
             unsafe {
                 let _ = KillTimer(Some(self.hwnd), LEAK_TIMER);
             }
+            return;
+        }
+        // A tooltip, flyout or window list just past the dock would be read
+        // as what is behind it; wait until it is gone.
+        if self.own_popup_out() {
             return;
         }
         let mut dock = RECT::default();
@@ -3776,14 +3800,19 @@ impl State {
         self.behind_reader.read_all(ring, edge, self.hwnd, WM_DOCK_BEHIND);
     }
 
+    /// Whether one of the dock's own popups shows beside it.
+    fn own_popup_out(&self) -> bool {
+        self.flyout_open
+            || [self.tip, self.windows]
+                .iter()
+                .any(|&hwnd| unsafe { IsWindowVisible(hwnd).as_bool() })
+    }
+
     /// The band just past the inner edge of the dock at `dock`, whose light
     /// leaks onto it. None while one of the dock's own popups sits there,
     /// since it would read that instead.
     fn edge_band(&self, dock: RECT) -> Option<crate::theme::EdgeBand> {
-        let ours_out = [self.tip, self.windows]
-            .iter()
-            .any(|&hwnd| unsafe { IsWindowVisible(hwnd).as_bool() });
-        if ours_out || self.flyout_open {
+        if self.own_popup_out() {
             return None;
         }
         let monitor = unsafe { MonitorFromRect(&dock, MONITOR_DEFAULTTONEAREST) };
