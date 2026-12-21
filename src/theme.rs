@@ -405,7 +405,10 @@ impl Leak {
                     continue;
                 }
                 let color = rgba(pixel, 1.0);
-                let glow = color.r.max(color.g).max(color.b);
+                // Halfway between the strongest channel and luminance, so a
+                // saturated red or blue glows softer than white of the same
+                // value, as it looks to the eye.
+                let glow = (color.r.max(color.g).max(color.b) + luminance(color)) / 2.0;
                 let t = ((glow - 0.25) / 0.6).clamp(0.0, 1.0);
                 let strength = t * t * (3.0 - 2.0 * t) * Self::MOST * weight;
                 if strength > stretch[3] {
@@ -2090,8 +2093,12 @@ mod tests {
         assert!(leak.0[1..].iter().all(|stretch| stretch[3] == 0.0));
         cells[0][0] = (0xFFFFFF, 0.0);
         assert!(Leak::of(&cells).is_none());
+        // Pure red keeps its color but glows softer than white.
+        cells[0][0] = (0xFF0000, 1.0);
+        let red = Leak::of(&cells).0[0];
+        assert_eq!(red[..3], [1.0, 0.0, 0.0]);
+        assert!(red[3] > Leak::MOST * 0.5 && red[3] < Leak::MOST * 0.75, "{}", red[3]);
         cells[0][0] = (0xFF0000, 0.25);
-        assert_eq!(Leak::of(&cells).0[0], [1.0, 0.0, 0.0, Leak::MOST * 0.25]);
         // A larger bright window further off can outshine a nearer sliver.
         cells[Leak::DEPTH - 1][0] = (0xFFFFFF, 0.5);
         let far = Leak::of(&cells);
