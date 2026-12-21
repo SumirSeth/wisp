@@ -654,7 +654,11 @@ struct State {
     palette: Palette,
     /// The palette before `behind` thickened its fill.
     base_palette: Palette,
-    glass_fade: Option<crate::theme::GlassFade>,
+    glass_fade: Option<crate::theme::Fade<(Palette, crate::theme::Leak)>>,
+    /// The light drawn spilling onto the glass from just past its inner edge.
+    leak: crate::theme::Leak,
+    /// The light last read along that edge, drawn only on light glass.
+    leak_read: crate::theme::Leak,
     /// What was last seen where the dock rests, which sets how thick its fill must be.
     behind: crate::theme::Behind,
     /// Which reading of the screen is the latest asked for, and where a
@@ -1172,6 +1176,8 @@ impl Dock {
             palette: Palette::new(true, true),
             base_palette: Palette::new(true, true),
             glass_fade: None,
+            leak: crate::theme::Leak::default(),
+            leak_read: crate::theme::Leak::default(),
             behind: crate::theme::Behind::any(),
             behind_reader: Default::default(),
             backdrop: Backdrop::Acrylic,
@@ -2523,6 +2529,7 @@ impl State {
             attention,
             animations_enabled,
             palette,
+            leak,
             dpi,
             hover_levels,
             app_icon_size,
@@ -2551,6 +2558,7 @@ impl State {
             edge: self.edge,
             dpi: *dpi,
             palette,
+            leak: (!leak.is_none()).then_some(&*leak),
             items,
             buttons: separate.then_some(buttons.as_slice()),
             app_motion,
@@ -3609,21 +3617,37 @@ impl State {
         }
     }
 
+    /// Light glass shows the light of a bright window just past its edge;
+    /// dusk and dark glass, under light text, do not.
+    fn fitted_leak(&self) -> crate::theme::Leak {
+        let light_glass = !self.dark
+            && self.tint.is_none()
+            && self.backdrop != crate::config::Backdrop::Solid
+            && crate::theme::transparency_available()
+            && crate::theme::contrast_mode() == "auto"
+            && !crate::theme::wears_dusk(self.dark, self.backdrop, self.tint, &self.base_palette, &self.behind);
+        if light_glass {
+            self.leak_read
+        } else {
+            crate::theme::Leak::default()
+        }
+    }
+
     /// Fits the palette again, fading to it while the dock shows.
     fn refit(&mut self) {
-        let target = self.fitted_palette();
+        let target = (self.fitted_palette(), self.fitted_leak());
         let shown = unsafe { IsWindowVisible(self.hwnd).as_bool() };
-        if target == self.palette {
+        if target == (self.palette, self.leak) {
             return;
         }
         if shown && self.animations_enabled {
-            self.glass_fade = Some(crate::theme::GlassFade::new(self.palette, target));
+            self.glass_fade = Some(crate::theme::Fade::new((self.palette, self.leak), target));
             unsafe {
                 SetTimer(Some(self.hwnd), GLASS_TIMER, crate::theme::GlassFade::TICK_MS, None);
             }
         } else {
             self.glass_fade = None;
-            self.palette = target;
+            (self.palette, self.leak) = target;
         }
         self.repaint_surfaces();
     }
@@ -3635,8 +3659,9 @@ impl State {
             }
             return;
         };
-        let (palette, done) = fade.now();
+        let ((palette, leak), done) = fade.now();
         self.palette = palette;
+        self.leak = leak;
         if done {
             self.glass_fade = None;
             unsafe {
@@ -3677,7 +3702,8 @@ impl State {
             bottom: self.top + (window.bottom - window.top),
         };
         note_near_dock(rest);
-        self.behind_reader.read(rest, self.hwnd, WM_DOCK_BEHIND);
+        let edge = self.edge_band(rest);
+        self.behind_reader.read_all(vec![rest], edge, self.hwnd, WM_DOCK_BEHIND);
     }
 
     /// While the dock shows, a reading of its own place would see the dock
@@ -3695,13 +3721,10 @@ impl State {
         } else {
             STRIP_AGAIN.with(|cell| cell.set(false));
         }
-        // Windows redoes the blur under the dock only when the dock presents
-        // a frame, so a window that moved past its edge leaves a smear of
-        // itself until the dock draws again.
+        // Windows can keep a stale image of a window that moved past the
+        // dock's edge in its blur, so the blur is redone once things settle.
         if unsafe { IsWindowVisible(self.hwnd).as_bool() } {
-            unsafe {
-                let _ = InvalidateRect(Some(self.hwnd), None, false);
-            }
+            crate::theme::refresh_blur(self.hwnd, self.backdrop, &self.palette);
             let mut dock = RECT::default();
             unsafe {
                 let _ = GetWindowRect(self.hwnd, &mut dock);
@@ -3723,16 +3746,35 @@ impl State {
             return;
         };
         let ring = strip_ring(dock, screen, self.dpi);
-        self.behind_reader.read_all(ring, self.hwnd, WM_DOCK_BEHIND);
+        let edge = self.edge_band(dock);
+        self.behind_reader.read_all(ring, edge, self.hwnd, WM_DOCK_BEHIND);
+    }
+
+    /// The band just past the inner edge of the dock at `dock`, whose light
+    /// leaks onto it. None while one of the dock's own popups sits there,
+    /// since it would read that instead.
+    fn edge_band(&self, dock: RECT) -> Option<crate::theme::EdgeBand> {
+        let ours_out = [self.tip, self.windows]
+            .iter()
+            .any(|&hwnd| unsafe { IsWindowVisible(hwnd).as_bool() });
+        if ours_out || self.flyout_open {
+            return None;
+        }
+        let monitor = unsafe { MonitorFromRect(&dock, MONITOR_DEFAULTTONEAREST) };
+        let screen = monitor_info(monitor)?.rcMonitor;
+        edge_band(dock, screen, self.edge, self.dpi)
     }
 
     /// Fits the fill to the latest reading of the screen behind the dock.
     fn take_behind(&mut self) {
-        let Some(behind) = self.behind_reader.take() else {
+        let Some((behind, edge)) = self.behind_reader.take_with_edge() else {
             return;
         };
         crate::util::perf::event("sample_behind");
         self.behind = behind;
+        if let Some(leak) = edge {
+            self.leak_read = leak;
+        }
         self.refit();
     }
 
@@ -5445,6 +5487,46 @@ unsafe extern "system" fn window_event(
     });
 }
 
+/// The band whose light leaks onto a dock at `dock` on `edge`: a little way
+/// past its inner side, within `screen`.
+fn edge_band(dock: RECT, screen: RECT, edge: logic::Edge, dpi: u32) -> Option<crate::theme::EdgeBand> {
+    let gap = (2 * dpi / 96) as i32;
+    let reach = (20 * dpi / 96) as i32;
+    let (rect, vertical) = match edge {
+        logic::Edge::Bottom => (
+            RECT {
+                top: dock.top - gap - reach,
+                bottom: dock.top - gap,
+                ..dock
+            },
+            false,
+        ),
+        logic::Edge::Left => (
+            RECT {
+                left: dock.right + gap,
+                right: dock.right + gap + reach,
+                ..dock
+            },
+            true,
+        ),
+        logic::Edge::Right => (
+            RECT {
+                left: dock.left - gap - reach,
+                right: dock.left - gap,
+                ..dock
+            },
+            true,
+        ),
+    };
+    let rect = RECT {
+        left: rect.left.max(screen.left),
+        top: rect.top.max(screen.top),
+        right: rect.right.min(screen.right),
+        bottom: rect.bottom.min(screen.bottom),
+    };
+    (rect.right > rect.left && rect.bottom > rect.top).then_some(crate::theme::EdgeBand { rect, vertical })
+}
+
 /// The thin ring just around `dock`, within `screen`, as up to four strips.
 fn strip_ring(dock: RECT, screen: RECT, dpi: u32) -> Vec<RECT> {
     let gap = (3 * dpi / 96) as i32;
@@ -6681,6 +6763,39 @@ mod tests {
         // A dock flush with the screen's bottom has nothing below it to read.
         let flush = RECT { bottom: 1080, ..dock };
         assert_eq!(strip_ring(flush, screen, 96).len(), 3);
+    }
+
+    #[test]
+    fn the_leak_band_lies_past_the_docks_inner_edge() {
+        let screen = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        let dock = RECT {
+            left: 600,
+            top: 1000,
+            right: 1300,
+            bottom: 1070,
+        };
+        let band = edge_band(dock, screen, logic::Edge::Bottom, 96).unwrap();
+        assert_eq!((band.rect.top, band.rect.bottom, band.vertical), (978, 998, false));
+        let side = RECT {
+            left: 0,
+            top: 300,
+            right: 70,
+            bottom: 800,
+        };
+        let band = edge_band(side, screen, logic::Edge::Left, 96).unwrap();
+        assert_eq!((band.rect.left, band.rect.right, band.vertical), (72, 92, true));
+        let off = RECT {
+            left: 0,
+            top: 0,
+            right: 70,
+            bottom: 800,
+        };
+        assert!(edge_band(off, RECT { right: 70, ..screen }, logic::Edge::Left, 96).is_none());
     }
 
     #[test]

@@ -161,20 +161,38 @@ fn toward_text(ink: D2D1_COLOR_F, text: D2D1_COLOR_F, surface: D2D1_COLOR_F, tar
 #[derive(Default)]
 pub struct BehindReader {
     asked: u64,
-    ready: std::sync::Arc<std::sync::Mutex<Option<(u64, Behind)>>>,
+    ready: std::sync::Arc<std::sync::Mutex<Option<Reading>>>,
+}
+
+/// One reading of the screen: the colors behind a surface, and the light
+/// along the dock's inner edge when it was asked for.
+struct Reading {
+    asked: u64,
+    behind: Behind,
+    edge: Option<Leak>,
+}
+
+/// Where the dock's inner edge looks: the band just past it, and whether
+/// that band runs down the screen rather than across.
+#[derive(Clone, Copy)]
+pub struct EdgeBand {
+    pub rect: windows::Win32::Foundation::RECT,
+    pub vertical: bool,
 }
 
 impl BehindReader {
     /// Starts reading `rect`. Reading the screen waits about 7 ms for
     /// Windows to compose a frame. `msg` is posted to `hwnd` once it is done.
     pub fn read(&mut self, rect: windows::Win32::Foundation::RECT, hwnd: windows::Win32::Foundation::HWND, msg: u32) {
-        self.read_all(vec![rect], hwnd, msg);
+        self.read_all(vec![rect], None, hwnd, msg);
     }
 
-    /// `read` over several rectangles, counted as one backdrop.
+    /// `read` over several rectangles, counted as one backdrop, and the
+    /// light along `edge` when given.
     pub fn read_all(
         &mut self,
         rects: Vec<windows::Win32::Foundation::RECT>,
+        edge: Option<EdgeBand>,
         hwnd: windows::Win32::Foundation::HWND,
         msg: u32,
     ) {
@@ -191,8 +209,23 @@ impl BehindReader {
             if colors.is_empty() {
                 return;
             }
+            let edge = edge.and_then(|band| {
+                let (w, h) = if band.vertical {
+                    (1, LEAK_STRETCHES as i32)
+                } else {
+                    (LEAK_STRETCHES as i32, 1)
+                };
+                grab_screen(band.rect, w, h).map(|row| Leak::of(&row))
+            });
             let behind = Behind(colors);
-            *ready.lock().unwrap_or_else(|e| e.into_inner()) = Some((asked, behind));
+            let mut slot = ready.lock().unwrap_or_else(|e| e.into_inner());
+            // Readings run on their own threads, so an older one can finish
+            // after a newer one: it must not take the newer one's place.
+            if slot.as_ref().is_some_and(|newer| newer.asked > asked) {
+                return;
+            }
+            *slot = Some(Reading { asked, behind, edge });
+            drop(slot);
             unsafe {
                 let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
                     Some(HWND(hwnd as *mut _)),
@@ -206,10 +239,102 @@ impl BehindReader {
 
     /// The reading last asked for, once it is ready. Older ones are stale.
     pub fn take(&mut self) -> Option<Behind> {
+        self.take_with_edge().map(|(behind, _)| behind)
+    }
+
+    /// `take`, with the light along the dock's inner edge if it was read.
+    pub fn take_with_edge(&mut self) -> Option<(Behind, Option<Leak>)> {
         let reading = self.ready.lock().unwrap_or_else(|e| e.into_inner()).take();
         reading
-            .filter(|(asked, _)| *asked == self.asked)
-            .map(|(_, behind)| behind)
+            .filter(|reading| reading.asked == self.asked)
+            .map(|reading| (reading.behind, reading.edge))
+    }
+}
+
+/// How many stretches along the dock's edge a leak tells apart.
+pub const LEAK_STRETCHES: usize = 16;
+
+/// Light from something bright just past the dock's inner edge, spilling a
+/// little way onto its glass: a color and a strength for each stretch along
+/// that edge. Only bright things leak; the wallpaper's blue does not.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Leak(pub [[f32; 4]; LEAK_STRETCHES]);
+
+impl Leak {
+    /// How strongly the brightest light covers the glass at its edge.
+    const MOST: f32 = 0.5;
+    /// How much of the light is left at the far side of the dock.
+    const FAR: f32 = 0.18;
+
+    /// The leak from a row of screen pixels, `0x00RRGGBB`, one per stretch.
+    pub fn of(row: &[u32]) -> Self {
+        let mut leak = Self::default();
+        for (stretch, &pixel) in leak.0.iter_mut().zip(row) {
+            let color = rgba(pixel & 0xFF_FFFF, 1.0);
+            let t = ((luminance(color) - 0.45) / 0.4).clamp(0.0, 1.0);
+            *stretch = [color.r, color.g, color.b, t * t * (3.0 - 2.0 * t) * Self::MOST];
+        }
+        leak
+    }
+
+    pub fn is_none(&self) -> bool {
+        self.0.iter().all(|stretch| stretch[3] <= 0.0)
+    }
+
+    /// Premultiplied BGRA pixels, `LEAK_STRETCHES` wide and `rows` deep,
+    /// the first row at the edge the light comes from.
+    pub fn pixels(&self, rows: usize) -> Vec<u32> {
+        let mut pixels = Vec::with_capacity(LEAK_STRETCHES * rows);
+        for row in 0..rows {
+            let reach = 1.0 - (1.0 - Self::FAR) * row as f32 / (rows.max(2) - 1) as f32;
+            for [r, g, b, strength] in self.0 {
+                let a = strength * reach;
+                let byte = |c: f32| (c * a * 255.0).round() as u32;
+                pixels.push(((a * 255.0).round() as u32) << 24 | byte(r) << 16 | byte(g) << 8 | byte(b));
+            }
+        }
+        pixels
+    }
+}
+
+/// What can fade from one look to the next.
+pub trait Blend: Copy + PartialEq {
+    fn between(from: &Self, to: &Self, t: f32) -> Self;
+}
+
+impl Blend for Palette {
+    fn between(from: &Self, to: &Self, t: f32) -> Self {
+        Palette::between(from, to, t)
+    }
+}
+
+impl Blend for Leak {
+    fn between(from: &Self, to: &Self, t: f32) -> Self {
+        let t = t.clamp(0.0, 1.0);
+        let mut leak = *to;
+        for ((out, a), b) in leak.0.iter_mut().zip(from.0).zip(to.0) {
+            // A light that comes or goes keeps its color and only fades.
+            let color = if a[3] <= 0.0 {
+                b
+            } else if b[3] <= 0.0 {
+                a
+            } else {
+                [
+                    a[0] + (b[0] - a[0]) * t,
+                    a[1] + (b[1] - a[1]) * t,
+                    a[2] + (b[2] - a[2]) * t,
+                    0.0,
+                ]
+            };
+            *out = [color[0], color[1], color[2], a[3] + (b[3] - a[3]) * t];
+        }
+        leak
+    }
+}
+
+impl<A: Blend, B: Blend> Blend for (A, B) {
+    fn between(from: &Self, to: &Self, t: f32) -> Self {
+        (A::between(&from.0, &to.0, t), B::between(&from.1, &to.1, t))
     }
 }
 
@@ -263,18 +388,21 @@ pub fn dusk(light: &Palette) -> Palette {
 
 /// A fade from one palette to the next, so a surface whose glass changes
 /// eases into it instead of jumping.
-pub struct GlassFade {
-    from: Palette,
-    to: Palette,
+pub struct Fade<T> {
+    from: T,
+    to: T,
     start: std::time::Instant,
 }
 
-impl GlassFade {
+/// The fade between a surface's glasses.
+pub type GlassFade = Fade<Palette>;
+
+impl<T: Blend> Fade<T> {
     const MS: f32 = 288.0;
     /// How often a fading surface repaints.
     pub const TICK_MS: u32 = 15;
 
-    pub fn new(from: Palette, to: Palette) -> Self {
+    pub fn new(from: T, to: T) -> Self {
         Self {
             from,
             to,
@@ -282,11 +410,11 @@ impl GlassFade {
         }
     }
 
-    /// The palette to draw now, and whether the fade has finished.
-    pub fn now(&self) -> (Palette, bool) {
+    /// The look to draw now, and whether the fade has finished.
+    pub fn now(&self) -> (T, bool) {
         let t = (self.start.elapsed().as_secs_f32() * 1000.0 / Self::MS).min(1.0);
         let eased = t * t * (3.0 - 2.0 * t);
-        (Palette::between(&self.from, &self.to, eased), t >= 1.0)
+        (T::between(&self.from, &self.to, eased), t >= 1.0)
     }
 }
 
@@ -442,9 +570,18 @@ impl Palette {
 /// The caller makes sure its own window is not there. Protected video reads
 /// as black, which only errs toward a thicker fill for dark text.
 pub fn sample_behind(rect: windows::Win32::Foundation::RECT) -> Option<Behind> {
+    // Round toward the middle grey, so a step never makes a color more
+    // extreme than it was.
+    let step = |c: u32| if c >= 0x80 { c & 0xF0 } else { (c | 0x0F).min(0xFF) };
+    let pixels = grab_screen(rect, 48, 6)?;
+    Some(Behind::of(pixels.iter().map(|&px| {
+        step(px >> 16 & 0xFF) << 16 | step(px >> 8 & 0xFF) << 8 | step(px & 0xFF)
+    })))
+}
+
+/// `rect` of the screen, averaged down to `w` by `h` pixels, `0x00RRGGBB`.
+fn grab_screen(rect: windows::Win32::Foundation::RECT, w: i32, h: i32) -> Option<Vec<u32>> {
     use windows::Win32::Graphics::Gdi::*;
-    const W: i32 = 48;
-    const H: i32 = 6;
     let (width, height) = (rect.right - rect.left, rect.bottom - rect.top);
     if width <= 0 || height <= 0 {
         return None;
@@ -458,8 +595,8 @@ pub fn sample_behind(rect: windows::Win32::Foundation::RECT) -> Option<Behind> {
         let info = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: W,
-                biHeight: -H,
+                biWidth: w,
+                biHeight: -h,
                 biPlanes: 1,
                 biBitCount: 32,
                 biCompression: BI_RGB.0,
@@ -477,8 +614,8 @@ pub fn sample_behind(rect: windows::Win32::Foundation::RECT) -> Option<Behind> {
                     memory,
                     0,
                     0,
-                    W,
-                    H,
+                    w,
+                    h,
                     Some(screen),
                     rect.left,
                     rect.top,
@@ -487,18 +624,13 @@ pub fn sample_behind(rect: windows::Win32::Foundation::RECT) -> Option<Behind> {
                     SRCCOPY,
                 )
                 .as_bool();
-                let pixels = std::slice::from_raw_parts(bits as *const u32, (W * H) as usize);
-                // Round toward the middle grey, so a step never makes a
-                // color more extreme than it was.
-                let step = |c: u32| if c >= 0x80 { c & 0xF0 } else { (c | 0x0F).min(0xFF) };
-                let behind = Behind::of(
-                    pixels
-                        .iter()
-                        .map(|&px| step(px >> 16 & 0xFF) << 16 | step(px >> 8 & 0xFF) << 8 | step(px & 0xFF)),
-                );
+                let pixels: Vec<u32> = std::slice::from_raw_parts(bits as *const u32, (w * h) as usize)
+                    .iter()
+                    .map(|px| px & 0xFF_FFFF)
+                    .collect();
                 SelectObject(memory, old);
                 let _ = DeleteObject(bitmap.into());
-                copied.then_some(behind)
+                copied.then_some(pixels)
             });
         let _ = DeleteDC(memory);
         ReleaseDC(None, screen);
@@ -914,6 +1046,20 @@ pub fn transparency_available() -> bool {
 /// Nonactivating surfaces blur through the composition accent: DWM draws its
 /// own backdrop only behind an active window.
 fn composition_accent(hwnd: windows::Win32::Foundation::HWND, accent: Accent, palette: &Palette) -> bool {
+    set_accent(hwnd, accent, palette, &[0])
+}
+
+/// Makes Windows redo the blur behind a persistent surface. It can keep a
+/// stale image of a window that moved past it, which no repaint clears;
+/// briefly changing the blur's flags does, without a visible flash.
+pub fn refresh_blur(hwnd: windows::Win32::Foundation::HWND, backdrop: crate::config::Backdrop, palette: &Palette) {
+    if backdrop != crate::config::Backdrop::Solid && transparency_available() {
+        set_accent(hwnd, Accent::Blur, palette, &[2, 0]);
+    }
+}
+
+/// Sets the surface's composition accent once for each of `flags`, in turn.
+fn set_accent(hwnd: windows::Win32::Foundation::HWND, accent: Accent, palette: &Palette, flags: &[u32]) -> bool {
     use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
     use windows::core::{BOOL, s, w};
     #[repr(C)]
@@ -953,12 +1099,17 @@ fn composition_accent(hwnd: windows::Win32::Foundation::HWND, accent: Accent, pa
                 | (palette.acrylic_tint.r * 255.0) as u32,
             animation: 0,
         };
-        let mut attribute = Attribute {
-            attribute: 19,
-            data: &mut accent,
-            size: size_of::<Policy>(),
-        };
-        set(hwnd, &mut attribute).as_bool()
+        let mut ok = true;
+        for &flag in flags {
+            accent.flags = flag;
+            let mut attribute = Attribute {
+                attribute: 19,
+                data: &mut accent,
+                size: size_of::<Policy>(),
+            };
+            ok &= set(hwnd, &mut attribute).as_bool();
+        }
+        ok
     }
 }
 
@@ -1220,6 +1371,26 @@ mod tests {
     fn an_opaque_fill_is_left_alone() {
         let palette = Palette::new(true, false);
         assert_eq!(palette.over(&Behind::any()).background.a, 1.0);
+    }
+
+    #[test]
+    fn only_bright_things_leak_and_a_leak_fades_in_without_changing_color() {
+        let mut row = [0x1E3A8A; LEAK_STRETCHES];
+        row[0] = 0xFFFFFF;
+        let leak = Leak::of(&row);
+        assert_eq!(leak.0[0], [1.0, 1.0, 1.0, Leak::MOST]);
+        assert!(leak.0[1..].iter().all(|stretch| stretch[3] == 0.0));
+        assert!(Leak::of(&[0x1E3A8A; LEAK_STRETCHES]).is_none());
+        let half = <Leak as Blend>::between(&Leak::default(), &leak, 0.5);
+        assert_eq!(half.0[0], [1.0, 1.0, 1.0, Leak::MOST / 2.0]);
+        // Strongest at the edge it comes from, a little left at the far side.
+        let pixels = leak.pixels(8);
+        assert_eq!(pixels[0] >> 24, (Leak::MOST * 255.0).round() as u32);
+        assert_eq!(
+            pixels[7 * LEAK_STRETCHES] >> 24,
+            (Leak::MOST * Leak::FAR * 255.0).round() as u32
+        );
+        assert_eq!(pixels[1], 0);
     }
 
     #[test]

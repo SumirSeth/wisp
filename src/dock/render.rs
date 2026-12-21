@@ -233,6 +233,8 @@ pub struct Frame<'a> {
     pub edge: logic::Edge,
     pub dpi: u32,
     pub palette: &'a Palette,
+    /// Light spilling onto the glass from just past its inner edge.
+    pub leak: Option<&'a crate::theme::Leak>,
     pub items: &'a [Item],
     pub(super) buttons: Option<&'a [super::presenter::Button]>,
     pub(super) app_motion: &'a HashMap<Option<String>, motion::Motion>,
@@ -522,6 +524,9 @@ impl Renderer {
         self.ensure_side_time(frame)?;
         self.paint(hwnd, frame.dpi, frame.palette, |target, formats| {
             background(target, frame.palette);
+            if let Some(leak) = frame.leak {
+                light_leak(target, frame.edge, leak);
+            }
             unsafe { draw(target, formats, frame) }.and_then(|()| draw_status(target, formats, frame))
         })
     }
@@ -1957,6 +1962,69 @@ fn tile_span(
                 TILE_RADIUS * frame.layout_scale,
             ),
             &target.brush,
+        );
+    }
+}
+
+/// How many steps a leak fades over, from the edge it comes from.
+const LEAK_ROWS: usize = 8;
+
+/// Light from past the inner edge, fading across the glass. A few pixels
+/// stretched smoothly over the dock make the gradient.
+fn light_leak(target: &mut Target, edge: logic::Edge, leak: &crate::theme::Leak) {
+    let grid = leak.pixels(LEAK_ROWS);
+    let along = crate::theme::LEAK_STRETCHES;
+    let (width, height, pixels) = match edge {
+        logic::Edge::Bottom => (along, LEAK_ROWS, grid),
+        // The light comes from the right of a dock on the left edge, and
+        // from the left of one on the right.
+        logic::Edge::Left | logic::Edge::Right => {
+            let mut turned = vec![0; along * LEAK_ROWS];
+            for y in 0..along {
+                for x in 0..LEAK_ROWS {
+                    let row = if edge == logic::Edge::Left {
+                        LEAK_ROWS - 1 - x
+                    } else {
+                        x
+                    };
+                    turned[y * LEAK_ROWS + x] = grid[row * along + y];
+                }
+            }
+            (LEAK_ROWS, along, turned)
+        }
+    };
+    unsafe {
+        let properties = D2D1_BITMAP_PROPERTIES {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+        };
+        let Ok(bitmap) = target.rt.CreateBitmap(
+            D2D_SIZE_U {
+                width: width as u32,
+                height: height as u32,
+            },
+            Some(pixels.as_ptr().cast()),
+            (width * 4) as u32,
+            &properties,
+        ) else {
+            return;
+        };
+        let size = target.rt.GetSize();
+        target.rt.DrawBitmap(
+            &bitmap,
+            Some(&D2D_RECT_F {
+                left: 0.0,
+                top: 0.0,
+                right: size.width,
+                bottom: size.height,
+            }),
+            1.0,
+            D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+            None,
         );
     }
 }

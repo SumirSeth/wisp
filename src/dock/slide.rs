@@ -101,6 +101,11 @@ impl State {
             }
             // Once per slide, where the icons came to rest.
             self.publish_rects();
+            // Readings asked for while it slid were put off; look again
+            // now that it rests, and let the blur behind it catch up.
+            if self.revealed {
+                super::schedule_strip();
+            }
         }
         if crate::util::perf::hook_on("WISP_FRAME_TIMING") {
             eprintln!(
