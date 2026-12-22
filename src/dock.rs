@@ -1544,6 +1544,22 @@ impl Dock {
         result
     }
 
+    /// Draws the dock's light on the launcher's glass at `opacity`.
+    pub fn light_on(
+        &mut self,
+        rt: &windows::Win32::Graphics::Direct2D::ID2D1HwndRenderTarget,
+        opacity: f32,
+    ) -> Result<()> {
+        let Ok(mut s) = self.state.try_borrow_mut() else {
+            return Ok(());
+        };
+        if s.leak.is_none() {
+            return Ok(());
+        }
+        let (edge, leak, palette) = (s.edge, s.leak, s.palette);
+        s.renderer.light_on(rt, edge, &leak, &palette, opacity)
+    }
+
     pub fn shared(&self) -> bool {
         self.shared
     }

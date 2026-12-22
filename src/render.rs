@@ -268,6 +268,14 @@ const TEXT_X: f32 = ICON_X + ICON + 14.0;
 const HINT_W: f32 = 112.0;
 const INPUT_TEXT_X: f32 = 52.0;
 
+/// What the dock draws on the launcher's glass during a morph.
+pub enum DockPart {
+    /// The light on the glass, beneath the rim.
+    Light,
+    /// Its row of icons, and the rest.
+    Row,
+}
+
 pub struct Frame<'a> {
     pub palette: &'a Palette,
     pub width: f32,
@@ -296,6 +304,8 @@ pub struct Frame<'a> {
     pub edge: Edge,
     pub opacity: f32,
     pub dock_opacity: f32,
+    /// How much of the dock's light is left on the glass.
+    pub dock_light: f32,
     pub content_size: Option<(f32, f32)>,
     /// The launcher is turning into a preview's frame.
     pub cover: Option<Cover>,
@@ -635,7 +645,7 @@ impl Renderer {
         &mut self,
         hwnd: HWND,
         frame: &Frame,
-        dock: impl FnOnce(&ID2D1HwndRenderTarget) -> Result<()>,
+        mut dock: impl FnMut(&ID2D1HwndRenderTarget, DockPart) -> Result<()>,
     ) -> Result<()> {
         if self.target.is_none() {
             self.target = Some(self.create_target(hwnd)?);
@@ -646,7 +656,13 @@ impl Renderer {
         let result = unsafe {
             rt.BeginDraw();
             self.stops.clear();
-            crate::theme::paint_background_with(&rt, &target.brush, frame.palette, &mut target.rim);
+            rt.Clear(Some(&frame.palette.background));
+            let lit = if frame.dock_light > 0.0 {
+                dock(&rt, DockPart::Light)
+            } else {
+                Ok(())
+            };
+            crate::theme::paint_rim_with(&rt, &target.brush, frame.palette, &mut target.rim);
             let size = rt.GetSize();
             let (width, height) = frame.content_size.unwrap_or((size.width, size.height));
             let (x, y) = match &frame.cover {
@@ -663,7 +679,11 @@ impl Renderer {
             if frame.dock_opacity > 0.0 && frame.dock_opacity < 1.0 {
                 rt.PushLayer(&layer(frame.dock_opacity), None);
             }
-            let dock_result = if frame.dock_opacity > 0.0 { dock(&rt) } else { Ok(()) };
+            let dock_result = if frame.dock_opacity > 0.0 {
+                lit.and_then(|()| dock(&rt, DockPart::Row))
+            } else {
+                lit
+            };
             if frame.dock_opacity > 0.0 && frame.dock_opacity < 1.0 {
                 rt.PopLayer();
             }

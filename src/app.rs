@@ -29,7 +29,7 @@ use crate::drag::{self, Payload};
 use crate::files::{self, FileResults, FileSearch};
 use crate::history::History;
 use crate::indexer::{AppEntry, IconPixels, IndexEvent, Indexer};
-use crate::render::{Cover, Frame, Renderer, SurfaceFrame, layout};
+use crate::render::{Cover, DockPart, Frame, Renderer, SurfaceFrame, layout};
 use crate::search::{self, Action, Drill, FileScope, Kind, ResultItem, Searcher};
 use crate::surface::nav::{self, Direction, Rect};
 use crate::surface::quick::Slot;
@@ -3974,7 +3974,16 @@ impl Launcher {
 
     fn paint(&mut self) {
         let _span = util::perf::Span::new("paint");
-        let (dock_opacity, opacity) = crate::morph::fades(self.morph_opacity());
+        let expanded = self.morph_opacity();
+        let (dock_opacity, opacity) = crate::morph::fades(expanded);
+        let dock_light = if self.morph.is_some() { 1.0 - expanded } else { 0.0 };
+        // The open launcher may have fitted its glass to what it covers, so
+        // it eases into the dock's glass on the way back.
+        let palette = self
+            .morph
+            .as_ref()
+            .and_then(|_| self.dock.as_ref()?.painted_palette())
+            .map_or(self.palette, |dock| Palette::between(&dock, &self.palette, expanded));
         let sections = self.visible_sections();
         let cover = self.preview_shape.as_ref().map(|shape| {
             // The content stays where the launcher is, as the window grows around it.
@@ -4016,7 +4025,7 @@ impl Launcher {
         let full = self.editor.text();
         let text = &full[prefix..];
         let frame = Frame {
-            palette: &self.palette,
+            palette: &palette,
             width: self.launcher_width,
             text,
             caret: util::utf16_offset(text, self.editor.caret().saturating_sub(prefix)),
@@ -4060,6 +4069,7 @@ impl Launcher {
             edge,
             opacity,
             dock_opacity,
+            dock_light,
             content_size,
             cover,
             preview_hint: preview::available()
@@ -4067,8 +4077,11 @@ impl Launcher {
                 && self.selected_preview_path().is_some(),
         };
         // Only called while the dock still shows through.
-        if let Err(e) = self.renderer.draw(self.hwnd, &frame, |rt| {
+        if let Err(e) = self.renderer.draw(self.hwnd, &frame, |rt, part| {
             if let Some(dock) = &mut self.dock {
+                if let DockPart::Light = part {
+                    return dock.light_on(rt, dock_light);
+                }
                 let size = unsafe { rt.GetSize() };
                 let rect = dock.resting_rect();
                 let scale = self.dpi as f32 / 96.0;

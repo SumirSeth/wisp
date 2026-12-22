@@ -526,9 +526,7 @@ impl Renderer {
         self.paint(hwnd, frame.dpi, frame.palette, |target, formats| {
             if let Some(leak) = frame.leak {
                 unsafe { target.rt.Clear(Some(&frame.palette.background)) };
-                // Dusk and dark glass soften the light beneath their pale text.
-                let ink = ((frame.palette.text.r - 0.15) / 0.75).clamp(0.0, 1.0);
-                light_leak(target, frame.edge, &leak.scaled(1.0 - 0.35 * ink));
+                light_leak(target, frame.edge, leak, frame.palette, 1.0);
                 crate::theme::paint_rim_with(&target.rt, &target.brush, frame.palette, &mut target.rim);
             } else {
                 background(target, frame.palette);
@@ -539,27 +537,24 @@ impl Renderer {
 
     pub fn draw_on(&mut self, rt: &ID2D1HwndRenderTarget, frame: &Frame) -> Result<()> {
         self.update_formats(frame.layout_scale)?;
-        if self.shared_target.as_ref().is_none_or(|t| t.rt != *rt) {
-            self.shared_target = Some(Target {
-                rt: rt.clone(),
-                factory: self.shared.factory.clone(),
-                brush: unsafe { rt.CreateSolidColorBrush(&frame.palette.text, None)? },
-                rim: crate::theme::Rim::default(),
-                leak: None,
-                bitmaps: HashMap::new(),
-                shield_bitmap: None,
-                tray: HashMap::new(),
-                art: HashMap::new(),
-                plugin_icons: HashMap::new(),
-                card_graphs: HashMap::new(),
-                compact_art: HashMap::new(),
-                app_ids: AppIds::default(),
-                size: D2D_SIZE_U::default(),
-            });
-        }
         self.ensure_side_time(frame)?;
-        let target = self.shared_target.as_mut().unwrap();
+        let target = shared_target(&mut self.shared_target, &self.shared.factory, rt, frame.palette)?;
         unsafe { draw(target, &self.formats, frame) }.and_then(|()| draw_status(target, &self.formats, frame))
+    }
+
+    /// Lights the launcher's glass as it leaves or returns to the dock, so
+    /// the dock's light fades with the morph instead of cutting out.
+    pub fn light_on(
+        &mut self,
+        rt: &ID2D1HwndRenderTarget,
+        edge: logic::Edge,
+        leak: &crate::theme::Leak,
+        palette: &Palette,
+        opacity: f32,
+    ) -> Result<()> {
+        let target = shared_target(&mut self.shared_target, &self.shared.factory, rt, palette)?;
+        light_leak(target, edge, leak, palette, opacity);
+        Ok(())
     }
 
     fn ensure_side_time(&self, frame: &Frame) -> Result<()> {
@@ -1987,8 +1982,39 @@ struct LeakBitmap {
     bitmap: ID2D1Bitmap,
 }
 
+/// The dock's own resources on the launcher's render target.
+fn shared_target<'a>(
+    slot: &'a mut Option<Target>,
+    factory: &ID2D1Factory,
+    rt: &ID2D1HwndRenderTarget,
+    palette: &Palette,
+) -> Result<&'a mut Target> {
+    if slot.as_ref().is_none_or(|t| t.rt != *rt) {
+        *slot = Some(Target {
+            rt: rt.clone(),
+            factory: factory.clone(),
+            brush: unsafe { rt.CreateSolidColorBrush(&palette.text, None)? },
+            rim: crate::theme::Rim::default(),
+            leak: None,
+            bitmaps: HashMap::new(),
+            shield_bitmap: None,
+            tray: HashMap::new(),
+            art: HashMap::new(),
+            plugin_icons: HashMap::new(),
+            card_graphs: HashMap::new(),
+            compact_art: HashMap::new(),
+            app_ids: AppIds::default(),
+            size: D2D_SIZE_U::default(),
+        });
+    }
+    Ok(slot.as_mut().unwrap())
+}
+
 /// Light from past the inner edge, fading across the glass.
-fn light_leak(target: &mut Target, edge: logic::Edge, leak: &crate::theme::Leak) {
+fn light_leak(target: &mut Target, edge: logic::Edge, leak: &crate::theme::Leak, palette: &Palette, opacity: f32) {
+    // Dusk and dark glass soften the light beneath their pale text.
+    let ink = ((palette.text.r - 0.15) / 0.75).clamp(0.0, 1.0);
+    let leak = &leak.scaled(1.0 - 0.35 * ink);
     if target
         .leak
         .as_ref()
@@ -2017,7 +2043,7 @@ fn light_leak(target: &mut Target, edge: logic::Edge, leak: &crate::theme::Leak)
                 right: size.width,
                 bottom: size.height,
             }),
-            1.0,
+            opacity,
             D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
             None,
         );
