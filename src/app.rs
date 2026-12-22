@@ -667,8 +667,7 @@ enum HideReason {
 }
 
 struct Morph {
-    from: RECT,
-    to: RECT,
+    path: crate::morph::Path,
     /// When the cross-fade began.
     start: Instant,
     /// When the window set out from `from`: later than `start` once a new
@@ -682,11 +681,10 @@ struct Morph {
 }
 
 impl Morph {
-    fn new(from: RECT, to: RECT, opening: bool, from_opacity: f32) -> Self {
+    fn new(from: RECT, to: RECT, opening: bool, from_opacity: f32, momentum: crate::morph::Momentum) -> Self {
         let now = Instant::now();
         Self {
-            from,
-            to,
+            path: crate::morph::Path { from, to, momentum },
             start: now,
             left: now,
             opening,
@@ -699,12 +697,30 @@ impl Morph {
     /// sets out anew: swapping the target late in the ease-out would jump
     /// most of the way to it, and the cross-fade keeps its own time.
     fn retarget(&mut self, outline: Option<RECT>, target: RECT) {
-        if !self.opening || self.to == target {
+        if !self.opening || self.path.to == target {
             return;
         }
-        self.from = outline.unwrap_or(self.from);
-        self.to = target;
+        self.path = crate::morph::Path {
+            from: outline.unwrap_or(self.path.from),
+            to: target,
+            momentum: self.momentum(),
+        };
         self.left = Instant::now();
+    }
+
+    fn momentum(&self) -> crate::morph::Momentum {
+        let ms = crate::motion::elapsed_ms(self.left, Instant::now());
+        self.path.momentum_at(ms, self.opening)
+    }
+
+    /// Where the window is in the frame shown `at`.
+    fn place(&self, at: Instant, animated: bool) -> RECT {
+        let ms = match capture::fixed_morph() {
+            Some(value) => value * crate::morph::duration(self.opening),
+            None if animated => crate::motion::elapsed_ms(self.left, at),
+            None => return self.path.to,
+        };
+        self.path.at(ms, self.opening)
     }
 
     /// 0 is the dock, 1 the launcher.
@@ -1754,7 +1770,8 @@ impl Launcher {
         }
         let reopened = self.morph.is_some();
         // Holds the target while the results settle; `begin_morph` starts it.
-        self.morph = from.map(|rect| Morph::new(rect, rect, true, opacity));
+        let momentum = self.morph.as_ref().map(Morph::momentum).unwrap_or_default();
+        self.morph = from.map(|rect| Morph::new(rect, rect, true, opacity, momentum));
         if !self.visible {
             self.previous_foreground = unsafe { GetForegroundWindow() };
             self.previous_target = commands::open_windows::Target::capture(self.previous_foreground);
@@ -2177,7 +2194,8 @@ impl Launcher {
         // The live blur stays on while the window grows or shrinks: plain
         // composition blur keeps up with the resize, so the surface looks the
         // same in motion as at rest.
-        self.morph = Some(Morph::new(from, to, opening, from_opacity));
+        let momentum = self.morph.as_ref().map(Morph::momentum).unwrap_or_default();
+        self.morph = Some(Morph::new(from, to, opening, from_opacity, momentum));
         self.outline = Some(from);
         self.set_bounds(from);
         if self.animations_enabled {
@@ -2235,7 +2253,7 @@ impl Launcher {
         if let Some(fade) = &self.glass_fade {
             self.palette = fade.now().0;
         }
-        let rect = crate::morph::bounds(morph.from, morph.to, clock.travel);
+        let rect = morph.place(at, self.animations_enabled);
         // Near the end the size moves less than a pixel a frame: such a frame
         // needs no resize, and once the fade is done no drawing either.
         let moved = self.outline != Some(rect);
@@ -5842,15 +5860,15 @@ mod tests {
         let dock = RECT::default();
         let short = RECT { top: -80, ..dock };
         let tall = RECT { top: -300, ..dock };
-        let mut morph = super::Morph::new(dock, short, true, 0.25);
+        let mut morph = super::Morph::new(dock, short, true, 0.25, Default::default());
         morph.progress = 0.5;
         let start = morph.start;
         morph.retarget(Some(short), tall);
         // The fade goes on as it was, and the size from where it had got to.
         assert_eq!(morph.start, start);
-        assert_eq!(morph.from, short);
+        assert_eq!(morph.path.from, short);
         assert!(morph.left >= start);
-        assert_eq!(morph.to, tall);
+        assert_eq!(morph.path.to, tall);
         assert_eq!(morph.opacity(), 0.625);
         morph.progress = crate::morph::clock(crate::morph::duration(true), 0.0, true).fade;
         assert_eq!(morph.opacity(), 1.0);
@@ -5865,13 +5883,13 @@ mod tests {
             bottom: 800,
         };
         let tall = RECT { top: 300, ..short };
-        let mut morph = super::Morph::new(short, tall, true, 1.0);
+        let mut morph = super::Morph::new(short, tall, true, 1.0, Default::default());
         for target in [short, tall] {
-            let frame = crate::morph::bounds(morph.from, morph.to, 0.9);
+            let frame = morph.path.at(60.0, true);
             morph.retarget(Some(frame), target);
-            assert_eq!(crate::morph::bounds(morph.from, morph.to, 0.0), frame);
-            assert_eq!(crate::morph::bounds(morph.from, morph.to, 0.5).bottom, 800);
-            assert_eq!(morph.to, target);
+            assert_eq!(morph.path.at(0.0, true), frame);
+            assert_eq!(morph.path.at(20.0, true).bottom, 800);
+            assert_eq!(morph.path.to, target);
             assert_eq!(morph.opacity(), 1.0);
             let left = morph.left;
             morph.retarget(Some(frame), target);

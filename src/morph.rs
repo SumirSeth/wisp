@@ -80,17 +80,80 @@ pub fn can_morph(visible: bool, hidden_fraction: f32) -> bool {
 /// The window `travel` of the way from `from` to `to`, kept centred and on
 /// the same bottom edge.
 pub fn bounds(from: RECT, to: RECT, travel: f32) -> RECT {
-    let mix = |a: i32, b: i32| a as f32 + (b - a) as f32 * travel.clamp(0.0, 1.0);
-    let width = mix(from.right - from.left, to.right - to.left).round() as i32;
-    let height = mix(from.bottom - from.top, to.bottom - to.top).round() as i32;
-    let centre = mix(from.left + from.right, to.left + to.right) / 2.0;
+    let (from, to) = (shape(from), shape(to));
+    placed(std::array::from_fn(|i| {
+        from[i] + (to[i] - from[i]) * travel.clamp(0.0, 1.0)
+    }))
+}
+
+/// Width, height, centre and bottom edge: what a morph moves.
+type Shape = [f32; 4];
+
+fn shape(rect: RECT) -> Shape {
+    [
+        (rect.right - rect.left) as f32,
+        (rect.bottom - rect.top) as f32,
+        (rect.left + rect.right) as f32 / 2.0,
+        rect.bottom as f32,
+    ]
+}
+
+fn placed([width, height, centre, bottom]: Shape) -> RECT {
+    let (width, height) = (width.round() as i32, height.round() as i32);
     let left = (centre - width as f32 / 2.0).round() as i32;
-    let bottom = mix(from.bottom, to.bottom).round() as i32;
+    let bottom = bottom.round() as i32;
     RECT {
         left,
         top: bottom - height,
         right: left + width,
         bottom,
+    }
+}
+
+/// How fast a morph was moving when another took over, in pixels per
+/// millisecond.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Momentum(Shape);
+
+/// The way from one size to another, on from the speed the window had.
+#[derive(Clone, Copy, Debug)]
+pub struct Path {
+    pub from: RECT,
+    pub to: RECT,
+    pub momentum: Momentum,
+}
+
+impl Path {
+    fn shape_at(&self, ms: f32, opening: bool) -> Shape {
+        let (from, to) = (shape(self.from), shape(self.to));
+        let length = duration(opening);
+        let t = (ms / length).clamp(0.0, 1.0);
+        let travel = crate::motion::enter(t);
+        // Leaves at full speed and is gone, speed and all, at the end.
+        let carry = t * (1.0 - t).powi(5);
+        std::array::from_fn(|i| {
+            let distance = to[i] - from[i];
+            let speed = self.momentum.0[i] * length;
+            // The curve sets out at five times its mean speed. A window that
+            // already moves leaves at its own speed instead, and the slower
+            // it was, the closer it keeps to the plain curve.
+            let own = 5.0 * distance;
+            let share = if speed == 0.0 {
+                0.0
+            } else {
+                (speed.abs() / own.abs().max(f32::EPSILON)).min(1.0)
+            };
+            from[i] + distance * travel + (speed - share * own) * carry
+        })
+    }
+
+    pub fn at(&self, ms: f32, opening: bool) -> RECT {
+        placed(self.shape_at(ms, opening))
+    }
+
+    pub fn momentum_at(&self, ms: f32, opening: bool) -> Momentum {
+        let (now, next) = (self.shape_at(ms, opening), self.shape_at(ms + 1.0, opening));
+        Momentum(std::array::from_fn(|i| next[i] - now[i]))
     }
 }
 
@@ -146,6 +209,52 @@ mod tests {
             }
             assert_eq!(clock(duration(opening), duration(opening), opening), Clock::END);
         }
+    }
+    #[test]
+    fn a_morph_turned_around_keeps_its_momentum() {
+        let dock = RECT {
+            left: 200,
+            top: 900,
+            right: 1200,
+            bottom: 956,
+        };
+        let launcher = RECT {
+            left: 360,
+            top: 500,
+            right: 1040,
+            bottom: 956,
+        };
+        let opening = Path {
+            from: dock,
+            to: launcher,
+            momentum: Momentum::default(),
+        };
+        // From rest it is the plain curve.
+        for ms in [0.0, 30.0, 90.0, 200.0] {
+            assert_eq!(opening.at(ms, true), bounds(dock, launcher, clock(ms, ms, true).travel));
+        }
+        for turned in [7.0, 20.0, 60.0, 150.0, 200.0] {
+            let closing = Path {
+                from: opening.at(turned, true),
+                to: dock,
+                momentum: opening.momentum_at(turned, true),
+            };
+            assert_eq!(closing.at(0.0, false), opening.at(turned, true));
+            assert_eq!(closing.at(duration(false), false), dock);
+            // It never leaves the space between the two.
+            for ms in 0..=duration(false) as i32 {
+                let at = closing.at(ms as f32, false);
+                assert!(at.top >= launcher.top && at.top <= dock.top, "{turned} {ms} {at:?}");
+                assert_eq!(at.bottom, dock.bottom);
+            }
+        }
+        // Early on it goes on opening for a moment before it turns.
+        let closing = Path {
+            from: opening.at(20.0, true),
+            to: dock,
+            momentum: opening.momentum_at(20.0, true),
+        };
+        assert!(closing.at(5.0, false).top < closing.from.top);
     }
     #[test]
     fn a_morph_is_over_once_both_the_fade_and_the_size_are() {
