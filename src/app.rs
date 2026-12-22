@@ -670,7 +670,11 @@ enum HideReason {
 struct Morph {
     from: RECT,
     to: RECT,
+    /// When the cross-fade began.
     start: Instant,
+    /// When the window set out from `from`: later than `start` once a new
+    /// height came in along the way.
+    left: Instant,
     opening: bool,
     from_opacity: f32,
     /// The cross-fade as of the last frame, so its bounds and its fades come
@@ -680,28 +684,28 @@ struct Morph {
 
 impl Morph {
     fn new(from: RECT, to: RECT, opening: bool, from_opacity: f32) -> Self {
+        let now = Instant::now();
         Self {
             from,
             to,
-            start: Instant::now(),
+            start: now,
+            left: now,
             opening,
             from_opacity,
             progress: 0.0,
         }
     }
 
-    // A new result count can arrive late in the ease-out. Reusing that
-    // progress would skip straight to nearly the new height.
+    /// Heads for `target` from where the window is, `outline`. Only the size
+    /// sets out anew: swapping the target late in the ease-out would jump
+    /// most of the way to it, and the cross-fade keeps its own time.
     fn retarget(&mut self, outline: Option<RECT>, target: RECT) {
         if !self.opening || self.to == target {
             return;
         }
-        // While opening from the dock, keep the original fade deadline.
-        if self.opacity() < 1.0 {
-            self.to = target;
-        } else {
-            *self = Self::new(outline.unwrap_or(self.from), target, true, self.opacity());
-        }
+        self.from = outline.unwrap_or(self.from);
+        self.to = target;
+        self.left = Instant::now();
     }
 
     /// 0 is the dock, 1 the launcher.
@@ -710,14 +714,18 @@ impl Morph {
         self.from_opacity + (target - self.from_opacity) * self.progress
     }
 
-    /// Where the morph is now. Not `animated`, it is over as it begins.
-    fn clock(&self, animated: bool) -> crate::morph::Clock {
-        let elapsed = match capture::fixed_morph() {
-            Some(value) => value * crate::morph::duration(self.opening),
-            None if animated => crate::motion::elapsed_ms(self.start, Instant::now()),
-            None => return crate::morph::Clock::END,
-        };
-        crate::morph::clock(elapsed, self.opening)
+    /// Where the morph is in the frame shown `at`. Not `animated`, it is over
+    /// as it begins.
+    fn clock(&self, at: Instant, animated: bool) -> crate::morph::Clock {
+        if let Some(value) = capture::fixed_morph() {
+            let elapsed = value * crate::morph::duration(self.opening);
+            return crate::morph::clock(elapsed, elapsed, self.opening);
+        }
+        if !animated {
+            return crate::morph::Clock::END;
+        }
+        let since = |start| crate::motion::elapsed_ms(start, at);
+        crate::morph::clock(since(self.start), since(self.left), self.opening)
     }
 }
 
@@ -2224,7 +2232,8 @@ impl Launcher {
         let Some(morph) = &mut self.morph else {
             return;
         };
-        let clock = morph.clock(self.animations_enabled);
+        let (start, at) = (morph.start, crate::frame::shown_at());
+        let clock = morph.clock(at, self.animations_enabled);
         let opacity = morph.opacity();
         morph.progress = clock.fade;
         // The open launcher changing size has nothing to fade.
@@ -2249,9 +2258,12 @@ impl Launcher {
         }
         if let Some((tick, elapsed)) = timing {
             eprintln!(
-                "morph frame timestamp_ms={:.3} work_ms={:.3}",
+                "morph frame timestamp_ms={:.3} work_ms={:.3} width={} height={} elapsed_ms={:.3}",
                 elapsed.as_secs_f64() * 1000.0,
-                tick.elapsed().as_secs_f64() * 1000.0
+                tick.elapsed().as_secs_f64() * 1000.0,
+                rect.right - rect.left,
+                rect.bottom - rect.top,
+                at.saturating_duration_since(start).as_secs_f64() * 1000.0
             );
         }
     }
@@ -4006,19 +4018,14 @@ impl Launcher {
         } else {
             opacity
         };
-        let content_size = self
-            .morph
-            .as_ref()
-            .map(|_| ())
-            .or(cover.as_ref().map(|_| ()))
-            .map(|()| {
-                let height = if self.surface.is_some() {
-                    self.window_h()
-                } else {
-                    self.search_height(&sections)
-                };
-                (self.launcher_width, height)
-            });
+        let content_size = (self.morph.is_some() || cover.is_some()).then(|| {
+            let height = if self.surface.is_some() {
+                self.window_h()
+            } else {
+                self.search_height(&sections)
+            };
+            (self.launcher_width, height)
+        });
         let edge = self.dock_edge();
         // In keyword mode the chip stands for `keyword `, so only the rest shows.
         let prefix = self.keyword_prefix();
@@ -5808,11 +5815,13 @@ mod tests {
         morph.progress = 0.5;
         let start = morph.start;
         morph.retarget(Some(short), tall);
+        // The fade goes on as it was, and the size from where it had got to.
         assert_eq!(morph.start, start);
-        assert_eq!(morph.from, dock);
+        assert_eq!(morph.from, short);
+        assert!(morph.left >= start);
         assert_eq!(morph.to, tall);
         assert_eq!(morph.opacity(), 0.625);
-        morph.progress = crate::morph::clock(crate::morph::duration(true), true).fade;
+        morph.progress = crate::morph::clock(crate::morph::duration(true), 0.0, true).fade;
         assert_eq!(morph.opacity(), 1.0);
     }
 
@@ -5833,9 +5842,9 @@ mod tests {
             assert_eq!(crate::morph::bounds(morph.from, morph.to, 0.5).bottom, 800);
             assert_eq!(morph.to, target);
             assert_eq!(morph.opacity(), 1.0);
-            let start = morph.start;
+            let left = morph.left;
             morph.retarget(Some(frame), target);
-            assert_eq!(morph.start, start);
+            assert_eq!(morph.left, left);
         }
     }
 

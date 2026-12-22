@@ -13,7 +13,7 @@ fn timings(opening: bool) -> (std::time::Duration, std::time::Duration) {
     if opening { (BASE, TRAVEL) } else { (QUICK, BASE) }
 }
 
-/// Where a morph is, `elapsed_ms` after it began.
+/// Where a morph is.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Clock {
     /// Progress of the cross-fade, 0 to 1.
@@ -37,11 +37,13 @@ pub fn duration(opening: bool) -> f32 {
     timings(opening).1.as_secs_f32() * 1000.0
 }
 
-pub fn clock(elapsed_ms: f32, opening: bool) -> Clock {
+/// `faded_ms` after the cross-fade began and `travelled_ms` after the window
+/// set out. The two differ once the launcher's height changes along the way.
+pub fn clock(faded_ms: f32, travelled_ms: f32, opening: bool) -> Clock {
     use crate::motion::Curve;
     let (fade, travel) = timings(opening);
-    let fade_t = elapsed_ms / (fade.as_secs_f32() * 1000.0);
-    let travel_t = elapsed_ms / (travel.as_secs_f32() * 1000.0);
+    let fade_t = faded_ms / (fade.as_secs_f32() * 1000.0);
+    let travel_t = travelled_ms / (travel.as_secs_f32() * 1000.0);
     Clock {
         // Close fades out; open fades in.
         fade: if opening {
@@ -51,7 +53,7 @@ pub fn clock(elapsed_ms: f32, opening: bool) -> Clock {
         },
         // The window always lands, both ways, on the settling curve.
         travel: Curve::Enter.ease(travel_t),
-        done: travel_t >= 1.0,
+        done: travel_t >= 1.0 && fade_t >= 1.0,
     }
 }
 
@@ -128,19 +130,30 @@ mod tests {
     fn the_fade_finishes_first_and_the_size_lands_softly() {
         for opening in [true, false] {
             let fade_ms = timings(opening).0.as_secs_f32() * 1000.0;
-            let at_fade = clock(fade_ms, opening);
+            let at_fade = clock(fade_ms, fade_ms, opening);
             assert_eq!(at_fade.fade, 1.0);
             assert!(!at_fade.done);
             let mut last = 0.0;
             for ms in 0..=(duration(opening) as u32 + 50) {
-                let c = clock(ms as f32, opening);
+                let c = clock(ms as f32, ms as f32, opening);
                 assert!(c.travel >= last && c.travel <= 1.0);
                 last = c.travel;
             }
-            assert_eq!(clock(duration(opening), opening), Clock::END);
+            assert_eq!(clock(duration(opening), duration(opening), opening), Clock::END);
         }
         // A closing morph is the shorter one.
         assert!(duration(false) < duration(true));
+    }
+    #[test]
+    fn a_morph_is_over_once_both_the_fade_and_the_size_are() {
+        // The height changed 100 ms in: the fade ends on time, the size later.
+        let at = |ms: f32| clock(ms, ms - 100.0, true);
+        assert_eq!(at(timings(true).0.as_secs_f32() * 1000.0).fade, 1.0);
+        assert!(!at(duration(true)).done);
+        assert!(at(duration(true)).travel < 1.0);
+        assert_eq!(at(duration(true) + 100.0), Clock::END);
+        // And a size already there waits for the fade.
+        assert!(!clock(100.0, duration(true), true).done);
     }
     #[test]
     fn only_a_mostly_revealed_dock_morphs() {

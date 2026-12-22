@@ -1667,7 +1667,7 @@ impl Dock {
 
     pub fn frame(&mut self) {
         self.update(Some("frame"), move |s| {
-            let now = Instant::now();
+            let now = crate::frame::shown_at();
             s.motion_sample = now;
             if s.slide.is_some() {
                 s.step_slide();
@@ -2405,8 +2405,15 @@ impl State {
         }
     }
 
+    /// Brings the motion clock up to now. The last frame was drawn for a
+    /// refresh that may still be ahead, and nothing may move back from there.
+    fn sample_motion(&mut self) -> Instant {
+        self.motion_sample = self.motion_sample.max(Instant::now());
+        self.motion_sample
+    }
+
     fn request_motion_tick(&mut self) {
-        self.motion_sample = Instant::now();
+        self.sample_motion();
         if self.hover_tick.is_none() {
             self.hover_tick = Some(self.motion_sample);
             self.request_frame();
