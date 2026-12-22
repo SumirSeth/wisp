@@ -3013,7 +3013,9 @@ impl Launcher {
         let after = |index: usize| layout::row_top(index - self.scroll, &now_sections, 0.0, bottom);
         let now = Instant::now();
         let glide = |rest: Option<crate::motion::Tween>, by: f32| {
-            let from = rest.map_or(0.0, |glide| glide.value(now)) + by;
+            // No further than one step, which is all there is to show for it.
+            let most = by.abs().max(layout::ROW_H);
+            let from = (rest.map_or(0.0, |glide| glide.value(now)) + by).clamp(-most, most);
             (from != 0.0).then(|| {
                 let (length, curve) = (crate::motion::QUICK, crate::motion::Curve::Enter);
                 crate::motion::Tween::new(now, from, 0.0, length, curve)
@@ -4987,8 +4989,9 @@ impl Launcher {
             self.scroll_surface(-pixels as f32 * 96.0 / self.dpi as f32);
         } else {
             let results = self.wheel.steps(delta, 1);
-            if results != 0 {
-                self.move_on_screen(-results as isize, false);
+            // One at a time, so a fast flick slides the list along too.
+            for _ in 0..results.unsigned_abs() {
+                self.move_on_screen(-results.signum() as isize, false);
             }
         }
     }
