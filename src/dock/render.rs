@@ -538,7 +538,7 @@ impl Renderer {
     pub fn draw_on(&mut self, rt: &ID2D1HwndRenderTarget, frame: &Frame) -> Result<()> {
         self.update_formats(frame.layout_scale)?;
         self.ensure_side_time(frame)?;
-        let target = shared_target(&mut self.shared_target, &self.shared.factory, rt, frame.palette)?;
+        let target = shared_target(&mut self.shared_target, rt, frame.palette)?;
         unsafe { draw(target, &self.formats, frame) }.and_then(|()| draw_status(target, &self.formats, frame))
     }
 
@@ -552,7 +552,7 @@ impl Renderer {
         palette: &Palette,
         opacity: f32,
     ) -> Result<()> {
-        let target = shared_target(&mut self.shared_target, &self.shared.factory, rt, palette)?;
+        let target = shared_target(&mut self.shared_target, rt, palette)?;
         light_leak(target, edge, leak, palette, opacity);
         Ok(())
     }
@@ -1982,17 +1982,17 @@ struct LeakBitmap {
     bitmap: ID2D1Bitmap,
 }
 
-/// The dock's own resources on the launcher's render target.
+/// The dock's own resources on the launcher's target. Its shapes come from the target's
+/// own factory: Direct2D drops a whole frame that holds another factory's.
 fn shared_target<'a>(
     slot: &'a mut Option<Target>,
-    factory: &ID2D1Factory,
     rt: &ID2D1HwndRenderTarget,
     palette: &Palette,
 ) -> Result<&'a mut Target> {
     if slot.as_ref().is_none_or(|t| t.rt != *rt) {
         *slot = Some(Target {
             rt: rt.clone(),
-            factory: factory.clone(),
+            factory: unsafe { rt.GetFactory()? },
             brush: unsafe { rt.CreateSolidColorBrush(&palette.text, None)? },
             rim: crate::theme::Rim::default(),
             leak: None,
@@ -4236,5 +4236,56 @@ mod own_width_tests {
         card.app = None;
         card.art = Some(Art::new(1, &[0, 0, 0]).unwrap());
         assert!(!card_text_only(&card));
+    }
+}
+
+#[cfg(test)]
+mod shared_target_tests {
+    use super::*;
+    use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_POPUP};
+
+    /// A plugin's graph once made every frame of a morph fail to draw.
+    #[test]
+    fn shapes_draw_on_the_launchers_target() -> Result<()> {
+        unsafe {
+            // Never shown.
+            let hwnd = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("Static"),
+                None,
+                WS_POPUP,
+                0,
+                0,
+                64,
+                64,
+                None,
+                None,
+                None,
+                None,
+            )?;
+            let launcher: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
+            let rt = launcher.CreateHwndRenderTarget(
+                &D2D1_RENDER_TARGET_PROPERTIES {
+                    r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+                    ..Default::default()
+                },
+                &D2D1_HWND_RENDER_TARGET_PROPERTIES {
+                    hwnd,
+                    pixelSize: D2D_SIZE_U { width: 64, height: 64 },
+                    presentOptions: D2D1_PRESENT_OPTIONS_IMMEDIATELY,
+                },
+            )?;
+
+            let mut slot = None;
+            let target = shared_target(&mut slot, &rt, &Palette::new(true, true))?;
+            let shape = target
+                .factory
+                .CreateRoundedRectangleGeometry(&rounded(rect(4.0, 4.0, 60.0, 60.0), 7.0))?;
+            rt.BeginDraw();
+            rt.FillGeometry(&shape, &target.brush, None);
+            let drawn = rt.EndDraw(None, None);
+            let _ = DestroyWindow(hwnd);
+            drawn
+        }
     }
 }
