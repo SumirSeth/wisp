@@ -13,9 +13,8 @@ User-facing changes in each release. Each release on GitHub lists these notes an
 ### Fixes
 
 - Maximized apps leave a one-pixel gap at the dock edge when the Windows taskbar is hidden and the dock auto-hides, to prevent cursor stutter on mixed-refresh displays. (fixes #241, reported by @Web-Zhaba)
-- An auto-hidden dock no longer stays up when the pointer moves onto a screen below its own, such as after switching screen resolution. (#237, reported by @acheton)
-- An auto-hidden dock no longer stays up when the pointer rests at the bottom edge of a different screen, including after that screen reconnects. (#237, reported by @acheton)
-- A dock set to **Hide only when windows overlap** keeps responding to window moves even when a notification arrives while the dock is busy. (#237)
+- An auto-hidden dock no longer stays up when the pointer is on a screen below its own, such as after switching screen resolution. (#237, reported by @acheton)
+- With **Hide only when windows overlap** on, the dock no longer gets stuck in front of windows until you restart Wisp. (#237, reported by @acheton)
 - **Run as administrator** under another account no longer installs Wisp into that account. Wisp asks you to open it normally, which installs it for you without admin rights. (#236, reported by @oleua)
 - WPF apps and installers, such as Discord's, no longer crash on startup while **Hide the taskbar** is on. (#240, by @Web-Zhaba, fixes #239)
 - ProtonVPN's tray icon no longer appears and then disappears after you close and reopen ProtonVPN. (fixes #235, reported by @RyoKokutou)
