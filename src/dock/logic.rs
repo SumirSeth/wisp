@@ -1237,7 +1237,9 @@ pub const TILE_RADIUS: f32 = 6.0;
 pub const ICON_CENTER_Y: f32 = 26.0;
 pub const INDICATOR_TOP: f32 = 46.0;
 
-pub fn slide_value(from: f32, to: f32, progress: f32) -> f32 {
+/// A slide from `from` to `to` that already moved at `speed`, per whole slide,
+/// as it began.
+pub fn slide_value(from: f32, to: f32, progress: f32, speed: f32) -> f32 {
     let t = progress.clamp(0.0, 1.0);
     if t == 0.0 {
         return from;
@@ -1246,12 +1248,12 @@ pub fn slide_value(from: f32, to: f32, progress: f32) -> f32 {
         return to;
     }
     // Showing (towards rest, at 0) settles in; hiding gets out of the way.
-    let curve = if to < from {
-        crate::motion::Curve::Enter
+    let (curve, slope) = if to < from {
+        (crate::motion::Curve::Enter, 5.0)
     } else {
-        crate::motion::Curve::Exit
+        (crate::motion::Curve::Exit, 0.0)
     };
-    from + (to - from) * curve.ease(t)
+    crate::motion::carried(from, to, (t, curve.ease(t), slope), speed).clamp(0.0, 1.0)
 }
 
 pub fn icon_pixels(dpi: u32, size: f32) -> i32 {
@@ -3978,19 +3980,34 @@ mod tests {
     }
 
     #[test]
+    fn a_slide_turned_around_keeps_its_speed() {
+        for (from, to) in [(1.0, 0.0), (0.0, 1.0)] {
+            for turned in [0.1, 0.3, 0.6] {
+                let at = |t| slide_value(from, to, t, 0.0);
+                let speed = (at(turned + 0.01) - at(turned)) / 0.01;
+                let back = |t| slide_value(at(turned), from, t, speed);
+                assert_eq!(back(0.0), at(turned));
+                assert_eq!(back(1.0), from);
+                // It goes on a little the way it was going.
+                assert_eq!((back(0.01) - back(0.0)).signum(), speed.signum(), "{from} {turned}");
+            }
+        }
+    }
+
+    #[test]
     fn slide_endpoints_and_reversal_are_continuous() {
-        assert_eq!(slide_value(1.0, 0.0, 0.0), 1.0);
-        assert_eq!(slide_value(1.0, 0.0, 1.0), 0.0);
-        let midway = slide_value(0.0, 1.0, 0.4);
-        assert_eq!(slide_value(midway, 0.0, 0.0), midway);
-        assert!(slide_value(midway, 0.0, 0.1) < midway);
-        assert_eq!(slide_value(0.0, 1.0, 2.0), 1.0);
+        assert_eq!(slide_value(1.0, 0.0, 0.0, 0.0), 1.0);
+        assert_eq!(slide_value(1.0, 0.0, 1.0, 0.0), 0.0);
+        let midway = slide_value(0.0, 1.0, 0.4, 0.0);
+        assert_eq!(slide_value(midway, 0.0, 0.0, 0.0), midway);
+        assert!(slide_value(midway, 0.0, 0.1, 0.0) < midway);
+        assert_eq!(slide_value(0.0, 1.0, 2.0, 0.0), 1.0);
         // A reversed slide starts anywhere, and still ends exactly at rest.
         for i in 0..=1000 {
             let from = i as f32 / 1000.0;
             for to in [0.0, 1.0] {
-                assert_eq!(slide_value(from, to, 1.0), to);
-                assert_eq!(slide_value(from, to, 1.3), to);
+                assert_eq!(slide_value(from, to, 1.0, 0.0), to);
+                assert_eq!(slide_value(from, to, 1.3, 0.0), to);
             }
         }
     }
@@ -3999,13 +4016,13 @@ mod tests {
     fn slide_in_and_out_never_pass_their_ends() {
         let mut last = 1.0;
         for i in 0..=100 {
-            let value = slide_value(1.0, 0.0, i as f32 / 100.0);
+            let value = slide_value(1.0, 0.0, i as f32 / 100.0, 0.0);
             assert!((0.0..=last).contains(&value), "{value}");
             last = value;
         }
         // Showing still covers most of the way in the first half.
-        assert!(slide_value(1.0, 0.0, 0.5) < 0.07);
-        let out_midpoint = slide_value(0.0, 1.0, 0.65);
+        assert!(slide_value(1.0, 0.0, 0.5, 0.0) < 0.07);
+        let out_midpoint = slide_value(0.0, 1.0, 0.65, 0.0);
         assert!((0.0..=1.0).contains(&out_midpoint));
     }
     #[test]

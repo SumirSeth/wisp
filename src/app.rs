@@ -680,8 +680,10 @@ struct Morph {
     opening: bool,
     from_opacity: f32,
     /// The cross-fade as of the last frame, so its bounds and its fades come
-    /// from one reading of the clock.
-    progress: f32,
+    /// from one reading of the clock: 0 is the dock, 1 the launcher.
+    opacity: f32,
+    /// The speed the cross-fade began with.
+    momentum: crate::morph::Momentum,
 }
 
 impl Morph {
@@ -693,7 +695,8 @@ impl Morph {
             left: now,
             opening,
             from_opacity,
-            progress: 0.0,
+            opacity: from_opacity,
+            momentum,
         }
     }
 
@@ -713,8 +716,13 @@ impl Morph {
     }
 
     fn momentum(&self) -> crate::morph::Momentum {
-        let ms = crate::motion::elapsed_ms(self.left, Instant::now());
-        self.path.momentum_at(ms, self.opening)
+        let now = Instant::now();
+        let faded = crate::motion::elapsed_ms(self.start, now);
+        let mut momentum = self
+            .path
+            .momentum_at(crate::motion::elapsed_ms(self.left, now), self.opening);
+        momentum.fade = self.opacity_at(faded + 1.0) - self.opacity_at(faded);
+        momentum
     }
 
     /// Where the window is in the frame shown `at`.
@@ -729,8 +737,22 @@ impl Morph {
 
     /// 0 is the dock, 1 the launcher.
     fn opacity(&self) -> f32 {
+        self.opacity
+    }
+
+    fn opacity_at(&self, ms: f32) -> f32 {
         let target = if self.opening { 1.0 } else { 0.0 };
-        self.from_opacity + (target - self.from_opacity) * self.progress
+        crate::morph::faded(self.from_opacity, target, ms, self.opening, self.momentum)
+    }
+
+    /// The cross-fade in the frame shown `at`.
+    fn fade(&self, at: Instant, animated: bool) -> f32 {
+        let length = crate::morph::duration(self.opening);
+        self.opacity_at(match capture::fixed_morph() {
+            Some(value) => value * length,
+            None if animated => crate::motion::elapsed_ms(self.start, at),
+            None => length,
+        })
     }
 
     /// Where the morph is in the frame shown `at`. Not `animated`, it is over
@@ -2251,7 +2273,7 @@ impl Launcher {
         let (start, at) = (morph.start, crate::frame::shown_at());
         let clock = morph.clock(at, self.animations_enabled);
         let opacity = morph.opacity();
-        morph.progress = clock.fade;
+        morph.opacity = morph.fade(at, self.animations_enabled);
         // The open launcher changing size has nothing to fade but its glass.
         let faded = morph.opacity() != opacity || self.glass_fade.is_some();
         if let Some(fade) = &self.glass_fade {
@@ -5900,7 +5922,7 @@ mod tests {
         let short = RECT { top: -80, ..dock };
         let tall = RECT { top: -300, ..dock };
         let mut morph = super::Morph::new(dock, short, true, 0.25, Default::default());
-        morph.progress = 0.5;
+        morph.opacity = 0.625;
         let start = morph.start;
         morph.retarget(Some(short), tall);
         // The fade goes on as it was, and the size from where it had got to.
@@ -5909,8 +5931,7 @@ mod tests {
         assert!(morph.left >= start);
         assert_eq!(morph.path.to, tall);
         assert_eq!(morph.opacity(), 0.625);
-        morph.progress = crate::morph::clock(crate::morph::duration(true), 0.0, true).fade;
-        assert_eq!(morph.opacity(), 1.0);
+        assert_eq!(morph.opacity_at(crate::morph::duration(true)), 1.0);
     }
 
     #[test]

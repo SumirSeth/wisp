@@ -16,7 +16,17 @@ impl State {
     }
 
     fn slide_value_at(&self, progress: Option<f32>) -> f32 {
-        progress.map_or(self.slide_to, |t| logic::slide_value(self.slide_from, self.slide_to, t))
+        progress.map_or(self.slide_to, |t| {
+            logic::slide_value(self.slide_from, self.slide_to, t, self.slide_speed)
+        })
+    }
+
+    /// How fast the dock is sliding, per whole slide.
+    fn speed(&self) -> f32 {
+        const STEP: f32 = 0.01;
+        self.slide_progress().filter(|&t| t < 1.0).map_or(0.0, |t| {
+            (self.slide_value_at(Some(t + STEP)) - self.slide_value_at(Some(t))) / STEP
+        })
     }
 
     pub(super) fn start_slide(&mut self, to: f32) {
@@ -38,8 +48,11 @@ impl State {
             self.sync_glass_reads();
             return;
         }
+        // The one still running is the dock's place and speed to go on from.
+        let speed = self.speed();
         self.slide_from = self.slide_value();
         self.slide_to = to;
+        self.slide_speed = speed;
         self.slide = Some(self.sample_motion());
         self.request_frame();
     }

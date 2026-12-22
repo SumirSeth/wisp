@@ -73,6 +73,13 @@ pub fn row_scale(glass: f32, rest: f32) -> f32 {
     (glass / rest.max(1.0)).clamp(0.7, 1.15)
 }
 
+/// How far a cross-fade from `from` to `to` has got, on from the speed it had.
+pub fn faded(from: f32, to: f32, ms: f32, opening: bool, momentum: Momentum) -> f32 {
+    let length = duration(opening);
+    let curve = (ms / length, clock(ms, ms, opening).fade, 3.0);
+    crate::motion::carried(from, to, curve, momentum.fade * length).clamp(0.0, 1.0)
+}
+
 pub fn can_morph(visible: bool, hidden_fraction: f32) -> bool {
     visible && hidden_fraction <= 0.4
 }
@@ -114,7 +121,11 @@ fn placed([width, height, centre, bottom]: Shape) -> RECT {
 /// How fast a morph was moving when another took over, in pixels per
 /// millisecond.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct Momentum(Shape);
+pub struct Momentum {
+    window: Shape,
+    /// Of the cross-fade, 0 to 1.
+    pub fade: f32,
+}
 
 /// The way from one size to another, on from the speed the window had.
 #[derive(Clone, Copy, Debug)]
@@ -129,23 +140,8 @@ impl Path {
         let (from, to) = (shape(self.from), shape(self.to));
         let length = duration(opening);
         let t = (ms / length).clamp(0.0, 1.0);
-        let travel = crate::motion::enter(t);
-        // Leaves at full speed and is gone, speed and all, at the end.
-        let carry = t * (1.0 - t).powi(5);
-        std::array::from_fn(|i| {
-            let distance = to[i] - from[i];
-            let speed = self.momentum.0[i] * length;
-            // The curve sets out at five times its mean speed. A window that
-            // already moves leaves at its own speed instead, and the slower
-            // it was, the closer it keeps to the plain curve.
-            let own = 5.0 * distance;
-            let share = if speed == 0.0 {
-                0.0
-            } else {
-                (speed.abs() / own.abs().max(f32::EPSILON)).min(1.0)
-            };
-            from[i] + distance * travel + (speed - share * own) * carry
-        })
+        let curve = (t, crate::motion::enter(t), 5.0);
+        std::array::from_fn(|i| crate::motion::carried(from[i], to[i], curve, self.momentum.window[i] * length))
     }
 
     pub fn at(&self, ms: f32, opening: bool) -> RECT {
@@ -154,7 +150,10 @@ impl Path {
 
     pub fn momentum_at(&self, ms: f32, opening: bool) -> Momentum {
         let (now, next) = (self.shape_at(ms, opening), self.shape_at(ms + 1.0, opening));
-        Momentum(std::array::from_fn(|i| next[i] - now[i]))
+        Momentum {
+            window: std::array::from_fn(|i| next[i] - now[i]),
+            fade: 0.0,
+        }
     }
 }
 
@@ -256,6 +255,30 @@ mod tests {
             momentum: opening.momentum_at(20.0, true),
         };
         assert!(closing.at(5.0, false).top < closing.from.top);
+    }
+    #[test]
+    fn a_fade_turned_around_keeps_its_speed() {
+        let rest = Momentum::default();
+        for ms in [0.0, 50.0, 200.0] {
+            assert_eq!(faded(0.0, 1.0, ms, true, rest), clock(ms, ms, true).fade);
+        }
+        for turned in [10.0, 40.0, 120.0] {
+            let at = |ms| faded(0.0, 1.0, ms, true, rest);
+            let momentum = Momentum {
+                fade: at(turned + 1.0) - at(turned),
+                ..rest
+            };
+            let back = |ms| faded(at(turned), 0.0, ms, false, momentum);
+            assert_eq!(back(0.0), at(turned));
+            assert_eq!(back(duration(false)), 0.0);
+            // It leaves closer to that speed than a fade from rest would.
+            let plain = faded(at(turned), 0.0, 1.0, false, rest) - at(turned);
+            let step = back(1.0) - back(0.0);
+            assert!(
+                (step - momentum.fade).abs() < (plain - momentum.fade).abs(),
+                "{turned} {step}"
+            );
+        }
     }
     #[test]
     fn a_morph_is_over_once_both_the_fade_and_the_size_are() {

@@ -755,6 +755,8 @@ struct State {
     slide: Option<Instant>,
     slide_from: f32,
     slide_to: f32,
+    /// How fast it already moved as the slide began, per whole slide.
+    slide_speed: f32,
     hover_levels: Vec<crate::motion::Tween>,
     hover_tick: Option<Instant>,
     /// Wheel delta over the volume not yet spent on a whole percent.
@@ -1260,6 +1262,7 @@ impl Dock {
             slide: None,
             slide_from: 0.0,
             slide_to: 0.0,
+            slide_speed: 0.0,
             hover_levels: Vec::new(),
             hover_tick: None,
             wheel: 0,

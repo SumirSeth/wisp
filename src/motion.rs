@@ -25,6 +25,24 @@ pub fn exit(t: f32) -> f32 {
     t * t
 }
 
+/// Where something is `t` of the way through a move, `eased` along its curve,
+/// when it already had a `speed` as the move began. The curve leaves at
+/// `slope` times its mean speed; both speeds are per whole move.
+///
+/// Something at rest keeps to the curve. The faster it was, the closer it
+/// leaves at its own speed instead, which is gone by the end.
+pub fn carried(from: f32, to: f32, (t, eased, slope): (f32, f32, f32), speed: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    let distance = to - from;
+    let own = slope * distance;
+    let share = if speed == 0.0 {
+        0.0
+    } else {
+        (speed.abs() / own.abs().max(f32::EPSILON)).min(1.0)
+    };
+    from + distance * eased + (speed - share * own) * t * (1.0 - t).powi(5)
+}
+
 /// Which end of the standard a transition is heading for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Curve {
