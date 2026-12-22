@@ -24,6 +24,7 @@ mod image_decode;
 mod indexer;
 mod install;
 mod launch;
+mod layered;
 mod messages;
 mod migration;
 mod minimize;

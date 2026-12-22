@@ -46,6 +46,8 @@ mod indexer;
 mod install;
 #[path = "../src/launch.rs"]
 mod launch;
+#[path = "../src/layered.rs"]
+mod layered;
 #[path = "../src/messages.rs"]
 mod messages;
 #[path = "../src/migration.rs"]

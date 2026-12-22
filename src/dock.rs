@@ -1530,7 +1530,7 @@ impl Dock {
         true
     }
 
-    pub fn draw_on(&mut self, rt: &windows::Win32::Graphics::Direct2D::ID2D1HwndRenderTarget) -> Result<()> {
+    pub fn draw_on(&mut self, rt: &windows::Win32::Graphics::Direct2D::ID2D1RenderTarget) -> Result<()> {
         // A render target belongs to this frame: skip it while busy and invalidate for a later paint.
         let result = if let Ok(mut s) = self.state.try_borrow_mut() {
             s.paint(Some(rt))
@@ -1545,11 +1545,7 @@ impl Dock {
     }
 
     /// Draws the dock's light on the launcher's glass at `opacity`.
-    pub fn light_on(
-        &mut self,
-        rt: &windows::Win32::Graphics::Direct2D::ID2D1HwndRenderTarget,
-        opacity: f32,
-    ) -> Result<()> {
+    pub fn light_on(&mut self, rt: &windows::Win32::Graphics::Direct2D::ID2D1RenderTarget, opacity: f32) -> Result<()> {
         let Ok(mut s) = self.state.try_borrow_mut() else {
             return Ok(());
         };
@@ -2564,7 +2560,7 @@ impl State {
             || !self.tray_exits.is_empty()
     }
 
-    fn paint(&mut self, rt: Option<&windows::Win32::Graphics::Direct2D::ID2D1HwndRenderTarget>) -> Result<()> {
+    fn paint(&mut self, rt: Option<&windows::Win32::Graphics::Direct2D::ID2D1RenderTarget>) -> Result<()> {
         let _span = crate::util::perf::Span::new("dock_paint");
         let hwnd = self.hwnd;
         let now = self.motion_sample;
@@ -4276,11 +4272,24 @@ impl State {
             let known = GetWindowRect(self.hwnd, &mut old).is_ok();
             let resized = !known || old.right - old.left != window_width || old.bottom - old.top != window_height;
             let flags = SWP_NOACTIVATE | SWP_NOZORDER | if resized { SWP_NOCOPYBITS } else { SWP_NOSIZE };
-            if resized || old.left != slide_x || old.top != slide_y {
-                let _ = SetWindowPos(self.hwnd, None, slide_x, slide_y, window_width, window_height, flags);
-            }
-            if resized {
+            let to = RECT {
+                left: slide_x,
+                top: slide_y,
+                right: slide_x + window_width,
+                bottom: slide_y + window_height,
+            };
+            // A dock that grows shows its new size and its picture together.
+            let with_picture = resized && crate::layered::place_with_picture(self.hwnd, to);
+            if with_picture {
                 self.paint_now();
+            }
+            if with_picture && !crate::layered::forget_place(self.hwnd) {
+                // Painted, and so placed.
+            } else if resized || old.left != slide_x || old.top != slide_y {
+                let _ = SetWindowPos(self.hwnd, None, slide_x, slide_y, window_width, window_height, flags);
+                if resized {
+                    self.paint_now();
+                }
             }
         }
         if previous != (self.dpi, self.left, self.top, self.width, self.scroll, self.capacity) {

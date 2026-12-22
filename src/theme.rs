@@ -1842,7 +1842,7 @@ pub fn round_corners(hwnd: windows::Win32::Foundation::HWND, round: bool) {
 /// surface keeps its rim's brush in `rim` from one frame to the next, instead
 /// of making it again each time.
 pub fn paint_background_with(
-    rt: &windows::Win32::Graphics::Direct2D::ID2D1HwndRenderTarget,
+    rt: &windows::Win32::Graphics::Direct2D::ID2D1RenderTarget,
     brush: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
     palette: &Palette,
     rim: &mut Rim,
@@ -1858,7 +1858,7 @@ pub fn paint_background_with(
 
 /// Paints the rim after any light on the glass.
 pub fn paint_rim_with(
-    rt: &windows::Win32::Graphics::Direct2D::ID2D1HwndRenderTarget,
+    rt: &windows::Win32::Graphics::Direct2D::ID2D1RenderTarget,
     brush: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
     palette: &Palette,
     rim: &mut Rim,
@@ -1935,7 +1935,7 @@ impl Rim {
     /// a third as much rim to show the same.
     fn brush(
         &mut self,
-        rt: &windows::Win32::Graphics::Direct2D::ID2D1HwndRenderTarget,
+        rt: &windows::Win32::Graphics::Direct2D::ID2D1RenderTarget,
         opacity: f32,
         height: f32,
     ) -> Option<&windows::Win32::Graphics::Direct2D::ID2D1LinearGradientBrush> {
@@ -1960,7 +1960,7 @@ impl Rim {
 /// White, fading from the top edge to the bottom one. `Rim::brush` sets
 /// where the fade ends and how strongly it shows.
 fn rim(
-    rt: &windows::Win32::Graphics::Direct2D::ID2D1HwndRenderTarget,
+    rt: &windows::Win32::Graphics::Direct2D::ID2D1RenderTarget,
 ) -> Option<windows::Win32::Graphics::Direct2D::ID2D1LinearGradientBrush> {
     use windows::Win32::Graphics::Direct2D::Common::*;
     use windows::Win32::Graphics::Direct2D::*;
