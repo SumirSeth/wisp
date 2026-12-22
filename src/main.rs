@@ -17,6 +17,7 @@ mod download;
 mod drag;
 mod editor;
 mod files;
+mod frame;
 mod history;
 mod hotkey;
 mod image_decode;

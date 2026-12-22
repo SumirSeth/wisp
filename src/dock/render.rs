@@ -441,12 +441,12 @@ impl Frame<'_> {
     /// part's centre, `left` lands on `cross`.
     fn compact(&self, base: Matrix3x2, left: f32, along: f32, run: f32, cross: f32) -> Matrix3x2 {
         let middle = (TILE_TOP + TILE_BOTTOM) / 2.0 * self.layout_scale;
-        base * Matrix3x2::translation(self.snap(cross - left), self.snap(along + run / 2.0 - middle))
+        Matrix3x2::translation(self.snap(cross - left), self.snap(along + run / 2.0 - middle)) * base
     }
 
     /// Places the drawing in its band down a side.
     fn band(&self, base: Matrix3x2, along: f32, cross: f32) -> Matrix3x2 {
-        base * Matrix3x2::translation(self.snap(cross - along), self.snap(along))
+        Matrix3x2::translation(self.snap(cross - along), self.snap(along)) * base
     }
 
     /// Rounds a DIP coordinate to the nearest physical pixel, for crisp edges.
@@ -3091,10 +3091,10 @@ fn begin_lift(target: &mut Target, frame: &Frame, level: f32, area: D2D_RECT_F) 
     let scale = super::swipe::lift_scale(level);
     unsafe {
         target.rt.SetTransform(
-            &(base
-                * Matrix3x2::translation(-center.X, -center.Y)
+            &(Matrix3x2::translation(-center.X, -center.Y)
                 * Matrix3x2::scale(scale, scale)
-                * Matrix3x2::translation(center.X, center.Y)),
+                * Matrix3x2::translation(center.X, center.Y)
+                * base),
         );
     }
     draw_lift_shadow(target, frame, area, level);
@@ -3262,7 +3262,7 @@ fn draw_full_card(
                 target.rt.GetTransform(&mut base);
                 target
                     .rt
-                    .SetTransform(&(base * Matrix3x2::translation(slide.offset, 0.0)));
+                    .SetTransform(&(Matrix3x2::translation(slide.offset, 0.0) * base));
             }
         }
         let drawn = draw_graph_cached(

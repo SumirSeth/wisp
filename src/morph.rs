@@ -3,20 +3,20 @@ use windows::Win32::Foundation::RECT;
 
 use crate::dock::logic::Edge;
 
-/// How long the dock and launcher contents take to cross-fade.
-pub const OPEN_MS: f32 = 155.0;
-pub const CLOSE_MS: f32 = 135.0;
-/// The window's size runs a little longer than the fade on a steep
-/// ease-out: most of the way at once, then a soft landing. Its last frames
-/// move less than a pixel, so they cost no resize and, once the fade is
-/// done, no drawing either.
-const OPEN_TRAVEL_MS: f32 = 200.0;
-const CLOSE_TRAVEL_MS: f32 = 170.0;
+/// How long the dock and launcher contents take to fade past each other and
+/// the window to travel. Both land together, so the contents settle with the
+/// glass they sit in. The size runs on a steep ease-out: most of the way at
+/// once, then a soft landing. Its last frames move less than a pixel, so they
+/// cost no resize.
+fn length(opening: bool) -> std::time::Duration {
+    use crate::motion::{SETTLE, TRAVEL};
+    if opening { TRAVEL } else { SETTLE }
+}
 
-/// Where a morph is, `elapsed_ms` after it began.
+/// Where a morph is.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Clock {
-    /// Linear progress of the cross-fade, 0 to 1.
+    /// Progress of the cross-fade, 0 to 1.
     pub fade: f32,
     /// How far the window is from its start to its target size, 0 to 1.
     pub travel: f32,
@@ -34,24 +34,43 @@ impl Clock {
 
 /// How long a morph takes to come to rest.
 pub fn duration(opening: bool) -> f32 {
-    if opening { OPEN_TRAVEL_MS } else { CLOSE_TRAVEL_MS }
+    length(opening).as_secs_f32() * 1000.0
 }
 
-pub fn clock(elapsed_ms: f32, opening: bool) -> Clock {
-    let fade = (elapsed_ms / if opening { OPEN_MS } else { CLOSE_MS }).clamp(0.0, 1.0);
-    let t = (elapsed_ms / duration(opening)).clamp(0.0, 1.0);
+/// `faded_ms` after the cross-fade began and `travelled_ms` after the window
+/// set out. The two differ once the launcher's height changes along the way.
+pub fn clock(faded_ms: f32, travelled_ms: f32, opening: bool) -> Clock {
+    use crate::motion::Curve;
+    let fade_t = faded_ms / duration(opening);
+    let travel_t = travelled_ms / duration(opening);
     Clock {
-        fade,
-        travel: crate::motion::enter(t),
-        done: t >= 1.0,
+        // One set of contents goes, then the other comes, within this one
+        // fade. It eases out gently: on a steeper curve the dock's part would
+        // pass in a frame or two, a blink. The first to go gets a fifth of
+        // the time, and the one to stay the rest, landing softly.
+        fade: 1.0 - (1.0 - fade_t.clamp(0.0, 1.0)).powi(3),
+        // The window always lands, both ways, on the settling curve.
+        travel: Curve::Enter.ease(travel_t),
+        done: travel_t >= 1.0 && fade_t >= 1.0,
     }
 }
 
+/// The dock's and the launcher's opacity. Each starts and ends softly. They
+/// overlap only while both are too faint to read as text over text, so the
+/// glass is never seen empty.
 pub fn fades(expanded: f32) -> (f32, f32) {
-    (
-        (1.0 - expanded / 0.38).clamp(0.0, 1.0),
-        ((expanded - 0.4) / 0.6).clamp(0.0, 1.0),
-    )
+    let soft = |t: f32| {
+        let t = t.clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    };
+    (soft(1.0 - expanded / 0.54), soft((expanded - 0.36) / 0.64))
+}
+
+/// The size of the dock's row in glass `glass` long, for a dock `rest` long.
+/// The row is part of the glass: it spreads out and gathers in with it, and
+/// comes to rest when it does.
+pub fn row_scale(glass: f32, rest: f32) -> f32 {
+    (glass / rest.max(1.0)).clamp(0.7, 1.15)
 }
 
 pub fn can_morph(visible: bool, hidden_fraction: f32) -> bool {
@@ -117,23 +136,27 @@ mod tests {
         }
     }
     #[test]
-    fn the_size_lands_softly_after_the_fade() {
+    fn the_size_and_the_fade_land_together() {
         for opening in [true, false] {
-            let fade_ms = if opening { OPEN_MS } else { CLOSE_MS };
-            // The contents are in place when the fade ends, and the window
-            // is within a pixel of its size on a 1000 px morph.
-            let at_fade = clock(fade_ms, opening);
-            assert_eq!(at_fade.fade, 1.0);
-            assert!(!at_fade.done);
-            assert!((1.0 - at_fade.travel) * 1000.0 < 1.0);
             let mut last = 0.0;
-            for ms in 0..=250 {
-                let c = clock(ms as f32, opening);
+            for ms in 0..=(duration(opening) as u32 + 50) {
+                let c = clock(ms as f32, ms as f32, opening);
                 assert!(c.travel >= last && c.travel <= 1.0);
                 last = c.travel;
             }
-            assert_eq!(clock(duration(opening), opening), Clock::END);
+            assert_eq!(clock(duration(opening), duration(opening), opening), Clock::END);
         }
+    }
+    #[test]
+    fn a_morph_is_over_once_both_the_fade_and_the_size_are() {
+        // The height changed 100 ms in: the fade ends on time, the size later.
+        let at = |ms: f32| clock(ms, ms - 100.0, true);
+        assert_eq!(at(duration(true)).fade, 1.0);
+        assert!(!at(duration(true)).done);
+        assert!(at(duration(true)).travel < 1.0);
+        assert_eq!(at(duration(true) + 100.0), Clock::END);
+        // And a size already there waits for the fade.
+        assert!(!clock(100.0, duration(true), true).done);
     }
     #[test]
     fn only_a_mostly_revealed_dock_morphs() {
@@ -144,10 +167,20 @@ mod tests {
         assert!(can_morph(true, 0.0));
     }
     #[test]
-    fn contents_never_overlap() {
+    fn the_dock_comes_back_over_many_frames() {
+        // At 60 Hz, the coarsest usual screen.
+        let frames = (0..=20)
+            .map(|frame| 1.0 - clock(frame as f32 * 16.7, frame as f32 * 16.7, false).fade)
+            .filter(|&expanded| (0.01..0.99).contains(&fades(expanded).0))
+            .count();
+        assert!(frames >= 6, "{frames}");
+        assert_eq!(row_scale(900.0, 900.0), 1.0);
+    }
+    #[test]
+    fn contents_overlap_only_while_both_are_faint() {
         for i in 0..=100 {
             let (dock, launcher) = fades(i as f32 / 100.0);
-            assert!(dock == 0.0 || launcher == 0.0);
+            assert!(dock.min(launcher) < 0.1, "{dock} {launcher}");
         }
     }
     #[test]

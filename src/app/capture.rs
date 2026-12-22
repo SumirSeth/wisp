@@ -119,10 +119,17 @@ pub(super) fn fixed_morph() -> Option<f32> {
     Some(value.clamp(0.0, 1.0))
 }
 
-/// Typing while the launcher opens, to check the query survives the animation.
+/// Typing while the launcher opens, to check the query survives the animation:
+/// in its first frame, or WISP_CAPTURE_TYPE_MS into any scenario's.
 pub(super) fn type_during_morph(l: &mut Launcher) {
-    if active() && util::perf::hook("WISP_CAPTURE_SCENARIO").as_deref() == Some("typing") && l.editor.text() != "typed"
-    {
+    if !active() || l.editor.text() == "typed" {
+        return;
+    }
+    let due = match util::perf::hook("WISP_CAPTURE_TYPE_MS").and_then(|ms| ms.parse().ok()) {
+        Some(ms) => l.morph.as_ref().is_some_and(|m| m.start.elapsed().as_millis() >= ms),
+        None => util::perf::hook("WISP_CAPTURE_SCENARIO").as_deref() == Some("typing"),
+    };
+    if due {
         l.editor.insert("typed");
         l.update_results();
         eprintln!("during animation query={} morph=true", l.editor.text());
