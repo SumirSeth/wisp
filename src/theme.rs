@@ -115,6 +115,10 @@ fn text_contrast(percent: u32) -> f32 {
     MARGIN * (3.0 - percent.min(100) as f32 / 100.0)
 }
 
+/// The contrast the launcher's text keeps at any transparency, WCAG's for
+/// body text: unlike the dock's few marks, its results are there to be read.
+const LAUNCHER_CONTRAST: f32 = 4.5;
+
 /// Quieter text, such as the date, keeps about three quarters as much
 /// while the fill is fitted.
 const SUBTEXT_SHARE: f32 = 0.73;
@@ -287,12 +291,11 @@ impl BehindReader {
             };
             // Every read uses the same edge capture, before any fill work.
             let edge = request.edge.filter(|_| !obsolete()).and_then(|band| sampler.edge(band));
-            let by_size = request.rects.iter().flatten().count() > 1;
             for rect in request.rects.into_iter().flatten() {
                 if obsolete() {
                     break;
                 }
-                sampler.backdrop(rect, by_size, &mut colors);
+                sampler.backdrop(rect, &mut colors);
             }
 
             work = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -541,15 +544,18 @@ pub fn dock_glass_changed(glass: Option<(MaterialKey, Palette)>) {
     }
 }
 
-pub fn dock_palette(material: MaterialKey, behind: &Behind) -> Option<Palette> {
+pub fn dock_palette(material: MaterialKey) -> Option<Palette> {
     let (key, palette) = (*DOCK_GLASS.lock().unwrap_or_else(|e| e.into_inner()))?;
-    (key == material).then(|| {
-        if material.adaptive_glass() && contrast_mode() == "auto" {
-            palette.with_readable_fill(behind)
-        } else {
-            palette
-        }
-    })
+    (key == material).then_some(palette)
+}
+
+/// `glass` made solid enough for the launcher over `behind`.
+pub fn launcher_palette(glass: &Palette, material: MaterialKey, behind: &Behind) -> Palette {
+    if material.adaptive_glass() && contrast_mode() == "auto" {
+        glass.with_readable_fill(behind)
+    } else {
+        *glass
+    }
 }
 
 /// Posts `msg` to `hwnd` whenever the dock's glass changes.
@@ -702,21 +708,6 @@ impl Behind {
         total > 0 && matching * 2 >= total
     }
 
-    fn readable_share(&self, palette: &Palette, text: f32) -> bool {
-        let total: u64 = self.0.iter().map(|&(_, count)| count).sum();
-        let allowed = total - (total as f32 * Self::SHARE).ceil() as u64;
-        let mut unreadable = 0;
-        for &(rgb, count) in &self.0 {
-            if !readable(palette, rgba(rgb, 1.0), palette.background.a, text) {
-                unreadable += count;
-                if unreadable > allowed {
-                    return false;
-                }
-            }
-        }
-        true
-    }
-
     /// The least fill that suits `SHARE` of the backdrop, given the fill
     /// each color needs, and the color that decided it.
     fn floor(&self, need: impl Fn(u32) -> f32) -> (f32, Option<u32>) {
@@ -746,14 +737,40 @@ impl Palette {
     /// The most opacity fitting may add to the fill the slider gives.
     const MOST_ADDED: f32 = 0.35;
 
-    /// Keeps the dock's colors, raising only the fill opacity when needed.
+    /// Keeps the dock's colors, raising the fill's opacity as far as the
+    /// text needs. The quieter inks move toward the text where that leaves
+    /// them faint: a fill thick enough for them would hardly be glass.
     fn with_readable_fill(mut self, behind: &Behind) -> Self {
-        let text = text_contrast(transparency());
-        if self.background.a < 1.0 && !behind.readable_share(&self, text) {
-            let (floor, _) = behind.floor(|rgb| fill_floor(&self, rgba(rgb, 1.0), text, self.background.a));
-            self.background.a = self.background.a.max(floor);
+        if self.background.a >= 1.0 {
+            return self;
+        }
+        let text = Palette {
+            subtext: self.text,
+            ..self
+        };
+        let (floor, decided_by) =
+            behind.floor(|rgb| fill_floor(&text, rgba(rgb, 1.0), LAUNCHER_CONTRAST, self.background.a));
+        self.background.a = self.background.a.max(floor);
+        if let Some(rgb) = decided_by {
+            self.brighten_inks(rgb);
+            let surface = flatten(self.background, rgba(rgb, 1.0));
+            self.match_text = toward_text(self.match_text, self.text, surface, QUIET_INK_CONTRAST);
         }
         self
+    }
+
+    /// Moves the quieter inks toward the text color where they are faint
+    /// over `rgb`, as Apple's vibrant labels follow what is behind them.
+    fn brighten_inks(&mut self, rgb: u32) {
+        let surface = flatten(self.background, rgba(rgb, 1.0));
+        for ink in [
+            &mut self.subtext,
+            &mut self.placeholder,
+            &mut self.icon,
+            &mut self.indicator,
+        ] {
+            *ink = toward_text(*ink, self.text, surface, QUIET_INK_CONTRAST);
+        }
     }
 
     /// This palette with its fill thickened just enough that text stays
@@ -767,20 +784,9 @@ impl Palette {
             // layer, so a see-through setting stays see-through.
             palette.background.a = self.background.a.max(floor.min(self.background.a + Self::MOST_ADDED));
         }
-        // Where the capped fill still leaves the quieter inks faint, they move
-        // toward the text color, as Apple's vibrant labels follow what is
-        // behind them.
+        // The capped fill can still leave the quieter inks faint.
         if let Some(rgb) = decided_by {
-            let surface = flatten(palette.background, rgba(rgb, 1.0));
-            let quiet = QUIET_INK_CONTRAST;
-            for ink in [
-                &mut palette.subtext,
-                &mut palette.placeholder,
-                &mut palette.icon,
-                &mut palette.indicator,
-            ] {
-                *ink = toward_text(*ink, palette.text, surface, quiet);
-            }
+            palette.brighten_inks(rgb);
         }
         palette.edge = palette.edge_over(behind);
         palette
@@ -1042,33 +1048,23 @@ struct ScreenSampler {
 }
 
 impl ScreenSampler {
-    fn backdrop(&mut self, rect: RECT, by_size: bool, behind: &mut Behind) {
+    fn backdrop(&mut self, rect: RECT, behind: &mut Behind) {
         let (width, height) = (rect.right - rect.left, rect.bottom - rect.top);
         if width <= 0 || height <= 0 {
             return;
         }
         let cells = |length: i32| (length / 12).clamp(1, ScreenGrab::SIDE);
-        let (w, h, area) = if by_size {
-            (cells(width), cells(height), width as u64 * height as u64)
-        } else {
-            (48, 6, 48 * 6)
-        };
+        let (w, h, area) = (cells(width), cells(height), width as u64 * height as u64);
         let Some(grab) = ScreenGrab::prepare(&mut self.grab) else {
             return;
         };
         if !grab.read(rect, w, h) {
             return;
         }
-        let step = |c: u32| if c >= 0x80 { c & 0xF0 } else { c | 0x0F };
         self.pixels.clear();
         for row in 0..h {
             for x in 0..w {
-                let rgb = grab.pixel(x, row);
-                self.pixels.push(if by_size {
-                    rgb
-                } else {
-                    step(rgb >> 16) << 16 | step(rgb >> 8 & 0xFF) << 8 | step(rgb & 0xFF)
-                });
+                self.pixels.push(grab.pixel(x, row));
             }
         }
         behind.add_samples(&mut self.pixels, area);
@@ -2026,25 +2022,24 @@ mod tests {
     }
 
     #[test]
-    fn launcher_keeps_the_dock_palette_except_for_a_needed_fill_floor() {
+    fn launcher_wears_the_dock_glass_as_solid_as_its_text_needs() {
         let mut dock = Palette::new(true, true);
         dock.background.a = 0.15;
         dock.edge = Some(rgba(0xABCDEF, 0.2));
-        assert!(dock.with_readable_fill(&Behind::of([0x000000])) == dock);
+        let over_black = dock.with_readable_fill(&Behind::of([0x000000]));
+        assert_eq!((over_black.background, over_black.text), (dock.background, dock.text));
 
-        let bright = Behind::of([0xFFFFFF]);
-        let fitted = dock.with_readable_fill(&bright);
-        let floor = fitted.background.a;
-        let text = text_contrast(transparency());
-        assert!(floor > dock.background.a);
-        assert!(readable(&fitted, rgba(0xFFFFFF, 1.0), floor, text));
-        assert!(!readable(&fitted, rgba(0xFFFFFF, 1.0), floor - 0.0001, text));
-        assert!(
-            Palette {
-                background: dock.background,
-                ..fitted
-            } == dock
-        );
+        let white = rgba(0xFFFFFF, 1.0);
+        let fitted = dock.with_readable_fill(&Behind::of([0xFFFFFF]));
+        assert!(fitted.background.a > dock.background.a);
+        assert_eq!((fitted.text, fitted.edge), (dock.text, dock.edge));
+        let surface = flatten(fitted.background, white);
+        let on_it = |ink| contrast(luminance(flatten(ink, surface)), luminance(surface));
+        // No more than the text needs, so it still looks like glass.
+        assert!((LAUNCHER_CONTRAST..LAUNCHER_CONTRAST + 0.01).contains(&on_it(fitted.text)));
+        for ink in [fitted.subtext, fitted.placeholder, fitted.icon, fitted.match_text] {
+            assert!(on_it(ink) >= QUIET_INK_CONTRAST, "{}", on_it(ink));
+        }
     }
 
     #[test]

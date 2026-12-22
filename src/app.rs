@@ -90,9 +90,8 @@ const PREVIEW_TUCK: f32 = 12.0;
 const FOCUS_TIMER: usize = 7;
 /// Steps a fade between glasses.
 const GLASS_TIMER: usize = 8;
-/// Gives a finished morph time to stay at rest before reading beside it.
-const GLASS_READ_TIMER: usize = 9;
-const GLASS_SETTLE_MS: u32 = 120;
+const PLUGIN_QUERY_TIMER: usize = 9;
+const PLUGIN_OPEN_TIMER: usize = 10;
 const FOCUS_MS: u32 = 60;
 const TASKBAR_ATTEMPTS: u32 = 5;
 /// File results shown after apps, and for a query that starts with `?`.
@@ -840,8 +839,6 @@ impl FileQuery {
 const PLUGIN_EARLY: Duration = Duration::from_millis(100);
 /// Global plugins are asked once typing pauses for this long.
 const PLUGIN_STABLE_MS: u32 = 30;
-const PLUGIN_QUERY_TIMER: usize = 8;
-const PLUGIN_OPEN_TIMER: usize = 9;
 
 /// The launcher query plugins are answering.
 struct PluginQuery {
@@ -1547,19 +1544,21 @@ impl Launcher {
         self.invalidate();
     }
 
-    /// The dock's settled glass, or the glass fitted here with no dock.
+    /// The dock's settled glass, or the glass fitted here with no dock, as
+    /// solid as a list of small text needs over what is behind it.
     fn fitted_palette(&self) -> Palette {
         let Some(material) = self.material else {
             return self.base_palette;
         };
-        crate::theme::dock_palette(material, &self.behind).unwrap_or_else(|| {
+        let glass = crate::theme::dock_palette(material).unwrap_or_else(|| {
             crate::theme::fitted(
                 &self.base_palette,
                 &self.behind,
                 material,
                 !self.dark && self.palette.text.r > 0.5,
             )
-        })
+        });
+        crate::theme::launcher_palette(&glass, material, &self.behind)
     }
 
     fn step_glass(&mut self) {
@@ -1570,6 +1569,10 @@ impl Launcher {
             }
             return;
         };
+        if self.morph.is_some() {
+            // Its frames step the fade.
+            return;
+        }
         let (palette, done) = fade.now();
         self.palette = palette;
         if done {
@@ -1585,7 +1588,8 @@ impl Launcher {
     /// to the dock's glass once that changed.
     fn take_behind(&mut self) {
         let _span = util::perf::Span::new("launcher_fit");
-        if self.morph.is_some() {
+        // On the way back to the dock the glass follows the dock's.
+        if self.morph.as_ref().is_some_and(|morph| !morph.opening) {
             return;
         }
         if let Some(behind) = self.behind_reader.take() {
@@ -1595,7 +1599,11 @@ impl Launcher {
         if target == self.glass_fade.as_ref().map_or(self.palette, |fade| *fade.to()) {
             return;
         }
+        // One that has barely left the dock eases from the dock's glass anyway.
+        const BARELY: f32 = 0.35;
+        let leaving = self.morph.as_ref().is_some_and(|morph| morph.opacity() < BARELY);
         if self.visible
+            && !leaving
             && crate::theme::animations_enabled()
             && (self.glass_fade.is_some()
                 || unsafe { SetTimer(Some(self.hwnd), GLASS_TIMER, crate::theme::GlassFade::TICK_MS, None) } != 0)
@@ -1614,34 +1622,20 @@ impl Launcher {
         }
     }
 
-    fn pause_glass(&mut self) {
-        self.behind_reader.cancel();
+    fn stop_glass_fade(&mut self) {
         self.glass_fade = None;
         unsafe {
             let _ = KillTimer(Some(self.hwnd), GLASS_TIMER);
-            let _ = KillTimer(Some(self.hwnd), GLASS_READ_TIMER);
         }
     }
 
-    fn read_settled_glass(&mut self) {
-        unsafe {
-            let _ = KillTimer(Some(self.hwnd), GLASS_READ_TIMER);
-        }
-        if self.morph.is_some() || !self.visible {
-            return;
-        }
-        let Some(material) = self.material else { return };
-        if crate::theme::contrast_mode() != "auto" || !material.adaptive_glass() {
-            self.take_behind();
-            return;
-        }
-        let rect = self.launcher_rect();
-        let monitor = unsafe { MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST) };
-        if let Some(info) = dock::monitor_info(monitor) {
-            let ring = dock::strip_ring(rect, info.rcMonitor, self.dpi);
-            self.behind_reader.read_all(ring, None, self.hwnd, WM_LAUNCHER_BEHIND);
-        } else {
-            self.take_behind();
+    /// Reads what the launcher may cover before it does, at its full height:
+    /// one glass then suits it however far the results make it grow.
+    fn read_behind(&mut self) {
+        if crate::theme::contrast_mode() == "auto" && self.material.is_some_and(|material| material.adaptive_glass()) {
+            let full = layout::LIST_TOP + self.list_rows() as f32 * layout::ROW_H + layout::LIST_PAD;
+            let rect = self.rect_of_height(full.max(self.window_h()));
+            self.behind_reader.read(rect, self.hwnd, WM_LAUNCHER_BEHIND);
         }
     }
 
@@ -1758,6 +1752,7 @@ impl Launcher {
         if self.morph.is_none() {
             self.outline = None;
         }
+        let reopened = self.morph.is_some();
         // Holds the target while the results settle; `begin_morph` starts it.
         self.morph = from.map(|rect| Morph::new(rect, rect, true, opacity));
         if !self.visible {
@@ -1773,12 +1768,13 @@ impl Launcher {
         }
         self.last_mouse = cursor_pos();
         self.wheel = Wheel::default();
-        // Read what the launcher will cover while it is not there yet.
-        if !self.visible && !should_morph {
-            self.take_behind();
-            if crate::theme::contrast_mode() == "auto" {
-                self.behind_reader
-                    .read(self.launcher_rect(), self.hwnd, WM_LAUNCHER_BEHIND);
+        if !self.visible {
+            if !should_morph || reopened {
+                self.take_behind();
+            }
+            // One that is still closing covers what there is to read.
+            if !reopened {
+                self.read_behind();
             }
         }
         self.visible = true;
@@ -1825,7 +1821,7 @@ impl Launcher {
         self.trim_file_icons();
         self.clear_plugin_query();
         self.visible = false;
-        self.pause_glass();
+        self.stop_glass_fade();
         // Ready by the next open.
         preview::look_for_previewer();
         if let Some(open) = &mut self.surface {
@@ -2081,8 +2077,12 @@ impl Launcher {
     }
 
     fn launcher_rect(&self) -> RECT {
+        self.rect_of_height(self.window_h())
+    }
+
+    fn rect_of_height(&self, height: f32) -> RECT {
         let width = self.px(self.launcher_width);
-        let height = self.px(self.window_h());
+        let height = self.px(height);
         let top = if self.bottom() {
             self.position.1 - height
         } else {
@@ -2173,7 +2173,6 @@ impl Launcher {
     }
 
     fn begin_morph(&mut self, from: RECT, to: RECT, opening: bool, from_opacity: f32) {
-        self.pause_glass();
         util::perf::event("morph_begin");
         // The live blur stays on while the window grows or shrinks: plain
         // composition blur keeps up with the resize, so the surface looks the
@@ -2201,11 +2200,6 @@ impl Launcher {
                 && let Some(dock) = &mut self.dock
             {
                 dock.surface_rect(rect, true);
-            }
-            if self.visible || !self.animations_enabled {
-                unsafe {
-                    SetTimer(Some(self.hwnd), GLASS_READ_TIMER, GLASS_SETTLE_MS, None);
-                }
             }
         } else {
             self.outline = None;
@@ -2236,8 +2230,11 @@ impl Launcher {
         let clock = morph.clock(at, self.animations_enabled);
         let opacity = morph.opacity();
         morph.progress = clock.fade;
-        // The open launcher changing size has nothing to fade.
-        let faded = morph.opacity() != opacity;
+        // The open launcher changing size has nothing to fade but its glass.
+        let faded = morph.opacity() != opacity || self.glass_fade.is_some();
+        if let Some(fade) = &self.glass_fade {
+            self.palette = fade.now().0;
+        }
         let rect = crate::morph::bounds(morph.from, morph.to, clock.travel);
         // Near the end the size moves less than a pixel a frame: such a frame
         // needs no resize, and once the fade is done no drawing either.
@@ -4100,6 +4097,13 @@ impl Launcher {
                     (rect.right - rect.left) as f32 / scale,
                     dock_height,
                 );
+                // The row rises from its edge as it fades in, and sinks as it goes.
+                let sunk = crate::morph::sunk(dock_opacity);
+                let (x, y) = match edge {
+                    dock::logic::Edge::Bottom => (x, y + sunk),
+                    dock::logic::Edge::Left => (x - sunk, y),
+                    dock::logic::Edge::Right => (x + sunk, y),
+                };
                 unsafe {
                     rt.SetTransform(&windows_numerics::Matrix3x2::translation(x, y));
                 }
@@ -5498,9 +5502,6 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
         WM_TIMER if wparam.0 == SURFACE_TIMER => {
             with_launcher(Launcher::surface_tick);
         }
-        WM_TIMER if wparam.0 == GLASS_READ_TIMER => {
-            with_launcher_or_requeue(hwnd, msg, wparam, lparam, Launcher::read_settled_glass);
-        }
         WM_TIMER if wparam.0 == GLASS_TIMER => {
             with_launcher(Launcher::step_glass);
         }
@@ -5738,6 +5739,29 @@ mod tests {
     use crate::render::layout;
     use crate::search::{Action, Kind, ResultItem};
     use windows::Win32::Foundation::RECT;
+
+    #[test]
+    fn no_two_features_share_a_timer() {
+        use super::*;
+        // They run on one window: the first to claim an id takes every tick.
+        let mut ids = [
+            CARET_TIMER,
+            SURFACE_TIMER,
+            PEEK_TIMER,
+            TASKBAR_TIMER,
+            update_notice::TIMER,
+            PREVIEW_TIMER,
+            FOCUS_TIMER,
+            GLASS_TIMER,
+            PLUGIN_QUERY_TIMER,
+            PLUGIN_OPEN_TIMER,
+        ];
+        ids.sort_unstable();
+        assert!(ids.windows(2).all(|pair| pair[0] != pair[1]), "{ids:?}");
+        for id in ids {
+            assert!(!Dock::owns_message(WM_TIMER, WPARAM(id)), "{id}");
+        }
+    }
 
     #[test]
     fn a_bang_beats_the_window_prefix() {

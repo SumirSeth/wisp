@@ -3,14 +3,14 @@ use windows::Win32::Foundation::RECT;
 
 use crate::dock::logic::Edge;
 
-/// How long the dock and launcher contents take to cross-fade and the
-/// window to travel. The size runs a little longer than the fade on a steep
+/// How long the dock and launcher contents take to fade past each other and
+/// the window to travel. The size runs a little longer than the fade on a steep
 /// ease-out: most of the way at once, then a soft landing. Its last frames
 /// move less than a pixel, so they cost no resize and, once the fade is
 /// done, no drawing either.
 fn timings(opening: bool) -> (std::time::Duration, std::time::Duration) {
-    use crate::motion::{BASE, QUICK, TRAVEL};
-    if opening { (BASE, TRAVEL) } else { (QUICK, BASE) }
+    use crate::motion::{BASE, TRAVEL};
+    (BASE, if opening { TRAVEL } else { BASE })
 }
 
 /// Where a morph is.
@@ -45,23 +45,29 @@ pub fn clock(faded_ms: f32, travelled_ms: f32, opening: bool) -> Clock {
     let fade_t = faded_ms / (fade.as_secs_f32() * 1000.0);
     let travel_t = travelled_ms / (travel.as_secs_f32() * 1000.0);
     Clock {
-        // Close fades out; open fades in.
-        fade: if opening {
-            Curve::Enter.ease(fade_t)
-        } else {
-            Curve::Exit.ease(fade_t)
-        },
+        // One set of contents goes, then the other comes, within this one
+        // fade. It eases out gently: on a steeper curve the dock's part would
+        // pass in a frame or two, a blink. The first to go gets a third of
+        // the time, and the one to stay the rest, landing softly.
+        fade: 1.0 - (1.0 - fade_t.clamp(0.0, 1.0)).powi(2),
         // The window always lands, both ways, on the settling curve.
         travel: Curve::Enter.ease(travel_t),
         done: travel_t >= 1.0 && fade_t >= 1.0,
     }
 }
 
+/// The dock's and the launcher's opacity. Never both at once: text over text
+/// reads as noise.
 pub fn fades(expanded: f32) -> (f32, f32) {
     (
-        (1.0 - expanded / 0.38).clamp(0.0, 1.0),
-        ((expanded - 0.4) / 0.6).clamp(0.0, 1.0),
+        (1.0 - expanded / 0.45).clamp(0.0, 1.0),
+        ((expanded - 0.45) / 0.55).clamp(0.0, 1.0),
     )
+}
+
+/// How far, in DIPs, the dock's row sits towards its edge at `opacity`.
+pub fn sunk(opacity: f32) -> f32 {
+    8.0 * (1.0 - opacity).powi(2)
 }
 
 pub fn can_morph(visible: bool, hidden_fraction: f32) -> bool {
@@ -127,12 +133,12 @@ mod tests {
         }
     }
     #[test]
-    fn the_fade_finishes_first_and_the_size_lands_softly() {
+    fn the_fade_is_over_by_the_time_the_size_lands() {
         for opening in [true, false] {
             let fade_ms = timings(opening).0.as_secs_f32() * 1000.0;
             let at_fade = clock(fade_ms, fade_ms, opening);
             assert_eq!(at_fade.fade, 1.0);
-            assert!(!at_fade.done);
+            assert!(fade_ms <= duration(opening));
             let mut last = 0.0;
             for ms in 0..=(duration(opening) as u32 + 50) {
                 let c = clock(ms as f32, ms as f32, opening);
@@ -162,6 +168,16 @@ mod tests {
         assert!(!can_morph(true, 0.5));
         assert!(can_morph(true, 0.4));
         assert!(can_morph(true, 0.0));
+    }
+    #[test]
+    fn the_dock_comes_back_over_many_frames() {
+        // At 60 Hz, the coarsest usual screen.
+        let frames = (0..=20)
+            .map(|frame| 1.0 - clock(frame as f32 * 16.7, frame as f32 * 16.7, false).fade)
+            .filter(|&expanded| (0.01..0.99).contains(&fades(expanded).0))
+            .count();
+        assert!(frames >= 5, "{frames}");
+        assert_eq!(sunk(1.0), 0.0);
     }
     #[test]
     fn contents_never_overlap() {
