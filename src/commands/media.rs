@@ -275,6 +275,10 @@ fn app_name(id: &str) -> String {
     {
         return browser.to_string();
     }
+    // Many Store apps call their entry just "App"; the package has the name.
+    let id = id
+        .strip_suffix("!App")
+        .map_or(id, |package| package.split('_').next().unwrap_or(package));
     let base = id.rsplit(['!', '\\']).next().unwrap_or(id);
     let base = base
         .strip_suffix(".exe")
@@ -295,7 +299,11 @@ fn web_app(id: &str) -> Option<String> {
         return None;
     }
     let name = package.split('_').next()?;
-    let host = name.rsplit_once('-').map_or(name, |(host, _)| host);
+    // Only a web app's package ends in a hash of its address.
+    let (host, hash) = name.rsplit_once('-')?;
+    if hash.len() != 8 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
     let mut labels: Vec<&str> = host.split('.').collect();
     if labels.len() < 2 {
         return None;
@@ -322,6 +330,7 @@ mod tests {
         assert_eq!(app_name(r"C:\Apps\helium.exe"), "helium");
         assert_eq!(app_name("open.spotify.com-D55111A4_nwqr74yvdh6rj!App"), "Spotify");
         assert_eq!(app_name("www.netflix.com-AB12CD34_abcdefghijk01!App"), "Netflix");
+        assert_eq!(app_name("AppleInc.AppleMusicWin_nzyj5cx40ttqa!App"), "AppleMusicWin");
         assert_eq!(app_name("Helium.ZGMTV6DRHIA4UHG6MSLPBAMRT4"), "Helium");
     }
 }

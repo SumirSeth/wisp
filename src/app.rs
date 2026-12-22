@@ -1009,7 +1009,7 @@ impl Launcher {
         }
         self.win_key_hook = None;
         self.sync_win_key(false);
-        true
+        self.win_key_hook.is_some() || !(self.config.win_key || self.config.win_number_keys)
     }
 
     fn reload_config_if_changed(&mut self) {
