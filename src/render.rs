@@ -293,7 +293,7 @@ pub struct Frame<'a> {
     pub selected: usize,
     /// How far the highlight is from the selected row's place, in DIPs.
     pub highlight: f32,
-    /// How far the rows are from their places, in DIPs. Headers stay put.
+    /// How far the rows are from their places, in DIPs.
     pub rows_shift: f32,
     pub scroll: usize,
     pub rows: usize,
@@ -1140,10 +1140,12 @@ unsafe fn draw_frame(
                 rt.FillRoundedRectangle(&rounded(rect(PAD + 3.0, mid - 8.0, PAD + 6.0, mid + 8.0), 1.5), accent);
             }
 
-            let place = |row: usize| row_top(row, &f.sections, window_h, f.bottom);
-            for row in (0..f.rows).filter(|&row| header_at(&f.sections, row, f.bottom)) {
-                let top = place(row);
-                // The section's title, as quiet as a hint, over its first row.
+            // A list on the move goes as one, beneath the title at its top.
+            let shifted = f.rows_shift != 0.0;
+            let place = |row: usize| row_top(row, &f.sections, window_h, f.bottom) + f.rows_shift;
+            let highest = if f.bottom { f.rows - 1 } else { 0 };
+            let title = |row: usize, top: f32| {
+                // As quiet as a hint, over its section's first row.
                 brush.SetColor(&p.subtext);
                 draw_text(
                     rt,
@@ -1152,33 +1154,35 @@ unsafe fn draw_frame(
                     rect(ICON_X, top - HEADER_H + 6.0, width - PAD, top),
                     brush,
                 );
+            };
+            if header_at(&f.sections, highest, f.bottom) {
+                title(highest, place(highest) - f.rows_shift);
+            }
+            if shifted {
+                let [a, b] = [0, f.rows - 1].map(|row| place(row) - f.rows_shift);
+                rt.PushAxisAlignedClip(
+                    &rect(0.0, a.min(b), width, a.max(b) + ROW_H),
+                    D2D1_ANTIALIAS_MODE_ALIASED,
+                );
+            }
+            for row in (0..f.rows).filter(|&row| row != highest && header_at(&f.sections, row, f.bottom)) {
+                title(row, place(row));
             }
 
-            let shifted = f.rows_shift != 0.0;
             for slot in if shifted { 0..f.rows + 2 } else { 1..f.rows + 1 } {
                 // `row` is the visible row this is, or the one it is next to.
                 let row = slot.saturating_sub(1).min(f.rows - 1);
-                let beside = slot as f32 - 1.0 - row as f32;
                 let Some(index) = (f.scroll + slot).checked_sub(1) else {
                     continue;
                 };
                 let Some(item) = f.results.get(index) else { break };
-                if beside != 0.0 && f.sections[row] != 0 && item.kind.section() != f.sections[row] {
-                    continue;
-                }
-                let along = if f.bottom { -ROW_H } else { ROW_H };
-                let top = place(row) + beside * along + f.rows_shift;
-                if shifted {
-                    // A section's rows pass beneath its header, not over it.
-                    let same = |&other: &usize| f.sections[other] == f.sections[row];
-                    let first = (0..=row).rev().take_while(same).last().unwrap_or(row);
-                    let last = (row..f.rows).take_while(same).last().unwrap_or(row);
-                    let (a, b) = (place(first), place(last));
-                    rt.PushAxisAlignedClip(
-                        &rect(0.0, a.min(b), width, a.max(b) + ROW_H),
-                        D2D1_ANTIALIAS_MODE_ALIASED,
-                    );
-                }
+                let step = if f.sections[row] != 0 && item.kind.section() != f.sections[row] {
+                    ROW_H + HEADER_H
+                } else {
+                    ROW_H
+                };
+                let beside = slot as f32 - 1.0 - row as f32;
+                let top = place(row) + beside * if f.bottom { -step } else { step };
                 let mid = top + ROW_H / 2.0;
                 let selected = index == f.selected;
 
@@ -1342,9 +1346,9 @@ unsafe fn draw_frame(
                         brush,
                     );
                 }
-                if shifted {
-                    rt.PopAxisAlignedClip();
-                }
+            }
+            if shifted {
+                rt.PopAxisAlignedClip();
             }
 
             if f.results.len() > f.rows {
