@@ -267,20 +267,28 @@ impl ResultItem {
         actions
     }
 
-    /// Pinning is offered only for apps, including apps without an exe path.
+    /// IDs and files the dock can pin from the launcher's actions.
+    pub fn dock_pin_target(&self) -> Option<(&str, Option<&str>)> {
+        match &self.action {
+            Action::Launch { id, path, .. } => Some((id, path.as_deref())),
+            Action::Open(path) if self.kind == Kind::File && crate::launch::has_extension(path, "lnk") => {
+                Some((path, Some(path)))
+            }
+            _ => None,
+        }
+    }
+
     pub fn dock_action(&self, pinned: bool) -> Option<ResultItem> {
-        let Action::Launch { id, path, .. } = &self.action else {
-            return None;
-        };
+        let (id, path) = self.dock_pin_target()?;
         Some(
             ResultItem::new(
                 Kind::App,
                 if pinned { "Unpin from dock" } else { "Pin to dock" },
                 self.title.clone(),
                 Action::DockPin {
-                    id: id.clone(),
+                    id: id.into(),
                     name: self.title.clone(),
-                    path: path.clone(),
+                    path: path.map(str::to_owned),
                     pinned: !pinned,
                 },
             )
@@ -944,6 +952,7 @@ mod tests {
 
     fn app(name: &str) -> AppEntry {
         AppEntry {
+            shortcut: None,
             location: None,
             aliases: Vec::new(),
             name: name.into(),
@@ -1382,6 +1391,22 @@ mod dock_action_tests {
             ResultItem::new(Kind::File, "File", "", Action::Open("file".into()))
                 .dock_action(false)
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn shortcut_file_results_pin_the_actual_link() {
+        let path = r"C:\Work\XYplorer.lnk";
+        let shortcut = ResultItem::new(Kind::File, "XYplorer", "", Action::Open(path.into()));
+        assert_eq!(shortcut.dock_pin_target(), Some((path, Some(path))));
+        assert_eq!(
+            shortcut.dock_action(false).unwrap().action,
+            Action::DockPin {
+                id: path.into(),
+                name: "XYplorer".into(),
+                path: Some(path.into()),
+                pinned: true,
+            }
         );
     }
 }

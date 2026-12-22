@@ -2504,7 +2504,14 @@ fn normalize(path: &str) -> String {
 /// Paths must match completely: unrelated programs often share a filename.
 pub fn match_app<'a>(apps: &'a [AppEntry], exe: &str, aumid: Option<&str>) -> Option<&'a AppEntry> {
     if let Some(id) = aumid.filter(|s| !s.is_empty())
-        && let Some(app) = apps.iter().find(|app| app.id.eq_ignore_ascii_case(id))
+        && let Some(app) = apps.iter().find(|app| {
+            app.id.eq_ignore_ascii_case(id)
+                || app
+                    .shortcut
+                    .as_ref()
+                    .and_then(|link| link.app_id.as_deref())
+                    .is_some_and(|app_id| app_id.eq_ignore_ascii_case(id))
+        })
     {
         return Some(app);
     }
@@ -2520,7 +2527,17 @@ pub fn match_app<'a>(apps: &'a [AppEntry], exe: &str, aumid: Option<&str>) -> Op
     let family = package_family(exe).filter(|_| aumid.is_none_or(str::is_empty));
     let exe = normalize(exe);
     apps.iter()
-        .find(|app| app.path.as_deref().is_some_and(|path| normalize(path) == exe) || normalize(&app.id) == exe)
+        .find(|app| {
+            app.path.as_deref().is_some_and(|path| normalize(path) == exe)
+                || normalize(&app.id) == exe
+                // Without a distinct AppID, shortcuts to the same exe share the first slot.
+                || app.shortcut.as_ref().is_some_and(|link| {
+                    (aumid.is_none_or(str::is_empty) || link.app_id.is_none())
+                        && link.target.as_deref().is_some_and(|target| {
+                            package_family(target).is_none() && normalize(target) == exe
+                        })
+                })
+        })
         // A Store app's exe cannot be started by path, so without an ID fall
         // back to its package's app.
         .or_else(|| package_app(apps, &family?))
@@ -2544,7 +2561,7 @@ pub fn package_app<'a>(apps: &'a [AppEntry], family: &str) -> Option<&'a AppEntr
 pub fn migrate_packaged_pins(pins: &mut Vec<AppEntry>, apps: &[AppEntry]) -> bool {
     let mut changed = false;
     for pin in pins.iter_mut() {
-        if pin.id.contains('!') {
+        if pin.id.contains('!') || pin.shortcut_file().is_some() {
             continue;
         }
         let folder = pin.path.as_deref().unwrap_or(&pin.id);
@@ -4098,6 +4115,7 @@ mod tests {
     fn matches_full_paths_and_store_ids() {
         let apps = vec![
             AppEntry {
+                shortcut: None,
                 location: None,
                 aliases: Vec::new(),
                 id: "{folder}\\a.exe".into(),
@@ -4105,6 +4123,7 @@ mod tests {
                 name: "A".into(),
             },
             AppEntry {
+                shortcut: None,
                 location: None,
                 aliases: Vec::new(),
                 id: "Package!App".into(),
@@ -4123,6 +4142,40 @@ mod tests {
         assert!(match_app(&apps, "", None).is_none());
     }
     #[test]
+    fn shortcut_pins_group_windows_by_app_id_or_first_matching_target() {
+        let exe = r"C:\Apps\XYplorer.exe";
+        let work = r"C:\Pins\Work.lnk";
+        let home = r"C:\Pins\Home.lnk";
+        let store = "Package_123!App";
+        let link = |id: &str, target: Option<&str>, app_id: Option<&str>| AppEntry {
+            id: id.into(),
+            name: id.into(),
+            path: Some(id.into()),
+            aliases: Vec::new(),
+            location: None,
+            shortcut: Some(crate::launch::ShortcutIdentity {
+                target: target.map(str::to_owned),
+                app_id: app_id.map(str::to_owned),
+            }),
+        };
+        let mut pins = [
+            link(work, Some(exe), None),
+            link(home, Some(exe), None),
+            link(r"C:\Pins\Store.lnk", None, Some(store)),
+        ];
+        assert_eq!(match_app(&pins, exe, None).unwrap().id, work);
+        pins.swap(0, 1);
+        assert_eq!(match_app(&pins, exe, None).unwrap().id, home);
+        pins[1].shortcut.as_mut().unwrap().app_id = Some("XYplorer.Work".into());
+        assert_eq!(match_app(&pins, exe, Some("XYplorer.Work")).unwrap().id, work);
+        assert_eq!(match_app(&pins, exe, Some("XYplorer.Other")).unwrap().id, home);
+        assert!(match_app(&pins, r"D:\Other\XYplorer.exe", None).is_none());
+        let frame = r"C:\Windows\ApplicationFrameHost.exe";
+        assert_eq!(match_app(&pins, frame, Some(store)).unwrap().id, r"C:\Pins\Store.lnk");
+        assert!(match_app(&pins, frame, Some("Package_123!Other")).is_none());
+    }
+
+    #[test]
     fn matches_store_apps_by_package_folder() {
         let terminal = r"C:\Program Files\WindowsApps\Microsoft.WindowsTerminal_1.24.12741.0_x64__8wekyb3d8bbwe\WindowsTerminal.exe";
         assert_eq!(
@@ -4133,6 +4186,7 @@ mod tests {
         assert_eq!(package_family(r"C:\Program Files\WindowsApps\NoPublisher\a.exe"), None);
         let apps = vec![
             AppEntry {
+                shortcut: None,
                 location: None,
                 aliases: Vec::new(),
                 id: r"{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\cmd.exe".into(),
@@ -4140,6 +4194,7 @@ mod tests {
                 name: "Command Prompt".into(),
             },
             AppEntry {
+                shortcut: None,
                 location: None,
                 aliases: Vec::new(),
                 id: "Microsoft.WindowsTerminal_8wekyb3d8bbwe!App".into(),
@@ -4155,6 +4210,7 @@ mod tests {
     #[test]
     fn a_package_with_several_apps_matches_only_by_id() {
         let python = |app: &str| AppEntry {
+            shortcut: None,
             location: None,
             aliases: Vec::new(),
             id: format!("PythonSoftwareFoundation.Python.3.13_qbz5n2kfra8p0!{app}"),
@@ -4174,6 +4230,7 @@ mod tests {
     fn an_aumid_pin_keeps_its_hidden_app_identity() {
         let path = r"C:\Program Files\WindowsApps\Package_1.0_x64__publisher\app.exe";
         let mut pins = vec![AppEntry {
+            shortcut: None,
             location: None,
             aliases: Vec::new(),
             id: "Package_publisher!Hidden".into(),
@@ -4181,6 +4238,7 @@ mod tests {
             name: "Hidden app".into(),
         }];
         let apps = vec![AppEntry {
+            shortcut: None,
             location: None,
             aliases: Vec::new(),
             id: "Package_publisher!Visible".into(),
@@ -4196,6 +4254,7 @@ mod tests {
     fn old_pins_into_a_package_folder_move_to_the_app_id() {
         let terminal = r"C:\Program Files\WindowsApps\Microsoft.WindowsTerminal_1.24.12741.0_x64__8wekyb3d8bbwe\WindowsTerminal.exe";
         let notepad = AppEntry {
+            shortcut: None,
             location: None,
             aliases: Vec::new(),
             id: r"C:\Windows\notepad.exe".into(),
@@ -4203,6 +4262,7 @@ mod tests {
             name: "Notepad".into(),
         };
         let apps = vec![AppEntry {
+            shortcut: None,
             location: None,
             aliases: Vec::new(),
             id: "Microsoft.WindowsTerminal_8wekyb3d8bbwe!App".into(),
@@ -4210,6 +4270,7 @@ mod tests {
             name: "Terminal".into(),
         }];
         let old = AppEntry {
+            shortcut: None,
             location: None,
             aliases: Vec::new(),
             id: terminal.into(),

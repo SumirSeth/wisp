@@ -24,6 +24,7 @@ fn app(name: &str, path: &str) -> AppEntry {
         aliases,
         id: format!("apps:{name}"),
         path: Some(path.into()),
+        shortcut: None,
         location: None,
     }
 }
@@ -47,6 +48,7 @@ fn store(name: &str, family: &str) -> AppEntry {
         aliases,
         id,
         path: None,
+        shortcut: None,
         location: Some(format!(r"C:\Program Files\WindowsApps\{package}")),
     }
 }

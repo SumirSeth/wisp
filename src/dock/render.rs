@@ -92,6 +92,7 @@ impl AppIds {
 fn plugin_app_id_cache_has_a_capacity_limit() {
     let mut ids = AppIds::default();
     let apps = [crate::indexer::AppEntry {
+        shortcut: None,
         name: "Example".into(),
         aliases: Vec::new(),
         id: "Example.App".into(),

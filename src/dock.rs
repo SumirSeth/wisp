@@ -105,6 +105,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     TRACKMOUSEEVENT, TrackMouseEvent, VK_ESCAPE, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON, VK_SHIFT,
 };
 use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow};
+use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{Error, GUID, Result, w};
 
@@ -399,7 +400,10 @@ impl Launch {
             admin,
             owner,
         } = self;
-        let result = if known {
+        let shortcut = app.shortcut_file();
+        let result = if let Some(file) = shortcut {
+            crate::launch::shortcut(file, admin)
+        } else if known {
             crate::launch::app(&app.id, app.path.as_deref(), admin)
         } else if let Some(path) = &app.path {
             if admin {
@@ -414,11 +418,15 @@ impl Launch {
             && !crate::launch::is_cancelled(&error)
         {
             eprintln!("Dock launch: {error}");
-            if admin {
+            if admin || shortcut.is_some() {
                 // Some apps, such as most Store apps, cannot run elevated.
                 crate::tray::notify(
                     owner,
-                    &format!("Could not run {} as administrator", app.name),
+                    &if admin {
+                        format!("Could not run {} as administrator", app.name)
+                    } else {
+                        format!("Could not open {}", app.name)
+                    },
                     &error.message(),
                     true,
                 );
@@ -471,6 +479,7 @@ fn pins_key(pins: &[AppEntry]) -> u64 {
     for pin in pins {
         pin.id.hash(&mut hasher);
         pin.path.hash(&mut hasher);
+        pin.shortcut.hash(&mut hasher);
     }
     hasher.finish()
 }
@@ -1376,6 +1385,7 @@ impl Dock {
             }
         };
         init_shell_hook_message();
+        unsafe { DragAcceptFiles(hwnd, true) };
         let shell_hook = unsafe { RegisterShellHookWindow(hwnd) }.as_bool();
         state.borrow_mut().hwnd = hwnd;
         let mut dock = Self {
@@ -2031,6 +2041,7 @@ impl Dock {
             s.pinned = pins;
             s.migrate_pins();
             s.update_pins();
+            s.refresh();
         });
     }
 
@@ -2310,6 +2321,7 @@ impl Drop for Dock {
             s.hide_windows();
         }
         unsafe {
+            DragAcceptFiles(self.hwnd, false);
             if self.shell_hook {
                 let _ = DeregisterShellHookWindow(self.hwnd);
             }
@@ -3088,9 +3100,7 @@ impl State {
                 .filter(|item| !item.windows.is_empty())
                 .collect();
             self.items = logic::pinned_first(
-                self.pinned
-                    .iter()
-                    .map(|pin| Item::new(bare_app(pin.id.clone(), pin.name.clone(), pin.path.clone()), false)),
+                self.pinned.iter().map(|pin| Item::new(pin.clone(), false)),
                 running,
                 |a, b| a.key == b.key,
             );
@@ -4199,8 +4209,9 @@ impl State {
                 } else {
                     artwork::Source::ShellPath(
                         item.app
-                            .path
-                            .clone()
+                            .shortcut_file()
+                            .map(str::to_owned)
+                            .or_else(|| item.app.path.clone())
                             .unwrap_or_else(|| format!("shell:AppsFolder\\{}", item.app.id)),
                     )
                 };
@@ -5133,12 +5144,17 @@ impl State {
         let item = self.item_at(index)?;
         let id = item.app.id.clone();
         // A pin made before the index knew the app may lack the file the index has.
-        let path = item.app.path.clone().or_else(|| {
-            self.apps
-                .iter()
-                .find(|known| known.id.eq_ignore_ascii_case(&id))
-                .and_then(|known| known.path.clone())
-        });
+        let path = item
+            .app
+            .shortcut_file()
+            .map(str::to_owned)
+            .or_else(|| item.app.path.clone())
+            .or_else(|| {
+                self.apps
+                    .iter()
+                    .find(|known| known.id.eq_ignore_ascii_case(&id))
+                    .and_then(|known| known.path.clone())
+            });
         Some((id, path, item.windows.iter().map(|window| window.hwnd).collect()))
     }
 
@@ -5619,7 +5635,38 @@ impl State {
         self.save_pins();
     }
 
+    fn pin_files(&mut self, files: Vec<String>) {
+        if !self.visible || !self.revealed || self.suspended || self.locked {
+            return;
+        }
+        self.finish_press(false);
+        let before = self.pinned.len();
+        for file in files {
+            let Some(mut pin) = pins::Pin::from_file(file) else {
+                continue;
+            };
+            if crate::launch::shortcut_file(&pin.id, pin.path.as_deref()).is_none()
+                && let Some(app) = logic::match_app(&self.apps, &pin.id, None)
+            {
+                pin.id.clone_from(&app.id);
+                pin.name.clone_from(&app.name);
+                pin.path.clone_from(&app.path);
+            }
+            if !self.pinned.iter().any(|app| pin.matches(&app.id, app.path.as_deref())) {
+                self.pinned.push(bare_app(pin.id, pin.name, pin.path));
+            }
+        }
+        if self.pinned.len() != before {
+            logic::migrate_packaged_pins(&mut self.pinned, &self.apps);
+            self.save_pins();
+            self.refresh();
+        }
+    }
+
     fn save_pins(&mut self) {
+        for app in &mut self.pinned {
+            read_pin_shortcut(app);
+        }
         let pins: Vec<_> = self
             .pinned
             .iter()
@@ -5643,14 +5690,45 @@ fn load_pins() -> Vec<AppEntry> {
     }
     pins::load(&crate::util::data_dir().join("dock-pins.toml"))
         .into_iter()
-        .map(|pin| bare_app(pin.id, pin.name, pin.path))
+        .map(|pin| {
+            let mut app = bare_app(pin.id, pin.name, pin.path);
+            read_pin_shortcut(&mut app);
+            app
+        })
         .collect()
+}
+
+fn read_pin_shortcut(app: &mut AppEntry) {
+    if app.shortcut.is_none()
+        && let Some(file) = app.shortcut_file()
+    {
+        app.shortcut = Some(crate::launch::shortcut_identity(file));
+    }
+}
+
+/// Takes ownership of the shell's drop handle, including when the dock is hidden.
+fn dropped_files(wp: WPARAM) -> Vec<String> {
+    let drop = HDROP(wp.0 as _);
+    unsafe {
+        let count = DragQueryFileW(drop, u32::MAX, None);
+        let files = (0..count)
+            .filter_map(|i| {
+                let len = DragQueryFileW(drop, i, None);
+                let mut path = vec![0; len as usize + 1];
+                (len != 0 && DragQueryFileW(drop, i, Some(&mut path)) == len)
+                    .then(|| String::from_utf16_lossy(&path[..len as usize]))
+            })
+            .collect();
+        DragFinish(drop);
+        files
+    }
 }
 
 /// An app the dock knows only by its ID, name and file: a pin, or a running
 /// program the index doesn't list.
 fn bare_app(id: String, name: String, path: Option<String>) -> AppEntry {
     AppEntry {
+        shortcut: None,
         location: None,
         aliases: Vec::new(),
         id,
@@ -6176,6 +6254,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             return LRESULT(1);
         }
         let pointer = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const StateCell;
+        if msg == WM_DROPFILES {
+            let files = dropped_files(wp);
+            if let Some(cell) = pointer.as_ref() {
+                cell.run(None, move |s| s.pin_files(files));
+                cell.drain();
+            }
+            return LRESULT(0);
+        }
         if let Some(cell) = pointer.as_ref() {
             if cell.try_borrow_mut().is_err() {
                 cell.defer_message(hwnd, msg, wp, lp);
@@ -7186,6 +7272,7 @@ mod tests {
         let app = super::AppEntry {
             id: "system:uac".into(),
             name: String::new(),
+            shortcut: None,
             location: None,
             aliases: Vec::new(),
             path: None,
