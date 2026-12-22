@@ -40,7 +40,9 @@ impl State {
         }
         self.slide_from = self.slide_value();
         self.slide_to = to;
-        self.slide = Some(self.sample_motion());
+        let now = Instant::now();
+        self.motion_sample = now;
+        self.slide = Some(now);
         self.request_frame();
     }
 
@@ -107,9 +109,8 @@ impl State {
         }
         if crate::util::perf::hook_on("WISP_FRAME_TIMING") {
             eprintln!(
-                "slide frame timestamp_ms={elapsed:.3} work_ms={:.3} progress={:.4}",
-                tick.elapsed().as_secs_f64() * 1000.0,
-                progress.unwrap_or(1.0)
+                "slide frame timestamp_ms={elapsed:.3} work_ms={:.3}",
+                tick.elapsed().as_secs_f64() * 1000.0
             );
         }
     }

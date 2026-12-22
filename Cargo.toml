@@ -17,7 +17,7 @@ members = ["crates/wisp-plugin-api"]
 # Side-by-side build with its own data folder and window names.
 nightly = []
 # Buffered QPC measurements and isolated capture scenarios; absent in shipping builds.
-perf-trace = []
+perf-trace = ["windows/Win32_System_Performance"]
 
 [dependencies]
 wisp-plugin-api = { path = "crates/wisp-plugin-api" }
@@ -82,7 +82,6 @@ features = [
     "Win32_System_JobObjects",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
-    "Win32_System_Performance",
     "Win32_System_Ole",
     "Win32_System_Pipes",
     "Win32_System_Power",

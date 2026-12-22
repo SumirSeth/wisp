@@ -1,17 +1,14 @@
-//! One motion vocabulary for the whole app: four lengths, two curves, and a
+//! One motion vocabulary for the whole app: three lengths, two curves, and a
 //! small tween that every transition is sampled from.
 
 use std::time::{Duration, Instant};
 
 /// A short response: opacity, hover, a mirror.
 pub const QUICK: Duration = Duration::from_millis(90);
-/// The default: a popup, an item leaving.
+/// The default: a popup, a closing morph, an item leaving.
 pub const BASE: Duration = Duration::from_millis(160);
 /// A journey: the launcher opening, dock items moving to their place.
 pub const TRAVEL: Duration = Duration::from_millis(200);
-/// Coming to rest: the launcher turning back into the dock. Nothing waits
-/// for it, as the previous app has the focus from the start.
-pub const SETTLE: Duration = Duration::from_millis(280);
 
 /// Eased progress for something appearing or moving to its destination.
 pub fn enter(t: f32) -> f32 {

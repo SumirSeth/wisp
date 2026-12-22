@@ -597,8 +597,8 @@ impl Shape {
     pub fn step(&mut self, launcher: RECT, animated: bool) -> (RECT, bool) {
         let entering = self.stage != Stage::Leaving;
         let clock = if animated {
-            let ms = crate::motion::elapsed_ms(self.start, crate::frame::shown_at());
-            crate::morph::clock(ms, ms, entering)
+            let elapsed = crate::motion::elapsed_ms(self.start, Instant::now());
+            crate::morph::clock(elapsed, entering)
         } else {
             crate::morph::Clock::END
         };

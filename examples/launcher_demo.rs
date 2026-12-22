@@ -34,8 +34,6 @@ mod drag;
 mod editor;
 #[path = "../src/files.rs"]
 mod files;
-#[path = "../src/frame.rs"]
-mod frame;
 #[path = "../src/history.rs"]
 mod history;
 #[path = "../src/hotkey.rs"]
