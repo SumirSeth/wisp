@@ -4080,6 +4080,7 @@ impl Launcher {
                 && self.preview_shape.is_none()
                 && self.selected_preview_path().is_some(),
         };
+        let outline = self.outline;
         // Only called while the dock still shows through.
         if let Err(e) = self.renderer.draw(self.hwnd, &frame, |rt, part| {
             if let Some(dock) = &mut self.dock {
@@ -4089,23 +4090,29 @@ impl Launcher {
                 let size = unsafe { rt.GetSize() };
                 let rect = dock.resting_rect();
                 let scale = self.dpi as f32 / 96.0;
-                let dock_height = (rect.bottom - rect.top) as f32 / scale;
-                let (x, y) = crate::morph::content_offset_on(
-                    edge,
-                    size.width,
-                    size.height,
+                let (width, height) = (
                     (rect.right - rect.left) as f32 / scale,
-                    dock_height,
+                    (rect.bottom - rect.top) as f32 / scale,
                 );
-                // The row rises from its edge as it fades in, and sinks as it goes.
-                let sunk = crate::morph::sunk(dock_opacity);
-                let (x, y) = match edge {
-                    dock::logic::Edge::Bottom => (x, y + sunk),
-                    dock::logic::Edge::Left => (x - sunk, y),
-                    dock::logic::Edge::Right => (x + sunk, y),
+                let (mut x, mut y) = crate::morph::content_offset_on(edge, size.width, size.height, width, height);
+                // Along the dock the row stays about its resting place: the
+                // window's own middle moves by half a pixel as it is resized.
+                let zoom = if edge.vertical() {
+                    y = outline.map_or(y, |at| (rect.top - at.top) as f32 / scale);
+                    crate::morph::row_scale(size.height, height)
+                } else {
+                    x = outline.map_or(x, |at| (rect.left - at.left) as f32 / scale);
+                    crate::morph::row_scale(size.width, width)
+                };
+                let centre = windows_numerics::Vector2 {
+                    X: x + width / 2.0,
+                    Y: y + height / 2.0,
                 };
                 unsafe {
-                    rt.SetTransform(&windows_numerics::Matrix3x2::translation(x, y));
+                    rt.SetTransform(
+                        &(windows_numerics::Matrix3x2::translation(x, y)
+                            * windows_numerics::Matrix3x2::scale_around(zoom, zoom, centre)),
+                    );
                 }
                 let result = dock.draw_on(rt);
                 unsafe {
