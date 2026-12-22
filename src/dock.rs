@@ -825,6 +825,7 @@ pub(crate) fn retain_message(msg: u32) -> bool {
             | WM_CLOSE
             | WM_MOUSELEAVE
             | WM_REFRESH
+            | WM_DOCK_DODGE
             | WM_ARTWORK
             | WM_DOCK_STATUS
             | WM_DOCK_NUMBER
