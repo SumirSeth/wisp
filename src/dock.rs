@@ -2708,9 +2708,12 @@ impl State {
         let rect = self.resting_rect();
         self.overlapped = self.dodge_watch.as_ref().is_some_and(|watch| watch.overlaps(rect));
         if !self.overlapped && !self.revealed && !fullscreen_foreground() {
+            self.slide_from_edge();
             self.revealed = true;
             self.away = 0;
             self.start_slide(0.0);
+            // A full-screen window hides the dock where it rests.
+            self.move_to_slide(self.slide_value());
             unsafe {
                 let _ = SetWindowPos(
                     self.hwnd,
@@ -2757,16 +2760,13 @@ impl State {
         if self.locked {
             return;
         }
-        let hidden = !self.revealed && self.slide.is_none();
+        let hidden = self.slide_from_edge();
         self.revealed = true;
         if hidden && !self.attention.is_empty() {
             self.scroll_to_attention = true;
         }
         self.update_status();
         self.away = 0;
-        if hidden {
-            self.slide_to = 1.0;
-        }
         self.start_slide(0.0);
         self.refresh();
     }
