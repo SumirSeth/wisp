@@ -165,6 +165,7 @@ fn sync_frames() {
         l.morph.is_some()
             || l.highlight.is_some()
             || l.rows_shift.is_some()
+            || l.arrival.is_some()
             || l.surface.as_ref().is_some_and(|s| s.slides.iter().any(Option::is_some))
             || l.dock.as_ref().is_some_and(Dock::animating)
             || l.preview_shape.as_ref().is_some_and(preview::host::Shape::animating)
@@ -440,6 +441,7 @@ pub fn run() -> Result<()> {
             morph: None,
             highlight: None,
             rows_shift: None,
+            arrival: None,
             morphed: false,
             animations_enabled: !crate::motion::reduced(),
             outline: None,
@@ -653,6 +655,8 @@ struct Launcher {
     morph: Option<Morph>,
     /// How far the highlight still is from the selected row, in DIPs.
     highlight: Option<crate::motion::Tween>,
+    /// Brings in a panel, or the results after one, over 0 to 1.
+    arrival: Option<crate::motion::Tween>,
     /// How far the rows still are from their places after a scroll, in DIPs.
     rows_shift: Option<crate::motion::Tween>,
     morphed: bool,
@@ -4155,6 +4159,7 @@ impl Launcher {
             selected: self.selected,
             highlight: self.highlight.map_or(0.0, |glide| glide.value(now)),
             rows_shift: self.rows_shift.map_or(0.0, |glide| glide.value(now)),
+            arrival: self.arrival.map_or(1.0, |fade| fade.value(now)),
             scroll: self.scroll,
             rows: sections.len(),
             sections,
@@ -4360,7 +4365,20 @@ impl Launcher {
         unsafe {
             SetTimer(Some(self.hwnd), SURFACE_TIMER, SURFACE_REFRESH_MS, None);
         }
+        self.bring_in();
         self.invalidate();
+    }
+
+    /// Fades in what now stands below the query box. A launcher that is
+    /// opening brings in all of its contents already.
+    fn bring_in(&mut self) {
+        let opening = self.morph.as_ref().is_some_and(|morph| morph.opacity() < 1.0);
+        if !self.visible || !self.animations_enabled || opening {
+            return;
+        }
+        let (length, curve) = (crate::motion::QUICK, crate::motion::Curve::Enter);
+        self.arrival = Some(crate::motion::Tween::new(Instant::now(), 0.0, 1.0, length, curve));
+        request_frames();
     }
 
     /// Returns to the results the surface was opened from. Returns false if no surface is open.
@@ -4388,6 +4406,7 @@ impl Launcher {
         }
         self.editor.set_text(&open.query);
         self.update_results();
+        self.bring_in();
         true
     }
 
@@ -5391,10 +5410,11 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             });
             with_launcher(|l| {
                 l.step_morph();
-                if l.highlight.is_some() || l.rows_shift.is_some() {
+                if l.highlight.is_some() || l.rows_shift.is_some() || l.arrival.is_some() {
                     let now = Instant::now();
                     l.highlight = l.highlight.filter(|glide| !glide.done(now));
                     l.rows_shift = l.rows_shift.filter(|glide| !glide.done(now));
+                    l.arrival = l.arrival.filter(|fade| !fade.done(now));
                     l.invalidate();
                 }
                 if let Some(open) = &mut l.surface

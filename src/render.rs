@@ -295,6 +295,8 @@ pub struct Frame<'a> {
     pub highlight: f32,
     /// How far the rows are from their places, in DIPs.
     pub rows_shift: f32,
+    /// How far what is below the query box has come in, 0 to 1.
+    pub arrival: f32,
     pub scroll: usize,
     pub rows: usize,
     /// Each visible row's section, for the headers; see `layout::header_at`.
@@ -705,17 +707,34 @@ impl Renderer {
                     frame,
                     content,
                 )
-                .and_then(|()| match &frame.surface {
-                    Some(surface) => draw_surface(
-                        &self.dwrite,
-                        &self.formats,
-                        target,
-                        frame,
-                        surface,
-                        content.height,
-                        &mut self.stops,
-                    ),
-                    None => Ok(()),
+                .and_then(|()| {
+                    // The query box stays as it is while a panel comes in.
+                    let fresh = frame.surface.is_some() && frame.arrival < 1.0;
+                    if fresh {
+                        let mut below = layer(frame.arrival);
+                        below.contentBounds = if frame.bottom {
+                            rect(0.0, 0.0, width, height - INPUT_H - 1.0)
+                        } else {
+                            rect(0.0, INPUT_H + 1.0, width, height)
+                        };
+                        rt.PushLayer(&below, None);
+                    }
+                    let drawn = match &frame.surface {
+                        Some(surface) => draw_surface(
+                            &self.dwrite,
+                            &self.formats,
+                            target,
+                            frame,
+                            surface,
+                            content.height,
+                            &mut self.stops,
+                        ),
+                        None => Ok(()),
+                    };
+                    if fresh {
+                        rt.PopLayer();
+                    }
+                    drawn
                 })
             } else {
                 Ok(())
@@ -1127,6 +1146,22 @@ unsafe fn draw_frame(
             let _span = crate::util::perf::Span::new("draw_rows");
             brush.SetColor(&p.divider);
             rt.FillRectangle(&rect(0.0, divider, width, divider + 1.0), brush);
+            let fresh = f.arrival < 1.0;
+            if fresh {
+                rt.PushLayer(
+                    &D2D1_LAYER_PARAMETERS {
+                        contentBounds: if f.bottom {
+                            rect(0.0, 0.0, width, divider)
+                        } else {
+                            rect(0.0, divider + 1.0, width, window_h)
+                        },
+                        opacity: f.arrival,
+                        maskTransform: Matrix3x2::identity(),
+                        ..Default::default()
+                    },
+                    None,
+                );
+            }
             // One more at either end, for a row on its way out or in.
             if t.rows.len() < f.rows + 2 {
                 t.rows.resize_with(f.rows + 2, RowText::default);
@@ -1382,6 +1417,9 @@ unsafe fn draw_frame(
                     &rounded(rect(width - 5.0, thumb_top, width - 2.5, thumb_top + thumb_h), 1.25),
                     brush,
                 );
+            }
+            if fresh {
+                rt.PopLayer();
             }
         }
 
