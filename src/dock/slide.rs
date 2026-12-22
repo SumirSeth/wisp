@@ -57,6 +57,16 @@ impl State {
         self.request_frame();
     }
 
+    /// Has a hidden dock come in from its edge, however it went out of sight.
+    /// True if it was hidden; one on its way out turns back from where it is.
+    pub(super) fn slide_from_edge(&mut self) -> bool {
+        let hidden = !self.revealed && self.slide.is_none();
+        if hidden {
+            self.slide_to = 1.0;
+        }
+        hidden
+    }
+
     pub(super) fn stop_slide(&mut self) {
         self.slide = None;
         self.slide_from = 0.0;
