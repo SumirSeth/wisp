@@ -164,6 +164,7 @@ fn sync_frames() {
     let animating = with_launcher(|l| {
         l.morph.is_some()
             || l.highlight.is_some()
+            || l.rows_shift.is_some()
             || l.surface.as_ref().is_some_and(|s| s.slides.iter().any(Option::is_some))
             || l.dock.as_ref().is_some_and(Dock::animating)
             || l.preview_shape.as_ref().is_some_and(preview::host::Shape::animating)
@@ -438,6 +439,7 @@ pub fn run() -> Result<()> {
             dock: None,
             morph: None,
             highlight: None,
+            rows_shift: None,
             morphed: false,
             animations_enabled: !crate::motion::reduced(),
             outline: None,
@@ -651,6 +653,8 @@ struct Launcher {
     morph: Option<Morph>,
     /// How far the highlight still is from the selected row, in DIPs.
     highlight: Option<crate::motion::Tween>,
+    /// How far the rows still are from their places after a scroll, in DIPs.
+    rows_shift: Option<crate::motion::Tween>,
     morphed: bool,
     /// Read again each time the launcher opens: Windows' broadcast of the
     /// change doesn't get past `theme::filter_broadcast`.
@@ -2320,6 +2324,7 @@ impl Launcher {
         let height_before = self.window_h();
         self.selection_moved = false;
         self.scroll = 0;
+        self.rows_shift = None;
         self.rebuild_results(height_before);
     }
 
@@ -2960,7 +2965,8 @@ impl Launcher {
             return;
         }
         let old = (self.selected, self.scroll);
-        let glide = self.highlight;
+        let glides = (self.highlight, self.rows_shift);
+        let sections = self.visible_sections();
         let old_height = self.window_h();
         let target = self.selected as isize + delta;
         let selected = if wrap {
@@ -2976,31 +2982,51 @@ impl Launcher {
         }
         // At either end of the list the wheel has nothing left to move.
         if (self.selected, self.scroll) != old {
-            self.glide_highlight(old, glide);
+            self.glide_to_selection(old, &sections, glides);
             self.invalidate();
         }
     }
 
-    /// Moves the highlight from the row next to the selected one. It stays in
-    /// place when the list scrolls beneath it, and jumps across a longer way.
-    fn glide_highlight(&mut self, (selected, scroll): (usize, usize), glide: Option<crate::motion::Tween>) {
-        if !self.animations_enabled || scroll != self.scroll || selected.abs_diff(self.selected) != 1 {
+    /// Moves the highlight to the selected row from the one next to it, and
+    /// the rows to their places where that scrolled the list by one. Both
+    /// jump across a longer way. The rest is as it was before the move.
+    fn glide_to_selection(
+        &mut self,
+        (selected, scroll): (usize, usize),
+        sections: &[u8],
+        (highlight, rows_shift): (Option<crate::motion::Tween>, Option<crate::motion::Tween>),
+    ) {
+        if !self.animations_enabled
+            || selected.abs_diff(self.selected) != 1
+            || scroll.abs_diff(self.scroll) > 1
+            || !(scroll..scroll + sections.len()).contains(&selected)
+        {
             return;
         }
-        let sections = self.visible_sections();
-        if selected.max(self.selected) >= scroll + sections.len() {
-            return;
-        }
-        let top = |index: usize| layout::row_top(index - scroll, &sections, 0.0, self.bottom());
+        let bottom = self.bottom();
+        let now_sections = self.visible_sections();
+        let before = |index: usize| layout::row_top(index - scroll, sections, 0.0, bottom);
+        let after = |index: usize| layout::row_top(index - self.scroll, &now_sections, 0.0, bottom);
         let now = Instant::now();
-        let rest = glide.map_or(0.0, |glide| glide.value(now));
-        self.highlight = Some(crate::motion::Tween::new(
-            now,
-            rest + top(selected) - top(self.selected),
-            0.0,
-            crate::motion::QUICK,
-            crate::motion::Curve::Enter,
-        ));
+        let glide = |rest: Option<crate::motion::Tween>, by: f32| {
+            let from = rest.map_or(0.0, |glide| glide.value(now)) + by;
+            (from != 0.0).then(|| {
+                let (length, curve) = (crate::motion::QUICK, crate::motion::Curve::Enter);
+                crate::motion::Tween::new(now, from, 0.0, length, curve)
+            })
+        };
+        // The highlight is where it was on screen, whichever row was there.
+        let highlight = glide(highlight, before(selected) - after(self.selected));
+        // A list scrolled by one goes on by the row that both views show.
+        let shift = if scroll == self.scroll {
+            0.0
+        } else if (self.scroll..self.scroll + now_sections.len()).contains(&selected) {
+            before(selected) - after(selected)
+        } else {
+            return;
+        };
+        self.highlight = highlight;
+        self.rows_shift = glide(rows_shift, shift);
         request_frames();
     }
 
@@ -3015,6 +3041,7 @@ impl Launcher {
     fn set_selection(&mut self, selected: usize) {
         if selected != self.selected {
             self.highlight = None;
+            self.rows_shift = None;
         }
         self.selected = selected;
         let Some(session) = &self.preview else {
@@ -4100,6 +4127,7 @@ impl Launcher {
         let prefix = self.keyword_prefix();
         let full = self.editor.text();
         let text = &full[prefix..];
+        let now = Instant::now();
         let frame = Frame {
             palette: &palette,
             width: self.launcher_width,
@@ -4125,7 +4153,8 @@ impl Launcher {
             scoped: self.scope.is_some() || self.surface.is_some(),
             results: &self.results,
             selected: self.selected,
-            highlight: self.highlight.map_or(0.0, |glide| glide.value(Instant::now())),
+            highlight: self.highlight.map_or(0.0, |glide| glide.value(now)),
+            rows_shift: self.rows_shift.map_or(0.0, |glide| glide.value(now)),
             scroll: self.scroll,
             rows: sections.len(),
             sections,
@@ -5359,10 +5388,10 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             });
             with_launcher(|l| {
                 l.step_morph();
-                if let Some(glide) = l.highlight {
-                    if glide.done(Instant::now()) {
-                        l.highlight = None;
-                    }
+                if l.highlight.is_some() || l.rows_shift.is_some() {
+                    let now = Instant::now();
+                    l.highlight = l.highlight.filter(|glide| !glide.done(now));
+                    l.rows_shift = l.rows_shift.filter(|glide| !glide.done(now));
                     l.invalidate();
                 }
                 if let Some(open) = &mut l.surface

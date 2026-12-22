@@ -293,6 +293,8 @@ pub struct Frame<'a> {
     pub selected: usize,
     /// How far the highlight is from the selected row's place, in DIPs.
     pub highlight: f32,
+    /// How far the rows are from their places, in DIPs. Headers stay put.
+    pub rows_shift: f32,
     pub scroll: usize,
     pub rows: usize,
     /// Each visible row's section, for the headers; see `layout::header_at`.
@@ -1120,8 +1122,9 @@ unsafe fn draw_frame(
             let _span = crate::util::perf::Span::new("draw_rows");
             brush.SetColor(&p.divider);
             rt.FillRectangle(&rect(0.0, divider, width, divider + 1.0), brush);
-            if t.rows.len() < f.rows {
-                t.rows.resize_with(f.rows, RowText::default);
+            // One more at either end, for a row on its way out or in.
+            if t.rows.len() < f.rows + 2 {
+                t.rows.resize_with(f.rows + 2, RowText::default);
             }
 
             // Beneath every row, as it may be on its way between two.
@@ -1137,17 +1140,43 @@ unsafe fn draw_frame(
                 rt.FillRoundedRectangle(&rounded(rect(PAD + 3.0, mid - 8.0, PAD + 6.0, mid + 8.0), 1.5), accent);
             }
 
-            for (row, (index, item)) in f.results.iter().enumerate().skip(f.scroll).take(f.rows).enumerate() {
-                let top = row_top(row, &f.sections, window_h, f.bottom);
-                if header_at(&f.sections, row, f.bottom) {
-                    // The section's title, as quiet as a hint, over its first row.
-                    brush.SetColor(&p.subtext);
-                    draw_text(
-                        rt,
-                        crate::search::Kind::section_title(f.sections[row]),
-                        &fm.section,
-                        rect(ICON_X, top - HEADER_H + 6.0, width - PAD, top),
-                        brush,
+            let place = |row: usize| row_top(row, &f.sections, window_h, f.bottom);
+            for row in (0..f.rows).filter(|&row| header_at(&f.sections, row, f.bottom)) {
+                let top = place(row);
+                // The section's title, as quiet as a hint, over its first row.
+                brush.SetColor(&p.subtext);
+                draw_text(
+                    rt,
+                    crate::search::Kind::section_title(f.sections[row]),
+                    &fm.section,
+                    rect(ICON_X, top - HEADER_H + 6.0, width - PAD, top),
+                    brush,
+                );
+            }
+
+            let shifted = f.rows_shift != 0.0;
+            for slot in if shifted { 0..f.rows + 2 } else { 1..f.rows + 1 } {
+                // `row` is the visible row this is, or the one it is next to.
+                let row = slot.saturating_sub(1).min(f.rows - 1);
+                let beside = slot as f32 - 1.0 - row as f32;
+                let Some(index) = (f.scroll + slot).checked_sub(1) else {
+                    continue;
+                };
+                let Some(item) = f.results.get(index) else { break };
+                if beside != 0.0 && f.sections[row] != 0 && item.kind.section() != f.sections[row] {
+                    continue;
+                }
+                let along = if f.bottom { -ROW_H } else { ROW_H };
+                let top = place(row) + beside * along + f.rows_shift;
+                if shifted {
+                    // A section's rows pass beneath its header, not over it.
+                    let same = |&other: &usize| f.sections[other] == f.sections[row];
+                    let first = (0..=row).rev().take_while(same).last().unwrap_or(row);
+                    let last = (row..f.rows).take_while(same).last().unwrap_or(row);
+                    let (a, b) = (place(first), place(last));
+                    rt.PushAxisAlignedClip(
+                        &rect(0.0, a.min(b), width, a.max(b) + ROW_H),
+                        D2D1_ANTIALIAS_MODE_ALIASED,
                     );
                 }
                 let mid = top + ROW_H / 2.0;
@@ -1231,7 +1260,7 @@ unsafe fn draw_frame(
                 };
                 let text_right = width - PAD - hint_w;
                 let title_width = text_right - TEXT_X;
-                if t.rows[row]
+                if t.rows[slot]
                     .title
                     .as_ref()
                     .is_none_or(|c| c.text != item.title || c.width != title_width || c.highlights != item.highlights)
@@ -1249,14 +1278,14 @@ unsafe fn draw_frame(
                             let _ = layout.SetFontAxisValues(&[weight_axis(650.0)], range);
                         }
                     }
-                    t.rows[row].title = Some(CachedTitle {
+                    t.rows[slot].title = Some(CachedTitle {
                         text: item.title.clone(),
                         width: title_width,
                         highlights: item.highlights.clone(),
                         layout: title,
                     });
                 }
-                let title = &t.rows[row].title.as_ref().unwrap().layout;
+                let title = &t.rows[slot].title.as_ref().unwrap().layout;
                 let title_top = if item.subtitle.is_empty() {
                     mid - 10.0
                 } else {
@@ -1276,7 +1305,7 @@ unsafe fn draw_frame(
                     // Kept like the title: a path is long, and cutting it
                     // short with an ellipsis is the row's costliest text.
                     let subtitle = cached_layout(
-                        &mut t.rows[row].subtitle,
+                        &mut t.rows[slot].subtitle,
                         dw,
                         &fm.subtitle,
                         &item.subtitle,
@@ -1313,6 +1342,9 @@ unsafe fn draw_frame(
                         brush,
                     );
                 }
+                if shifted {
+                    rt.PopAxisAlignedClip();
+                }
             }
 
             if f.results.len() > f.rows {
@@ -1332,7 +1364,8 @@ unsafe fn draw_frame(
                 };
                 let thumb_h = (track_h * f.rows as f32 / f.results.len() as f32).max(24.0);
                 let max_scroll = (f.results.len() - f.rows) as f32;
-                let progress = f.scroll as f32 / max_scroll;
+                let behind = f.rows_shift / if f.bottom { ROW_H } else { -ROW_H };
+                let progress = ((f.scroll as f32 + behind) / max_scroll).clamp(0.0, 1.0);
                 let progress = if f.bottom { 1.0 - progress } else { progress };
                 let thumb_top = track_top + (track_h - thumb_h) * progress;
                 brush.SetColor(&p.scrollbar);
