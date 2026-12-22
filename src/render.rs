@@ -291,6 +291,8 @@ pub struct Frame<'a> {
     pub scoped: bool,
     pub results: &'a [ResultItem],
     pub selected: usize,
+    /// How far the highlight is from the selected row's place, in DIPs.
+    pub highlight: f32,
     pub scroll: usize,
     pub rows: usize,
     /// Each visible row's section, for the headers; see `layout::header_at`.
@@ -1122,6 +1124,19 @@ unsafe fn draw_frame(
                 t.rows.resize_with(f.rows, RowText::default);
             }
 
+            // Beneath every row, as it may be on its way between two.
+            if let Some(row) = f.selected.checked_sub(f.scroll).filter(|&row| row < f.rows) {
+                let top = row_top(row, &f.sections, window_h, f.bottom) + f.highlight;
+                let mid = top + ROW_H / 2.0;
+                brush.SetColor(&p.row_selected);
+                rt.FillRoundedRectangle(
+                    &rounded(rect(PAD, top + 1.0, width - PAD, top + ROW_H - 1.0), 6.0),
+                    brush,
+                );
+                // Inside the row, clear of its rounded corners.
+                rt.FillRoundedRectangle(&rounded(rect(PAD + 3.0, mid - 8.0, PAD + 6.0, mid + 8.0), 1.5), accent);
+            }
+
             for (row, (index, item)) in f.results.iter().enumerate().skip(f.scroll).take(f.rows).enumerate() {
                 let top = row_top(row, &f.sections, window_h, f.bottom);
                 if header_at(&f.sections, row, f.bottom) {
@@ -1137,16 +1152,6 @@ unsafe fn draw_frame(
                 }
                 let mid = top + ROW_H / 2.0;
                 let selected = index == f.selected;
-
-                if selected {
-                    brush.SetColor(&p.row_selected);
-                    rt.FillRoundedRectangle(
-                        &rounded(rect(PAD, top + 1.0, width - PAD, top + ROW_H - 1.0), 6.0),
-                        brush,
-                    );
-                    // Inside the row, clear of its rounded corners.
-                    rt.FillRoundedRectangle(&rounded(rect(PAD + 3.0, mid - 8.0, PAD + 6.0, mid + 8.0), 1.5), accent);
-                }
 
                 let icon_rect = rect(ICON_X, mid - ICON / 2.0, ICON_X + ICON, mid + ICON / 2.0);
                 let icon = item

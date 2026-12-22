@@ -163,6 +163,7 @@ fn request_frames() {
 fn sync_frames() {
     let animating = with_launcher(|l| {
         l.morph.is_some()
+            || l.highlight.is_some()
             || l.surface.as_ref().is_some_and(|s| s.slides.iter().any(Option::is_some))
             || l.dock.as_ref().is_some_and(Dock::animating)
             || l.preview_shape.as_ref().is_some_and(preview::host::Shape::animating)
@@ -436,6 +437,7 @@ pub fn run() -> Result<()> {
             minimize_hook: None,
             dock: None,
             morph: None,
+            highlight: None,
             morphed: false,
             animations_enabled: !crate::motion::reduced(),
             outline: None,
@@ -647,6 +649,8 @@ struct Launcher {
     minimize_hook: Option<crate::minimize::Hook>,
     dock: Option<Dock>,
     morph: Option<Morph>,
+    /// How far the highlight still is from the selected row, in DIPs.
+    highlight: Option<crate::motion::Tween>,
     morphed: bool,
     /// Read again each time the launcher opens: Windows' broadcast of the
     /// change doesn't get past `theme::filter_broadcast`.
@@ -2934,6 +2938,7 @@ impl Launcher {
             return;
         }
         let old = (self.selected, self.scroll);
+        let glide = self.highlight;
         let old_height = self.window_h();
         let target = self.selected as isize + delta;
         let selected = if wrap {
@@ -2949,8 +2954,32 @@ impl Launcher {
         }
         // At either end of the list the wheel has nothing left to move.
         if (self.selected, self.scroll) != old {
+            self.glide_highlight(old, glide);
             self.invalidate();
         }
+    }
+
+    /// Moves the highlight from the row next to the selected one. It stays in
+    /// place when the list scrolls beneath it, and jumps across a longer way.
+    fn glide_highlight(&mut self, (selected, scroll): (usize, usize), glide: Option<crate::motion::Tween>) {
+        if !self.animations_enabled || scroll != self.scroll || selected.abs_diff(self.selected) != 1 {
+            return;
+        }
+        let sections = self.visible_sections();
+        if selected.max(self.selected) >= scroll + sections.len() {
+            return;
+        }
+        let top = |index: usize| layout::row_top(index - scroll, &sections, 0.0, self.bottom());
+        let now = Instant::now();
+        let rest = glide.map_or(0.0, |glide| glide.value(now));
+        self.highlight = Some(crate::motion::Tween::new(
+            now,
+            rest + top(selected) - top(self.selected),
+            0.0,
+            crate::motion::QUICK,
+            crate::motion::Curve::Enter,
+        ));
+        request_frames();
     }
 
     fn fit_selection(&mut self) {
@@ -2962,6 +2991,9 @@ impl Launcher {
     }
 
     fn set_selection(&mut self, selected: usize) {
+        if selected != self.selected {
+            self.highlight = None;
+        }
         self.selected = selected;
         let Some(session) = &self.preview else {
             return;
@@ -4071,6 +4103,7 @@ impl Launcher {
             scoped: self.scope.is_some() || self.surface.is_some(),
             results: &self.results,
             selected: self.selected,
+            highlight: self.highlight.map_or(0.0, |glide| glide.value(Instant::now())),
             scroll: self.scroll,
             rows: sections.len(),
             sections,
@@ -5304,6 +5337,12 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             });
             with_launcher(|l| {
                 l.step_morph();
+                if let Some(glide) = l.highlight {
+                    if glide.done(Instant::now()) {
+                        l.highlight = None;
+                    }
+                    l.invalidate();
+                }
                 if let Some(open) = &mut l.surface
                     && open.slides.iter().any(Option::is_some)
                 {

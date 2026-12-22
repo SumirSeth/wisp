@@ -79,6 +79,7 @@ pub fn can_morph(visible: bool, hidden_fraction: f32) -> bool {
 
 /// The window `travel` of the way from `from` to `to`, kept centred and on
 /// the same bottom edge.
+#[cfg(test)]
 pub fn bounds(from: RECT, to: RECT, travel: f32) -> RECT {
     let (from, to) = (shape(from), shape(to));
     placed(std::array::from_fn(|i| {
