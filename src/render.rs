@@ -730,7 +730,12 @@ impl Renderer {
             }
             let ended = {
                 let _span = crate::util::perf::Span::new("present");
-                rt.EndDraw(None, None)
+                let mut tag = 0;
+                rt.EndDraw(Some(&mut tag), None).inspect_err(|error| {
+                    if error.code() != D2DERR_RECREATE_TARGET {
+                        crate::draw_guard::failed(tag, error);
+                    }
+                })
             };
             if ended.is_ok() && drawn.is_ok() && frame.opacity > 0.0 {
                 crate::util::perf::present();

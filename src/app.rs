@@ -4226,6 +4226,9 @@ impl Launcher {
             }
         }) {
             eprintln!("could not draw launcher: {e}");
+            if crate::draw_guard::retry() {
+                self.invalidate();
+            }
         }
     }
 

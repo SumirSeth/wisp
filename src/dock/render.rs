@@ -1453,7 +1453,12 @@ impl Renderer {
             target.rt.SetDpi(dpi as f32, dpi as f32);
             target.rt.BeginDraw();
             let drawn = f(target, &self.formats);
-            let ended = target.rt.EndDraw(None, None);
+            let mut tag = 0;
+            let ended = target.rt.EndDraw(Some(&mut tag), None).inspect_err(|error| {
+                if error.code() != D2DERR_RECREATE_TARGET {
+                    crate::draw_guard::failed(tag, error);
+                }
+            });
             let result = drawn.and(ended);
             if result.as_ref().is_err_and(|e| e.code() == D2DERR_RECREATE_TARGET) {
                 self.target = None;
@@ -3767,80 +3772,84 @@ fn draw_status(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
                 let Some(view) = frame.plugins.view(id) else {
                     continue;
                 };
-                let card_compact = index == 0
-                    && view
-                        .body
-                        .card
-                        .as_ref()
-                        .is_some_and(|card| card.layout == wisp_plugin_api::CardLayout::Compact);
-                let area = if index == 0 && view.body.card.is_some() {
-                    lift_area(frame, left, right, card_compact)
-                } else {
-                    rect(
-                        left,
-                        TILE_TOP * frame.layout_scale,
-                        right,
-                        TILE_BOTTOM * frame.layout_scale,
-                    )
-                };
-                let lifted = begin_lift(target, frame, lift, area);
-                if frame.plugins.attention(id) {
-                    tile(target, frame, left, right, &attention_tile_color(p, 1.0, 1.0));
-                }
-                let card = usize::from(view.body.card.is_some());
-                match (&view.body.card, usize::from(index)) {
-                    (Some(card), 0) => draw_plugin_card(target, formats, frame, id, view, card, left, right)?,
-                    (_, index) => {
-                        if let Some(button) = view.body.buttons().get(index - card) {
-                            draw_plugin_button(
-                                target,
-                                formats,
-                                frame,
-                                id,
-                                index as u8,
-                                view.revision,
-                                button,
-                                (left, right),
-                            )?;
-                        }
-                    }
-                }
-                let button_badge = index
-                    .checked_sub(card as u8)
-                    .and_then(|button| view.body.buttons().get(usize::from(button)))
-                    .and_then(|button| button.badge);
-                let badge = button_badge.or_else(|| (index == 0).then_some(view.body.badge).flatten());
-                if let Some(badge) = badge {
-                    let scale = frame.layout_scale;
-                    let middle = (TILE_TOP + TILE_BOTTOM) / 2.0 * scale;
-                    let compact = index == 0
+                let rt: ID2D1RenderTarget = (*target.rt).clone();
+                crate::draw_guard::section(&rt, id, view.revision, || {
+                    let card_compact = index == 0
                         && view
                             .body
                             .card
                             .as_ref()
                             .is_some_and(|card| card.layout == wisp_plugin_api::CardLayout::Compact);
-                    let (right, top) = if compact {
-                        let side = frame.app_icon_size;
-                        let center = (left + right) / 2.0;
-                        (
-                            frame.snap(center + side / 2.0),
-                            frame.snap(ICON_CENTER_Y * scale - side / 2.0),
-                        )
-                    } else if index == 0 && view.body.card.is_some() {
-                        let side = ART * scale;
-                        let x = if frame.edge.vertical() {
-                            frame.snap((left + right) / 2.0 - side / 2.0)
-                        } else {
-                            frame.snap(left + ART_INSET * scale)
-                        };
-                        (x + side, frame.snap(middle - side / 2.0))
+                    let area = if index == 0 && view.body.card.is_some() {
+                        lift_area(frame, left, right, card_compact)
                     } else {
-                        let half = 9.0 * scale;
-                        ((left + right) / 2.0 + half, middle - half)
+                        rect(
+                            left,
+                            TILE_TOP * frame.layout_scale,
+                            right,
+                            TILE_BOTTOM * frame.layout_scale,
+                        )
                     };
-                    draw_badge(target, formats, frame, badge, right, top)?;
-                }
-                end_lift(target, lifted);
+                    let lifted = begin_lift(target, frame, lift, area);
+                    if frame.plugins.attention(id) {
+                        tile(target, frame, left, right, &attention_tile_color(p, 1.0, 1.0));
+                    }
+                    let card = usize::from(view.body.card.is_some());
+                    match (&view.body.card, usize::from(index)) {
+                        (Some(card), 0) => draw_plugin_card(target, formats, frame, id, view, card, left, right)?,
+                        (_, index) => {
+                            if let Some(button) = view.body.buttons().get(index - card) {
+                                draw_plugin_button(
+                                    target,
+                                    formats,
+                                    frame,
+                                    id,
+                                    index as u8,
+                                    view.revision,
+                                    button,
+                                    (left, right),
+                                )?;
+                            }
+                        }
+                    }
+                    let button_badge = index
+                        .checked_sub(card as u8)
+                        .and_then(|button| view.body.buttons().get(usize::from(button)))
+                        .and_then(|button| button.badge);
+                    let badge = button_badge.or_else(|| (index == 0).then_some(view.body.badge).flatten());
+                    if let Some(badge) = badge {
+                        let scale = frame.layout_scale;
+                        let middle = (TILE_TOP + TILE_BOTTOM) / 2.0 * scale;
+                        let compact = index == 0
+                            && view
+                                .body
+                                .card
+                                .as_ref()
+                                .is_some_and(|card| card.layout == wisp_plugin_api::CardLayout::Compact);
+                        let (right, top) = if compact {
+                            let side = frame.app_icon_size;
+                            let center = (left + right) / 2.0;
+                            (
+                                frame.snap(center + side / 2.0),
+                                frame.snap(ICON_CENTER_Y * scale - side / 2.0),
+                            )
+                        } else if index == 0 && view.body.card.is_some() {
+                            let side = ART * scale;
+                            let x = if frame.edge.vertical() {
+                                frame.snap((left + right) / 2.0 - side / 2.0)
+                            } else {
+                                frame.snap(left + ART_INSET * scale)
+                            };
+                            (x + side, frame.snap(middle - side / 2.0))
+                        } else {
+                            let half = 9.0 * scale;
+                            ((left + right) / 2.0 + half, middle - half)
+                        };
+                        draw_badge(target, formats, frame, badge, right, top)?;
+                    }
+                    end_lift(target, lifted);
+                    Ok(())
+                });
                 continue;
             }
             _ => {}

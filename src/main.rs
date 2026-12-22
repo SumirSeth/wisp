@@ -15,6 +15,7 @@ mod deferred;
 mod dock;
 mod download;
 mod drag;
+mod draw_guard;
 mod editor;
 mod files;
 mod frame;

@@ -30,6 +30,8 @@ mod dock;
 mod download;
 #[path = "../src/drag.rs"]
 mod drag;
+#[path = "../src/draw_guard.rs"]
+mod draw_guard;
 #[path = "../src/editor.rs"]
 mod editor;
 #[path = "../src/files.rs"]
@@ -56,6 +58,9 @@ mod minimize;
 mod morph;
 #[path = "../src/motion.rs"]
 mod motion;
+#[path = "../src/panic_log.rs"]
+#[allow(dead_code)]
+mod panic_log;
 #[path = "../src/plugins/mod.rs"]
 mod plugins;
 #[path = "../src/render.rs"]
