@@ -338,7 +338,6 @@ pub fn run() -> Result<()> {
             Some(instance.into()),
             None,
         )?;
-        crate::layered::adopt(hwnd);
 
         // Apply WM_NCCALCSIZE before the first draw to remove the visible frame.
         SetWindowPos(
@@ -2119,15 +2118,12 @@ impl Launcher {
             flags |= SWP_NOZORDER;
         }
         if !raise {
-            // The caller draws the whole window next, so Windows
+            // A morph frame draws the whole window next, so Windows
             // needn't keep, erase or repaint the old pixels.
             flags |= SWP_NOZORDER | SWP_NOCOPYBITS | SWP_NOREDRAW | SWP_DEFERERASE;
         }
-        if raise || !crate::layered::place_with_picture(self.hwnd, rect) {
-            crate::layered::forget_place(self.hwnd);
-            unsafe {
-                let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), rect.left, rect.top, width, height, flags);
-            }
+        unsafe {
+            let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), rect.left, rect.top, width, height, flags);
         }
         self.renderer.resize(width.max(1) as u32, height.max(1) as u32);
         // The dock tells other apps where its icons are once the morph ends.
@@ -3724,7 +3720,6 @@ impl Launcher {
         let rect = self.launcher_rect();
         self.outline = Some(rect);
         self.place_bounds(rect, false);
-        self.paint();
         true
     }
 

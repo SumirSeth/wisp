@@ -6,18 +6,17 @@ use super::status::Status;
 use super::tray::Shown;
 use super::{AppExit, Item, TrayExit, TrayMotion, logic, motion};
 use crate::indexer::IconPixels;
-use crate::layered::Surface;
 use crate::theme::Palette;
 use crate::tray_host::Key;
 use crate::util::with_utf16;
 use std::collections::HashMap;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::{D2DERR_RECREATE_TARGET, HWND};
+use windows::Win32::Foundation::{D2DERR_RECREATE_TARGET, HWND, RECT};
 use windows::Win32::Graphics::Direct2D::{Common::*, *};
 use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
-use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, GetForegroundWindow};
 use windows::core::{PCWSTR, Result, w};
 use windows_numerics::{Matrix3x2, Vector2};
 
@@ -38,9 +37,7 @@ pub enum WindowRows<'a> {
 }
 
 struct Target {
-    /// None while it draws on the launcher's target.
-    surface: Option<Surface>,
-    rt: ID2D1RenderTarget,
+    rt: ID2D1HwndRenderTarget,
     factory: ID2D1Factory,
     brush: ID2D1SolidColorBrush,
     /// The rim's brush, kept from one frame to the next.
@@ -527,17 +524,18 @@ impl Renderer {
         self.update_formats(frame.layout_scale)?;
         self.ensure_side_time(frame)?;
         self.paint(hwnd, frame.dpi, frame.palette, |target, formats| {
-            let clear = crate::layered::clear_color(hwnd, frame.palette.background);
-            unsafe { target.rt.Clear(Some(&clear)) };
             if let Some(leak) = frame.leak {
+                unsafe { target.rt.Clear(Some(&frame.palette.background)) };
                 light_leak(target, frame.edge, leak, frame.palette, 1.0);
+                crate::theme::paint_rim_with(&target.rt, &target.brush, frame.palette, &mut target.rim);
+            } else {
+                background(target, frame.palette);
             }
-            crate::theme::paint_rim_with(&target.rt, &target.brush, frame.palette, &mut target.rim);
             unsafe { draw(target, formats, frame) }.and_then(|()| draw_status(target, formats, frame))
         })
     }
 
-    pub fn draw_on(&mut self, rt: &ID2D1RenderTarget, frame: &Frame) -> Result<()> {
+    pub fn draw_on(&mut self, rt: &ID2D1HwndRenderTarget, frame: &Frame) -> Result<()> {
         self.update_formats(frame.layout_scale)?;
         self.ensure_side_time(frame)?;
         let target = shared_target(&mut self.shared_target, &self.shared.factory, rt, frame.palette)?;
@@ -548,7 +546,7 @@ impl Renderer {
     /// the dock's light fades with the morph instead of cutting out.
     pub fn light_on(
         &mut self,
-        rt: &ID2D1RenderTarget,
+        rt: &ID2D1HwndRenderTarget,
         edge: logic::Edge,
         leak: &crate::theme::Leak,
         palette: &Palette,
@@ -1406,17 +1404,34 @@ impl Renderer {
         f: impl FnOnce(&mut Target, &Formats) -> Result<()>,
     ) -> Result<()> {
         unsafe {
-            let size = crate::layered::size(hwnd)?;
+            let mut client = RECT::default();
+            GetClientRect(hwnd, &mut client)?;
+            let size = D2D_SIZE_U {
+                width: client.right.max(1) as u32,
+                height: client.bottom.max(1) as u32,
+            };
             if self.target.is_none() {
                 crate::util::perf::event("dock_target_create");
-                let surface = Surface::new(&self.shared.factory, hwnd)?;
-                let rt = surface.target()?;
+                let rt = self.shared.factory.CreateHwndRenderTarget(
+                    &D2D1_RENDER_TARGET_PROPERTIES {
+                        r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+                        pixelFormat: D2D1_PIXEL_FORMAT {
+                            format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                        },
+                        ..Default::default()
+                    },
+                    &D2D1_HWND_RENDER_TARGET_PROPERTIES {
+                        hwnd,
+                        pixelSize: size,
+                        presentOptions: D2D1_PRESENT_OPTIONS_IMMEDIATELY,
+                    },
+                )?;
                 rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
                 self.target = Some(Target {
                     brush: rt.CreateSolidColorBrush(&palette.text, None)?,
                     factory: self.shared.factory.clone(),
                     rt,
-                    surface: Some(surface),
                     rim: crate::theme::Rim::default(),
                     leak: None,
                     bitmaps: HashMap::new(),
@@ -1432,17 +1447,13 @@ impl Renderer {
             }
             let target = self.target.as_mut().unwrap();
             if target.size.width != size.width || target.size.height != size.height {
-                if let Some(surface) = &mut target.surface {
-                    surface.resize(size)?;
-                }
+                target.rt.Resize(&size)?;
                 target.size = size;
             }
             target.rt.SetDpi(dpi as f32, dpi as f32);
-            if let Some(surface) = &mut target.surface {
-                surface.begin()?;
-            }
+            target.rt.BeginDraw();
             let drawn = f(target, &self.formats);
-            let ended = target.surface.as_mut().map_or(Ok(()), |surface| surface.end(hwnd));
+            let ended = target.rt.EndDraw(None, None);
             let result = drawn.and(ended);
             if result.as_ref().is_err_and(|e| e.code() == D2DERR_RECREATE_TARGET) {
                 self.target = None;
@@ -1881,7 +1892,7 @@ fn app_bitmap(target: &mut Target, key: &str, pixels: &Arc<IconPixels>) -> Resul
 }
 
 fn cached_app_bitmap<'a>(
-    rt: &ID2D1RenderTarget,
+    rt: &ID2D1HwndRenderTarget,
     bitmaps: &'a mut HashMap<String, (Arc<IconPixels>, ID2D1Bitmap)>,
     key: &str,
     pixels: &Arc<IconPixels>,
@@ -1892,7 +1903,7 @@ fn cached_app_bitmap<'a>(
     Ok(&bitmaps[key].1)
 }
 
-fn create_app_bitmap(rt: &ID2D1RenderTarget, pixels: &IconPixels) -> Result<ID2D1Bitmap> {
+fn create_app_bitmap(rt: &ID2D1HwndRenderTarget, pixels: &IconPixels) -> Result<ID2D1Bitmap> {
     unsafe {
         rt.CreateBitmap(
             D2D_SIZE_U {
@@ -1975,13 +1986,12 @@ struct LeakBitmap {
 fn shared_target<'a>(
     slot: &'a mut Option<Target>,
     factory: &ID2D1Factory,
-    rt: &ID2D1RenderTarget,
+    rt: &ID2D1HwndRenderTarget,
     palette: &Palette,
 ) -> Result<&'a mut Target> {
     if slot.as_ref().is_none_or(|t| t.rt != *rt) {
         *slot = Some(Target {
             rt: rt.clone(),
-            surface: None,
             factory: factory.clone(),
             brush: unsafe { rt.CreateSolidColorBrush(&palette.text, None)? },
             rim: crate::theme::Rim::default(),
@@ -2064,7 +2074,7 @@ fn leak_bitmap_pixels(edge: logic::Edge, leak: &crate::theme::Leak) -> (u32, u32
 }
 
 fn update_leak_bitmap(
-    rt: &ID2D1RenderTarget,
+    rt: &ID2D1HwndRenderTarget,
     (edge, leak): (logic::Edge, crate::theme::Leak),
     width: u32,
     height: u32,
@@ -2517,7 +2527,7 @@ unsafe fn draw(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
 }
 
 fn text(
-    rt: &ID2D1RenderTarget,
+    rt: &ID2D1HwndRenderTarget,
     brush: &ID2D1SolidColorBrush,
     format: &IDWriteTextFormat,
     text: &str,
@@ -2824,7 +2834,7 @@ pub(super) fn plugin_glyph(icon: &wisp_plugin_api::Icon) -> &str {
     }
 }
 
-fn plugin_bitmap(rt: &ID2D1RenderTarget, side: u32, bgra: &[u8]) -> Result<ID2D1Bitmap> {
+fn plugin_bitmap(rt: &ID2D1HwndRenderTarget, side: u32, bgra: &[u8]) -> Result<ID2D1Bitmap> {
     unsafe {
         rt.CreateBitmap(
             D2D_SIZE_U {
@@ -3587,7 +3597,7 @@ fn art_brush<'a>(
 }
 
 /// A card image as a bitmap in premultiplied BGRA.
-fn art_bitmap(rt: &ID2D1RenderTarget, art: &wisp_plugin_api::Art) -> Result<ID2D1Bitmap> {
+fn art_bitmap(rt: &ID2D1HwndRenderTarget, art: &wisp_plugin_api::Art) -> Result<ID2D1Bitmap> {
     let side = art.side() as u32;
     let bgra: Vec<u8> = art
         .rgb()

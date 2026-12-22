@@ -41,7 +41,7 @@ pub(super) struct Resources {
 }
 
 struct Target {
-    rt: ID2D1RenderTarget,
+    rt: ID2D1HwndRenderTarget,
     paper: [ID2D1RadialGradientBrush; 2],
     noise: ID2D1BitmapBrush,
     metal: ID2D1LinearGradientBrush,
@@ -125,7 +125,7 @@ fn round(rect: D2D_RECT_F, radius: f32) -> D2D1_ROUNDED_RECT {
 }
 
 impl Target {
-    fn new(rt: &ID2D1RenderTarget) -> Result<Self> {
+    fn new(rt: &ID2D1HwndRenderTarget) -> Result<Self> {
         let gradient = |stops: &[(f32, u32)]| {
             let stops: Vec<_> = stops
                 .iter()
@@ -161,7 +161,7 @@ impl Target {
         }
     }
 
-    fn noise(rt: &ID2D1RenderTarget) -> Result<ID2D1BitmapBrush> {
+    fn noise(rt: &ID2D1HwndRenderTarget) -> Result<ID2D1BitmapBrush> {
         const SIZE: u32 = 128;
         let mut pixels = vec![0_u32; (SIZE * SIZE) as usize];
         let mut seed = 0x9E3779B9_u32;
@@ -227,7 +227,7 @@ impl Resources {
         Ok(())
     }
 
-    pub(super) fn draw(&mut self, rt: &ID2D1RenderTarget, dw: &IDWriteFactory, scene: &Scene<'_>) -> Result<()> {
+    pub(super) fn draw(&mut self, rt: &ID2D1HwndRenderTarget, dw: &IDWriteFactory, scene: &Scene<'_>) -> Result<()> {
         if self.formats.is_none() {
             self.formats = Some(Formats::new(dw)?);
         }

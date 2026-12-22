@@ -8,11 +8,12 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use windows::Win32::Foundation::{D2DERR_RECREATE_TARGET, HWND};
+use windows::Win32::Foundation::{D2DERR_RECREATE_TARGET, HWND, RECT};
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 use windows::core::{Interface, PCWSTR, Result, w};
 use windows_numerics::{Matrix3x2, Vector2};
 
@@ -37,7 +38,6 @@ pub(crate) fn draw_icon(rt: &ID2D1RenderTarget, bitmap: &ID2D1Bitmap, area: &D2D
 
 use crate::dock::logic::Edge;
 use crate::indexer::IconPixels;
-use crate::layered::Surface;
 use crate::search::{Kind, ResultItem};
 use crate::surface::nav::{self, Rect};
 use crate::surface::{Input, Widget};
@@ -414,8 +414,7 @@ fn cached_layout(
 }
 
 struct Target {
-    surface: Surface,
-    rt: ID2D1RenderTarget,
+    rt: ID2D1HwndRenderTarget,
     brush: ID2D1SolidColorBrush,
     accent: ID2D1SolidColorBrush,
     match_text: ID2D1SolidColorBrush,
@@ -594,16 +593,18 @@ impl Renderer {
     pub fn settings_canvas(
         &mut self,
         hwnd: HWND,
-        draw: impl FnOnce(&ID2D1RenderTarget, &IDWriteFactory) -> Result<()>,
+        draw: impl FnOnce(&ID2D1HwndRenderTarget, &IDWriteFactory) -> Result<()>,
     ) -> Result<()> {
         if self.target.is_none() {
             self.target = Some(self.create_target(hwnd)?);
         }
         let Some(target) = &mut self.target else { return Ok(()) };
         let rt = target.rt.clone();
-        target.surface.begin()?;
+        unsafe {
+            rt.BeginDraw();
+        }
         let result = draw(&rt, &self.dwrite);
-        let end = target.surface.end(hwnd);
+        let end = unsafe { rt.EndDraw(None, None) };
         if end.as_ref().is_err_and(|e| e.code() == D2DERR_RECREATE_TARGET) {
             self.target = None;
         }
@@ -624,14 +625,19 @@ impl Renderer {
 
     pub fn set_dpi(&mut self, dpi: u32) {
         self.dpi = dpi as f32;
-        if let Some(t) = &mut self.target {
+        if let Some(t) = &self.target {
             unsafe { t.rt.SetDpi(self.dpi, self.dpi) };
         }
     }
 
     pub fn resize(&mut self, width: u32, height: u32) {
-        if let Some(t) = &mut self.target {
-            let _ = t.surface.resize(D2D_SIZE_U { width, height });
+        if let Some(t) = &self.target {
+            unsafe {
+                let size = t.rt.GetPixelSize();
+                if size.width != width || size.height != height {
+                    let _ = t.rt.Resize(&D2D_SIZE_U { width, height });
+                }
+            }
         }
     }
 
@@ -639,7 +645,7 @@ impl Renderer {
         &mut self,
         hwnd: HWND,
         frame: &Frame,
-        mut dock: impl FnMut(&ID2D1RenderTarget, DockPart) -> Result<()>,
+        mut dock: impl FnMut(&ID2D1HwndRenderTarget, DockPart) -> Result<()>,
     ) -> Result<()> {
         if self.target.is_none() {
             self.target = Some(self.create_target(hwnd)?);
@@ -648,9 +654,9 @@ impl Renderer {
         // Direct2D requires EndDraw after BeginDraw even if drawing fails.
         let rt = target.rt.clone();
         let result = unsafe {
-            target.surface.begin()?;
+            rt.BeginDraw();
             self.stops.clear();
-            rt.Clear(Some(&crate::layered::clear_color(hwnd, frame.palette.background)));
+            rt.Clear(Some(&frame.palette.background));
             let lit = if frame.dock_light > 0.0 {
                 dock(&rt, DockPart::Light)
             } else {
@@ -720,7 +726,7 @@ impl Renderer {
             }
             let ended = {
                 let _span = crate::util::perf::Span::new("present");
-                target.surface.end(hwnd)
+                rt.EndDraw(None, None)
             };
             if ended.is_ok() && drawn.is_ok() && frame.opacity > 0.0 {
                 crate::util::perf::present();
@@ -746,9 +752,28 @@ impl Renderer {
 
     fn create_target(&self, hwnd: HWND) -> Result<Target> {
         unsafe {
+            let mut rc = RECT::default();
+            GetClientRect(hwnd, &mut rc)?;
+            let props = D2D1_RENDER_TARGET_PROPERTIES {
+                // At this window size, software rendering takes about 1 ms per frame.
+                // Avoiding the GPU driver saves about 30 MB of private memory.
+                r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                ..Default::default()
+            };
+            let hwnd_props = D2D1_HWND_RENDER_TARGET_PROPERTIES {
+                hwnd,
+                pixelSize: D2D_SIZE_U {
+                    width: rc.right as u32,
+                    height: rc.bottom as u32,
+                },
+                presentOptions: D2D1_PRESENT_OPTIONS_IMMEDIATELY,
+            };
             crate::util::perf::event("launcher_target_create");
-            let surface = Surface::new(&self.d2d, hwnd)?;
-            let rt = surface.target()?;
+            let rt = self.d2d.CreateHwndRenderTarget(&props, &hwnd_props)?;
             rt.SetDpi(self.dpi, self.dpi);
             // Use grayscale text antialiasing because ClearType needs an opaque background.
             rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
@@ -759,7 +784,6 @@ impl Renderer {
                 a: 1.0,
             };
             Ok(Target {
-                surface,
                 brush: rt.CreateSolidColorBrush(&white, None)?,
                 accent: rt.CreateSolidColorBrush(&white, None)?,
                 match_text: rt.CreateSolidColorBrush(&white, None)?,
