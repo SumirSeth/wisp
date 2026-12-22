@@ -17,6 +17,7 @@ User-facing changes in each release. Each release on GitHub lists these notes an
 - Setup asks whether to show the dock and the launcher, or only the launcher. The same choice is under **Settings → General**. **Launcher only** also brings back the Windows taskbar. (#193)
 - Choose a search engine under **Settings → Launcher**: Google, Bing, DuckDuckGo, Brave, Kagi, Yandex, Baidu, or your own URL. (#193)
 - Press and hold any dock item to lift it, then drag it to a new place in the dock.
+- Windows shortcuts pinned to the dock keep their launch arguments. Edit them in the pin's Properties. (fixes #234)
 - After a major update, Wisp shows what's new once.
 
 ### Changes

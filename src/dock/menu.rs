@@ -551,10 +551,15 @@ impl State {
         let elevatable = !shell
             && !hosted
             && !packaged
-            && location.as_deref().is_some_and(|path| {
-                let lower = path.to_ascii_lowercase();
-                lower.ends_with(".exe") || lower.ends_with(".lnk")
-            });
+            && if let Some(file) = app.shortcut_file() {
+                crate::launch::shortcut_identity(file).target.is_some_and(|target| {
+                    crate::launch::has_extension(&target, "exe") && logic::package_family(&target).is_none()
+                })
+            } else {
+                location
+                    .as_deref()
+                    .is_some_and(|path| crate::launch::has_extension(path, "exe"))
+            };
         let jumps = jump_lists::read(&id, path.as_deref(), &windows);
         {
             unsafe {

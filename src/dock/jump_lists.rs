@@ -344,16 +344,9 @@ fn resolve_id(id: &str, path: Option<&str>, windows: &[isize], start: Instant) -
     }
     // A file-backed pin may itself be a shortcut. Never guess an implicit ID
     // from an exe path: Windows' heuristics are private and context dependent.
-    let shortcut = path.unwrap_or(id);
-    if shortcut.to_ascii_lowercase().ends_with(".lnk") {
-        let link: IShellLinkW = unsafe { CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()? };
-        let file: IPersistFile = link.cast().ok()?;
-        unsafe {
-            file.Load(&HSTRING::from(shortcut), STGM_READ).ok()?;
-        }
-        return property(&link.cast().ok()?, &APP_ID);
-    }
-    None
+    let shortcut = crate::launch::shortcut_file(id, path)?;
+    let link = crate::launch::load_shortcut(shortcut).ok()?;
+    property(&link.cast().ok()?, &APP_ID)
 }
 
 fn documents(lists: &IApplicationDocumentLists, kind: APPDOCLISTTYPE, start: Instant) -> Result<Vec<Item>> {

@@ -19,7 +19,7 @@ use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
-use windows::Win32::UI::Shell::SHDoDragDrop;
+use windows::Win32::UI::Shell::{DragFinish, HDROP, SHDoDragDrop};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HSTRING, PCWSTR, Result, w};
 
@@ -3421,7 +3421,9 @@ impl Launcher {
             None => {
                 let mut actions = item.actions();
                 let pins = crate::dock::pins::load(&util::data_dir().join("dock-pins.toml"));
-                let pinned = matches!(&item.action, Action::Launch { id, .. } if pins.iter().any(|pin| pin.id.eq_ignore_ascii_case(id)));
+                let pinned = item
+                    .dock_pin_target()
+                    .is_some_and(|(id, path)| pins.iter().any(|pin| pin.matches(id, path)));
                 if let Some(action) = item.dock_action(pinned) {
                     actions.push(action);
                 }
@@ -5195,6 +5197,20 @@ fn replay_pending_messages() {
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if msg == WM_DROPFILES {
+        let handled = with_launcher(|l| {
+            if let Some(dock) = l.dock.as_ref().filter(|dock| dock.shared()) {
+                dock.dispatch(msg, wparam, lparam);
+                true
+            } else {
+                false
+            }
+        });
+        if handled != Some(true) {
+            unsafe { DragFinish(HDROP(wparam.0 as _)) };
+        }
+        return LRESULT(0);
+    }
     let _trace_timer = (msg == WM_TIMER).then(|| util::perf::Span::new("launcher_wm_timer"));
     if msg == WM_WTSSESSION_CHANGE && wparam.0 == WTS_SESSION_UNLOCK as usize {
         with_launcher_or_requeue(hwnd, msg, wparam, lparam, |l| {

@@ -26,9 +26,17 @@ pub struct AppEntry {
     pub id: String,
     /// File path for desktop apps, if Windows can resolve it.
     pub path: Option<String>,
+    /// A pinned shortcut's saved identity, read when it is pinned or loaded.
+    pub shortcut: Option<crate::launch::ShortcutIdentity>,
     /// Where the app lives, shown under its name when `path` is unknown: the
     /// program a desktop app's ID stands for, or a Store app's package folder.
     pub location: Option<String>,
+}
+
+impl AppEntry {
+    pub(crate) fn shortcut_file(&self) -> Option<&str> {
+        crate::launch::shortcut_file(&self.id, self.path.as_deref())
+    }
 }
 
 /// Finds the installed app for a media session's raw SourceAppUserModelId.
@@ -240,6 +248,7 @@ unsafe fn enumerate_apps() -> Result<Vec<(AppEntry, IShellItem)>> {
             let aliases = app_aliases(&id, path.as_deref(), target.as_deref());
             apps.push((
                 AppEntry {
+                    shortcut: None,
                     location: if path.is_none() {
                         target.clone().or_else(|| package_folder(&item))
                     } else {
@@ -328,9 +337,7 @@ fn shortcut_target(path: &str) -> Option<String> {
         return None;
     }
     unsafe {
-        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
-        let persist: IPersistFile = link.cast().ok()?;
-        persist.Load(&HSTRING::from(path), STGM_READ).ok()?;
+        let link = crate::launch::load_shortcut(path).ok()?;
         let mut buffer = [0u16; 32768];
         link.GetPath(&mut buffer, std::ptr::null_mut(), SLGP_RAWPATH.0 as u32)
             .ok()?;
@@ -398,6 +405,7 @@ unsafe fn add_tool_shortcuts(
             if is_launchable(&name, &id) {
                 apps.push((
                     AppEntry {
+                        shortcut: None,
                         location: None,
                         name,
                         aliases,
@@ -582,6 +590,7 @@ mod alias_tests {
             aliases: aliases.iter().map(|alias| (*alias).into()).collect(),
             id: id.into(),
             path: path.map(str::to_string),
+            shortcut: None,
             location: None,
         };
         let store_rs = "SpolzerMod.YaMusicRS";
