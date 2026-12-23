@@ -58,7 +58,7 @@ mod window_list;
 use flyout_menu::{ProcessIdentity, forward_flyout_menu_event, poll_flyout_clicks};
 use focus::FocusTimer;
 use fullscreen::{
-    edge_blocked_by_fullscreen, fullscreen_foreground, is_fullscreen_on_monitor, is_shell_surface,
+    edge_blocked_by_fullscreen, fullscreen_foreground, is_fullscreen_on_monitor, is_shell_surface, is_switcher,
     sample_fullscreen_foreground, track_foreground, untrack_foreground,
 };
 use menu::{AppMenu, ContextHit, chevron_track, context_hit};
@@ -2704,6 +2704,18 @@ impl State {
     fn update_dodge(&mut self) -> bool {
         if !self.dodge_windows || self.suspended || !self.visible || self.locked {
             return false;
+        }
+        if !self.revealed {
+            // The switcher's end brings a foreground event.
+            if is_switcher(unsafe { GetForegroundWindow() }) {
+                self.overlapped = true;
+                return false;
+            }
+            if let Some(left) = self.dodge_watch.as_ref().and_then(dodge::Watch::switching) {
+                unsafe { SetTimer(Some(self.hwnd), DODGE_TIMER, left.as_millis() as u32 + 1, None) };
+                self.overlapped = true;
+                return false;
+            }
         }
         let rect = self.resting_rect();
         self.overlapped = self.dodge_watch.as_ref().is_some_and(|watch| watch.overlaps(rect));
