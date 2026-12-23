@@ -988,6 +988,7 @@ pub(crate) fn retain_message(msg: u32) -> bool {
             | WM_CLOSE
             | WM_MOUSELEAVE
             | WM_REFRESH
+            | WM_DOCK_DODGE
             | WM_ARTWORK
             | WM_DOCK_BEHIND
             | WM_DOCK_DESKTOP
@@ -1031,6 +1032,17 @@ impl ScreenChoice {
             id => Self::Named(id.to_owned()),
         }
     }
+
+    /// The dock's fixed screen, or `None` when it follows the pointer.
+    pub fn fixed_bounds(&self, autohide: bool) -> Option<RECT> {
+        match self {
+            Self::Pointer if autohide => None,
+            Self::Named(id) => crate::screens::find(id)
+                .map(|screen| screen.bounds)
+                .or_else(crate::screens::main),
+            _ => crate::screens::main(),
+        }
+    }
 }
 
 /// The screen the dock stays on, and whether the user chose it, for the
@@ -1070,16 +1082,6 @@ pub struct DockConfig {
     margin: f32,
     edge: logic::Edge,
 }
-fn configured_screen_bounds(screen: &ScreenChoice, autohide: bool) -> Option<RECT> {
-    match screen {
-        ScreenChoice::Pointer if autohide => None,
-        ScreenChoice::Named(id) => crate::screens::find(id)
-            .map(|screen| screen.bounds)
-            .or_else(crate::screens::main),
-        _ => crate::screens::main(),
-    }
-}
-
 fn append_plugin_sections(order: &mut Vec<logic::Section>, slots: &[crate::plugins::Slots]) {
     for slot in slots {
         let section = logic::Section::Plugin(slot.id);
@@ -1929,7 +1931,7 @@ impl Dock {
                 plugins.remove(id.plugin().as_str());
             }
             if crate::plugins::enabled_ids(&plugins).next().is_some() && !crate::plugins::disabled() {
-                let bounds = configured_screen_bounds(&screen, autohide);
+                let bounds = screen.fixed_bounds(autohide);
                 let monitor = unsafe {
                     if let Some(bounds) = bounds {
                         MonitorFromRect(&bounds, MONITOR_DEFAULTTOPRIMARY)
@@ -3046,7 +3048,7 @@ impl State {
     /// Works out the screen the dock stays on, after a setting or display
     /// change, and shares it with the launcher and the dock's other threads.
     fn resolve_screen(&mut self) {
-        self.fixed = configured_screen_bounds(&self.screen, self.autohide);
+        self.fixed = self.screen.fixed_bounds(self.autohide);
         if let Ok(mut screen) = SCREEN.lock() {
             *screen = (self.fixed, self.screen != ScreenChoice::Pointer);
         }
@@ -3364,13 +3366,19 @@ impl State {
             return false;
         }
         if !self.revealed {
-            // The switcher's end brings a foreground event.
-            if is_switcher(unsafe { GetForegroundWindow() }) {
-                self.overlapped = true;
-                return false;
-            }
-            if let Some(left) = self.dodge_watch.as_ref().and_then(dodge::Watch::switching) {
-                unsafe { SetTimer(Some(self.hwnd), DODGE_TIMER, left.as_millis() as u32 + 1, None) };
+            // The switcher's end brings a foreground event. The slow check is
+            // for one that got lost.
+            let wait = if is_switcher(unsafe { GetForegroundWindow() }) {
+                Some(1000)
+            } else {
+                let left = self.dodge_watch.as_ref().and_then(dodge::Watch::switching);
+                left.map(|left| left.as_millis() as u32 + 1)
+            };
+            if let Some(wait) = wait
+                && unsafe { SetTimer(Some(self.hwnd), DODGE_TIMER, wait, None) } != 0
+            {
+                // Let the next event shorten the wait.
+                dodge::ready();
                 self.overlapped = true;
                 return false;
             }

@@ -1,0 +1,135 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>plugins. wisp</title>
+<meta name="description" content="Plugins for the Wisp dock.">
+<meta name="theme-color" content="#efeeea">
+<link rel="icon" href="icon.svg">
+<link rel="preconnect" href="https://api.fontshare.com">
+<link href="https://api.fontshare.com/v2/css?f[]=satoshi@400,500,700,900&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="wrap">
+  <nav>
+    <a class="mark" href="./"><img src="icon.svg" alt="">wisp.</a>
+    <ul>
+      <li><a href="plugins.html" aria-current="page">plugins</a></li>
+      <li><a href="changelog.html">changelog</a></li>
+      <li class="wide"><a href="https://github.com/SumirSeth/wisp">github</a></li>
+      <li><a href="https://github.com/SumirSeth/wisp/releases/latest" data-download>download</a></li>
+    </ul>
+  </nav>
+
+  <header class="hero">
+    <h1 class="word small" aria-label="plugins."><span style="--i:0">p</span><span style="--i:1">l</span><span style="--i:2">u</span><span style="--i:3">g</span><span style="--i:4">i</span><span style="--i:5">n</span><span style="--i:6">s</span><span style="--i:7">.</span></h1>
+    <p class="lede rise">Install them from <b>Settings › Plugins</b> in Wisp.</p>
+    <label class="search rise" style="--d:440ms">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m20 20-4-4"/></svg>
+      <input id="q" type="search" placeholder="Search plugins" aria-label="Search plugins" autocomplete="off">
+    </label>
+    <div class="cards" id="cards" aria-live="polite"></div>
+  </header>
+
+  <section class="split" style="padding-top:0">
+    <h2>made one?</h2>
+    <p class="copy" style="margin-top:0">Add it to <a href="https://github.com/SumirSeth/wisp-plugins/blob/main/CONTRIBUTING.md">wisp-plugins</a> with a pull request. Plugins from other people show as Unofficial.</p>
+  </section>
+
+  <footer class="site">
+    <span class="made">made with <i aria-label="love">♥</i> by <a href="https://sumirseth.com">sumir seth</a></span>
+    <nav>
+      <a href="./">Wisp</a>
+      <a href="changelog.html">Changelog</a>
+      <a href="https://github.com/SumirSeth/wisp-plugins">wisp-plugins</a>
+      <a href="https://github.com/SumirSeth/wisp">GitHub</a>
+    </nav>
+  </footer>
+</div>
+
+<script src="site.js" defer></script>
+<script>
+// The same list Wisp's Settings reads.
+const INDEX = 'https://raw.githubusercontent.com/SumirSeth/wisp-plugins/main/index.toml'
+const OFFICIAL = 'https://github.com/SumirSeth/wisp-plugins/releases/download/'
+const cards = document.getElementById('cards')
+const q = document.getElementById('q')
+let plugins = []
+
+// index.toml uses a small part of TOML: [[plugin]], [[plugin.file]] and key = value.
+function parse(text) {
+  const list = []
+  let target = null
+  for (const raw of text.split('\n')) {
+    const line = raw.trim()
+    if (!line || line.startsWith('#')) continue
+    if (line === '[[plugin]]') { list.push(target = { files: [] }); continue }
+    if (line === '[[plugin.file]]') { target = {}; list.at(-1)?.files.push(target); continue }
+    const m = line.match(/^([\w-]+)\s*=\s*(.+)$/)
+    if (!m || !target) continue
+    let value = m[2]
+    if (value.startsWith('"')) value = JSON.parse(value.match(/^"(?:[^"\\]|\\.)*"/)[0])
+    target[m[1]] = value
+  }
+  const seen = new Set()
+  return list.filter(p => p.id && !seen.has(p.id) && seen.add(p.id))
+}
+
+const official = p => p.id.endsWith('@wisp') && p.files.every(f => (f.url || '').startsWith(OFFICIAL))
+const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c])
+const hue = id => [...id].reduce((h, c) => (h * 31 + c.charCodeAt(0)) % 360, 7)
+const safe = url => /^https:\/\//.test(url || '') ? url : null
+
+function render() {
+  const words = q.value.toLowerCase().split(/\s+/).filter(Boolean)
+  const shown = plugins.filter(p => {
+    const text = `${p.name} ${p.description} ${p.author} ${p.id}`.toLowerCase()
+    return words.every(w => text.includes(w))
+  })
+  if (!shown.length) {
+    cards.innerHTML = `<p class="empty">No plugins match “${esc(q.value.trim())}”.</p>`
+    return
+  }
+  cards.innerHTML = shown.map((p, i) => {
+    const ok = official(p)
+    const home = safe(p.homepage)
+    const initials = (p.name || p.id).split(/\s+/).map(w => w[0]).join('').slice(0, 2)
+    return `<article class="card" style="--i:${i}">
+      <header>
+        <span class="glyph" style="--h:${hue(p.id)}" aria-hidden="true">${esc(initials)}</span>
+        <div>
+          <h3>${esc(p.name || p.id)}${ok ? `<svg class="check" viewBox="0 0 24 24" role="img" aria-label="Official plugin"><title>Official plugin</title><circle cx="12" cy="12" r="10" fill="currentColor"/><path d="m7.5 12.5 3 3 6-6.5" fill="none" stroke="#fff" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg>` : ''}</h3>
+          <span class="by">${esc(p.author)}</span>
+        </div>
+      </header>
+      <p>${esc(p.description)}</p>
+      <footer>
+        ${ok ? '' : '<span class="tag">Unofficial</span>'}
+        <span>Version ${esc(p.version)}</span>
+        ${home ? `<a href="${esc(home)}">Source</a>` : ''}
+      </footer>
+    </article>`
+  }).join('')
+}
+
+function load() {
+  cards.innerHTML = ''
+  fetch(INDEX, { cache: 'no-cache' })
+    .then(r => r.ok ? r.text() : Promise.reject())
+    .then(text => { plugins = parse(text).sort((a, b) => official(b) - official(a) || a.name.localeCompare(b.name)); render() })
+    .catch(() => {
+      cards.innerHTML = '<p class="empty">Couldn’t load plugins.<button type="button">Try again</button></p>'
+      cards.querySelector('button').onclick = load
+    })
+}
+
+q.addEventListener('input', render)
+addEventListener('keydown', e => {
+  if (e.key === '/' && document.activeElement !== q) { e.preventDefault(); q.focus() }
+})
+load()
+</script>
+</body>
+</html>

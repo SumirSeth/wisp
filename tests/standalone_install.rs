@@ -306,10 +306,70 @@ fn a_new_download_asks_before_it_installs() {
 }
 
 #[test]
-fn an_install_without_a_startup_entry_adds_none() {
+fn another_account_never_installs_for_that_account() {
+    let test = Sandbox::new();
+    let other = |args: &[&str]| {
+        test.command(&test.download, "accept", args)
+            .env("WISP_INSTALL_TEST_OTHER_USER", "1")
+            .output()
+            .unwrap()
+    };
+    // A plain start explains, then opens Wisp without installing.
+    let output = other(&[]);
+    assert!(output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("another account"));
+    assert_eq!(test.log(), ["start"]);
+    assert!(!test.installed.exists() && !test.registered() && !test.shortcut().exists());
+
+    // An explicit install refuses and changes nothing.
+    let output = other(&["--install"]);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("another account"));
+    assert_eq!(test.log(), ["start"]);
+    assert!(!test.installed.exists() && !test.registered());
+
+    // Cancel or closing the notice opens nothing.
+    let output = test
+        .command(&test.download, "cancel", &[])
+        .env("WISP_INSTALL_TEST_OTHER_USER", "1")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(test.log(), ["start"]);
+
+    // A newer copy does not replace the install of the account it was opened from either.
+    test.run(&test.download, "accept", &[]);
+    test.wait_for_log(&["start", "start"]);
+    let installed = fs::read(&test.installed).unwrap();
+    let newer = test.copy("Newer.exe", Some(NEWER));
+    let output = test
+        .command(&newer, "cancel", &[])
+        .env("WISP_INSTALL_TEST_OTHER_USER", "1")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert_eq!(fs::read(&test.installed).unwrap(), installed);
+}
+
+#[test]
+fn a_new_install_enables_startup_once() {
     let test = Sandbox::new();
     test.run(&test.download, "accept", &[]);
     test.wait_for_log(&["start"]);
+    assert_eq!(test.value("Run", w!("Wisp")), Some(test.quoted_install()));
+
+    unsafe {
+        RegDeleteKeyValueW(HKEY_CURRENT_USER, &test.key("Run"), w!("Wisp"))
+            .ok()
+            .unwrap();
+    }
+    test.run(&test.installed, "accept", &[]);
+    test.wait_for_log(&["start", "start"]);
+    assert!(test.value("Run", w!("Wisp")).is_none());
+
+    let newer = test.copy("Newer.exe", Some(NEWER));
+    test.run(&newer, "cancel", &[]);
+    test.wait_for_log(&["start", "start", "start"]);
     assert!(test.value("Run", w!("Wisp")).is_none());
 }
 
@@ -454,6 +514,7 @@ fn a_copy_used_without_installing_is_not_asked_again() {
     test.run(&portable, "portable", &[]);
     assert_eq!(test.log(), ["start"]);
     assert!(!test.installed.exists() && !test.registered());
+    assert!(test.value("Run", w!("Wisp")).is_none());
     // Not again, not when it starts with Windows, and not after an update.
     test.run(&portable, "cancel", &[]);
     test.run_value(&portable);

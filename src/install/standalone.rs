@@ -13,13 +13,14 @@ use std::{
 use windows::{
     Win32::{
         Foundation::*,
+        Security::{Authorization::ConvertSidToStringSidW, GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser},
         Storage::FileSystem::*,
         System::{
             Com::*, LibraryLoader::GetModuleHandleW, Registry::*, SystemInformation::GetSystemDirectoryW, Threading::*,
         },
         UI::{Controls::*, Shell::*, WindowsAndMessaging::*},
     },
-    core::{BOOL, GUID, HSTRING, Interface, Owned, PCWSTR, w},
+    core::{BOOL, GUID, HSTRING, Interface, Owned, PCWSTR, PWSTR, w},
 };
 
 use crate::{
@@ -102,6 +103,10 @@ enum Mode {
 
 /// Long enough to outlast a Wisp that is exiting after its own update.
 const LOCK_WAIT_MS: u32 = 2_000;
+
+/// Windows starts "Run as administrator" as the administrator who approved it,
+/// which need not be the signed-in person. Wisp installs for whoever opened it.
+const ANOTHER_USER: &str = "Wisp was opened with Run as administrator under another account, so it would install for that account, not yours. Close it and open Wisp normally: it installs for your account without administrator rights.";
 
 struct Locations {
     exe: PathBuf,
@@ -275,12 +280,15 @@ impl Locations {
         set_string(&self.run_key, channel::RUN_VALUE, command).map_err(registration_error)
     }
 
-    fn repoint_run(&self) -> Result<(), String> {
-        // Any copy that started with Windows is replaced by the installed one.
-        if self.run_target()?.is_some_and(|target| !same_path(&target, &self.exe)) {
+    /// Points an existing entry to the installed copy, or adds one for a new user.
+    /// Returns whether it added an entry so a failed install can remove it.
+    fn register_startup(&self, new_user: bool) -> Result<bool, String> {
+        let target = self.run_target()?;
+        if target.as_ref().map_or(new_user, |target| !same_path(target, &self.exe)) {
             self.set_run_command(&format!("\"{}\"", self.exe.display()))?;
+            return Ok(target.is_none());
         }
-        Ok(())
+        Ok(false)
     }
 
     fn unregister(&self) -> Result<(), String> {
@@ -349,6 +357,56 @@ fn known_folder(id: &GUID, name: &str) -> Result<PathBuf, String> {
         crate::util::take_co_string(path)
             .map(PathBuf::from)
             .ok_or_else(|| format!("Cannot read your {name} folder."))
+    }
+}
+
+/// The account a process runs as, as a SID string.
+fn process_user(process: HANDLE) -> Option<String> {
+    unsafe {
+        let mut token = HANDLE::default();
+        OpenProcessToken(process, TOKEN_QUERY, &mut token).ok()?;
+        let token = Owned::new(token);
+        let mut bytes = 0;
+        let _ = GetTokenInformation(*token, TokenUser, None, 0, &mut bytes);
+        if bytes < size_of::<TOKEN_USER>() as u32 {
+            return None;
+        }
+        // Align the buffer for TOKEN_USER, which comes before the SID bytes.
+        let mut user = vec![0usize; (bytes as usize).div_ceil(size_of::<usize>())];
+        GetTokenInformation(*token, TokenUser, Some(user.as_mut_ptr().cast()), bytes, &mut bytes).ok()?;
+        let sid = (*user.as_ptr().cast::<TOKEN_USER>()).User.Sid;
+        let mut string = PWSTR::null();
+        ConvertSidToStringSidW(sid, &mut string).ok()?;
+        let result = string.to_string().ok();
+        let _ = LocalFree(Some(HLOCAL(string.0.cast())));
+        result
+    }
+}
+
+/// The account that owns the desktop's shell.
+fn shell_user() -> Option<String> {
+    unsafe {
+        let window = GetShellWindow();
+        if window.is_invalid() {
+            return None;
+        }
+        let mut pid = 0;
+        GetWindowThreadProcessId(window, Some(&mut pid));
+        let process = Owned::new(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?);
+        process_user(*process)
+    }
+}
+
+/// Whether the person at the desktop is a different account than this process,
+/// as when another administrator approved an elevation.
+fn opened_by_another_user() -> bool {
+    #[cfg(any(debug_assertions, feature = "perf-trace"))]
+    if test_root().is_some() {
+        return std::env::var_os("WISP_INSTALL_TEST_OTHER_USER").is_some();
+    }
+    match (process_user(unsafe { GetCurrentProcess() }), shell_user()) {
+        (Some(own), Some(shell)) => !own.eq_ignore_ascii_case(&shell),
+        _ => false,
     }
 }
 
@@ -542,6 +600,7 @@ pub fn can_install() -> bool {
     !cfg!(debug_assertions)
         && !channel::NIGHTLY
         && !installed_location()
+        && !opened_by_another_user()
         && Locations::per_user().is_ok_and(|paths| !paths.exe.exists())
 }
 
@@ -629,11 +688,20 @@ pub fn dispatch(args: &[String]) -> Result<bool, String> {
     // Decided without the lock, so a plain start never waits on an update
     // and no dialog is open while the lock is held.
     let first = decide(intent, paths.state(&source, uninstall)?);
+    let another_user = opened_by_another_user();
     let mut remove_settings = false;
     match first {
         Launch::Run => return paths.run_in_place(started),
         Launch::OpenInstalled => return check_installed(&paths, flag("--no-plugins")).map(|()| true),
         Launch::IgnoreUninstall => return Err("Run uninstall from the installed copy of Wisp.".into()),
+        // Installing from an elevated copy of another account would put Wisp
+        // in that account's profile, where the person who downloaded it cannot use it.
+        Launch::OfferInstall if another_user => {
+            if !notice_another_user(&paths)? {
+                return Ok(true);
+            }
+            return paths.run_in_place(started);
+        }
         Launch::OfferInstall => match confirm_install(&paths)? {
             Choice::Install => intent = Intent::Install,
             Choice::Portable => {
@@ -654,6 +722,9 @@ pub fn dispatch(args: &[String]) -> Result<bool, String> {
                 Some(choice) => remove_settings = choice,
                 None => return Ok(true),
             }
+        }
+        Launch::Repair | Launch::Install | Launch::Replace if another_user => {
+            return Err(ANOTHER_USER.into());
         }
         Launch::Repair | Launch::Install | Launch::Replace => {}
     }
@@ -718,9 +789,11 @@ fn install(paths: &Locations, source: &Path, version: Option<Version>, mode: Mod
     })?;
     let _ = stale_uninstallers(folder);
     let swapped = update::stage_and_swap(&paths.exe, |staged| io::copy(&mut source_file, staged).map(|_| ()));
+    let mut added_run = false;
     let result = swapped.clone().and_then(|()| {
         paths.register(version, false)?;
-        paths.repoint_run()?;
+        let new_user = mode == Mode::Fresh && matches!(paths.settings.join("config.toml").try_exists(), Ok(false));
+        added_run = paths.register_startup(new_user)?;
         update::restart(&paths.exe).map_err(|e| format!("Cannot start Wisp: {e}"))
     });
     if result.is_err() {
@@ -729,7 +802,11 @@ fn install(paths: &Locations, source: &Path, version: Option<Version>, mode: Mod
             let _ = paths.register(file_version(&paths.exe), false);
         } else if swapped.is_ok() {
             // Nothing of a failed first install stays behind.
-            let _ = paths.remove_registration();
+            if added_run {
+                let _ = paths.unregister();
+            } else {
+                let _ = paths.remove_registration();
+            }
             let _ = remove_file(&paths.exe);
         }
         if let Ok(Some(command)) = &run_before {
@@ -937,6 +1014,24 @@ enum Choice {
     Install,
     Portable,
     Cancel,
+}
+
+/// Says why this elevated copy will not install, and returns whether the
+/// person chose to open Wisp in place. Cancel or closing opens nothing.
+fn notice_another_user(paths: &Locations) -> Result<bool, String> {
+    if paths.test_root.is_some() {
+        eprintln!("{ANOTHER_USER}");
+        return Ok(test_install_choice() == CONFIRM);
+    }
+    let message = HSTRING::from(ANOTHER_USER);
+    Ok(dialog(
+        w!("Install Wisp"),
+        PCWSTR(message.as_ptr()),
+        w!("Open Wisp"),
+        PCWSTR::null(),
+        PCWSTR::null(),
+    )?
+    .0 == CONFIRM)
 }
 
 fn confirm_install(paths: &Locations) -> Result<Choice, String> {

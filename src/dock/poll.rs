@@ -5,16 +5,42 @@ use windows::Win32::UI::Input::{RAWINPUTDEVICE, RIDEV_INPUTSINK, RIDEV_REMOVE, R
 
 use super::*;
 
-impl State {
-    /// Whether the pointer has reached the dock's own edge of a monitor.
-    fn at_edge(&self, monitor: RECT, cursor: POINT) -> bool {
-        match self.edge {
-            logic::Edge::Bottom => cursor.y >= monitor.bottom - 2,
-            logic::Edge::Left => cursor.x <= monitor.left + 2,
-            logic::Edge::Right => cursor.x >= monitor.right - 2,
-        }
+/// Whether the pointer has reached the dock's own edge of a monitor.
+fn at_edge(edge: logic::Edge, monitor: RECT, cursor: POINT) -> bool {
+    match edge {
+        logic::Edge::Bottom => cursor.y >= monitor.bottom - 2,
+        logic::Edge::Left => cursor.x <= monitor.left + 2,
+        logic::Edge::Right => cursor.x >= monitor.right - 2,
     }
+}
 
+fn pointer_near_dock(
+    edge: logic::Edge,
+    rect: RECT,
+    dock_monitor: RECT,
+    cursor: POINT,
+    slack: i32,
+    find_cursor_monitor: impl FnOnce(POINT) -> Option<RECT>,
+) -> bool {
+    logic::near_dock(
+        edge,
+        rect,
+        (dock_monitor != RECT::default()).then_some(dock_monitor),
+        cursor,
+        slack,
+    ) || find_cursor_monitor(cursor).is_some_and(|monitor| {
+        // Resting anywhere on this screen's edge keeps the dock revealed.
+        monitor == dock_monitor
+            && at_edge(edge, monitor, cursor)
+            && if edge.vertical() {
+                rect.top < monitor.bottom && rect.bottom > monitor.top
+            } else {
+                rect.left < monitor.right && rect.right > monitor.left
+            }
+    })
+}
+
+impl State {
     /// The near third of a monitor, where a hidden dock listens for movement.
     fn near_edge(&self, monitor: RECT, cursor: POINT) -> bool {
         match self.edge {
@@ -123,7 +149,7 @@ impl State {
             self.last_cursor = cursor;
             // On a chosen screen, other screens' edges don't count.
             let monitor = cursor_monitor(cursor).filter(|m| self.fixed.is_none_or(|fixed| fixed == *m));
-            let at_edge = monitor.is_some_and(|m| self.at_edge(m, cursor));
+            let at_edge = monitor.is_some_and(|m| at_edge(self.edge, m, cursor));
             self.reveal_at = None;
             let near_edge = monitor.is_some_and(|m| self.near_edge(m, cursor));
             if !dragging && at_edge {
@@ -212,22 +238,7 @@ impl State {
             || over_windows
             || self.over_card(cursor)
             || self.card.is_some() && self.aiming_at_card(now)
-            || cursor.x >= rect.left - slack
-                && cursor.x < rect.right + slack
-                && cursor.y >= rect.top - slack
-                && (!self.edge.vertical() || cursor.y < rect.bottom + slack)
-            // The whole edge reveals the dock, so resting anywhere on it keeps
-            // it up. Otherwise a pointer beside it hides and shows it in a loop.
-            || cursor_monitor(cursor).is_some_and(|m| {
-                if self.edge.vertical() {
-                    m == self.monitor_bounds
-                        && self.at_edge(m, cursor)
-                        && rect.top < m.bottom
-                        && rect.bottom > m.top
-                } else {
-                    cursor.y >= m.bottom - 2 && rect.left < m.right && rect.right > m.left
-                }
-            });
+            || pointer_near_dock(self.edge, rect, self.monitor_bounds, cursor, slack, cursor_monitor);
         if near {
             self.away = 0;
         } else {
@@ -335,5 +346,51 @@ impl State {
         }
         // Without the listener, a resting pointer keeps the slow poll as before.
         self.listening = on && result.is_ok();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_returning_screens_bottom_edge_does_not_keep_the_dock_up() {
+        let dock_monitor = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        let returning = RECT {
+            top: dock_monitor.bottom,
+            bottom: 2160,
+            ..dock_monitor
+        };
+        let dock = RECT {
+            left: 600,
+            top: 1000,
+            right: 1320,
+            bottom: 1068,
+        };
+        // The dock is revealed on its own edge, even beside its icons.
+        let on_own_edge = POINT { x: 300, y: 1079 };
+        assert!(pointer_near_dock(
+            logic::Edge::Bottom,
+            dock,
+            dock_monitor,
+            on_own_edge,
+            12,
+            |_| Some(dock_monitor),
+        ));
+        // The screen below comes back and the pointer rests on its bottom edge.
+        let on_returning_edge = POINT { x: 300, y: 2159 };
+        assert!(!pointer_near_dock(
+            logic::Edge::Bottom,
+            dock,
+            dock_monitor,
+            on_returning_edge,
+            12,
+            |_| Some(returning),
+        ));
     }
 }

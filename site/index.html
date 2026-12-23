@@ -1,0 +1,130 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>wisp. a dock and launcher for Windows</title>
+<meta name="description" content="A fast, lean, opinionated dock and launcher for Windows, in one 3.5 MB program.">
+<meta name="theme-color" content="#efeeea">
+<meta property="og:title" content="wisp.">
+<meta property="og:description" content="A fast, lean, opinionated dock and launcher for Windows, in one 3.5 MB program.">
+<link rel="icon" href="icon.svg">
+<link rel="preconnect" href="https://api.fontshare.com">
+<link href="https://api.fontshare.com/v2/css?f[]=satoshi@400,500,700,900&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="wrap">
+  <nav>
+    <a class="mark" href="./"><img src="icon.svg" alt="">wisp.</a>
+    <ul>
+      <li><a href="plugins.html">plugins</a></li>
+      <li><a href="changelog.html">changelog</a></li>
+      <li class="wide"><a href="https://github.com/SumirSeth/wisp">github</a></li>
+      <li><a href="https://github.com/SumirSeth/wisp/releases/latest" data-download>download</a></li>
+    </ul>
+  </nav>
+
+  <header class="hero">
+    <h1 class="word" aria-label="wisp."><span style="--i:0">w</span><span style="--i:1">i</span><span style="--i:2">s</span><span style="--i:3">p</span><span style="--i:4">.</span></h1>
+    <p class="lede rise">A fast, lean, opinionated dock and launcher for Windows.</p>
+    <div class="actions rise" style="--d:480ms">
+      <a class="button solid" href="https://github.com/SumirSeth/wisp/releases/latest" data-download>
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v11m-5-5 5 5 5-5M5 20h14"/></svg>
+        Download <span data-version></span>
+      </a>
+      <a class="button" href="https://github.com/SumirSeth/wisp">Source code</a>
+    </div>
+    <p class="fine rise" style="--d:540ms"><span data-version>Latest</span> · Windows 11 · <span data-size>3.5 MB</span> · free and open source</p>
+  </header>
+
+  <div class="stage rise" style="--d:620ms">
+    <img src="dock-to-launcher.webp" width="880" height="336" alt="The dock slides up, then grows into the launcher">
+  </div>
+
+  <section class="split">
+    <h2>one window.</h2>
+    <div>
+      <p class="copy" style="margin-top:0">The dock replaces the taskbar. Press <kbd>Alt</kbd> <kbd>Space</kbd> and it grows into the launcher.</p>
+      <p class="copy">Tray icons, window lists and Jump Lists work as they do on the taskbar. If Wisp quits, the taskbar comes back.</p>
+    </div>
+  </section>
+
+  <section>
+    <h2>type. enter.</h2>
+    <div class="stage" style="margin-top:48px"><img src="launcher.png" width="1000" height="370" alt="The launcher finding Notepad and Sticky Notes for “note”" loading="lazy"></div>
+    <ul class="features">
+      <li><b><code>note</code></b><span>Apps, files and open windows. With Everything running, files on every drive.</span></li>
+      <li><b><code>!yt cats</code></b><span>Search YouTube, or any of 10,875 sites with a bang.</span></li>
+      <li><b><code>sqrt(2) * 10</code></b><span>Calculate. <kbd>Enter</kbd> copies the result.</span></li>
+      <li><b><code>wifi off</code></b><span>Wi-Fi, Bluetooth, Night Light, dark mode, volume and power.</span></li>
+    </ul>
+  </section>
+
+  <section>
+    <h2>fast.</h2>
+    <div class="stats">
+      <div class="stat"><strong>13<small>ms</small></strong><span>Typing to first results</span><i>PowerToys Run: 200 ms</i></div>
+      <div class="stat"><strong>23<small>ms</small></strong><span>Shortcut to launcher</span><i>PowerToys Run: 30 ms</i></div>
+      <div class="stat"><strong>24<small>MB</small></strong><span>Memory</span><i>PowerToys Run: 302 MB</i></div>
+      <div class="stat"><strong>3.5<small>MB</small></strong><span>On disk</span><i>PowerToys Run: 794 MB</i></div>
+    </div>
+    <p class="note">Median of 30 runs on one PC. <a href="https://github.com/SumirSeth/wisp/tree/main/bench">Method and results</a>.</p>
+  </section>
+
+  <section>
+    <h2>and the rest.</h2>
+    <div class="groups">
+      <div>
+        <h3>dock</h3>
+        <ul class="features">
+          <li><b>Any edge</b><span>Bottom, left or right, on the screen your pointer is on.</span></li>
+          <li><b>Autohide</b><span>Hides until the pointer reaches the edge, only when a window covers it, or never.</span></li>
+          <li><b>Tray icons</b><span>The same icons and clicks as on the taskbar.</span></li>
+          <li><b>Arrange</b><span>Drag apps and whole sections into any order.</span></li>
+          <li><b>Attention</b><span>Flags apps that need you, and UAC prompts waiting in the background.</span></li>
+        </ul>
+      </div>
+      <div>
+        <h3>launcher</h3>
+        <ul class="features">
+          <li><b>Actions</b><span><kbd>Tab</kbd> on a result to run as administrator, show it in File Explorer, copy its path or pin it.</span></li>
+          <li><b>Drag out</b><span>Drag a result into a chat, a folder or the desktop.</span></li>
+          <li><b>Windows</b><span>Minimize, maximize or keep on top the window you opened it over.</span></li>
+          <li><b>Commands</b><span><code>&gt; ipconfig</code> runs in Command Prompt.</span></li>
+          <li><b>Previews</b><span><kbd>Ctrl</kbd> <kbd>Y</kbd> previews a file in qlite or QuickLook.</span></li>
+        </ul>
+      </div>
+      <div>
+        <h3>everywhere</h3>
+        <ul class="features">
+          <li><b>Now</b><span>Wi-Fi, Bluetooth, brightness, volume for each app, audio output and media in one panel.</span></li>
+          <li><b>Win key</b><span>Open Wisp with the Windows key instead of Start.</span></li>
+          <li><b>Look</b><span>Light or dark, acrylic, mica or solid, your own colors and icon size.</span></li>
+          <li><b>Updates</b><span>One click in Settings. Install Wisp, or run it without installing.</span></li>
+          <li><b>Plugins</b><span>Add to the dock from Settings. <a href="plugins.html">Browse plugins</a>.</span></li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <section class="split">
+    <h2>private.</h2>
+    <p class="copy" style="margin-top:0">Wisp sends nothing about you or your PC. It goes online to check GitHub for updates once a day, which you can turn off, and for the searches and links you open.</p>
+  </section>
+
+  <footer class="site">
+    <span class="made">made with <i aria-label="love">♥</i> by <a href="https://sumirseth.com">sumir seth</a></span>
+    <nav>
+      <a href="plugins.html">Plugins</a>
+      <a href="changelog.html">Changelog</a>
+      <a href="https://github.com/SumirSeth/wisp/issues">Issues</a>
+      <a href="https://github.com/SumirSeth/wisp">GitHub</a>
+      <a href="https://github.com/SumirSeth/wisp/blob/main/LICENSE">MIT</a>
+    </nav>
+  </footer>
+</div>
+
+<script src="site.js" defer></script>
+</body>
+</html>

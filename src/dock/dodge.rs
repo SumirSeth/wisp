@@ -68,15 +68,13 @@ impl Watch {
     /// or hides its own window doesn't move it to another desktop.
     pub fn switching(&self) -> Option<Duration> {
         let desktop = self.desktop.as_ref()?;
-        CLOAKED.with_borrow_mut(|cloaked| {
-            cloaked.retain(|(_, at)| at.elapsed() < SWITCH);
-            let left = cloaked.iter().rev().find(|(hwnd, _)| unsafe {
-                desktop
-                    .IsWindowOnCurrentVirtualDesktop(*hwnd)
-                    .is_ok_and(|current| !current.as_bool())
-            });
-            left.and_then(|(_, at)| SWITCH.checked_sub(at.elapsed()))
-        })
+        // The COM call can let another cloak event in, so it runs on a copy.
+        let cloaked = CLOAKED.with_borrow(Clone::clone);
+        let (_, at) = cloaked.iter().rev().find(|(hwnd, at)| {
+            at.elapsed() < SWITCH
+                && unsafe { desktop.IsWindowOnCurrentVirtualDesktop(*hwnd) }.is_ok_and(|current| !current.as_bool())
+        })?;
+        SWITCH.checked_sub(at.elapsed())
     }
     pub fn overlaps(&self, rect: RECT) -> bool {
         let mut check = Check {
@@ -225,6 +223,54 @@ fn intersects(a: RECT, b: RECT) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_busy_dock_keeps_the_notification_that_rearms_the_watcher() {
+        let target = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                windows::core::w!("STATIC"),
+                None,
+                WINDOW_STYLE(0),
+                0,
+                0,
+                0,
+                0,
+                Some(HWND_MESSAGE),
+                None,
+                None,
+                None,
+            )
+        }
+        .unwrap();
+        TARGET.set(target);
+        ready();
+        let move_ended = || unsafe {
+            changed(HWINEVENTHOOK::default(), EVENT_SYSTEM_MOVESIZEEND, target, 0, 0, 0, 0);
+        };
+        let mut message = MSG::default();
+        let mut posted =
+            || unsafe { PeekMessageW(&mut message, Some(target), WM_DOCK_DODGE, WM_DOCK_DODGE, PM_REMOVE).as_bool() };
+
+        move_ended();
+        let first = posted();
+        // A busy dock can only acknowledge this event if it queues it for later.
+        if super::super::retain_message(WM_DOCK_DODGE) {
+            ready();
+        }
+        move_ended();
+        let second = posted();
+
+        TARGET.set(HWND::default());
+        ready();
+        unsafe { DestroyWindow(target) }.unwrap();
+        assert!(first);
+        assert!(
+            second,
+            "dropping the first notification stopped subsequent overlap checks"
+        );
+    }
+
     #[test]
     fn overlap_requires_area_and_works_on_negative_monitor_coordinates() {
         let dock = RECT {

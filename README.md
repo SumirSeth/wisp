@@ -9,6 +9,8 @@
 </p>
 
 <p align="center">
+  <a href="https://sumirseth.github.io/wisp/"><img src="https://img.shields.io/badge/website-sumirseth.github.io%2Fwisp-0891b2?style=flat-square" alt="Website"></a>
+  <a href="https://sumirseth.github.io/wisp/plugins.html"><img src="https://img.shields.io/badge/plugins-browse-0891b2?style=flat-square" alt="Plugins"></a>
   <a href="https://github.com/SumirSeth/wisp/releases/latest"><img src="https://img.shields.io/github/v/release/SumirSeth/wisp?style=flat-square&color=0891b2" alt="Latest release"></a>
   <a href="https://github.com/SumirSeth/wisp/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/SumirSeth/wisp/ci.yml?branch=main&style=flat-square" alt="CI"></a>
   <a href="LICENSE"><img src="https://img.shields.io/github/license/SumirSeth/wisp?style=flat-square" alt="MIT license"></a>
@@ -57,13 +59,13 @@ Wisp is opinionated: the dock and the launcher are one window, the keyboard come
 
 ## Install
 
-1. Download `wisp-vX.Y.Z-x86_64.exe` from the [latest release](https://github.com/SumirSeth/wisp/releases/latest).
+1. Download Wisp from the [website](https://sumirseth.github.io/wisp/), or download `wisp-vX.Y.Z-x86_64.exe` from the [latest release](https://github.com/SumirSeth/wisp/releases/latest).
 2. Open the download and select **Install**. Wisp installs for your account and opens setup. To keep Wisp where it is, select **Use without installing**.
 
 To update, open Wisp Settings, select **Check for updates** under **General**, then **Install and restart**. To uninstall, open **Settings → Apps** in Windows.
 
 > [!NOTE]
-> Wisp is not code-signed. If SmartScreen warns you, select **More info → Run anyway**.
+> Wisp is not code-signed and installs for your account without administrator rights. If SmartScreen warns you, select **More info → Run anyway**. If Windows then cannot open the file, extract the ZIP first or select **Unblock** in the file's **Properties**.
 
 > [!NOTE]
 > PowerToys Run also uses <kbd>Alt</kbd>+<kbd>Space</kbd>. Turn it off, or change Wisp's shortcut.
@@ -128,7 +130,7 @@ Type `wifi` or `bluetooth` to go straight to a list.
 
 ### Dock
 
-The dock appears when the pointer touches its screen edge, and hides when you move away. In Settings:
+With a new config, the dock stays visible until a window overlaps it. Move the pointer to the screen edge to show it again. In Settings:
 
 - **Keep the dock visible** keeps it on screen. Maximized windows stop clear of it.
 - **Hide only when windows overlap** keeps it shown on an empty desktop.
@@ -167,6 +169,8 @@ If Wisp quits or crashes, the taskbar comes back with every tray icon.
 
 Type `settings` in the launcher, or edit `%APPDATA%\wisp\config.toml`. Wisp's tray icon also has **Settings**, **Rescan apps**, **Start with Windows** and **Quit**.
 
+The standalone installer turns on **Start with Windows** for new users.
+
 | Setting | Default | What it does |
 | --- | --- | --- |
 | `hotkey` | `"Alt+Space"` | Shows or hides the launcher |
@@ -175,7 +179,7 @@ Type `settings` in the launcher, or edit `%APPDATA%\wisp\config.toml`. Wisp's tr
 | `max_results` | `8` | Results visible at once |
 | `theme` | `"system"` | `"system"`, `"dark"` or `"light"` |
 | `backdrop` | `"acrylic"` | `"acrylic"`, `"mica"` or `"solid"` |
-| `transparency` | `70` | How much of acrylic or mica shows through, from 0 to 100 |
+| `transparency` | `75` | How much of acrylic or mica shows through, from 0 to 100 |
 | `highlight_color` | `""` | The selection color, as `"#RRGGBB"`. Empty uses the Windows accent. |
 | `position` | `"bottom"` | `"bottom"` grows the launcher from the dock; `"center"` opens it in the middle |
 | `show_recent` | `true` | Shows recent apps when the box is empty |
@@ -188,8 +192,8 @@ Type `settings` in the launcher, or edit `%APPDATA%\wisp\config.toml`. Wisp's tr
 | `check_for_updates` | `true` | Checks daily for new stable releases, except on metered connections |
 | `hide_taskbar` | `true` | Hides the Windows taskbar while Wisp runs |
 | `dock` | `true` | Shows the dock |
-| `dock_autohide` | `true` | Hides the dock until the pointer touches its edge. `false` keeps it visible. |
-| `dock_dodge_windows` | `false` | With autohide on, stays visible until a window overlaps the dock |
+| `dock_autohide` | `true` | Lets the dock hide. Move the pointer to its edge to show it. |
+| `dock_dodge_windows` | `true` | With autohide on, stays visible until a window overlaps the dock |
 | `dock_over_fullscreen` | `false` | Lets the dock's edge reveal it over fullscreen apps |
 | `dock_margin` | `9` | The gap between the dock and its edge, 0 to 24 DIP |
 | `dock_screen` | `"pointer"` | `"pointer"` follows the pointer, `"main"` is the main screen, or a screen chosen in Settings |

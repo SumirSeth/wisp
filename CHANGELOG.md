@@ -10,9 +10,31 @@ User-facing changes in each release. Each release on GitHub lists these notes an
 - Once a dock tooltip or window list shows, moving along the dock swaps the next one in after a short pause and slides it into place, instead of flashing one per icon.
 - The focus timer is now the **Focus Timer** plugin. Install it from **Settings → Plugins**, then scroll over it in the dock to set a countdown.
 
+## 0.11.2 - 2026-12-23
+
+### Changes
+
+- Now's media tile shows the track's cover art. It names installed web apps by their site, such as Spotify, and browsers by name, instead of "App" or a profile code. (#246)
+- App icons in the launcher and the dock are sharper when they are scaled down. (#246)
+- New users start with **Hide only when windows overlap** on and **Transparency** at 75, and installing Wisp for the first time turns on **Start with Windows**. Your own settings stay as they are. (#258)
+- In Now, the brightness slider spans its whole row. (#246)
+- **Settings → About** also has **Check for updates**. (#233)
+
 ### Fixes
 
+- Maximized apps leave a one-pixel gap at the dock edge when the Windows taskbar is hidden and the dock auto-hides, to prevent cursor stutter on mixed-refresh displays. (#251, fixes #241, reported by @Web-Zhaba)
+- An auto-hidden dock no longer stays up when the pointer is on a screen below its own, such as after switching screen resolution. (#250, for #237, reported by @acheton)
+- With **Hide only when windows overlap** on, the dock no longer gets stuck in front of windows until you restart Wisp. (#253, for #237, reported by @acheton)
+- **Run as administrator** under another account no longer installs Wisp into that account. Wisp asks you to open it normally, which installs it for you without admin rights. (#249, for #236, reported by @oleua)
+- WPF apps and installers, such as Discord's, no longer crash on startup while **Hide the taskbar** is on. (#240, by @Web-Zhaba, fixes #239)
+- ProtonVPN's tray icon no longer appears and then disappears after you close and reopen ProtonVPN. (#247, fixes #235, reported by @RyoKokutou)
+- The dock slides in when no window covers it any more, such as after switching desktops away from a full-screen app, instead of appearing at once. (#252)
 - Search continues resizing from its current height when results change again, without extending the opening fade. (#218, by @lukas0711)
+- Tapping the Windows key opens Wisp again after sleep, a display change, unlocking or an Explorer restart, instead of sometimes opening Start. (#248, #254, fixes #244, reported by @acheton)
+- Now names media apps from the Microsoft Store by the app, not by part of its package name. (#254)
+- The welcome page opens in front of other windows the first time Wisp starts. (#259)
+
+## 0.11.1 - 2026-12-18
 
 ### New
 
@@ -21,12 +43,18 @@ User-facing changes in each release. Each release on GitHub lists these notes an
 - Press and hold any dock item to lift it, then drag it to a new place in the dock. A quick sideways drag on a plugin card still swipes it instead.
 - Set a **Dock lock shortcut** under **Settings → Dock** to keep the dock hidden, even at the screen edge. Press it again to bring the dock back. It is off until you set one. (#207, by @dogancemd)
 
+### Changes
+
+- Launcher search is faster and steadier. Each keystroke builds its results in about half the time, file results stay in place until new ones arrive, and a click opens only the result you pressed. (#229)
+- Whole-word and initial-letter matches rank first, so `vsc` finds Visual Studio Code first. Matches with letters scattered across a name are dropped, and text such as `notes.txt` is no longer opened as a website. (#229)
+- At high **Transparency**, the dark dock lets more of the wallpaper's brightness through, and the light dock stays light with readable dates and icons. (#230)
+
 ### Fixes
 
-- Wisp no longer needs the Visual C++ runtime, so it starts on a fresh Windows install. The program is 0.14 MB larger.
-- Number keys no longer open dock apps after you release Win. (#219, reported by @SorbetMango)
-- A change to `config.toml` is no longer skipped when another program is still saving the file.
-- The Settings footer shows "·" between the version and the update status, not "Â·".
+- Wisp no longer needs the Visual C++ runtime, so it starts on a fresh Windows install. The program is 0.14 MB larger. (#221)
+- Number keys no longer open dock apps after you release Win. (#220, fixes #219, reported by @SorbetMango)
+- A change to `config.toml` is no longer skipped when another program is still saving the file. (#224)
+- The Settings footer shows "·" between the version and the update status, not "Â·". (#224)
 
 ## 0.11.0 - 2026-12-14
 

@@ -12,7 +12,6 @@ use crate::config_write as write;
 /// Created once `window_list` moved from "multiple" to previews, so a later
 /// choice of "multiple" stays.
 const PREVIEWS_MARKER: &str = "window-list-previews";
-const TRANSPARENCY_MARKER: &str = "transparency-70";
 
 /// Settings reads the same defaults.
 pub const DEFAULT_CONFIG: &str = include_str!("default-config.toml");
@@ -206,7 +205,16 @@ impl Config {
     /// Creates the default config on first run. Returns defaults and an error
     /// if the file cannot be read or parsed.
     pub fn load() -> (Config, Option<String>) {
-        Self::read().unwrap_or_else(|error| (Config::default(), Some(error.message)))
+        Self::read().unwrap_or_else(|error| (Self::unreadable_default(), Some(error.message)))
+    }
+
+    /// Keeps the previous defaults when an existing file cannot be loaded.
+    pub fn unreadable_default() -> Self {
+        Self {
+            dock_dodge_windows: false,
+            transparency: 70,
+            ..Self::default()
+        }
     }
 
     /// Reads the config, creating the default one on first run. `Err` means
@@ -325,38 +333,15 @@ impl Config {
         Ok(config)
     }
 
-    /// Moves a config still on an old default to the new one: the window
-    /// list from "multiple" to previews, and transparency from 60 to 70. Each
-    /// runs once per install, so choosing the old value again sticks.
+    /// Moves the old window list default from "multiple" to previews once,
+    /// so choosing "multiple" again sticks.
     pub fn adopt_defaults() -> Result<(), String> {
         let (path, data) = (Self::path(), util::data_dir());
-        Self::adopt_previews_at(&path, &data.join(PREVIEWS_MARKER))?;
-        Self::adopt_transparency_at(&path, &data.join(TRANSPARENCY_MARKER))
+        Self::adopt_defaults_at(&path, &data)
     }
 
-    fn adopt_previews_at(path: &std::path::Path, marker: &std::path::Path) -> Result<(), String> {
-        Self::adopt_at(
-            path,
-            marker,
-            "window_list",
-            |v| v.as_str() == Some("multiple"),
-            "thumbnails".into(),
-        )
-    }
-
-    fn adopt_transparency_at(path: &std::path::Path, marker: &std::path::Path) -> Result<(), String> {
-        Self::adopt_at(path, marker, "transparency", |v| v.as_integer() == Some(60), 70.into())
-    }
-
-    /// Replaces `key` when `is_old` holds, keeping comments, then leaves
-    /// `marker` so it never runs again.
-    fn adopt_at(
-        path: &std::path::Path,
-        marker: &std::path::Path,
-        key: &str,
-        is_old: impl Fn(&toml_edit::Item) -> bool,
-        new: toml_edit::Value,
-    ) -> Result<(), String> {
+    fn adopt_defaults_at(path: &std::path::Path, data: &std::path::Path) -> Result<(), String> {
+        let marker = data.join(PREVIEWS_MARKER);
         if marker.exists() {
             return Ok(());
         }
@@ -364,8 +349,8 @@ impl Config {
             Ok(text) => {
                 let mut doc: toml_edit::DocumentMut =
                     text.parse().map_err(|error: toml_edit::TomlError| error.to_string())?;
-                if doc.get(key).is_some_and(&is_old) {
-                    write::replace(doc.as_table_mut(), key, new);
+                if doc.get("window_list").and_then(toml_edit::Item::as_str) == Some("multiple") {
+                    write::replace(doc.as_table_mut(), "window_list", "thumbnails".into());
                     write::save(path, &doc)?;
                 }
             }
@@ -485,8 +470,7 @@ mod tests {
     }
 
     #[test]
-    fn window_dodging_is_opt_in_and_keeps_autohide_compatible() {
-        assert!(!Config::parse("").unwrap().dock_dodge_windows);
+    fn window_dodging_does_not_override_autohide() {
         let config = Config::parse("dock_autohide = false\ndock_dodge_windows = true").unwrap();
         assert!(!config.dock_autohide);
         assert!(config.dock_dodge_windows);
@@ -572,53 +556,54 @@ mod tests {
     }
 
     #[test]
-    fn the_old_default_transparency_moves_to_70_once() {
+    fn a_new_config_uses_the_new_defaults() {
         let dir = tempfile::tempdir().unwrap();
-        let (path, marker) = (dir.path().join("config.toml"), dir.path().join("marker"));
-        std::fs::write(
-            &path,
-            "# mine
-transparency = 60 # glass
-",
-        )
-        .unwrap();
-        Config::adopt_transparency_at(&path, &marker).unwrap();
-        let text = std::fs::read_to_string(&path).unwrap();
-        assert!(text.contains("# mine") && text.contains("transparency = 70"), "{text}");
-        assert_eq!(Config::parse(&text).unwrap().transparency, 70);
-        // Choosing 60 again afterwards sticks, and other values are left alone.
-        std::fs::write(
-            &path,
-            "transparency = 60
-",
-        )
-        .unwrap();
-        Config::adopt_transparency_at(&path, &marker).unwrap();
-        assert_eq!(
-            std::fs::read_to_string(&path).unwrap(),
-            "transparency = 60
-"
-        );
-        let other = dir.path().join("other.toml");
-        std::fs::write(
-            &other,
-            "transparency = 40
-",
-        )
-        .unwrap();
-        Config::adopt_transparency_at(&other, &dir.path().join("marker2")).unwrap();
-        assert_eq!(
-            std::fs::read_to_string(&other).unwrap(),
-            "transparency = 40
-"
-        );
-        assert_eq!(Config::parse("").unwrap().transparency, 70);
+        let path = dir.path().join("config.toml");
+        let (config, warning) = Config::read_at(&path).unwrap();
+        assert!(warning.is_none());
+        assert_eq!(config, Config::default());
+        assert!(config.dock && config.dock_autohide && config.dock_dodge_windows);
+        assert_eq!(config.transparency, 75);
+        assert!(config.check_for_updates);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), DEFAULT_CONFIG);
+    }
+
+    #[test]
+    fn an_existing_config_keeps_its_values_and_missing_key_defaults() {
+        for (text, dodge, transparency, updates) in [
+            ("dock = true\n", false, 70, true),
+            (
+                "dock_dodge_windows = false\ntransparency = 60\ncheck_for_updates = false\n",
+                false,
+                60,
+                false,
+            ),
+            (
+                "dock_dodge_windows = true\ntransparency = 70\ncheck_for_updates = true\n",
+                true,
+                70,
+                true,
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("config.toml");
+            std::fs::write(&path, text).unwrap();
+            Config::adopt_defaults_at(&path, dir.path()).unwrap();
+            let (config, warning) = Config::read_at(&path).unwrap();
+            assert!(warning.is_none());
+            assert!(config.dock_autohide);
+            assert_eq!(
+                (config.dock_dodge_windows, config.transparency, config.check_for_updates),
+                (dodge, transparency, updates)
+            );
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        }
     }
 
     #[test]
     fn the_old_default_window_list_moves_to_previews_once() {
         let dir = tempfile::tempdir().unwrap();
-        let (path, marker) = (dir.path().join("config.toml"), dir.path().join("marker"));
+        let path = dir.path().join("config.toml");
         std::fs::write(
             &path,
             "# mine
@@ -626,7 +611,7 @@ window_list = \"multiple\" # titles
 ",
         )
         .unwrap();
-        Config::adopt_previews_at(&path, &marker).unwrap();
+        Config::adopt_defaults_at(&path, dir.path()).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("# mine") && text.contains("window_list = \"thumbnails\""));
         // Choosing titles again afterwards sticks.
@@ -636,21 +621,22 @@ window_list = \"multiple\" # titles
 ",
         )
         .unwrap();
-        Config::adopt_previews_at(&path, &marker).unwrap();
+        Config::adopt_defaults_at(&path, dir.path()).unwrap();
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
             "window_list = \"multiple\"
 "
         );
         // Other choices are left alone.
-        let other = dir.path().join("other.toml");
+        let other_dir = tempfile::tempdir().unwrap();
+        let other = other_dir.path().join("config.toml");
         std::fs::write(
             &other,
             "window_list = \"off\"
 ",
         )
         .unwrap();
-        Config::adopt_previews_at(&other, &dir.path().join("marker2")).unwrap();
+        Config::adopt_defaults_at(&other, other_dir.path()).unwrap();
         assert_eq!(
             std::fs::read_to_string(&other).unwrap(),
             "window_list = \"off\"
