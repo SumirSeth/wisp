@@ -130,8 +130,9 @@ impl State {
         }
         if !self.revealed {
             self.prune_attention();
-            let pending_attention = self.has_revealable_attention(Some(cursor))
-                || self.plugins.has_attention() && !self.attention_blocked_by_fullscreen(Some(cursor));
+            let pending_attention = (self.has_revealable_attention(Some(cursor))
+                || self.plugins.has_attention() && !self.attention_blocked_by_fullscreen(Some(cursor)))
+                && !self.switching_desktops();
             if ((!self.autohide || self.dodge_windows && !self.overlapped) && !fullscreen) || pending_attention {
                 // Back after a fullscreen app, after the launcher closed, or for a waiting prompt.
                 if pending_attention && self.autohide && self.fixed.is_none() && self.reveal_at.is_none() {

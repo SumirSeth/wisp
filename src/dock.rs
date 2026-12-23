@@ -3360,6 +3360,11 @@ impl State {
         }
     }
 
+    /// While a virtual desktop switch runs, its animation would hide a slide.
+    fn switching_desktops(&self) -> bool {
+        self.dodge_watch.as_ref().and_then(dodge::Watch::switching).is_some()
+    }
+
     /// Slides the dock in once no window covers it. True when it revealed.
     fn update_dodge(&mut self) -> bool {
         if !self.dodge_windows || self.suspended || !self.visible || self.locked {
@@ -4924,8 +4929,11 @@ impl State {
             let cursor = (self.autohide && self.fixed.is_none()).then(|| cursor_pos().unwrap_or_default());
             if !self.attention_blocked_by_fullscreen(cursor) {
                 self.listen(false);
-                self.reveal_at = cursor;
-                self.reveal();
+                // The poll shows it once a desktop switch has settled.
+                if !self.switching_desktops() {
+                    self.reveal_at = cursor;
+                    self.reveal();
+                }
                 self.start_poll(POLL_MS);
             }
         }

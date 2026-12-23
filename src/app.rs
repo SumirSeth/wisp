@@ -1241,12 +1241,12 @@ impl Launcher {
     /// removes a low-level hook that misses its timeout, and nothing tells the
     /// app, so a fresh hook is the only way back. A held Win keeps its chord,
     /// and a timer tries again for a few seconds.
-    fn restart_win_key(&mut self) -> bool {
+    fn restart_win_key(&mut self) {
         self.win_key_attempts = WIN_KEY_ATTEMPTS;
-        self.try_win_key()
+        self.try_win_key();
     }
 
-    fn try_win_key(&mut self) -> bool {
+    fn try_win_key(&mut self) {
         unsafe {
             let _ = KillTimer(Some(self.hwnd), WIN_KEY_TIMER);
         }
@@ -1257,13 +1257,15 @@ impl Launcher {
             self.sync_win_key(false);
         }
         let done = !wanted || !held && self.win_key_hook.is_some();
+        if done && let Some(explorer) = crate::tray_host::explorer_tray() {
+            self.explorer_tray = Some(explorer);
+        }
         if !done && self.win_key_attempts > 0 {
             self.win_key_attempts -= 1;
             unsafe {
                 SetTimer(Some(self.hwnd), WIN_KEY_TIMER, WIN_KEY_MS, None);
             }
         }
-        done
     }
 
     fn reload_config_if_changed(&mut self) {
@@ -1307,6 +1309,8 @@ impl Launcher {
         self.sync_win_key(true);
         self.register_dock_hotkey(true);
         self.register_hotkey(true);
+        // A plugin may take over a shortcut the launcher or dock just let go.
+        self.register_plugin_shortcuts(false);
         // Search files again with the new settings.
         if file_search_changed {
             self.clear_file_query();
@@ -5286,6 +5290,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     | dock::WM_DOCK_RESCAN
                     | WM_DOCK_SPACE_PLACED
                     | taskbar::WM_TASKBAR_SHOW
+                    | taskbar::WM_TASKBAR_RESULT
                     | taskbar::WM_RECOVERY_DONE
             )
             || msg == TASKBAR_CREATED.load(Ordering::Relaxed))
@@ -5870,11 +5875,9 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                 l.on_taskbar_message(m);
                 // Our tray host broadcasts the same message on refreshes, so
                 // restart the hook only for a new Explorer tray.
-                if let Some(explorer) = crate::tray_host::explorer_tray()
-                    && Some(explorer) != l.explorer_tray
-                    && l.restart_win_key()
-                {
-                    l.explorer_tray = Some(explorer);
+                let explorer = crate::tray_host::explorer_tray();
+                if explorer.is_some() && explorer != l.explorer_tray {
+                    l.restart_win_key();
                 }
             });
         }
