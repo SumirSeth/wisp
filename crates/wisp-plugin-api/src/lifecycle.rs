@@ -617,8 +617,7 @@ impl Plugin {
                 });
                 PluginEvent::Initialize(id)
             }
-            // Launcher queries have their own rising ID space, so they never
-            // collide with the dock's activate and scroll IDs.
+            // Track query order separately from the dock's request order.
             Route::Query { id, text } if ready && self.launcher_last.is_none_or(|last| id > last) => {
                 self.launcher_last = Some(id);
                 PluginEvent::Query { id, text }

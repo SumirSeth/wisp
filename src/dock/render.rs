@@ -69,6 +69,8 @@ struct AppIds {
 }
 
 impl AppIds {
+    const MAX_ENTRIES: usize = 1_024;
+
     fn resolve(&mut self, apps: &[crate::indexer::AppEntry], id: &str) -> Option<&str> {
         let list = (apps.as_ptr() as usize, apps.len());
         if self.list != list {
@@ -76,11 +78,32 @@ impl AppIds {
             self.resolved.clear();
         }
         if !self.resolved.contains_key(id) {
+            if self.resolved.len() >= Self::MAX_ENTRIES {
+                self.resolved.clear();
+            }
             let found = crate::indexer::find_app(apps, id, "").map(|app| app.id.clone());
             self.resolved.insert(id.to_owned(), found);
         }
         self.resolved.get(id)?.as_deref()
     }
+}
+
+#[test]
+fn plugin_app_id_cache_has_a_capacity_limit() {
+    let mut ids = AppIds::default();
+    let apps = [crate::indexer::AppEntry {
+        name: "Example".into(),
+        aliases: Vec::new(),
+        id: "Example.App".into(),
+        path: None,
+        location: None,
+    }];
+    for index in 0..AppIds::MAX_ENTRIES {
+        assert!(ids.resolve(&apps, &format!("Uninstalled.App.{index}")).is_none());
+    }
+    assert_eq!(ids.resolved.len(), AppIds::MAX_ENTRIES);
+    assert_eq!(ids.resolve(&apps, "Example.App"), Some("Example.App"));
+    assert_eq!(ids.resolved.len(), 1);
 }
 
 struct CompactArt {
