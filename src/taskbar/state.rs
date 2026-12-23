@@ -1,5 +1,7 @@
 //! State comparisons independent of Win32.
 
+use std::time::{Duration, Instant};
+
 use crate::dock::logic::Edge;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -43,6 +45,43 @@ pub fn reserve_autohide_edge(monitor: Rect, work: &mut Rect, edge: Edge) -> bool
     }
     *side = inner;
     true
+}
+
+/// The pixel kept free at the dock's edge of one screen.
+///
+/// Explorer can put the full work area back right after we change it, and
+/// every change reaches all open windows. Answering each time would never end
+/// and slows the whole desktop down, so the pixel is given up instead.
+#[derive(Clone, Copy, Debug)]
+pub struct Inset {
+    pub edge: Edge,
+    set: Instant,
+    undone: u8,
+}
+
+impl Inset {
+    /// An inset undone sooner than this was undone in answer to it.
+    const SOON: Duration = Duration::from_secs(5);
+    const MOST: u8 = 2;
+
+    pub fn new(edge: Edge, now: Instant) -> Self {
+        Self {
+            edge,
+            set: now,
+            undone: 0,
+        }
+    }
+
+    /// Whether to keep the pixel free, given the screen's current work area.
+    pub fn wanted(&mut self, monitor: Rect, mut work: Rect, now: Instant) -> bool {
+        let (side, outer, _) = autohide_edge(monitor, &mut work, self.edge);
+        if self.undone < Self::MOST && *side == outer {
+            let soon = now.saturating_duration_since(self.set) < Self::SOON;
+            self.undone = if soon { self.undone + 1 } else { 0 };
+            self.set = now;
+        }
+        self.undone < Self::MOST
+    }
 }
 
 /// Gives back the pixel if the work area still has our inset.
@@ -194,6 +233,35 @@ mod tests {
             release_autohide_edge(monitor, &mut target, edge);
             assert_eq!(target, work);
         }
+    }
+
+    #[test]
+    fn an_inset_explorer_keeps_undoing_is_given_up() {
+        let monitor = Rect {
+            right: 1920,
+            bottom: 1080,
+            ..Rect::default()
+        };
+        let mut kept = monitor;
+        assert!(reserve_autohide_edge(monitor, &mut kept, Edge::Bottom));
+        let start = Instant::now();
+        let mut inset = Inset::new(Edge::Bottom, start);
+        // While the pixel stays free, nothing counts against it.
+        for seconds in 0..10 {
+            assert!(inset.wanted(monitor, kept, start + Duration::from_secs(seconds)));
+        }
+        // Undone once in a while, such as after a display change: set it again.
+        for hours in 1..10 {
+            assert!(inset.wanted(monitor, monitor, start + Duration::from_secs(hours * 3600)));
+        }
+        // Undone at once every time: a couple of tries, then never again.
+        let fight = start + Duration::from_secs(100 * 3600);
+        let mut inset = Inset::new(Edge::Bottom, fight);
+        let tries = (1..1000u32)
+            .filter(|&n| inset.wanted(monitor, monitor, fight + Duration::from_secs(1) * n))
+            .count();
+        assert_eq!(tries, 1);
+        assert!(!inset.wanted(monitor, monitor, fight + Duration::from_secs(24 * 3600)));
     }
 
     #[test]
