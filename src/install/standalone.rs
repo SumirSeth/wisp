@@ -291,6 +291,23 @@ impl Locations {
         Ok(false)
     }
 
+    /// Points the entry to `exe` when the copy it names is gone, such as a
+    /// portable Wisp that moved. A command someone wrote by hand stays.
+    fn repair_startup(&self, exe: &Path) -> Result<(), String> {
+        let Some(command) = self.run_command()? else {
+            return Ok(());
+        };
+        let plain = command.strip_prefix('"').and_then(|rest| rest.strip_suffix('"'));
+        let moved = plain.map(Path::new).is_some_and(|target| {
+            // An entry Windows cannot check, such as one without access, stays too.
+            target.is_absolute() && matches!(target.try_exists(), Ok(false))
+        });
+        if moved {
+            self.set_run_command(&format!("\"{}\"", exe.display()))?;
+        }
+        Ok(())
+    }
+
     fn unregister(&self) -> Result<(), String> {
         // Another copy that starts with Windows keeps doing so.
         if self.run_target()?.is_some_and(|target| same_path(&target, &self.exe)) {
@@ -612,6 +629,21 @@ pub fn install_from_settings() -> Result<(), String> {
         .spawn()
         .map(|_| ())
         .map_err(|e| format!("Cannot start the install: {e}"))
+}
+
+/// Keeps **Start with Windows** working after this copy moved.
+pub fn repair_startup() {
+    // A development build must not take over the real entry.
+    if cfg!(debug_assertions) {
+        return;
+    }
+    let result = std::env::current_exe().map_err(|e| e.to_string()).and_then(|exe| {
+        let scoop = std::env::var_os("SCOOP").map(PathBuf::from);
+        Locations::per_user()?.repair_startup(&super::autostart_path(&exe, scoop.as_deref()))
+    });
+    if let Err(error) = result {
+        eprintln!("Start with Windows: {error}");
+    }
 }
 
 /// Whether this exe runs from a folder an installer put it in: our own
@@ -1147,6 +1179,49 @@ fn dialog(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(debug_assertions, feature = "perf-trace"))]
+    #[test]
+    fn start_with_windows_follows_a_copy_that_moved() {
+        struct Key(HSTRING);
+        impl Drop for Key {
+            fn drop(&mut self) {
+                let _ = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, &self.0) };
+            }
+        }
+        let dir = tempfile::Builder::new()
+            .prefix("wisp-install-")
+            .rand_bytes(12)
+            .tempdir()
+            .unwrap();
+        let _key = Key(HSTRING::from(format!(
+            r"Software\WispInstallTest-{}",
+            dir.path().file_name().unwrap().to_str().unwrap()
+        )));
+        let paths = Locations::isolated(dir.path().into()).unwrap();
+        let [old, here] = ["old.exe", "Wisp portable.exe"].map(|name| dir.path().join(name));
+        let quoted = |path: &Path| format!("\"{}\"", path.display());
+        fs::write(&here, []).unwrap();
+
+        // Off stays off.
+        paths.repair_startup(&here).unwrap();
+        assert_eq!(paths.run_command().unwrap(), None);
+
+        // Another copy that still exists keeps starting.
+        fs::write(&old, []).unwrap();
+        paths.set_run_command(&quoted(&old)).unwrap();
+        paths.repair_startup(&here).unwrap();
+        assert_eq!(paths.run_command().unwrap(), Some(quoted(&old)));
+
+        fs::remove_file(&old).unwrap();
+        paths.repair_startup(&here).unwrap();
+        assert_eq!(paths.run_command().unwrap(), Some(quoted(&here)));
+
+        let custom = format!("{} --show", quoted(&old));
+        paths.set_run_command(&custom).unwrap();
+        paths.repair_startup(&here).unwrap();
+        assert_eq!(paths.run_command().unwrap(), Some(custom));
+    }
 
     /// Every input there is, checked against the rules the flow promises.
     #[test]

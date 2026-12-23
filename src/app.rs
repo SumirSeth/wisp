@@ -469,6 +469,7 @@ pub fn run() -> Result<()> {
                 tray::notify(l.hwnd, "Wisp config", &error, true);
             }
             l.updates.notify(l.hwnd);
+            crate::install::standalone::repair_startup();
             crate::whats_new_seen::startup(l.hwnd, first_run);
             if opens_settings {
                 let _ = PostMessageW(
