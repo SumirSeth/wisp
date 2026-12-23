@@ -3,41 +3,59 @@
 //! Wisp starts executable plugins with `--pipe "<name>" --data "<absolute path>"`.
 //! Store plugin-owned files in the data folder. It survives disable and update.
 //! Uninstall attempts to delete it. User settings are read-only to the plugin.
-//! Phase 3 AppContainer sandboxing will grant access only to this folder for plugin-owned files.
+//! Executable companions run with the user's permissions.
 
 #![no_std]
 #![forbid(unsafe_code)]
 
 use core::{fmt, num::NonZeroU64, ops::Deref};
 
+/// Connection state machines for Wisp and its companions.
 pub mod lifecycle;
 mod wire;
 
 pub use wire::{HEADER, MAX_FRAME, decode, encode, payload_len};
 
+/// The protocol version required in plugin manifests.
 pub const API: &str = "0.1";
 
+/// Maximum settings per snapshot.
 pub const MAX_SETTINGS: usize = 12;
+/// Maximum setting key length in bytes.
 pub const MAX_SETTING_KEY: usize = 32;
+/// Maximum setting value length in UTF-8 bytes.
 pub const MAX_SETTING_TEXT: usize = 256;
 
+/// Maximum package ID length in bytes.
 pub const MAX_ID: usize = 48;
+/// Maximum buttons per dock section.
 pub const MAX_BUTTONS: usize = 6;
+/// Maximum dock sections per plugin.
 pub const MAX_SECTIONS: usize = 8;
+/// Maximum section ID length in bytes.
 pub const MAX_SECTION_ID: usize = 24;
+/// Maximum icon registrations per connection.
 pub const MAX_ICONS: usize = 32;
+/// Maximum registered icon side length in pixels.
 pub const MAX_ICON_SIDE: usize = 48;
+/// Maximum display language tag length in bytes.
 pub const MAX_LANGUAGE: usize = 85;
 const ICON_BYTES: usize = MAX_ICON_SIDE * MAX_ICON_SIDE * 4;
+/// Maximum menu entries per section.
 pub const MAX_MENU: usize = 16;
+/// Maximum tooltip length in UTF-8 bytes.
 pub const MAX_TOOLTIP: usize = 384;
+/// Maximum general-purpose label length in UTF-8 bytes.
 pub const MAX_LABEL: usize = 80;
+/// Maximum rows per hover card.
 pub const MAX_HOVER_ROWS: usize = 8;
 /// A progress row's whole is split into this many steps.
 pub const PROGRESS_STEPS: u16 = 1000;
 /// The most samples a graph carries. Each sample is a percentage.
 pub const MAX_GRAPH_SAMPLES: usize = 48;
+/// Maximum application ID length in UTF-8 bytes.
 pub const MAX_APP_ID: usize = 256;
+/// Maximum card or notification title length in UTF-8 bytes.
 pub const MAX_TITLE: usize = 128;
 
 // Launcher routes.
@@ -47,10 +65,13 @@ pub const MAX_QUERY: usize = 256;
 pub type QueryText = Text<MAX_QUERY, true>;
 /// Most launcher results a plugin sends in one message.
 pub const MAX_LAUNCHER_ITEMS: usize = 8;
+/// Maximum launcher result title length in UTF-8 bytes.
 pub const MAX_LAUNCHER_TITLE: usize = 80;
+/// Maximum launcher result subtitle length in UTF-8 bytes.
 pub const MAX_LAUNCHER_SUBTITLE: usize = 120;
 /// Extra actions a launcher row lists when the user presses Tab.
 pub const MAX_ITEM_ACTIONS: usize = 3;
+/// Maximum launcher action label length in UTF-8 bytes.
 pub const MAX_ACTION_LABEL: usize = 32;
 /// The longest side of a card's image, in pixels.
 pub const MAX_ART_SIDE: usize = 64;
@@ -59,25 +80,37 @@ const ART_BYTES: usize = MAX_ART_SIDE * MAX_ART_SIDE * 3;
 // --- Now tiles and notifications ---
 /// The most Now tiles one plugin can declare.
 pub const MAX_TILES: usize = 4;
+/// Maximum tile ID length in bytes.
 pub const MAX_TILE_ID: usize = 24;
 /// The longest text a tile shows as its value.
 pub const MAX_TILE_TEXT: usize = 32;
 /// The longest notification body.
 pub const MAX_NOTICE: usize = 160;
 
+/// A framing, validation or lifecycle error.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
+    /// The frame length or output buffer size is invalid.
     Length,
+    /// The message has an unsupported version.
     Version,
+    /// A field has an invalid tag.
     Tag,
     /// A well-framed API 0.1 message with an unrecognized route and opaque payload.
     UnknownRoute(u8),
+    /// Text violates its format or size limit.
     Text,
+    /// A collection has an invalid size.
     Count,
+    /// A numeric value falls outside its range.
     Number,
+    /// A known message has extra payload bytes.
     Trailing,
+    /// The operation is invalid in the current state.
     State,
+    /// The message belongs to another connection generation.
     Stale,
+    /// The operation reached or passed its deadline.
     Deadline,
 }
 
@@ -101,6 +134,7 @@ impl fmt::Display for Error {
 
 impl core::error::Error for Error {}
 
+/// Inline UTF-8 text with a configurable byte limit and empty-string policy.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Text<const N: usize, const ALLOW_EMPTY: bool = false> {
     bytes: [u8; N],
@@ -108,6 +142,7 @@ pub struct Text<const N: usize, const ALLOW_EMPTY: bool = false> {
 }
 
 impl<const N: usize, const ALLOW_EMPTY: bool> Text<N, ALLOW_EMPTY> {
+    /// Copies text that meets this field's byte limit and character rules.
     pub fn new(text: &str) -> Result<Self, Error> {
         if (!ALLOW_EMPTY && text.is_empty()) || text.len() > N || text.chars().any(char::is_control) {
             return Err(Error::Text);
@@ -122,6 +157,7 @@ impl<const N: usize, const ALLOW_EMPTY: bool> Text<N, ALLOW_EMPTY> {
         Self::new(text).ok()
     }
 
+    /// Borrows the validated text.
     pub fn as_str(&self) -> &str {
         core::str::from_utf8(&self.bytes[..self.len]).expect("Text is constructed from UTF-8")
     }
@@ -133,6 +169,7 @@ impl<const N: usize, const ALLOW_EMPTY: bool> fmt::Debug for Text<N, ALLOW_EMPTY
     }
 }
 
+/// An inline list with capacity N.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct List<T, const N: usize> {
     items: [T; N],
@@ -149,6 +186,7 @@ impl<T: Default, const N: usize> Default for List<T, N> {
 }
 
 impl<T, const N: usize> List<T, N> {
+    /// Appends an item if the list has capacity.
     pub fn push(&mut self, item: T) -> Result<(), Error> {
         *self.items.get_mut(self.len).ok_or(Error::Count)? = item;
         self.len += 1;
@@ -169,17 +207,25 @@ impl<T, const N: usize> Deref for List<T, N> {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Settings(List<Option<(Text<MAX_SETTING_KEY>, SettingValue)>, MAX_SETTINGS>);
 
+/// A typed setting value.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[allow(clippy::large_enum_variant)] // Settings use bounded inline storage without an allocator.
 pub enum SettingValue {
+    /// A boolean setting.
     Toggle(bool),
+    /// A signed integer setting.
     Number(i64),
+    /// A plain text setting.
     Text(Text<MAX_SETTING_TEXT>),
+    /// A colour setting carried as text.
     Color(Text<MAX_SETTING_TEXT>),
+    /// A filesystem path carried as text.
     Path(Text<MAX_SETTING_TEXT>),
+    /// A secret setting carried as text.
     Secret(Text<MAX_SETTING_TEXT>),
 }
 
+/// Checks the byte limit and allowed characters for a setting key.
 pub fn valid_setting_key(key: &str) -> bool {
     !key.is_empty()
         && key.len() <= MAX_SETTING_KEY
@@ -188,6 +234,7 @@ pub fn valid_setting_key(key: &str) -> bool {
             .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
 }
 
+/// Checks the byte limit and single-line requirements for a setting value.
 pub fn valid_setting_text(text: &str) -> bool {
     text.len() <= MAX_SETTING_TEXT
         && !text
@@ -196,6 +243,7 @@ pub fn valid_setting_text(text: &str) -> bool {
 }
 
 impl SettingValue {
+    /// Creates a text setting, allowing an empty value.
     pub fn text(text: &str) -> Result<Self, Error> {
         if !valid_setting_text(text) {
             return Err(Error::Text);
@@ -205,14 +253,17 @@ impl SettingValue {
         Ok(Self::Text(Text { bytes, len: text.len() }))
     }
 
+    /// Creates a colour setting from validated setting text.
     pub fn color(text: &str) -> Result<Self, Error> {
         Self::variant(text, Self::Color)
     }
 
+    /// Creates a path setting from validated setting text.
     pub fn path(text: &str) -> Result<Self, Error> {
         Self::variant(text, Self::Path)
     }
 
+    /// Creates a secret setting from validated setting text.
     pub fn secret(text: &str) -> Result<Self, Error> {
         Self::variant(text, Self::Secret)
     }
@@ -234,6 +285,7 @@ impl SettingValue {
 }
 
 impl Settings {
+    /// Appends a validated setting with a unique key.
     pub fn push(&mut self, key: &str, value: SettingValue) -> Result<(), Error> {
         if !valid_setting_key(key)
             || self.iter().any(|(existing, _)| existing == key)
@@ -244,6 +296,7 @@ impl Settings {
         self.0.push(Some((Text::new(key)?, value)))
     }
 
+    /// Visits settings in insertion order.
     pub fn iter(&self) -> impl ExactSizeIterator<Item = (&str, &SettingValue)> {
         self.0.iter().map(|slot| {
             let (key, value) = slot.as_ref().expect("initialized settings entry");
@@ -261,6 +314,7 @@ pub struct PluginId {
 }
 
 impl PluginId {
+    /// Parses a package ID in package@publisher form.
     pub fn parse(text: &str) -> Option<Self> {
         let word = |part: &str| {
             let bytes = part.as_bytes();
@@ -282,6 +336,7 @@ impl PluginId {
         })
     }
 
+    /// Borrows the validated package ID.
     pub fn as_str(&self) -> &str {
         core::str::from_utf8(&self.bytes[..usize::from(self.len)]).expect("plugin IDs are ASCII")
     }
@@ -298,8 +353,10 @@ impl fmt::Debug for PluginId {
 pub struct Section(u8);
 
 impl Section {
+    /// The first manifest slot, at index zero.
     pub const FIRST: Self = Self(0);
 
+    /// Creates a section index within the protocol limit.
     pub const fn new(index: u8) -> Option<Self> {
         if (index as usize) < MAX_SECTIONS {
             Some(Self(index))
@@ -308,11 +365,13 @@ impl Section {
         }
     }
 
+    /// Returns the zero-based manifest index.
     pub const fn index(self) -> usize {
         self.0 as usize
     }
 }
 
+/// Checks the syntax and byte limit of a manifest section ID.
 pub fn valid_section_id(id: &str) -> bool {
     valid_slug(id, MAX_SECTION_ID)
 }
@@ -326,27 +385,40 @@ fn valid_slug(id: &str, max: usize) -> bool {
             .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
 }
 
+/// The screen edge occupied by the dock.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Edge {
+    /// The bottom screen edge.
     Bottom,
+    /// The left screen edge.
     Left,
+    /// The right screen edge.
     Right,
 }
 
+/// The host's appearance and display preferences.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Environment {
+    /// Whether the dock uses its dark appearance.
     pub dark: bool,
+    /// The host accent colour in RGB order.
     pub accent: [u8; 3],
+    /// The dock's screen edge.
     pub edge: Edge,
     /// Effective display DPI. A value of 96 means 100% scale.
     pub dpi: core::num::NonZeroU16,
+    /// The host's display language tag.
     pub language: Text<MAX_LANGUAGE>,
+    /// Whether the host prefers reduced motion.
     pub reduced_motion: bool,
 }
 
+/// The pixel format of a registered icon.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IconFormat {
+    /// One alpha byte per pixel, tinted by the host.
     Mask,
+    /// Premultiplied red, green, blue and alpha bytes per pixel.
     Rgba,
 }
 
@@ -377,6 +449,7 @@ pub struct IconImage {
 }
 
 impl IconImage {
+    /// Copies a square icon after validating its dimensions and pixel data.
     pub fn new(side: usize, format: IconFormat, pixels: &[u8]) -> Result<Self, Error> {
         if !(1..=MAX_ICON_SIDE).contains(&side) {
             return Err(Error::Count);
@@ -396,14 +469,17 @@ impl IconImage {
         Ok(image)
     }
 
+    /// Returns the side length in pixels.
     pub const fn side(&self) -> usize {
         self.side as usize
     }
 
+    /// Returns the icon's pixel format.
     pub const fn format(&self) -> IconFormat {
         self.format
     }
 
+    /// Borrows the pixel bytes in row order.
     pub fn pixels(&self) -> &[u8] {
         &self.pixels[..self.side() * self.side() * self.format.channels()]
     }
@@ -415,14 +491,20 @@ impl fmt::Debug for IconImage {
     }
 }
 
+/// A nonzero protocol identifier or revision.
 pub type Number = NonZeroU64;
+/// The buttons of one dock section.
 pub type Buttons = List<Button, MAX_BUTTONS>;
+/// The menu entries of one dock section.
 pub type Menu = List<MenuItem, MAX_MENU>;
 
+/// What Wisp does when the user activates a control.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Action {
+    /// Opens the Now panel.
     #[default]
     OpenNow,
+    /// Sends the action to the companion.
     Plugin(u16),
     /// Opens the launcher in this plugin's keyword mode, ready for typing.
     /// Without a keyword it opens the launcher as is.
@@ -432,18 +514,28 @@ pub enum Action {
     OpenApp(u8),
 }
 
+/// A built-in glyph, app icon or plugin-registered icon.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[allow(clippy::large_enum_variant)] // App IDs use fixed inline storage.
 pub enum Icon {
+    /// The music glyph.
     #[default]
     Music,
+    /// The play glyph.
     Play,
+    /// The pause glyph.
     Pause,
+    /// The system icon for an application ID.
     App(Text<MAX_APP_ID>),
+    /// The previous glyph.
     Previous,
+    /// The next glyph.
     Next,
+    /// The timer glyph.
     Timer,
+    /// The game glyph.
     Game,
+    /// The note glyph.
     Note,
     /// Registered icon, using the host's icon colour for a mask.
     Custom(u16),
@@ -461,6 +553,7 @@ pub struct Art {
 }
 
 impl Art {
+    /// Copies square RGB artwork after validating the dimensions and byte count.
     pub fn new(side: usize, rgb: &[u8]) -> Result<Self, Error> {
         if !(1..=MAX_ART_SIDE).contains(&side) {
             return Err(Error::Count);
@@ -476,10 +569,12 @@ impl Art {
         })
     }
 
+    /// Returns the side length in pixels.
     pub fn side(&self) -> usize {
         usize::from(self.side)
     }
 
+    /// Borrows the artwork bytes in RGB order.
     pub fn rgb(&self) -> &[u8] {
         &self.pixels[..self.side() * self.side() * 3]
     }
@@ -531,47 +626,69 @@ pub enum SwipeKind {
 /// second line and an image. Without an image, the app's icon stands in.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Card {
+    /// The primary display text.
     pub title: Text<MAX_TITLE>,
+    /// The optional secondary display text.
     pub subtitle: Option<Text<MAX_TITLE>>,
+    /// The application ID used for fallback artwork.
     pub app: Option<Text<MAX_APP_ID>>,
+    /// The card's RGB artwork.
     pub art: Option<Art>,
+    /// The icon shown for the row or control.
     pub icon: Option<Icon>,
+    /// The action associated with the control or request.
     pub action: Option<Action>,
+    /// The companion action for wheel input, if any.
     pub scroll: Option<u16>,
     /// A sideways drag on the card, when the section offers one.
     pub swipe: Option<Swipe>,
     /// A subtle history drawn behind the title and subtitle.
     pub graph: Option<Graph>,
+    /// The card's presentation style.
     pub layout: CardLayout,
     /// Draws the app-style running indicator below a Compact card.
     pub indicator: bool,
 }
 
+/// A dock button with optional interactions and decoration.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Button {
+    /// The icon shown for the row or control.
     pub icon: Icon,
+    /// The action associated with the control or request.
     pub action: Option<Action>,
+    /// The companion action for wheel input, if any.
     pub scroll: Option<u16>,
+    /// An optional visual indicator.
     pub badge: Option<Badge>,
     /// A sparkline drawn in place of the icon. At most one button in a view
     /// may carry one, so the frame stays small.
     pub graph: Option<Graph>,
 }
 
+/// A row in a dock section menu.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[allow(clippy::large_enum_variant)] // Menu rows use bounded inline storage.
 pub enum MenuItem {
+    /// A visual separator between menu entries.
     Separator,
+    /// A menu entry with a label and an action.
     Item {
+        /// The display label.
         label: Text<MAX_LABEL>,
+        /// The icon shown for the row or control.
         icon: Option<Icon>,
+        /// Returns the row's configured action, if any.
         action: Action,
+        /// Whether this row displays a check mark.
         checked: bool,
+        /// Whether this row is unavailable for activation.
         disabled: bool,
     },
 }
 
 impl MenuItem {
+    /// Creates an enabled, unchecked menu item.
     pub fn new(label: Text<MAX_LABEL>, action: Action) -> Self {
         Self::Item {
             label,
@@ -582,6 +699,7 @@ impl MenuItem {
         }
     }
 
+    /// Returns the row's configured action, if any.
     pub fn action(&self) -> Option<Action> {
         match self {
             Self::Item {
@@ -623,6 +741,7 @@ impl Default for Graph {
 }
 
 impl Graph {
+    /// Copies a bounded series of samples from 0 through 100.
     pub fn new(samples: &[u8]) -> Result<Self, Error> {
         let mut graph = Self::default();
         for &sample in samples {
@@ -652,26 +771,47 @@ impl Graph {
 pub enum HoverRow {
     /// A label on the left and a value on the right.
     Text {
+        /// The display label.
         label: Text<MAX_LABEL>,
+        /// The value shown next to the label.
         value: Text<MAX_LABEL>,
     },
     /// An icon, custom or built in, then a line of text.
-    IconText { icon: Icon, text: Text<MAX_LABEL> },
+    IconText {
+        /// The row icon.
+        icon: Icon,
+        /// The displayed text.
+        text: Text<MAX_LABEL>,
+    },
     /// A label over a bar filled to `fraction` of [`PROGRESS_STEPS`].
-    Progress { label: Text<MAX_LABEL>, fraction: u16 },
+    Progress {
+        /// The label above the progress bar.
+        label: Text<MAX_LABEL>,
+        /// The filled portion, in progress steps.
+        fraction: u16,
+    },
     /// A label on the left, a value on the right and a sparkline under them.
     Graph {
+        /// The display label.
         label: Text<MAX_LABEL>,
+        /// The value shown next to the label.
         value: Text<MAX_LABEL>,
+        /// The row's sparkline samples.
         graph: Graph,
     },
     /// A quieter, single line of secondary text, such as an artist or album.
-    Line { text: Text<MAX_LABEL> },
+    Line {
+        /// The displayed text.
+        text: Text<MAX_LABEL>,
+    },
     /// Playback progress through a track or other timed item. `duration_ms`
     /// must be positive and `position_ms` may not pass it.
     Timeline {
+        /// The elapsed playback time in milliseconds.
         position_ms: u32,
+        /// The total playback duration in milliseconds.
         duration_ms: u32,
+        /// Whether playback is running.
         playing: bool,
     },
 }
@@ -680,11 +820,13 @@ pub enum HoverRow {
 /// It replaces the section's tooltip.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HoverCard {
+    /// The primary display text.
     pub title: Text<MAX_LABEL>,
     rows: List<Option<HoverRow>, MAX_HOVER_ROWS>,
 }
 
 impl HoverCard {
+    /// Creates a hover card with a title and no rows.
     pub fn new(title: Text<MAX_LABEL>) -> Self {
         Self {
             title,
@@ -692,6 +834,7 @@ impl HoverCard {
         }
     }
 
+    /// Appends a validated row if space remains.
     pub fn push(&mut self, row: HoverRow) -> Result<(), Error> {
         if matches!(row, HoverRow::Progress { fraction, .. } if fraction > PROGRESS_STEPS)
             || matches!(
@@ -708,6 +851,7 @@ impl HoverCard {
         self.rows.push(Some(row))
     }
 
+    /// Visits the hover rows in display order.
     pub fn rows(&self) -> impl ExactSizeIterator<Item = &HoverRow> {
         self.rows.iter().map(|row| row.as_ref().expect("initialized hover row"))
     }
@@ -716,21 +860,28 @@ impl HoverCard {
 /// A small mark at a part's top right: a dot, or a count capped at "99+".
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Badge {
+    /// A small indicator dot.
     #[default]
     Dot,
+    /// A numeric indicator.
     Count(u16),
 }
 
 // ---------------------------------------------------------------------------
 
+/// The contents and interactions of one dock section.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DockView {
+    /// The fallback tooltip text.
     pub tooltip: Text<MAX_TOOLTIP>,
     /// Drawn before the buttons.
     pub card: Option<Card>,
     buttons: Buttons,
+    /// The section's context menu.
     pub menu: Menu,
+    /// The optional hover card displayed in place of the tooltip.
     pub hover: Option<HoverCard>,
+    /// An optional visual indicator.
     pub badge: Option<Badge>,
 }
 
@@ -743,6 +894,7 @@ fn valid_button_graphs(buttons: &[Button]) -> Result<(), Error> {
 }
 
 impl DockView {
+    /// Creates a button view and validates its button graph limit.
     pub fn new(tooltip: Text<MAX_TOOLTIP>, buttons: Buttons, menu: Menu) -> Result<Self, Error> {
         if buttons.is_empty() {
             return Err(Error::Count);
@@ -770,6 +922,7 @@ impl DockView {
         }
     }
 
+    /// Borrows the buttons in display order.
     pub fn buttons(&self) -> &[Button] {
         &self.buttons
     }
@@ -820,8 +973,10 @@ impl DockView {
 pub struct TileIndex(u8);
 
 impl TileIndex {
+    /// The first manifest slot, at index zero.
     pub const FIRST: Self = Self(0);
 
+    /// Creates a tile index within the protocol limit.
     pub const fn new(index: u8) -> Option<Self> {
         if (index as usize) < MAX_TILES {
             Some(Self(index))
@@ -830,11 +985,13 @@ impl TileIndex {
         }
     }
 
+    /// Returns the zero-based manifest index.
     pub const fn index(self) -> usize {
         self.0 as usize
     }
 }
 
+/// Checks the syntax and byte limit of a manifest tile ID.
 pub fn valid_tile_id(id: &str) -> bool {
     valid_slug(id, MAX_TILE_ID)
 }
@@ -842,8 +999,10 @@ pub fn valid_tile_id(id: &str) -> bool {
 /// What a Now tile shows besides its label.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum TileState {
+    /// The tile shows an off state.
     #[default]
     Off,
+    /// The tile shows an on state.
     On,
     /// Short text, such as "12:30" or "42%".
     Value(Text<MAX_TILE_TEXT>),
@@ -852,15 +1011,20 @@ pub enum TileState {
 /// One Now tile as its plugin describes it. Wisp draws it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Tile {
+    /// The icon shown for the row or control.
     pub icon: Option<Icon>,
+    /// The display label.
     pub label: Text<MAX_LABEL>,
+    /// The tile's displayed state.
     pub state: TileState,
     /// The plugin action a click sends, if the tile can be used.
     pub action: Option<u16>,
+    /// Whether the user can activate the tile.
     pub enabled: bool,
 }
 
 impl Tile {
+    /// Creates a tile with the given label and default state.
     pub fn new(label: Text<MAX_LABEL>) -> Self {
         Self {
             icon: None,
@@ -874,111 +1038,167 @@ impl Tile {
 
 // --- end Now tiles and notifications ---
 
+/// Maximum main clock text length in UTF-8 bytes.
 pub const MAX_CLOCK_TEXT: usize = 8;
+/// Maximum clock caption length in UTF-8 bytes.
 pub const MAX_CLOCK_CAPTION: usize = 16;
 
 /// The clock's two lines. Omitted text uses the clock's normal time and date.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ClockFace {
+    /// Optional main clock text.
     pub text: Option<Text<MAX_CLOCK_TEXT>>,
+    /// Optional secondary clock text.
     pub caption: Option<Text<MAX_CLOCK_CAPTION>>,
     /// Replaces the date or caption with a line filled to this many of PROGRESS_STEPS.
     pub progress: Option<u16>,
+    /// Whether the clock requests a visual highlight.
     pub attention: bool,
 }
 
 /// The displayed clock face receives clicks and wheel scrolls only.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ClockInput {
+    /// A click on the clock.
     Click,
+    /// Signed, nonzero wheel notches over the clock.
     Scroll(core::num::NonZeroI16),
 }
 
 /// A version-specific, closed set of messages.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Message {
+    /// A protocol 0.1 message.
     V01(Route),
 }
 
+/// The messages carried by protocol 0.1.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[allow(clippy::large_enum_variant)] // Inline view storage keeps the wire path allocation free.
 pub enum Route {
+    /// The host's latest appearance and display preferences.
     Environment(Environment),
+    /// An icon registration for the rest of the connection.
     RegisterIcon {
+        /// The identifier used by custom icon references.
         id: u16,
+        /// The registered pixel data.
         image: IconImage,
     },
+    /// The host's complete effective settings snapshot.
     Settings(Settings),
+    /// Starts the handshake for the named plugin.
     Initialize {
+        /// The ID that identifies this message's request.
         id: Number,
+        /// The plugin's package ID.
         plugin: PluginId,
     },
+    /// Acknowledges the handshake request.
     Initialized {
+        /// The ID that identifies this message's request.
         id: Number,
     },
+    /// Publishes a new dock section revision.
     DockView {
+        /// The dock section's manifest index.
         section: Section,
+        /// The revision number for the section, tile or clock.
         revision: Number,
+        /// The section contents, or None to hide the section.
         view: Option<DockView>,
     },
+    /// Asks the companion to handle a dock section action.
     Activate {
+        /// The dock section's manifest index.
         section: Section,
+        /// The ID that identifies this message's request.
         id: Number,
+        /// The revision number for the section, tile or clock.
         revision: Number,
+        /// The action associated with the control or request.
         action: u16,
     },
+    /// Answers a dock action, scroll or launcher result request.
     Activated {
+        /// The dock section's manifest index.
         section: Section,
+        /// The ID that identifies this message's request.
         id: Number,
+        /// Whether the companion accepted the action.
         accepted: bool,
     },
     /// Wheel input over a part. Replied to with Activated. Keep action IDs
     /// stable across view revisions so queued wheel input keeps its meaning.
     Scroll {
+        /// The dock section's manifest index.
         section: Section,
+        /// The ID that identifies this message's request.
         id: Number,
+        /// The revision number for the section, tile or clock.
         revision: Number,
+        /// The action associated with the control or request.
         action: u16,
+        /// Signed wheel movement in notches.
         notches: core::num::NonZeroI16,
     },
     /// Reveal the dock and highlight this section, or clear the highlight.
     Attention {
+        /// The dock section's manifest index.
         section: Section,
+        /// Whether the section is requesting attention.
         active: bool,
     },
     /// A plugin shortcut was pressed, by its manifest index. Replied to with
     /// ShortcutDone.
     Shortcut {
+        /// The ID that identifies this message's request.
         id: Number,
+        /// The shortcut's manifest index.
         shortcut: u8,
     },
     /// The companion finished handling Shortcut.
     ShortcutDone {
+        /// The ID that identifies this message's request.
         id: Number,
     },
     // --- Now tiles and notifications ---
     /// One Now tile's content, or None to hide it.
     TileView {
+        /// The tile's manifest index.
         tile: TileIndex,
+        /// The revision number for the section, tile or clock.
         revision: Number,
+        /// The tile contents, or None to hide the tile.
         view: Option<Tile>,
     },
     /// A click on a Now tile. Replied to with TileActivated.
     TileActivate {
+        /// The tile's manifest index.
         tile: TileIndex,
+        /// The ID that identifies this message's request.
         id: Number,
+        /// The revision number for the section, tile or clock.
         revision: Number,
+        /// The action associated with the control or request.
         action: u16,
     },
+    /// Answers an action request for a Now tile.
     TileActivated {
+        /// The tile's manifest index.
         tile: TileIndex,
+        /// The ID that identifies this message's request.
         id: Number,
+        /// Whether the companion accepted the action.
         accepted: bool,
     },
     /// A notification shown under the plugin's name. Its optional action is independent of tiles.
     Notify {
+        /// The primary display text.
         title: Text<MAX_TITLE>,
+        /// The notification body.
         body: Text<MAX_NOTICE>,
+        /// The action associated with the control or request.
         action: Option<u16>,
     },
 
@@ -989,54 +1209,77 @@ pub enum Route {
     /// first space, including empty text. Keyword mode shows only results from
     /// that plugin and caps the argument at `MAX_QUERY` UTF-8 bytes.
     Query {
+        /// The increasing launcher query ID.
         id: Number,
+        /// The typed search text or keyword argument.
         text: QueryText,
     },
     /// Launcher results for query `id`, sent in pieces until `done`.
     Results {
+        /// The query that produced these results.
         id: Number,
+        /// Whether this is the final batch for the query.
         done: bool,
+        /// The results in this batch.
         items: LauncherItems,
     },
     /// Open a launcher result of query `id`. Replied to with Activated.
     OpenResult {
+        /// The query that produced the selected result.
         id: Number,
+        /// The action associated with the control or request.
         action: u16,
     },
     /// Publishes a clock face. The lowest-ID enabled plugin with a face receives clock input.
     /// Send None to withdraw this face and let another plugin or the built-in clock show.
     ClockView {
+        /// The revision number for the section, tile or clock.
         revision: Number,
+        /// The clock face, or None to withdraw it.
         face: Option<ClockFace>,
     },
     /// A click or wheel input on the built-in clock. Replied to with ClockActivated.
     ClockActivate {
+        /// The ID that identifies this message's request.
         id: Number,
+        /// The clock input and any signed wheel movement.
         input: ClockInput,
     },
+    /// Answers a clock input request.
     ClockActivated {
+        /// The ID that identifies this message's request.
         id: Number,
+        /// Whether the companion accepted the action.
         accepted: bool,
     },
     /// A click on an actionable notification. Replied to with NotificationActivated.
     NotificationActivate {
+        /// The ID that identifies this message's request.
         id: Number,
+        /// The action associated with the control or request.
         action: u16,
     },
+    /// Answers a notification action request.
     NotificationActivated {
+        /// The ID that identifies this message's request.
         id: Number,
+        /// Whether the companion accepted the action.
         accepted: bool,
     },
 }
 
 // Launcher types.
+/// The bounded batch of items in one results message.
 pub type LauncherItems = List<LauncherItem, MAX_LAUNCHER_ITEMS>;
 
 /// One row a plugin offers to the launcher.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LauncherItem {
+    /// The primary display text.
     pub title: Text<MAX_LAUNCHER_TITLE>,
+    /// The optional secondary display text.
     pub subtitle: Option<Text<MAX_LAUNCHER_SUBTITLE>>,
+    /// The icon shown for the row or control.
     pub icon: Option<Icon>,
     /// Sent back with OpenResult on Enter or click; the launcher then closes.
     pub action: u16,
@@ -1047,6 +1290,7 @@ pub struct LauncherItem {
 }
 
 impl LauncherItem {
+    /// Creates a launcher result with a title and a primary action.
     pub fn new(title: Text<MAX_LAUNCHER_TITLE>, action: u16) -> Self {
         Self {
             title,
@@ -1068,9 +1312,13 @@ impl LauncherItem {
 /// One of a launcher row's extra actions, sent back with OpenResult.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ItemAction {
+    /// The display label.
     pub label: Text<MAX_ACTION_LABEL>,
+    /// The companion ID for this secondary action.
     pub action: u16,
+    /// What the launcher does after selecting this action.
     pub then: Then,
+    /// The icon shown for the row or control.
     pub icon: ActionIcon,
 }
 
@@ -1092,8 +1340,11 @@ pub enum ActionIcon {
     /// The icon of the row the action belongs to.
     #[default]
     Row,
+    /// The copy glyph.
     Copy,
+    /// The edit glyph.
     Edit,
+    /// The delete glyph.
     Delete,
     /// Registered icon, using the host's icon colour for a mask.
     Custom(u16),

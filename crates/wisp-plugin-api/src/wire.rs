@@ -1,5 +1,6 @@
 use super::*;
 
+/// The byte length of the little-endian payload length prefix.
 pub const HEADER: usize = 4;
 /// Maximum 0.1 payload, including the version and route bytes.
 pub const MAX_FRAME: usize = 2
@@ -68,6 +69,7 @@ const LAUNCHER_ITEM: usize = (2 + MAX_LAUNCHER_TITLE)
 const _: () = assert!(2 + 8 + 1 + 1 + MAX_LAUNCHER_ITEMS * LAUNCHER_ITEM <= MAX_FRAME);
 const _: () = assert!(2 + 8 + 2 + MAX_QUERY <= MAX_FRAME);
 
+/// Validates the header and returns its declared payload length.
 pub fn payload_len(header: [u8; HEADER]) -> Result<usize, Error> {
     let value = u32::from_le_bytes(header);
     if !(2..=MAX_FRAME as u32).contains(&value) {
@@ -126,6 +128,7 @@ pub fn decode(frame: &[u8]) -> Result<Message, Error> {
     Ok(message)
 }
 
+/// Writes a complete API 0.1 frame and returns its byte length.
 pub fn encode(message: &Message, frame: &mut [u8]) -> Result<usize, Error> {
     let (header, payload) = frame.split_first_chunk_mut::<HEADER>().ok_or(Error::Length)?;
     let mut output = Output {
@@ -1844,10 +1847,11 @@ mod proofs {
     }
 
     #[kani::proof]
-    #[kani::unwind(16)]
+    #[kani::unwind(4)]
     fn launcher_empty_query_round_trip() {
         let id = Number::new(7).unwrap();
         let text = QueryText::new("").unwrap();
+        let expected = [17, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0];
         let mut payload = [0; 11];
         let mut output = Output {
             bytes: &mut payload,
@@ -1857,8 +1861,8 @@ mod proofs {
         output.number(id).ok().unwrap();
         output.text(text.as_str()).ok().unwrap();
         assert!(output.written == payload.len());
-        assert!(payload[0] == 17 && payload[9] == 0 && payload[10] == 0);
-        let mut input = Input(&payload[1..]);
+        assert!(payload == expected);
+        let mut input = Input(&expected[1..]);
         assert!(input.number() == Ok(id));
         let decoded = input.query_text().ok().unwrap();
         assert!(decoded.as_str().is_empty() && input.0.is_empty());

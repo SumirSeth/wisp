@@ -38,7 +38,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn start(protocol: &mut Plugin, pipe: &mut std::fs::File) -> Result<(), Box<dyn std::error::Error>> {
-    let command = framing::read_message(&mut *pipe)?;
+    let command = framing::read_message(&mut *pipe, || Ok(()))?;
     let PluginEvent::Initialize(id) = protocol.received(0, 100, "fixture@wisp", command)? else {
         return Err("expected initialize".into());
     };
@@ -78,7 +78,7 @@ fn start(protocol: &mut Plugin, pipe: &mut std::fs::File) -> Result<(), Box<dyn 
 fn serve(protocol: &mut Plugin, pipe: &mut std::fs::File) -> Result<(), Box<dyn std::error::Error>> {
     let mut on = false;
     loop {
-        let command = match framing::read_message(&mut *pipe) {
+        let command = match framing::read_message(&mut *pipe, || Ok(())) {
             Ok(message) => message,
             Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => break,
             Err(error) => return Err(error.into()),

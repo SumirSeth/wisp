@@ -574,7 +574,7 @@ impl Mailbox {
         let mut state = self.state.lock().unwrap();
         if !state.closed {
             apply(&mut state);
-            if !state.posted {
+            if !state.posted && state.changes.pending() {
                 state.posted = notify();
             }
         }
@@ -648,6 +648,8 @@ impl Mailbox {
     fn tile(&self, revision: TileRevision, view: Option<Tile>) {
         self.change(
             |state| {
+                state.ready = true;
+                state.failure = None;
                 state.changes.tiles.insert(revision.tile, (revision, view));
             },
             || self.notify(),
@@ -698,6 +700,16 @@ impl Mailbox {
 
     fn starting(&self) {
         self.state.lock().unwrap().ready = false;
+    }
+
+    fn initialized_without_view(&self) {
+        let mut state = self.state.lock().unwrap();
+        if !state.closed {
+            state.ready = true;
+            if state.failure.take().is_some() && !state.posted {
+                state.posted = self.notify();
+            }
+        }
     }
 
     fn fail(&self, kind: std::io::ErrorKind) {

@@ -5,21 +5,30 @@ use crate::{
     Message, Number, PluginId, QueryText, Route, Section, Settings, Text, Tile, TileIndex,
 };
 
+/// A timestamp in milliseconds from the caller's monotonic origin.
 pub type Tick = u64;
 
+/// A displayed dock section revision within one connection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Revision {
+    /// The host's connection generation.
     pub generation: u64,
+    /// The dock section's manifest index.
     pub section: Section,
+    /// The companion's increasing revision number.
     pub number: Number,
 }
 
 // --- Now tiles and notifications ---
 
+/// A displayed Now tile revision within one connection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct TileRevision {
+    /// The host's connection generation.
     pub generation: u64,
+    /// The tile's manifest index.
     pub tile: TileIndex,
+    /// The companion's increasing revision number.
     pub number: Number,
 }
 
@@ -35,10 +44,14 @@ enum Target {
 
 // --- end Now tiles and notifications ---
 
+/// The terminal outcome of a pending request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Disposition {
+    /// A matching reply arrived before the deadline.
     Replied(Number),
+    /// The request reached its deadline without a reply.
     TimedOut(Number),
+    /// The connection closed before the deadline.
     Canceled(Number),
 }
 
@@ -60,6 +73,7 @@ enum HostPhase {
     Closed,
 }
 
+/// The host-side handshake, revision and request state.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Host {
     generation: u64,
@@ -76,19 +90,31 @@ pub struct Host {
     launcher: Option<Number>,
 }
 
+/// An accepted companion message interpreted by Wisp.
 #[allow(clippy::large_enum_variant)] // The embedded wire view stays on the stack.
 pub enum HostEvent {
+    /// The companion acknowledged the handshake.
     Initialized,
+    /// An updated clock face, or None to withdraw the face.
     Clock(Option<ClockFace>),
+    /// A new dock section revision with its optional contents.
     View(Revision, Option<DockView>),
+    /// The pending request received its matching reply.
     Replied(Disposition),
+    /// The section's new attention state.
     Attention(Section, bool),
+    /// An icon registration for the rest of the connection.
     RegisterIcon(u16, IconImage),
     // --- Now tiles and notifications ---
+    /// A new Now tile revision with its optional contents.
     Tile(TileRevision, Option<Tile>),
+    /// A notification requested by the companion.
     Notify {
+        /// The primary display text.
         title: Text<MAX_TITLE>,
+        /// The notification body.
         body: Text<MAX_NOTICE>,
+        /// The action associated with the control or request.
         action: Option<u16>,
     },
 }
@@ -120,6 +146,7 @@ impl Host {
         Ok(Some(Message::V01(Route::Query { id, text })))
     }
 
+    /// Returns the most recent launcher query ID, if any.
     pub fn launcher(&self) -> Option<Number> {
         self.launcher
     }
@@ -148,6 +175,7 @@ impl Host {
         Ok(Some(Message::V01(Route::OpenResult { id, action })))
     }
 
+    /// Returns the exclusive startup or pending request deadline.
     pub fn deadline(&self) -> Option<Tick> {
         match self.phase {
             HostPhase::Starting(until) | HostPhase::FirstView(until) => Some(until),
@@ -159,6 +187,7 @@ impl Host {
         }
     }
 
+    /// Begins the handshake after the pipe connects.
     pub fn connected(&mut self, now: Tick, plugin: PluginId) -> Result<Message, Error> {
         let HostPhase::Starting(until) = self.phase else {
             return Err(Error::State);
@@ -177,6 +206,7 @@ impl Host {
         }))
     }
 
+    /// Accepts a message from the current generation before its deadline.
     pub fn received(&mut self, generation: u64, now: Tick, message: Message) -> Result<HostEvent, Error> {
         if generation != self.generation {
             return Err(Error::Stale);
@@ -283,6 +313,7 @@ impl Host {
         Ok(Disposition::Replied(id))
     }
 
+    /// Starts a dock action if the observed revision is still current.
     pub fn activate(
         &mut self,
         observed: Revision,
@@ -334,6 +365,7 @@ impl Host {
             }))
     }
 
+    /// Starts a wheel action if the observed revision is still current.
     pub fn scroll(
         &mut self,
         observed: Revision,
@@ -372,6 +404,7 @@ impl Host {
         Ok(Some(Message::V01(Route::Shortcut { id, shortcut })))
     }
 
+    /// Starts an action for an actionable notification.
     pub fn notification_activate(&mut self, action: u16, now: Tick, until: Tick) -> Result<Option<Message>, Error> {
         if !matches!(self.phase, HostPhase::Ready { pending: None }) {
             return Ok(None);
@@ -451,6 +484,7 @@ enum PluginPhase {
     Closed,
 }
 
+/// The companion-side handshake, revision and request state.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Plugin {
     phase: PluginPhase,
@@ -462,57 +496,92 @@ pub struct Plugin {
     pending_attention: [Option<bool>; MAX_SECTIONS],
 }
 
+/// An accepted host message interpreted by the companion.
 #[allow(clippy::large_enum_variant)] // Keeps the protocol usable without an allocator.
 pub enum PluginEvent {
+    /// The handshake request for this package.
     Initialize(Number),
+    /// User input on the companion's clock.
     ClockActivate {
+        /// The ID that identifies this message's request.
         id: Number,
+        /// The clock input and any signed wheel movement.
         input: ClockInput,
     },
+    /// The latest effective settings snapshot.
     Settings(Settings),
+    /// The latest host appearance and display preferences.
     Environment(Environment),
+    /// A dock section action request.
     Activate {
+        /// The dock section's manifest index.
         section: Section,
+        /// The ID that identifies this message's request.
         id: Number,
+        /// The action associated with the control or request.
         action: u16,
+        /// Whether the request refers to the companion's current revision.
         current: bool,
     },
+    /// A wheel action request for a dock section.
     Scroll {
+        /// The dock section's manifest index.
         section: Section,
+        /// The ID that identifies this message's request.
         id: Number,
+        /// The action associated with the control or request.
         action: u16,
+        /// Signed wheel movement in notches.
         notches: NonZeroI16,
+        /// Whether the request refers to the companion's current revision.
         current: bool,
     },
     /// A plugin shortcut was pressed, by its manifest index. Reply with
     /// `shortcut_reply`.
     Shortcut {
+        /// The ID that identifies this message's request.
         id: Number,
+        /// The shortcut's manifest index.
         shortcut: u8,
     },
     // --- Now tiles and notifications ---
+    /// An action request for a Now tile.
     TileActivate {
+        /// The tile's manifest index.
         tile: TileIndex,
+        /// The ID that identifies this message's request.
         id: Number,
+        /// The action associated with the control or request.
         action: u16,
+        /// Whether the request refers to the companion's current revision.
         current: bool,
     },
+    /// An action request for a notification.
     NotificationActivate {
+        /// The ID that identifies this message's request.
         id: Number,
+        /// The action associated with the control or request.
         action: u16,
     },
     // Launcher events.
+    /// A new launcher query.
     Query {
+        /// The increasing launcher query ID.
         id: Number,
+        /// The typed search text or keyword argument.
         text: QueryText,
     },
+    /// An action request for a result of the latest query.
     OpenResult {
+        /// The query that produced the selected result.
         id: Number,
+        /// The action associated with the control or request.
         action: u16,
     },
 }
 
 impl Plugin {
+    /// Waits for the host's handshake until the given deadline.
     pub fn connected(until: Tick) -> Self {
         Self {
             phase: PluginPhase::Handshake(until),
@@ -524,6 +593,7 @@ impl Plugin {
         }
     }
 
+    /// Processes a host message using the configured package ID and request deadline.
     pub fn received(&mut self, now: Tick, until: Tick, expected: &str, message: Message) -> Result<PluginEvent, Error> {
         let Message::V01(route) = message;
         let ready = matches!(self.phase, PluginPhase::Ready { .. });
@@ -707,6 +777,7 @@ impl Plugin {
         Ok(Message::V01(Route::ShortcutDone { id }))
     }
 
+    /// Answers initialization or the matching pending action before its deadline.
     pub fn reply(&mut self, now: Tick, id: Number, accepted: bool) -> Result<Message, Error> {
         let (request, next, message) = match self.phase {
             PluginPhase::Initializing(request) => (
@@ -743,6 +814,7 @@ impl Plugin {
         Ok(Message::V01(message))
     }
 
+    /// Publishes or withdraws a clock face with the next revision.
     pub fn clock_view(&mut self, face: Option<ClockFace>) -> Result<Message, Error> {
         if !matches!(self.phase, PluginPhase::Ready { .. }) {
             return Err(Error::State);
@@ -762,10 +834,12 @@ impl Plugin {
         Ok(Message::V01(Route::ClockView { revision, face }))
     }
 
+    /// Publishes or hides the first dock section.
     pub fn view(&mut self, view: Option<DockView>) -> Result<Message, Error> {
         self.section_view(Section::FIRST, view)
     }
 
+    /// Publishes or hides a section with the next revision.
     pub fn section_view(&mut self, section: Section, view: Option<DockView>) -> Result<Message, Error> {
         if !matches!(self.phase, PluginPhase::Ready { .. }) {
             return Err(Error::State);
@@ -783,6 +857,7 @@ impl Plugin {
         }))
     }
 
+    /// Requests or clears attention for the first dock section.
     pub fn attention(&mut self, active: bool) -> Result<Option<Message>, Error> {
         self.section_attention(Section::FIRST, active)
     }
@@ -807,6 +882,7 @@ impl Plugin {
             .map(|active| Message::V01(Route::Attention { section, active }))
     }
 
+    /// Builds an icon registration message after initialization.
     pub fn register_icon(&self, id: u16, image: IconImage) -> Result<Message, Error> {
         if !matches!(self.phase, PluginPhase::Ready { .. }) {
             return Err(Error::State);
@@ -816,6 +892,7 @@ impl Plugin {
 
     // --- Now tiles and notifications ---
 
+    /// Publishes or hides a Now tile with the next revision.
     pub fn tile_view(&mut self, tile: TileIndex, view: Option<Tile>) -> Result<Message, Error> {
         if !matches!(self.phase, PluginPhase::Ready { .. }) {
             return Err(Error::State);
@@ -829,6 +906,7 @@ impl Plugin {
         Ok(Message::V01(Route::TileView { tile, revision, view }))
     }
 
+    /// Builds a notification with an optional action after initialization.
     pub fn notify(
         &self,
         title: Text<MAX_TITLE>,
@@ -843,6 +921,7 @@ impl Plugin {
 
     // --- end Now tiles and notifications ---
 
+    /// Closes the connection and settles any pending request once.
     pub fn close(&mut self, now: Tick) -> Option<Disposition> {
         let pending = match self.phase {
             PluginPhase::Initializing(request) => Some(request),

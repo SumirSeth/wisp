@@ -1,4 +1,4 @@
-//! Phase 1 plugin transport: a plugin executable behind a private named pipe.
+//! Runs a plugin executable behind a private named pipe.
 //!
 //! Wisp starts the executable suspended, puts it in a kill-on-close job, and
 //! gives it a unique pipe name. The server end is duplex, uses overlapped I/O
@@ -10,10 +10,10 @@ use std::io::{self, Read, Write};
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{
-    ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_NO_DATA, ERROR_NOT_FOUND, ERROR_OPERATION_ABORTED, ERROR_PIPE_CONNECTED,
+    ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_NO_DATA, ERROR_OPERATION_ABORTED, ERROR_PIPE_CONNECTED,
     ERROR_PIPE_NOT_CONNECTED, HANDLE, HLOCAL, LocalFree, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows::Win32::Security::Authorization::{
@@ -102,8 +102,8 @@ pub(super) struct Process {
 
 impl Process {
     /// Starts `exe` with `--pipe <name> --data <path>`, in the executable's directory and
-    /// without a console, and waits up to `timeout` for it to connect.
-    pub(super) fn start(exe: &Path, data: &Path, timeout: Duration, stop: &Stop) -> io::Result<(Process, Pipe)> {
+    /// without a console, and waits for it to connect before `deadline`.
+    pub(super) fn start(exe: &Path, data: &Path, deadline: Instant, stop: &Stop) -> io::Result<(Process, Pipe)> {
         if stop.is_set() {
             return Err(io::ErrorKind::Interrupted.into());
         }
@@ -158,7 +158,11 @@ impl Process {
         }
         drop(thread);
 
-        connect(*pipe, *process.process, timeout, stop)?;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        connect(*pipe, *process.process, remaining, stop)?;
         verify(*pipe, pid)?;
 
         let shared = Shared {
@@ -170,7 +174,7 @@ impl Process {
             stop: Arc::new(Event::new(true)?),
             disabled: stop.clone(),
         };
-        let pipe = Pipe(Arc::new(shared));
+        let pipe = Pipe(Arc::new(shared), None);
         Ok((process, pipe))
     }
 }
@@ -210,9 +214,13 @@ impl Stop {
 /// The server end of a plugin pipe. Clones share one OS handle, one reader
 /// gate, one writer gate, and one stop event.
 #[derive(Clone)]
-pub(super) struct Pipe(Arc<Shared>);
+pub(super) struct Pipe(Arc<Shared>, Option<Instant>);
 
 impl Pipe {
+    pub(super) fn writer(&self, deadline: Option<Instant>) -> Self {
+        Self(self.0.clone(), deadline)
+    }
+
     /// Makes pending and future reads return EOF and pending and future
     /// writes fail with `BrokenPipe`.
     pub(super) fn stop(&self) {
@@ -297,6 +305,16 @@ impl Write for Pipe {
         if shared.stop.signalled() || shared.disabled.is_set() {
             return Err(stopped());
         }
+        let timeout = match self.1 {
+            Some(deadline) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+                timeout_millis(remaining).clamp(1, WRITE_TIMEOUT)
+            }
+            None => WRITE_TIMEOUT,
+        };
         shared.write_event.reset();
         let mut overlapped = OVERLAPPED {
             hEvent: shared.write_event.handle(),
@@ -311,7 +329,7 @@ impl Write for Pipe {
                     shared.stop.handle(),
                     shared.disabled.0.handle(),
                 ];
-                match wait_pending(pipe, &overlapped, &handles, WRITE_TIMEOUT)? {
+                match wait_pending(pipe, &overlapped, &handles, timeout)? {
                     Some(0) => write_result(pipe, &overlapped),
                     Some(_) => match cancel(pipe, &overlapped) {
                         Finished::Completed(Ok(written)) => Ok(written as usize),
@@ -328,7 +346,6 @@ impl Write for Pipe {
                     },
                 }
             }
-            Err(error) if closed(&error) => Err(error.into()),
             Err(error) => Err(error.into()),
         }
     }
@@ -578,24 +595,12 @@ enum Finished {
 /// its buffer and `OVERLAPPED` before either can go away.
 fn cancel(pipe: HANDLE, overlapped: &OVERLAPPED) -> Finished {
     unsafe {
-        match CancelIoEx(pipe, Some(overlapped)) {
-            Ok(()) => {
-                let mut transferred = 0;
-                let _ = GetOverlappedResult(pipe, overlapped, &mut transferred, true);
-                Finished::Cancelled
-            }
-            Err(error) if error.code() == HRESULT::from_win32(ERROR_NOT_FOUND.0) => {
-                let mut transferred = 0;
-                let result = GetOverlappedResult(pipe, overlapped, &mut transferred, true)
-                    .map(|()| transferred)
-                    .map_err(io::Error::from);
-                Finished::Completed(result)
-            }
-            Err(_) => {
-                let mut transferred = 0;
-                let _ = GetOverlappedResult(pipe, overlapped, &mut transferred, true);
-                Finished::Cancelled
-            }
+        let _ = CancelIoEx(pipe, Some(overlapped));
+        let mut transferred = 0;
+        match GetOverlappedResult(pipe, overlapped, &mut transferred, true) {
+            Ok(()) => Finished::Completed(Ok(transferred)),
+            Err(error) if error.code() == HRESULT::from_win32(ERROR_OPERATION_ABORTED.0) => Finished::Cancelled,
+            Err(error) => Finished::Completed(Err(error.into())),
         }
     }
 }
@@ -624,7 +629,7 @@ fn wait_pending(pipe: HANDLE, overlapped: &OVERLAPPED, handles: &[HANDLE], milli
 }
 
 fn timeout_millis(timeout: Duration) -> u32 {
-    timeout.as_millis().min(u32::MAX as u128) as u32
+    timeout.as_millis().min(u128::from(INFINITE - 1)) as u32
 }
 
 fn lock(gate: &Mutex<()>) -> MutexGuard<'_, ()> {

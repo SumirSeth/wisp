@@ -9,7 +9,7 @@ use std::num::NonZeroI16;
 use std::path::{Path, PathBuf};
 use std::sync::{
     Arc, Condvar, Mutex,
-    atomic::{AtomicBool, AtomicU64, Ordering},
+    atomic::{AtomicU64, Ordering},
     mpsc::{self, Receiver, SyncSender},
 };
 use std::thread::{self, JoinHandle};
@@ -525,27 +525,39 @@ fn run(
     let started = Instant::now();
     super::store::clear_removed_data(data, id).map_err(io::Error::other)?;
     let data = manifest::create_plugin_data(data, id).map_err(io::Error::other)?;
-    let (process, pipe) = Process::start(&package.path, &data, STARTUP, &control.stopping)?;
+    let deadline = started + STARTUP;
+    if Instant::now() >= deadline {
+        return Err(io::ErrorKind::TimedOut.into());
+    }
+    let (process, pipe) = Process::start(&package.path, &data, deadline, &control.stopping)?;
     if control.stopping.is_set() {
         return Err(io::ErrorKind::Interrupted.into());
     }
-    let connected = Arc::new(AtomicBool::new(true));
+    let failure = Arc::new(Mutex::new(None));
     let reader = {
         let mut pipe = pipe.clone();
         let events = control.events.clone();
-        let connected = connected.clone();
+        let failure = failure.clone();
         thread::Builder::new()
             .name("plugin pipe reader".into())
             .stack_size(STACK)
             .spawn(move || {
                 #[cfg(test)]
                 let _thread = windows_tests::PluginThread::start();
-                while let Ok(message) = super::read_message(&mut pipe) {
-                    if events.try_send(Event::Received(epoch, message)).is_err() {
-                        break;
+                let mut budget = FrameBudget::new(QUEUE as f32, 64.0);
+                let error = loop {
+                    match super::read_message(&mut pipe, || budget.charge("too many plugin frames")) {
+                        Ok(message) => match events.try_send(Event::Received(epoch, message)) {
+                            Ok(()) => {}
+                            Err(mpsc::TrySendError::Full(_)) => {
+                                break io::Error::new(io::ErrorKind::InvalidData, "plugin event queue is full");
+                            }
+                            Err(mpsc::TrySendError::Disconnected(_)) => return,
+                        },
+                        Err(error) => break error,
                     }
-                }
-                connected.store(false, Ordering::Release);
+                };
+                *failure.lock().unwrap() = Some(error);
                 let _ = events.try_send(Event::Disconnected(epoch));
             })?
     };
@@ -559,10 +571,12 @@ fn run(
         tile_count: package.tiles.len(),
         clock_declared: package.clock,
         expects_view: package.expects_view,
-        connected: &connected,
+        failure: &failure,
         epoch,
     };
-    let result = connection.exchange(id, started, STARTUP, pipe.clone());
+    let result = connection.exchange_with(id, started, STARTUP, |message, deadline| {
+        super::write_message(message, pipe.writer(deadline))
+    });
     if result.is_err() {
         control.drop_delivered_query();
     }
@@ -582,17 +596,61 @@ struct Connection<'a> {
     tile_count: usize,
     clock_declared: bool,
     expects_view: bool,
-    connected: &'a AtomicBool,
+    failure: &'a Mutex<Option<io::Error>>,
     epoch: u64,
 }
 
+struct FrameBudget {
+    available: f32,
+    burst: f32,
+    per_second: f32,
+    last: Instant,
+}
+
+impl FrameBudget {
+    fn new(burst: f32, per_second: f32) -> Self {
+        Self {
+            available: burst,
+            burst,
+            per_second,
+            last: Instant::now(),
+        }
+    }
+
+    fn charge(&mut self, error: &'static str) -> io::Result<()> {
+        let now = Instant::now();
+        self.available =
+            (self.available + now.duration_since(self.last).as_secs_f32() * self.per_second).min(self.burst) - 1.0;
+        self.last = now;
+        if self.available < 0.0 {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, error));
+        }
+        Ok(())
+    }
+}
+
 impl Connection<'_> {
+    #[cfg(test)]
     fn exchange(&self, id: Id, started: Instant, startup: Duration, mut output: impl io::Write) -> io::Result<()> {
+        self.exchange_with(id, started, startup, |message, _| {
+            super::write_message(message, &mut output)
+        })
+    }
+
+    fn exchange_with(
+        &self,
+        id: Id,
+        started: Instant,
+        startup: Duration,
+        mut output: impl FnMut(&Message, Option<Instant>) -> io::Result<()>,
+    ) -> io::Result<()> {
         let tick = || started.elapsed().as_millis().try_into().unwrap_or(u64::MAX);
+        let deadline = |host: &Host| host.deadline().map(|until| started + Duration::from_millis(until));
+        let mut send = |host: &Host, message: &Message| output(message, deadline(host));
         let mut host = Host::starting(self.epoch, startup.as_millis() as u64, self.expects_view);
         let result = (|| {
             let init = host.connected(tick(), id).map_err(io::Error::other)?;
-            super::write_message(&init, &mut output)?;
+            send(&host, &init)?;
             let mut latest: BTreeMap<api::Section, (Revision, api::DockView)> = BTreeMap::new();
             let mut icons = BTreeSet::new();
             let mut interactions: VecDeque<(Revision, Interaction)> = VecDeque::new();
@@ -602,23 +660,20 @@ impl Connection<'_> {
             let mut checked = None;
             let mut sent = None;
             // Keep normal section updates bounded separately from one-time icon registrations.
-            let mut budget = 16.0_f32;
-            let mut last_update = Instant::now();
+            let mut budget = FrameBudget::new(16.0, 32.0);
             let mut sent_query = None;
             let mut launcher_messages = 0_usize;
             let mut launcher_items = 0_usize;
+            let mut launcher_done = false;
             loop {
-                if !self.connected.load(Ordering::Acquire) {
-                    return Err(io::ErrorKind::BrokenPipe.into());
+                if let Some(error) = self.failure.lock().unwrap().take() {
+                    return Err(error);
                 }
                 if initialized {
                     let current = self.control.environment.lock().unwrap().clone();
                     if current != environment_sent {
                         if let Some(environment) = &current {
-                            super::write_message(
-                                &Message::V01(api::Route::Environment(environment.clone())),
-                                &mut output,
-                            )?;
+                            send(&host, &Message::V01(api::Route::Environment(environment.clone())))?;
                         }
                         environment_sent = current;
                     }
@@ -633,7 +688,7 @@ impl Connection<'_> {
                         if message != sent
                             && let Some(message) = &message
                         {
-                            super::write_message(message, &mut output)?;
+                            send(&host, message)?;
                         }
                         sent = message;
                     }
@@ -645,7 +700,7 @@ impl Connection<'_> {
                     let now = tick();
                     let until = now.saturating_add(REQUEST.as_millis() as u64);
                     if let Some(message) = host.shortcut(shortcut, now, until).map_err(io::Error::other)? {
-                        super::write_message(&message, &mut output)?;
+                        send(&host, &message)?;
                     }
                 }
                 // Serialized like clicks, but keep rapid wheel input and a menu
@@ -667,7 +722,7 @@ impl Connection<'_> {
                             }
                         };
                         if let Some(message) = message.map_err(io::Error::other)? {
-                            super::write_message(&message, &mut output)?;
+                            send(&host, &message)?;
                             break;
                         }
                     }
@@ -678,7 +733,7 @@ impl Connection<'_> {
                     let now = tick();
                     let until = now.saturating_add(REQUEST.as_millis() as u64);
                     if let Some(message) = host.clock_activate(input, now, until).map_err(io::Error::other)? {
-                        super::write_message(&message, &mut output)?;
+                        send(&host, &message)?;
                     }
                 }
                 if host.ready()
@@ -686,9 +741,10 @@ impl Connection<'_> {
                 {
                     sent_query = Some(id);
                     if let Some(message) = host.query(id, text).map_err(io::Error::other)? {
-                        super::write_message(&message, &mut output)?;
+                        send(&host, &message)?;
                         launcher_messages = 0;
                         launcher_items = 0;
+                        launcher_done = false;
                     }
                 }
                 // After the query, so a result of the query just sent can open.
@@ -699,18 +755,24 @@ impl Connection<'_> {
                     let now = tick();
                     let until = now.saturating_add(REQUEST.as_millis() as u64);
                     if let Some(message) = host.open_result(id, action, now, until).map_err(io::Error::other)? {
-                        super::write_message(&message, &mut output)?;
+                        send(&host, &message)?;
                     }
                 }
-                let deadline = host.deadline().map(|until| started + Duration::from_millis(until));
-                match receive(self.input, || self.control.stopping.is_set(), deadline)? {
-                    Event::Disconnected(epoch) if epoch == self.epoch => return Err(io::ErrorKind::BrokenPipe.into()),
+                match receive(self.input, || self.control.stopping.is_set(), deadline(&host))? {
+                    Event::Disconnected(epoch) if epoch == self.epoch => {
+                        return Err(self
+                            .failure
+                            .lock()
+                            .unwrap()
+                            .take()
+                            .unwrap_or_else(|| io::ErrorKind::BrokenPipe.into()));
+                    }
                     Event::Received(epoch, message) if epoch == self.epoch => {
                         // Launcher results have no lifecycle reply of their own.
                         // Only the newest query's results count; older ones drop.
                         let message = match message {
                             Message::V01(api::Route::Results { id, done, items }) => {
-                                if host.launcher() == Some(id) {
+                                if host.launcher() == Some(id) && !launcher_done {
                                     launcher_messages += 1;
                                     launcher_items += items.len();
                                     if launcher_messages > MAX_LAUNCHER_MESSAGES || launcher_items > MAX_LAUNCHER_ITEMS
@@ -721,6 +783,7 @@ impl Connection<'_> {
                                         ));
                                     }
                                     self.mailbox.launcher(self.epoch, id, done, &items);
+                                    launcher_done = done;
                                 }
                                 continue;
                             }
@@ -731,12 +794,7 @@ impl Connection<'_> {
                             event,
                             HostEvent::View(..) | HostEvent::Attention(..) | HostEvent::Tile(..) | HostEvent::Clock(..)
                         ) {
-                            let now = Instant::now();
-                            budget = (budget + now.duration_since(last_update).as_secs_f32() * 32.0).min(16.0) - 1.0;
-                            last_update = now;
-                            if budget < 0.0 {
-                                return Err(io::Error::new(io::ErrorKind::InvalidData, "too many plugin updates"));
-                            }
+                            budget.charge("too many plugin updates")?;
                         }
                         match event {
                             HostEvent::View(revision, view) => {
@@ -768,7 +826,12 @@ impl Connection<'_> {
                                 }
                                 self.mailbox.clock(self.epoch, face);
                             }
-                            HostEvent::Initialized => initialized = true,
+                            HostEvent::Initialized => {
+                                initialized = true;
+                                if host.ready() {
+                                    self.mailbox.initialized_without_view();
+                                }
+                            }
                             HostEvent::Replied(_) => {}
                             // --- Now tiles and notifications ---
                             HostEvent::Tile(revision, view) => {
@@ -800,7 +863,7 @@ impl Connection<'_> {
                         let now = tick();
                         let until = now.saturating_add(REQUEST.as_millis() as u64);
                         if let Some(message) = host.activate(revision, action, now, until).map_err(io::Error::other)? {
-                            super::write_message(&message, &mut output)?;
+                            send(&host, &message)?;
                         }
                     }
                     Event::NotificationActivate(epoch, action) if epoch == self.epoch => {
@@ -810,7 +873,7 @@ impl Connection<'_> {
                             .notification_activate(action, now, until)
                             .map_err(io::Error::other)?
                         {
-                            super::write_message(&message, &mut output)?;
+                            send(&host, &message)?;
                         }
                     }
                     Event::TileActivate(revision, action) => {
@@ -820,7 +883,7 @@ impl Connection<'_> {
                             .tile_activate(revision, action, now, until)
                             .map_err(io::Error::other)?
                         {
-                            super::write_message(&message, &mut output)?;
+                            send(&host, &message)?;
                         }
                     }
                     _ => {}
@@ -868,7 +931,7 @@ mod tests {
                 tile_count: 0,
                 clock_declared: false,
                 expects_view: true,
-                connected: &AtomicBool::new(true),
+                failure: &Mutex::new(None),
                 epoch: 1,
             };
             let received = |route| control.events.send(Event::Received(1, Message::V01(route))).unwrap();
@@ -942,7 +1005,7 @@ mod tests {
                 tile_count: 0,
                 clock_declared: false,
                 expects_view: true,
-                connected: &AtomicBool::new(true),
+                failure: &Mutex::new(None),
                 epoch: 1,
             };
             let received = |route| control.events.send(Event::Received(1, Message::V01(route))).unwrap();
@@ -1037,7 +1100,7 @@ mod tests {
                 tile_count: 0,
                 clock_declared: false,
                 expects_view: false,
-                connected: &AtomicBool::new(true),
+                failure: &Mutex::new(None),
                 epoch: 1,
             };
             // No dock section, tile or clock was declared, so the companion
@@ -1069,7 +1132,18 @@ mod tests {
                                 .events
                                 .send(Event::Received(
                                     1,
-                                    Message::V01(api::Route::Results { id, done: true, items }),
+                                    Message::V01(api::Route::Results {
+                                        id,
+                                        done: true,
+                                        items: items.clone(),
+                                    }),
+                                ))
+                                .unwrap();
+                            self.control
+                                .events
+                                .send(Event::Received(
+                                    1,
+                                    Message::V01(api::Route::Results { id, done: false, items }),
                                 ))
                                 .unwrap();
                             self.control.events.send(Event::Disconnected(1)).unwrap();
@@ -1175,7 +1249,7 @@ mod tests {
                 tile_count: 0,
                 clock_declared: false,
                 expects_view: true,
-                connected: &AtomicBool::new(true),
+                failure: &Mutex::new(None),
                 epoch: 1,
             };
             let received = |route| control.events.send(Event::Received(1, Message::V01(route))).unwrap();
@@ -1360,7 +1434,7 @@ default = true
                 launcher: Mutex::default(),
                 settings: Mutex::new(Some(Values::from([("show".into(), settings::Value::Number(1))]))),
             };
-            let connected = AtomicBool::new(true);
+            let failure = Mutex::new(None);
             let mailbox = Mailbox::new(HWND::default());
             let connection = Connection {
                 mailbox: &mailbox,
@@ -1372,7 +1446,7 @@ default = true
                 tile_count: 1,
                 clock_declared: false,
                 expects_view: true,
-                connected: &connected,
+                failure: &failure,
                 epoch: 1,
             };
             for event in [
@@ -1473,7 +1547,7 @@ default = true
         ] {
             control.events.send(event).unwrap();
         }
-        let connected = AtomicBool::new(true);
+        let failure = Mutex::new(None);
         let mailbox = Mailbox::new(HWND::default());
         let connection = Connection {
             mailbox: &mailbox,
@@ -1485,7 +1559,7 @@ default = true
             tile_count: 2,
             clock_declared: false,
             expects_view: true,
-            connected: &connected,
+            failure: &failure,
             epoch: 1,
         };
 
@@ -1546,7 +1620,7 @@ default = true
             shortcut: Mutex::default(),
             launcher: Mutex::default(),
         };
-        let connected = AtomicBool::new(true);
+        let failure = Mutex::new(None);
         let mailbox = Mailbox::new(HWND::default());
         let connection = Connection {
             mailbox: &mailbox,
@@ -1558,20 +1632,46 @@ default = true
             tile_count: 1,
             clock_declared: false,
             expects_view: true,
-            connected: &connected,
+            failure: &failure,
             epoch: 1,
         };
+        let started = Instant::now();
+        let startup = Duration::from_millis(50);
         assert_eq!(
             connection
-                .exchange(
+                .exchange_with(
                     Id::parse("test@wisp").unwrap(),
-                    Instant::now(),
-                    Duration::from_millis(50),
-                    io::sink()
+                    started,
+                    startup,
+                    |message, deadline| {
+                        assert!(matches!(message, Message::V01(api::Route::Initialize { .. })));
+                        assert_eq!(deadline, Some(started + startup));
+                        Ok(())
+                    }
                 )
                 .unwrap_err()
                 .kind(),
             io::ErrorKind::TimedOut,
+        );
+    }
+
+    #[test]
+    fn frame_budget_caps_bursts_and_refills() {
+        let mut budget = FrameBudget::new(2.0, 0.0);
+        budget.charge("test budget").unwrap();
+        budget.charge("test budget").unwrap();
+        assert_eq!(
+            budget.charge("test budget").unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        budget.per_second = 1.0;
+        budget.last -= Duration::from_secs(10);
+        budget.charge("test budget").unwrap();
+        budget.charge("test budget").unwrap();
+        assert_eq!(
+            budget.charge("test budget").unwrap_err().kind(),
+            io::ErrorKind::InvalidData
         );
     }
 
