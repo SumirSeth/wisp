@@ -1747,9 +1747,8 @@ mod proofs {
             written: 0,
         };
         output.swipe(Some(swipe)).ok().unwrap();
-        assert!(
-            output.written == 4 + 2 * usize::from(swipe.previous.is_some()) + 2 * usize::from(swipe.next.is_some())
-        );
+        let written = output.written;
+        assert!(written == 4 + 2 * usize::from(swipe.previous.is_some()) + 2 * usize::from(swipe.next.is_some()));
         let mut at = 0;
         assert!(bytes[at] == 1);
         at += 1;
@@ -1763,7 +1762,7 @@ mod proofs {
                 at += 2;
             }
         }
-        assert!(at == output.written);
+        assert!(at == written);
     }
 
     #[kani::proof]
