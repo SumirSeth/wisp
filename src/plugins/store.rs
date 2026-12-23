@@ -49,6 +49,7 @@ pub(crate) struct Listing {
     pub api: String,
     pub homepage: Option<String>,
     pub icon: Option<IconSource>,
+    pub preview: Option<IconSource>,
     files: Vec<File>,
 }
 
@@ -74,27 +75,41 @@ pub(crate) struct IconSource {
 }
 
 pub(crate) fn fetch_icon(source: &IconSource, data: &Path) -> Option<crate::indexer::IconPixels> {
-    fetch_icon_with(source, data, download::get)
+    fetch_image_with(ImageKind::Icon, source, data, download::get)
 }
 
-pub(crate) fn fetch_icon_with(
+pub(crate) fn fetch_preview(source: &IconSource, data: &Path) -> Option<crate::indexer::IconPixels> {
+    fetch_image_with(ImageKind::Preview, source, data, download::get)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum ImageKind {
+    Icon,
+    Preview,
+}
+
+pub(crate) fn fetch_image_with(
+    kind: ImageKind,
     source: &IconSource,
     data: &Path,
     get: impl FnOnce(&str, usize) -> Result<Vec<u8>, String>,
 ) -> Option<crate::indexer::IconPixels> {
-    // One file per hash prefix bounds the cache to 256 PNGs (16 MiB).
-    // A matching full digest is required on both cache hits and downloads.
-    let dir = data.join("plugin-store-cache").join("icons");
-    let path = dir.join(format!("{:02x}.png", source.sha256[0]));
+    let (folder, slots, limit, decode_png): (_, _, _, fn(&[u8]) -> Option<_>) = match kind {
+        ImageKind::Icon => ("icons", 256, icon::MAX_BYTES, icon::decode),
+        ImageKind::Preview => ("previews", 64, icon::PREVIEW_MAX_BYTES, icon::decode_preview),
+    };
+    // One file per slot bounds each cache to 16 MiB. Check the full hash on every read.
+    let dir = data.join("plugin-store-cache").join(folder);
+    let path = dir.join(format!("{:02x}.png", usize::from(source.sha256[0]) % slots));
     let decode = |bytes: &[u8]| {
-        (bytes.len() <= icon::MAX_BYTES && download::sha256(bytes) == source.sha256)
-            .then(|| icon::decode(bytes))
+        (bytes.len() <= limit && download::sha256(bytes) == source.sha256)
+            .then(|| decode_png(bytes))
             .flatten()
     };
-    if let Some(pixels) = icon::read(&path).ok().and_then(|bytes| decode(&bytes)) {
+    if let Some(pixels) = icon::read_bounded(&path, limit).ok().and_then(|bytes| decode(&bytes)) {
         return Some(pixels);
     }
-    let bytes = get(&source.url, icon::MAX_BYTES).ok()?;
+    let bytes = get(&source.url, limit).ok()?;
     let pixels = decode(&bytes)?;
     // A cache write can fail without preventing these pixels from being shown.
     if fs::create_dir_all(&dir).is_ok()
@@ -129,6 +144,7 @@ struct IndexListing {
     api: String,
     homepage: Option<String>,
     icon: Option<toml::Value>,
+    preview: Option<toml::Value>,
     file: Vec<IndexFile>,
 }
 
@@ -140,12 +156,12 @@ struct IndexFile {
 }
 
 #[derive(Deserialize)]
-struct IndexIcon {
+struct IndexImage {
     url: String,
     sha256: String,
 }
 
-impl IndexIcon {
+impl IndexImage {
     fn validate(self) -> Option<IconSource> {
         download::is_https_url(&self.url).then_some(IconSource {
             url: self.url,
@@ -224,7 +240,12 @@ impl IndexListing {
             channel,
             api: self.api,
             homepage: self.homepage,
-            icon: self.icon.and_then(|icon| icon.try_into::<IndexIcon>().ok()?.validate()),
+            icon: self
+                .icon
+                .and_then(|icon| icon.try_into::<IndexImage>().ok()?.validate()),
+            preview: self
+                .preview
+                .and_then(|preview| preview.try_into::<IndexImage>().ok()?.validate()),
             files,
         })
     }

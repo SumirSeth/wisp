@@ -19,7 +19,7 @@ mod flyout_menu;
 mod flyout_presenter;
 pub(crate) use flyout_presenter::Presenter as TrayFlyoutPresenter;
 #[path = "dock/fullscreen.rs"]
-mod fullscreen;
+pub(crate) mod fullscreen;
 #[path = "dock/jump_lists.rs"]
 mod jump_lists;
 #[path = "dock/keys.rs"]

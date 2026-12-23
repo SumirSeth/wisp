@@ -9,9 +9,7 @@ use crate::{
 };
 
 pub const STORE_SEARCH: &str = "store-search";
-pub const GEAR: &str = "\u{e713}";
-pub const TRASH: &str = "\u{e74d}";
-pub const PLUGIN_ICON_SIZE: f32 = DISPLAY_SIZE as f32;
+const PLUGIN_ICON_SIZE: f32 = DISPLAY_SIZE as f32;
 const PLUGIN_ICON_GAP: f32 = 12.;
 
 #[derive(Clone)]
@@ -50,6 +48,29 @@ impl PluginTile {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum EntryStyle {
+    Installed,
+    Card,
+    Detail,
+}
+
+#[derive(Clone)]
+pub struct PluginEntry {
+    pub style: EntryStyle,
+    pub status: String,
+    pub author: Option<String>,
+    pub state: &'static str,
+    pub picture: Option<IconSource>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PluginLink {
+    Tab,
+    Quiet,
+    Danger,
+}
+
 #[derive(Clone)]
 pub enum Kind {
     Toggle(bool),
@@ -66,21 +87,12 @@ pub enum Kind {
     Button(String),
     Link(String),
     Heading,
-    PluginListing {
-        /// Shown only for unofficial plugins; official ones are all Wisp's.
-        author: String,
-        unofficial: bool,
-        /// A line under the description: why it can't install, or an error.
-        status: String,
-        /// Quiet text where a button would be: "Installed", "Installing…".
-        badge: &'static str,
-        /// Width of the buttons right of the badge.
-        badge_offset: f32,
-    },
+    PluginEntry(PluginEntry),
+    PluginPicture(Option<IconSource>),
+    PluginLink(PluginLink),
     PluginPrompt,
     PluginButton {
         label: &'static str,
-        icon: Option<&'static str>,
         width: f32,
         offset: f32,
         destructive: bool,
@@ -104,7 +116,6 @@ pub struct ControlData {
     pub trailing: f32,
     pub tooltip: Option<&'static str>,
     pub official: bool,
-    pub indent: f32,
     pub unit: String,
     pub selected: bool,
     pub(super) plugin_tile: Option<PluginTile>,
@@ -127,7 +138,6 @@ impl Control {
                 trailing: 0.,
                 tooltip: None,
                 official: false,
-                indent: 0.,
                 unit: String::new(),
                 selected: false,
                 plugin_tile: None,
@@ -148,11 +158,6 @@ impl Control {
                 .id
                 .strip_prefix("plugin:")
                 .is_some_and(|id| matched(id, query).is_some())
-    }
-
-    pub fn indented(mut self) -> Self {
-        Rc::make_mut(&mut self.data).indent = 20.;
-        self
     }
 
     pub fn with_unit(mut self, unit: &str) -> Self {
@@ -186,22 +191,38 @@ impl Control {
         self
     }
 
-    pub(super) fn with_plugin_version(mut self, version: Option<&str>) -> Self {
-        if let Some(version) = version.filter(|version| !version.trim().is_empty()) {
-            let label = &mut Rc::make_mut(&mut self.data).label;
-            label.push_str(" · ");
-            label.push_str(version);
+    pub(super) fn icon_size(&self) -> f32 {
+        match &self.kind {
+            Kind::PluginEntry(entry) => match entry.style {
+                EntryStyle::Installed => 36.,
+                EntryStyle::Card => 30.,
+                EntryStyle::Detail => 56.,
+            },
+            _ => PLUGIN_ICON_SIZE,
         }
-        self
     }
 
     pub(super) fn label_left(&self, r: D2D_RECT_F) -> f32 {
+        let padding = if matches!(&self.kind, Kind::PluginEntry(entry) if entry.style == EntryStyle::Card) {
+            12.
+        } else {
+            0.
+        };
         r.left
+            + padding
             + if self.plugin_tile.is_some() {
-                PLUGIN_ICON_SIZE + PLUGIN_ICON_GAP
+                self.icon_size() + PLUGIN_ICON_GAP
             } else {
                 0.
             }
+    }
+
+    pub(super) fn picture_source(&self) -> Option<&IconSource> {
+        match &self.kind {
+            Kind::PluginEntry(entry) => entry.picture.as_ref(),
+            Kind::PluginPicture(source) => source.as_ref(),
+            _ => None,
+        }
     }
 
     pub fn tooltip(&self) -> Option<(&'static str, D2D_RECT_F)> {
@@ -219,12 +240,7 @@ impl Control {
     }
 
     pub fn focusable(&self) -> bool {
-        self.enabled
-            && match self.kind {
-                Kind::PluginListing { .. } => self.official,
-                Kind::Heading | Kind::PluginPrompt => false,
-                _ => true,
-            }
+        self.enabled && !matches!(self.kind, Kind::Heading | Kind::PluginPrompt | Kind::PluginPicture(_))
     }
 }
 pub const SIDEBAR: f32 = 184.;
@@ -246,18 +262,27 @@ pub fn contains(r: D2D_RECT_F, x: f32, y: f32) -> bool {
 }
 
 pub fn label_top(c: &Control, r: D2D_RECT_F) -> f32 {
-    if matches!(c.kind, Kind::PluginListing { .. }) {
-        r.top + 14.
-    } else {
-        (r.top + r.bottom) / 2. - if c.hint.is_empty() { 10. } else { 22. }
+    match &c.kind {
+        Kind::PluginEntry(entry) => {
+            r.top
+                + match entry.style {
+                    EntryStyle::Installed => 13.,
+                    EntryStyle::Card => super::plugins_page::picture_height(r) + 12.,
+                    EntryStyle::Detail => 6.,
+                }
+        }
+        _ => (r.top + r.bottom) / 2. - if c.hint.is_empty() { 10. } else { 22. },
     }
 }
 
 pub fn layout(controls: &mut [Control], width: f32, welcome: bool) -> f32 {
     let main = if welcome { INSET } else { SIDEBAR + INSET };
     let left = if welcome { main } else { main + GROUP };
-    let right = width - INSET;
-    let mut y = HEADER + 12.;
+    layout_at(controls, main, left, width - INSET, HEADER + 12., welcome) + 20.
+}
+
+pub(super) fn layout_at(controls: &mut [Control], main: f32, left: f32, right: f32, mut y: f32, welcome: bool) -> f32 {
+    let start = y;
     let mut previous = rect(left, y, right, y);
     let mut channel = 0;
     let mut channels_top = 0.;
@@ -266,7 +291,7 @@ pub fn layout(controls: &mut [Control], width: f32, welcome: bool) -> f32 {
             continue;
         }
         if section(c) {
-            if y > HEADER + 12. {
+            if y > start {
                 y += 32.;
             }
             c.rect = rect(main, y + 4., left - 8., y + 34.);
@@ -307,16 +332,7 @@ pub fn layout(controls: &mut [Control], width: f32, welcome: bool) -> f32 {
         }
         channel = 0;
         let height = match &c.kind {
-            Kind::PluginListing { unofficial, status, .. } => {
-                let status_lines = if status.is_empty() {
-                    0.
-                } else if status.contains('\n') || status.chars().count() > 65 {
-                    2.
-                } else {
-                    1.
-                };
-                72. + if *unofficial { 24. } else { 0. } + 20. * status_lines
-            }
+            Kind::PluginEntry(entry) => super::plugins_page::entry_height(entry, right - left),
             Kind::PluginPrompt if c.label.chars().count() > 64 || right - left < 360. => 84.,
             Kind::PluginPrompt => 62.,
             Kind::Heading if c.label.len() > 100 => 74.,
@@ -326,11 +342,11 @@ pub fn layout(controls: &mut [Control], width: f32, welcome: bool) -> f32 {
             _ if !c.hint.is_empty() => 72.,
             _ => 54.,
         };
-        c.rect = rect(left + c.indent, y, right, y + height);
+        c.rect = rect(left, y, right, y + height);
         previous = c.rect;
         y += height;
     }
-    y + 20.
+    y
 }
 
 pub fn right_field(r: &D2D_RECT_F, width: f32, height: f32) -> D2D_RECT_F {

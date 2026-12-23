@@ -9,6 +9,7 @@ use windows::core::Interface;
 thread_local! {
     static PATH: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
     static SAVE: Cell<bool> = const { Cell::new(false) };
+    static TOUR_TIME: Cell<Option<u16>> = const { Cell::new(None) };
 }
 
 fn invalid(message: &str) -> windows::core::Error {
@@ -30,6 +31,10 @@ pub(super) fn requested() -> bool {
     PATH.with(|path| path.borrow().is_some())
 }
 
+pub(super) fn tour_time() -> Option<u16> {
+    TOUR_TIME.with(Cell::get)
+}
+
 pub(super) fn run(args: &[String]) -> Result<()> {
     pump(Duration::from_millis(100));
     for step in argument(args, "--steps").unwrap_or("wait:3000").split(',') {
@@ -42,8 +47,53 @@ pub(super) fn run(args: &[String]) -> Result<()> {
         WINDOW.with(|w| {
             let mut w = w.borrow_mut();
             let s = w.as_mut().ok_or_else(|| invalid("Settings closed"))?;
+            if name == "width" {
+                let pixels = (f32::from(number()?) * s.dpi() as f32 / 96.).round() as i32;
+                let mut outer = RECT::default();
+                let mut client = RECT::default();
+                unsafe {
+                    GetWindowRect(s.hwnd, &mut outer)?;
+                    GetClientRect(s.hwnd, &mut client)?;
+                    SetWindowPos(
+                        s.hwnd,
+                        None,
+                        0,
+                        0,
+                        pixels + outer.right - outer.left - client.right,
+                        outer.bottom - outer.top,
+                        SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                    )?;
+                }
+                return Ok(());
+            }
+            if name == "type" {
+                s.active_editor().insert(value);
+                s.text_changed();
+                return Ok(());
+            }
+            if name == "key" {
+                let key = match value {
+                    "Escape" => VK_ESCAPE,
+                    "Tab" => VK_TAB,
+                    "Enter" => VK_RETURN,
+                    _ => return Err(invalid(step)),
+                };
+                s.key(key.0);
+                return Ok(());
+            }
             if name == "scroll" {
                 s.scroll = f32::from(number()?).min((s.extent - s.height).max(0.));
+                return Ok(());
+            }
+            if name == "tour-time" {
+                let ms = number()?;
+                TOUR_TIME.with(|time| time.set(Some(ms)));
+                return Ok(());
+            }
+            if name == "tour-upgrade" {
+                let tour = s.tour.as_mut().ok_or_else(|| invalid("What's new is closed"))?;
+                tour.select_focus_timer();
+                s.rebuild();
                 return Ok(());
             }
             let index = s.controls.iter().position(|c| c.id == value).ok_or_else(|| {
@@ -53,6 +103,11 @@ pub(super) fn run(args: &[String]) -> Result<()> {
             match name {
                 "click" => s.activate(index, 1, false, None),
                 "hover" => s.hover = Some(index),
+                "press" => s.pressed = Some(index),
+                "focus" => {
+                    s.focus_visible = true;
+                    s.focus_to(Some(index));
+                }
                 _ => return Err(invalid(step)),
             }
             Ok(())

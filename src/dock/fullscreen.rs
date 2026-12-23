@@ -29,6 +29,15 @@ pub(super) fn is_fullscreen_on_monitor(monitor: HMONITOR, dock: HWND) -> bool {
     fullscreen_window_on_monitor(monitor, dock, hwnd, previous == hwnd)
 }
 
+/// A startup window waits for fullscreen on any monitor.
+pub(crate) fn blocks_startup_window() -> bool {
+    let hwnd = unsafe { GetForegroundWindow() };
+    let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    is_switcher(hwnd)
+        || fullscreen_window_on_monitor(monitor, HWND::default(), hwnd, LAST_FULLSCREEN.with(Cell::get) == hwnd)
+        || monitor_info(monitor).is_some_and(|info| edge_blocked_by_fullscreen(info.rcMonitor))
+}
+
 pub(super) fn sample_fullscreen_foreground(dock: HWND) -> bool {
     let hwnd = unsafe { GetForegroundWindow() };
     if is_switcher(hwnd) {

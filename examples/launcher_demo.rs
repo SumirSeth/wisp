@@ -87,6 +87,8 @@ mod update;
 mod update_notice;
 #[path = "../src/util.rs"]
 mod util;
+#[path = "../src/whats_new_seen.rs"]
+mod whats_new_seen;
 #[path = "../src/win_key.rs"]
 mod win_key;
 mod channel {

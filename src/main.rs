@@ -47,6 +47,7 @@ mod tray_host;
 mod update;
 mod update_notice;
 mod util;
+mod whats_new_seen;
 mod win_key;
 
 fn main() {
@@ -83,6 +84,11 @@ fn main() {
         || (args.iter().any(|a| a == "--settings") && args.iter().any(|a| a == "--config"))
     {
         if let Err(e) = native_settings::preview(&args) {
+            #[cfg(debug_assertions)]
+            if args.iter().any(|arg| arg == "--shot") {
+                eprintln!("{}", e.message());
+                std::process::exit(1);
+            }
             util::error_box(&e.message());
         }
         return;

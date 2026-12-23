@@ -15,25 +15,47 @@ use crate::indexer::IconPixels;
 
 pub(super) const MAX_BYTES: usize = 64 * 1024;
 pub(crate) const DISPLAY_SIZE: u32 = 24;
+pub(super) const PREVIEW_MAX_BYTES: usize = 256 * 1024;
+const PREVIEW_SIZE: (u32, u32) = (840, 300);
 
 pub(super) fn read(path: &Path) -> io::Result<Vec<u8>> {
+    read_bounded(path, MAX_BYTES)
+}
+
+pub(super) fn read_bounded(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
-    File::open(path)?.take((MAX_BYTES + 1) as u64).read_to_end(&mut bytes)?;
+    File::open(path)?.take((limit + 1) as u64).read_to_end(&mut bytes)?;
     Ok(bytes)
 }
 
-fn png_side(bytes: &[u8]) -> Option<u32> {
-    if bytes.len() > MAX_BYTES || !bytes.starts_with(b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR") {
+fn png_size(bytes: &[u8], limit: usize) -> Option<(u32, u32)> {
+    if bytes.len() > limit || !bytes.starts_with(b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR") {
         return None;
     }
     let width = u32::from_be_bytes(bytes.get(16..20)?.try_into().ok()?);
     let height = u32::from_be_bytes(bytes.get(20..24)?.try_into().ok()?);
+    Some((width, height))
+}
+
+fn png_side(bytes: &[u8]) -> Option<u32> {
+    let (width, height) = png_size(bytes, MAX_BYTES)?;
     (width == height && (16..=256).contains(&width)).then_some(width)
 }
 
 /// Decode on a worker thread. Check the header before asking WIC to decode.
 pub(super) fn decode(bytes: &[u8]) -> Option<IconPixels> {
-    let width = png_side(bytes)?;
+    let side = png_side(bytes)?;
+    // The largest Settings icon is 56 DIPs at 200%.
+    let scaled = side.min(112);
+    decode_png(bytes, (side, side), (scaled, scaled))
+}
+
+pub(super) fn decode_preview(bytes: &[u8]) -> Option<IconPixels> {
+    let size = png_size(bytes, PREVIEW_MAX_BYTES)?;
+    (size == PREVIEW_SIZE).then(|| decode_png(bytes, size, size)).flatten()
+}
+
+fn decode_png(bytes: &[u8], (width, height): (u32, u32), (out_w, out_h): (u32, u32)) -> Option<IconPixels> {
     struct Apartment;
     impl Drop for Apartment {
         fn drop(&mut self) {
@@ -43,15 +65,13 @@ pub(super) fn decode(bytes: &[u8]) -> Option<IconPixels> {
     unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.ok()?;
     let _apartment = Apartment;
     let decoder = crate::image_decode::decoder(bytes, Some(BitmapDecoder::PngDecoderId().ok()?)).ok()?;
-    if decoder.PixelWidth().ok()? != width || decoder.PixelHeight().ok()? != width {
+    if decoder.PixelWidth().ok()? != width || decoder.PixelHeight().ok()? != height {
         return None;
     }
-    // Keep enough pixels for 200% DPI. Fant filters large source images before upload.
-    let side = width.min(2 * DISPLAY_SIZE);
     let transform = BitmapTransform::new().ok()?;
-    if side != width {
-        transform.SetScaledWidth(side).ok()?;
-        transform.SetScaledHeight(side).ok()?;
+    if (out_w, out_h) != (width, height) {
+        transform.SetScaledWidth(out_w).ok()?;
+        transform.SetScaledHeight(out_h).ok()?;
         transform.SetInterpolationMode(BitmapInterpolationMode::Fant).ok()?;
     }
     let bgra = decoder
@@ -68,9 +88,9 @@ pub(super) fn decode(bytes: &[u8]) -> Option<IconPixels> {
         .DetachPixelData()
         .ok()?
         .to_vec();
-    (bgra.len() == (side * side * 4) as usize).then_some(IconPixels {
-        width: side,
-        height: side,
+    (bgra.len() == (out_w * out_h * 4) as usize).then_some(IconPixels {
+        width: out_w,
+        height: out_h,
         bgra,
     })
 }

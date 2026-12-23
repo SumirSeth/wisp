@@ -65,20 +65,31 @@ fn store_icons_require_a_valid_digest_and_reuse_cached_content() {
         url: format!("{SOURCE}/icon.png"),
         sha256: download::sha256(png),
     };
-    assert!(fetch_icon_with(&source, data.path(), |_, _| Ok(b"wrong bytes".to_vec())).is_none());
-    let icon = fetch_icon_with(&source, data.path(), |url, max| {
+    assert!(
+        fetch_image_with(
+            ImageKind::Icon,
+            &source,
+            data.path(),
+            |_, _| Ok(b"wrong bytes".to_vec())
+        )
+        .is_none()
+    );
+    let icon = fetch_image_with(ImageKind::Icon, &source, data.path(), |url, max| {
         assert_eq!(url, source.url);
         assert_eq!(max, 64 * 1024);
         Ok(png.to_vec())
     })
     .unwrap();
     source.url = format!("{SOURCE}/mirror.png");
-    let cached = fetch_icon_with(&source, data.path(), |_, _| panic!("same SHA-256 should hit the cache")).unwrap();
+    let cached = fetch_image_with(ImageKind::Icon, &source, data.path(), |_, _| {
+        panic!("same SHA-256 should hit the cache")
+    })
+    .unwrap();
     assert_eq!(icon.bgra, cached.bgra);
 
     let bad_image = b"matching digest but invalid PNG";
     source.sha256 = download::sha256(bad_image);
-    assert!(fetch_icon_with(&source, data.path(), |_, _| Ok(bad_image.to_vec())).is_none());
+    assert!(fetch_image_with(ImageKind::Icon, &source, data.path(), |_, _| Ok(bad_image.to_vec())).is_none());
 }
 
 #[test]

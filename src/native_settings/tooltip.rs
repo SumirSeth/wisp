@@ -39,7 +39,7 @@ impl Settings {
     fn tooltip_target(&self, index: usize) -> Option<(&'static str, D2D_RECT_F)> {
         let (text, mut anchor) = self.controls.get(index)?.tooltip()?;
         if index >= SIDEBAR_COUNT {
-            anchor.top = (anchor.top - self.scroll).max(controls::HEADER);
+            anchor.top = (anchor.top - self.scroll).max(self.content_top());
             anchor.bottom -= self.scroll;
         }
         anchor.bottom = anchor.bottom.min(self.height);

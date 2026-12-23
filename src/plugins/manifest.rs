@@ -530,6 +530,7 @@ pub(crate) struct InstalledPackage {
     pub name: String,
     pub description: String,
     pub version: Option<String>,
+    pub launcher_keyword: Option<String>,
     pub icon: Option<Arc<crate::indexer::IconPixels>>,
     pub status: Option<Status>,
 }
@@ -563,10 +564,12 @@ pub(crate) fn installed(data: &Path) -> BTreeMap<String, InstalledPackage> {
             name: id.clone(),
             description: String::new(),
             version: None,
+            launcher_keyword: None,
             icon: None,
             status: Some(Status::InvalidPackage),
         };
         if let Ok(package) = package {
+            row.launcher_keyword = package.launcher.and_then(|launcher| launcher.keyword);
             row.name = package.name.unwrap_or_else(|| id.clone());
             row.description = package.description.unwrap_or_default();
             row.version = package.version;

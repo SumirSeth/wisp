@@ -2,7 +2,7 @@
 use super::*;
 use crate::{
     indexer::IconPixels,
-    plugins::store::{self, Channel, IconSource, Listing},
+    plugins::store::{self, Channel, IconSource, ImageKind, Listing},
 };
 use controls::PluginImage;
 use std::{
@@ -29,6 +29,7 @@ pub(super) struct Offer<'a> {
     pub compatible: bool,
     pub homepage: Option<&'a str>,
     pub icon: Option<&'a IconSource>,
+    pub preview: Option<&'a IconSource>,
 }
 
 impl<'a> From<&'a Listing> for Offer<'a> {
@@ -43,6 +44,7 @@ impl<'a> From<&'a Listing> for Offer<'a> {
             compatible: listing.compatible(),
             homepage: listing.homepage.as_deref(),
             icon: listing.icon.as_ref(),
+            preview: listing.preview.as_ref(),
         }
     }
 }
@@ -84,7 +86,7 @@ impl Index {
         }
     }
 
-    fn offer(&self, id: PluginId) -> Option<Offer<'_>> {
+    pub fn offer(&self, id: PluginId) -> Option<Offer<'_>> {
         match self {
             Self::Live(listings) => listings.iter().find(|row| row.id == id).map(Offer::from),
             #[cfg(any(debug_assertions, test))]
@@ -98,6 +100,7 @@ type EditPackage = fn(PluginId, Option<Listing>, &Path) -> Result<(), String>;
 pub(super) struct Backend {
     pub fetch: fn() -> Result<Index, String>,
     pub icon: fn(&IconSource, &Path) -> Option<IconPixels>,
+    pub preview: fn(&IconSource, &Path) -> Option<IconPixels>,
     pub install: EditPackage,
     pub update: EditPackage,
     pub outdated: fn(PluginId, Option<&Listing>, &Path) -> Result<bool, String>,
@@ -109,6 +112,7 @@ impl Default for Backend {
         Self {
             fetch: || store::fetch().map(Index::Live),
             icon: store::fetch_icon,
+            preview: store::fetch_preview,
             install: |_, listing, data| store::install(&listing.ok_or("Plugin listing unavailable.")?, data),
             update: |_, listing, data| store::update(&listing.ok_or("Plugin listing unavailable.")?, data),
             outdated: |_, listing, data| listing.map_or(Ok(false), |listing| store::outdated(listing, data)),
@@ -141,7 +145,7 @@ pub(super) struct Confirmation {
 
 enum Event {
     Fetched(u64, Result<Index, String>),
-    IconFetched(IconSource, Option<IconPixels>),
+    ArtFetched(u64, ImageKind, IconSource, Option<IconPixels>),
     Scanned(BTreeMap<String, InstalledPackage>),
     UpdatesChecked(u64, BTreeMap<PluginId, String>),
     Edited {
@@ -163,12 +167,14 @@ pub(super) struct PluginStore {
     pub updates: BTreeMap<PluginId, String>,
     pub checking_updates: bool,
     pub icons: BTreeMap<[u8; 32], Arc<IconPixels>>,
-    failed_icons: BTreeSet<IconSource>,
-    fetching_icon: bool,
+    pub pictures: BTreeMap<[u8; 32], Arc<IconPixels>>,
+    failed_art: BTreeSet<(ImageKind, IconSource)>,
+    fetching_art: bool,
     update_generation: u64,
     update_queue: VecDeque<PluginId>,
     approved_updates: BTreeSet<PluginId>,
     cleanup_pending: BTreeSet<PluginId>,
+    enable_pending: BTreeSet<PluginId>,
     fetch_generation: u64,
     scanning: bool,
     tx: mpsc::Sender<Event>,
@@ -187,12 +193,14 @@ impl PluginStore {
             updates: BTreeMap::new(),
             checking_updates: false,
             icons: BTreeMap::new(),
-            failed_icons: BTreeSet::new(),
-            fetching_icon: false,
+            pictures: BTreeMap::new(),
+            failed_art: BTreeSet::new(),
+            fetching_art: false,
             update_generation: 0,
             update_queue: VecDeque::new(),
             approved_updates: BTreeSet::new(),
             cleanup_pending: BTreeSet::new(),
+            enable_pending: BTreeSet::new(),
             fetch_generation: 0,
             scanning: false,
             tx,
@@ -225,34 +233,64 @@ impl PluginStore {
 }
 
 impl Settings {
-    pub(super) fn fetch_visible_plugin_icon(&mut self) {
-        let state = &self.plugin_store;
-        if state.fetching_icon {
+    pub(super) fn fetch_visible_plugin_art(&mut self) {
+        const LIVE_PICTURES: usize = 16;
+        let top = self.scroll + self.content_top();
+        let bottom = self.scroll + self.height;
+        let visible = |row: &&Control| row.rect.bottom > top && row.rect.top < bottom;
+        let pictures: Vec<_> = self
+            .controls
+            .iter()
+            .filter_map(|row| {
+                let source = row.picture_source()?;
+                let height = if matches!(row.kind, Kind::PluginPicture(_)) {
+                    row.rect.bottom - row.rect.top
+                } else {
+                    plugins_page::picture_height(row.rect)
+                };
+                (row.rect.top + height > top && row.rect.top < bottom).then_some(source)
+            })
+            .take(LIVE_PICTURES)
+            .collect();
+        let state = &mut self.plugin_store;
+        state
+            .pictures
+            .retain(|hash, _| pictures.iter().any(|source| &source.sha256 == hash));
+        if state.fetching_art {
             return;
         }
-        let source = self.controls.iter().find_map(|row| {
+        let missing = |kind, source: &IconSource, cache: &BTreeMap<_, _>| {
+            !cache.contains_key(&source.sha256) && !state.failed_art.contains(&(kind, source.clone()))
+        };
+        let icon = self.controls.iter().filter(visible).find_map(|row| {
             let Some(PluginImage::Store(source)) = row.plugin_tile.as_ref().and_then(|tile| tile.image.as_ref()) else {
                 return None;
             };
-            (row.rect.bottom > self.scroll + controls::HEADER
-                && row.rect.top < self.scroll + self.height
-                && !state.icons.contains_key(&source.sha256)
-                && !state.failed_icons.contains(source))
-            .then(|| source.clone())
+            missing(ImageKind::Icon, source, &state.icons).then_some(source)
         });
-        let Some(source) = source else { return };
-        let data = self.plugins_data().to_owned();
-        let state = &mut self.plugin_store;
-        let fetch = state.backend.icon;
-        state.fetching_icon = true;
+        let job = icon
+            .map(|source| (ImageKind::Icon, source, state.backend.icon))
+            .or_else(|| {
+                pictures
+                    .into_iter()
+                    .find(|source| missing(ImageKind::Preview, source, &state.pictures))
+                    .map(|source| (ImageKind::Preview, source, state.backend.preview))
+            });
+        let Some((kind, source, fetch)) = job else { return };
+        let source = source.clone();
+        let generation = state.fetch_generation;
+        let data = self.store.path.parent().unwrap_or_else(|| Path::new(".")).to_owned();
+        state.fetching_art = true;
         state.work(self.hwnd, move || {
             let pixels = std::panic::catch_unwind(|| fetch(&source, &data)).ok().flatten();
-            Event::IconFetched(source, pixels)
+            Event::ArtFetched(generation, kind, source, pixels)
         });
     }
 
     pub(super) fn ensure_plugin_store(&mut self) {
-        if self.welcome.is_some() || (self.page != PLUGINS && self.filter.text().trim().is_empty()) {
+        if self.welcome.is_some()
+            || (!self.tour_shows_plugins() && self.page != PLUGINS && self.filter.text().trim().is_empty())
+        {
             return;
         }
         if self.installed_plugins.is_none() && !self.plugin_store.scanning && self.plugin_store.editing.is_none() {
@@ -277,14 +315,15 @@ impl Settings {
         self.fetch_plugins();
     }
 
-    fn fetch_plugins(&mut self) {
+    pub(super) fn fetch_plugins(&mut self) {
         let state = &mut self.plugin_store;
         state.fetch_generation += 1;
         let generation = state.fetch_generation;
         let fetch = state.backend.fetch;
         state.browse = Browse::Loading;
         state.icons.clear();
-        state.failed_icons.clear();
+        state.pictures.clear();
+        state.failed_art.clear();
         state.updates.clear();
         state.update_generation += 1;
         state.checking_updates = false;
@@ -340,12 +379,18 @@ impl Settings {
                     };
                     self.check_plugin_updates();
                 }
-                Event::IconFetched(source, pixels) => {
-                    self.plugin_store.fetching_icon = false;
-                    if let Some(pixels) = pixels {
-                        self.plugin_store.icons.insert(source.sha256, Arc::new(pixels));
-                    } else {
-                        self.plugin_store.failed_icons.insert(source);
+                Event::ArtFetched(generation, kind, source, pixels) => {
+                    self.plugin_store.fetching_art = false;
+                    if generation == self.plugin_store.fetch_generation {
+                        if let Some(pixels) = pixels {
+                            let cache = match kind {
+                                ImageKind::Icon => &mut self.plugin_store.icons,
+                                ImageKind::Preview => &mut self.plugin_store.pictures,
+                            };
+                            cache.insert(source.sha256, Arc::new(pixels));
+                        } else {
+                            self.plugin_store.failed_art.insert((kind, source));
+                        }
                     }
                     icon_changed = true;
                     continue;
@@ -378,6 +423,11 @@ impl Settings {
                         self.plugin_store.cleanup_pending.remove(&id);
                     }
                     let edit_ok = result.is_ok();
+                    if action == Action::Install && package.is_some() && !edit_ok {
+                        self.plugin_store.enable_pending.insert(id);
+                    } else if edit_ok {
+                        self.plugin_store.enable_pending.remove(&id);
+                    }
                     if config_changed {
                         match action {
                             Action::Install => {
@@ -406,12 +456,14 @@ impl Settings {
                         }
                         Ok(()) => {}
                     }
+                    self.tour_install_done(id, action, edit_ok);
                     self.check_plugin_updates();
                 }
             }
             changed = true;
         }
         if changed {
+            self.next_tour_install();
             self.hover = None;
             self.pressed = None;
             self.rebuild();
@@ -574,11 +626,17 @@ impl Settings {
         }
     }
 
-    fn edit_plugin(&mut self, id: PluginId, action: Action) {
+    pub(super) fn edit_plugin(&mut self, id: PluginId, action: Action) {
+        if self.tour.is_none() {
+            self.keep_plugin_tab();
+        }
         let Some(packages) = &self.installed_plugins else {
             return;
         };
-        if self.plugin_store.editing.is_some() || (action == Action::Install && packages.contains_key(id.as_str())) {
+        let enable_only = packages.contains_key(id.as_str()) && self.plugin_store.enable_pending.contains(&id);
+        if self.plugin_store.editing.is_some()
+            || (action == Action::Install && packages.contains_key(id.as_str()) && !enable_only)
+        {
             return;
         }
         self.cancel_plugin_prompt(false);
@@ -603,10 +661,12 @@ impl Settings {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 match action {
                     Action::Install => {
-                        // A missing package may still have an enabled key from an older install.
-                        config_changed = config.disable_plugin_if_enabled(id.as_str())?;
-                        edit(id, listing, &data)?;
-                        package = plugins::installed(&data).remove(id.as_str());
+                        if !enable_only {
+                            // A missing package may still have an enabled key from an older install.
+                            config_changed = config.disable_plugin_if_enabled(id.as_str())?;
+                            edit(id, listing, &data)?;
+                            package = plugins::installed(&data).remove(id.as_str());
+                        }
                         config.set_plugin(id.as_str(), true)?;
                         config_changed = true;
                     }
@@ -651,56 +711,187 @@ impl Settings {
 
 fn preview_backend() -> Backend {
     #[cfg(debug_assertions)]
-    match std::env::var("WISP_PLUGIN_STORE_FIXTURE").as_deref() {
-        Ok("icons") => {
-            const PNG: &[u8] = include_bytes!("../../tests/fixtures/plugins/media-icon.png");
-            static SOURCE: std::sync::LazyLock<IconSource> = std::sync::LazyLock::new(|| IconSource {
-                url: "https://example.invalid/media.png".into(),
-                sha256: crate::download::sha256(PNG),
-            });
-            return Backend {
-                fetch: || {
-                    let mut index = fixture_index()?;
-                    if let Index::Fixture(offers) = &mut index {
-                        offers[0].icon = Some(&SOURCE);
-                    }
-                    Ok(index)
-                },
-                icon: |source, data| store::fetch_icon_with(source, data, |_, _| Ok(PNG.to_vec())),
-                ..Default::default()
-            };
+    {
+        let preset = std::env::var("WISP_PLUGIN_STORE_FIXTURE").unwrap_or_default();
+        let mut backend = Backend {
+            icon: |source, data| fixture_art(ImageKind::Icon, source, data),
+            preview: |source, data| fixture_art(ImageKind::Preview, source, data),
+            install: |_, _, _| fixture_edit("Download failed."),
+            update: |_, _, _| fixture_edit("Update download failed."),
+            uninstall: |_, _| fixture_edit("Package is in use."),
+            ..Backend::default()
+        };
+        backend.fetch = match preset.as_str() {
+            "icons" => || catalog_fixture(false),
+            "ready" | "updates" | "update" | "whats-new" | "whats-new-failed" => || catalog_fixture(true),
+            "failed" => || Err("Couldn't load plugins.".into()),
+            "loading" => || {
+                std::thread::sleep(Duration::from_secs(8));
+                catalog_fixture(true)
+            },
+            _ => return Backend::default(),
+        };
+        match preset.as_str() {
+            "whats-new" => backend.install = fixture_install,
+            "whats-new-failed" => {
+                backend.install = |id, release, data| match id.as_str() {
+                    "focus-timer@wisp" => fixture_edit("Download failed."),
+                    _ => fixture_install(id, release, data),
+                }
+            }
+            _ => {}
         }
-        Ok("updates") => {
-            return Backend {
-                fetch: fixture_index,
-                outdated: |id, _, data| Ok(data.join("plugins").join(id.as_str()).join("old.dat").is_file()),
-                update: |_, _, _| {
-                    std::thread::sleep(Duration::from_secs(12));
-                    Err("Capture finished.".into())
-                },
-                ..Default::default()
-            };
-        }
-        Ok("ready") => {
-            return Backend {
-                fetch: fixture_index,
-                install: |_, _, _| {
-                    std::thread::sleep(Duration::from_secs(12));
-                    Err("Capture finished.".into())
-                },
-                uninstall: |_, _| Err("Capture fixture.".into()),
-                ..Default::default()
-            };
-        }
-        Ok("failed") => {
-            return Backend {
-                fetch: || Err("Couldn't load plugins.".into()),
-                ..Default::default()
-            };
-        }
-        _ => {}
+        backend.outdated = match preset.as_str() {
+            "updates" => |id, _, data| Ok(data.join("plugins").join(id.as_str()).join("old.dat").is_file()),
+            "update" => |id, _, _| Ok(id.as_str() == "media@wisp"),
+            _ => |_, _, _| Ok(false),
+        };
+        backend
     }
+    #[cfg(not(debug_assertions))]
     Backend::default()
+}
+
+#[cfg(debug_assertions)]
+fn fixture_edit(error: &str) -> Result<(), String> {
+    std::thread::sleep(Duration::from_millis(1700));
+    Err(error.into())
+}
+
+#[cfg(debug_assertions)]
+fn fixture_install(id: PluginId, _: Option<Listing>, data: &Path) -> Result<(), String> {
+    std::thread::sleep(Duration::from_millis(1200));
+    let Index::Fixture(offers) = catalog_fixture(false)? else {
+        unreachable!()
+    };
+    let offer = offers.iter().find(|offer| offer.id == id).ok_or("Missing fixture")?;
+    let dir = data.join("plugins").join(id.as_str());
+    let manifest = format!(
+        "id = {:?}\nversion = \"0.1.0\"\napi = \"0.1\"\nname = {:?}\nextension = \"dock-apps\"\npresentation = \"labelled\"\n",
+        id.as_str(),
+        offer.name,
+    );
+    std::fs::create_dir_all(&dir)
+        .and_then(|()| std::fs::write(dir.join("plugin.toml"), manifest))
+        .map_err(|error| error.to_string())
+}
+
+#[cfg(debug_assertions)]
+type FixtureArt = BTreeMap<&'static str, (IconSource, &'static [u8])>;
+
+#[cfg(debug_assertions)]
+fn fixture_artwork() -> &'static FixtureArt {
+    use std::sync::LazyLock;
+    macro_rules! art {
+        ($name:literal) => {
+            (
+                $name,
+                include_bytes!(concat!("../../tests/fixtures/plugins/store/", $name, ".png")).as_slice(),
+            )
+        };
+    }
+    static ART: LazyLock<FixtureArt> = LazyLock::new(|| {
+        [
+            art!("media"),
+            art!("focus-timer"),
+            art!("tray-list"),
+            art!("quick-notes"),
+            art!("labelled-icons"),
+            art!("system-monitor"),
+            art!("focus-timer-preview"),
+            art!("tray-list-preview"),
+            art!("media-preview"),
+            art!("system-monitor-preview"),
+            art!("quick-notes-preview"),
+            art!("labelled-icons-preview"),
+        ]
+        .into_iter()
+        .map(|(name, png)| {
+            (
+                name,
+                (
+                    IconSource {
+                        url: format!("https://example.invalid/{name}.png"),
+                        sha256: crate::download::sha256(png),
+                    },
+                    png,
+                ),
+            )
+        })
+        .collect()
+    });
+    &ART
+}
+
+#[cfg(debug_assertions)]
+fn fixture_art(kind: ImageKind, source: &IconSource, data: &Path) -> Option<IconPixels> {
+    let (_, png) = fixture_artwork().values().find(|(art, _)| art == source)?;
+    store::fetch_image_with(kind, source, data, |_, _| Ok(png.to_vec()))
+}
+
+#[cfg(debug_assertions)]
+fn catalog_fixture(pictures: bool) -> Result<Index, String> {
+    let art = fixture_artwork();
+    let offers = [
+        (
+            "focus-timer@wisp",
+            "focus-timer",
+            "Focus Timer",
+            "Scroll on the clock to start a countdown.",
+        ),
+        (
+            "tray-list@wisp",
+            "tray-list",
+            "Tray List",
+            "Hidden tray icons, with their names.",
+        ),
+        ("media@wisp", "media", "Media", "See what's playing and control it."),
+        (
+            "system-monitor@wisp",
+            "system-monitor",
+            "System Monitor",
+            "CPU and memory, live in the dock.",
+        ),
+        (
+            "notes@wisp",
+            "quick-notes",
+            "Quick Notes",
+            "Jot something down from the launcher.",
+        ),
+        (
+            "labelled-icons@wisp",
+            "labelled-icons",
+            "Labelled Icons",
+            "Window titles beside dock icons.",
+        ),
+    ];
+    let mut catalog: Vec<_> = offers
+        .into_iter()
+        .map(|(id, slug, name, description)| Offer {
+            id: PluginId::parse(id).unwrap(),
+            name,
+            description,
+            author: "Wisp",
+            version: "0.1.1",
+            channel: Channel::Official,
+            compatible: true,
+            homepage: Some("https://github.com/SumirSeth/wisp-plugins"),
+            icon: art.get(slug).map(|(source, _)| source),
+            preview: pictures
+                .then(|| art.get(format!("{slug}-preview").as_str()))
+                .flatten()
+                .map(|(source, _)| source),
+        })
+        .collect();
+    let Index::Fixture(extras) = fixture_index()? else {
+        unreachable!()
+    };
+    catalog.extend(
+        extras
+            .into_iter()
+            .filter(|offer| matches!(offer.id.as_str(), "weather@northwind" | "workspace@wisp")),
+    );
+    Ok(Index::Fixture(catalog))
 }
 
 #[cfg(any(debug_assertions, test))]
@@ -715,6 +906,7 @@ pub(super) fn fixture_index() -> Result<Index, String> {
         compatible,
         homepage,
         icon: None,
+        preview: None,
     };
     Ok(Index::Fixture(vec![
         offer(

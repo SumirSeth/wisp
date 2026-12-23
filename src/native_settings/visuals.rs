@@ -1,8 +1,10 @@
 //! The Settings window's Direct2D surfaces and typography.
+#[path = "whats_new.rs"]
+pub(super) mod whats_new;
 use super::*;
 use crate::indexer::IconPixels;
 use crate::theme::Palette;
-use controls::{HEADER, INSET, PLUGIN_ICON_SIZE, PluginImage, PluginTile, SIDEBAR, rect};
+use controls::{EntryStyle, HEADER, INSET, PluginEntry, PluginImage, PluginLink, PluginTile, SIDEBAR, rect};
 use std::{
     cell::RefCell,
     sync::{Arc, Weak},
@@ -11,7 +13,7 @@ use windows::{
     Win32::Graphics::{Direct2D::*, DirectWrite::*, Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM},
     core::Interface,
 };
-use windows_numerics::Vector2;
+use windows_numerics::{Matrix3x2, Vector2};
 
 pub(super) struct Scene<'a> {
     pub size: (f32, f32),
@@ -19,9 +21,13 @@ pub(super) struct Scene<'a> {
     pub highlight: Option<u32>,
     pub page: usize,
     pub welcome: Option<usize>,
+    pub tour: Option<&'a whats_new::Tour>,
     pub footer: &'a str,
     pub rows: &'a [Control],
     pub plugin_icons: &'a BTreeMap<[u8; 32], Arc<IconPixels>>,
+    pub plugin_pictures: &'a BTreeMap<[u8; 32], Arc<IconPixels>>,
+    pub plugin_updates: usize,
+    pub content_top: f32,
     pub scroll: f32,
     pub extent: f32,
     pub editor: &'a Editor,
@@ -60,7 +66,10 @@ struct Formats {
     prompt: IDWriteTextFormat,
     center: IDWriteTextFormat,
     plugin_letter: IDWriteTextFormat,
-    icon: IDWriteTextFormat,
+    plugin_initial: IDWriteTextFormat,
+    plugin_name: IDWriteTextFormat,
+    plugin_title: IDWriteTextFormat,
+    plugin_line: IDWriteTextFormat,
     number: IDWriteTextFormat,
     title: IDWriteTextFormat,
     brand: IDWriteTextFormat,
@@ -82,8 +91,21 @@ impl Formats {
             center.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
             let plugin_letter = text(13., DWRITE_FONT_WEIGHT_SEMI_BOLD)?;
             plugin_letter.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
-            let icon = crate::render::text_format(dw, fonts.icons, 14., DWRITE_FONT_WEIGHT_NORMAL)?;
-            icon.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
+            let plugin_initial = text(23., DWRITE_FONT_WEIGHT_SEMI_BOLD)?;
+            plugin_initial.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
+            let trimmed = |size, weight| -> Result<IDWriteTextFormat> {
+                let format = text(size, weight)?;
+                let ellipsis = dw.CreateEllipsisTrimmingSign(&format)?;
+                format.SetTrimming(
+                    &DWRITE_TRIMMING {
+                        granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                        delimiter: 0,
+                        delimiterCount: 0,
+                    },
+                    &ellipsis,
+                )?;
+                Ok(format)
+            };
             let number = text(12.5, DWRITE_FONT_WEIGHT_NORMAL)?;
             number.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING)?;
             let display = |size| crate::render::text_format(dw, fonts.display, size, DWRITE_FONT_WEIGHT_BLACK);
@@ -94,7 +116,10 @@ impl Formats {
                 prompt,
                 center,
                 plugin_letter,
-                icon,
+                plugin_initial,
+                plugin_name: trimmed(14.5, DWRITE_FONT_WEIGHT_SEMI_BOLD)?,
+                plugin_title: trimmed(25., DWRITE_FONT_WEIGHT_SEMI_BOLD)?,
+                plugin_line: trimmed(12.5, DWRITE_FONT_WEIGHT_NORMAL)?,
                 number,
                 title: display(58.)?,
                 brand: display(24.)?,
@@ -214,14 +239,23 @@ impl Resources {
         if self.formats.is_none() {
             self.formats = Some(Formats::new(dw)?);
         }
-        let body = &self.formats.as_ref().unwrap().body;
+        let fm = self.formats.as_ref().unwrap();
         for c in official {
             let r = c.rect;
             let left = c.label_left(r);
-            let available = (r.right - c.trailing - 12. - left - 17.).max(1.);
-            let width = text_width(dw, body, &c.label, available, 20.)?;
+            let (format, height) = match &c.kind {
+                Kind::PluginEntry(entry) if entry.style == EntryStyle::Detail => (&fm.plugin_title, 30.),
+                Kind::PluginEntry(_) => (&fm.plugin_name, 20.),
+                _ => (&fm.body, 20.),
+            };
+            let right = r.right - c.trailing - 12.;
+            if right - left < 18. {
+                continue;
+            }
+            let available = right - left - 17.;
+            let width = text_width(dw, format, &c.label, available, height)?;
             let x = left + width.min(available) + 6.;
-            let y = controls::label_top(c, r) + 4.5;
+            let y = controls::label_top(c, r) + (height - 11.) / 2.;
             c.badge_rect = Some(rect(x, y, x + 11., y + 11.));
         }
         Ok(())
@@ -405,7 +439,9 @@ impl Canvas<'_> {
         let p = &self.palette;
         let (width, height) = scene.size;
         let welcome = scene.welcome.is_some();
-        let main = if welcome { INSET } else { SIDEBAR + INSET };
+        let plugin_page = scene.page == PLUGINS && self.query.is_empty() && !welcome;
+        let inset = if plugin_page && width < 780. { 32. } else { INSET };
+        let main = if welcome { inset } else { SIDEBAR + inset };
         let bounds = rect(0., 0., width, height);
         let paper = &t.paper[usize::from(self.dark)];
         unsafe {
@@ -414,6 +450,11 @@ impl Canvas<'_> {
             paper.SetRadiusX((width * 1.2).max(1.));
             paper.SetRadiusY((height * 0.9).max(1.));
             t.rt.FillRectangle(&bounds, paper);
+        }
+        if let Some(tour) = scene.tour {
+            self.draw_tour(scene, tour);
+            unsafe { t.rt.FillRectangle(&bounds, &t.noise) };
+            return Ok(());
         }
         let (_, title) = PAGES
             .iter()
@@ -427,24 +468,19 @@ impl Canvas<'_> {
             None if !self.query.is_empty() => "find.".into(),
             None => format!("{title}."),
         };
-        self.draw_text(
-            &heading,
-            rect(main, 30., width - INSET, 118.),
-            &self.fm.title,
-            &p.text,
-            None,
-            -2.9,
-        );
+        if scene.content_top == HEADER {
+            self.draw_text(
+                &heading,
+                rect(main, 30., width - inset, 118.),
+                &self.fm.title,
+                &p.text,
+                None,
+                -2.9,
+            );
+        }
 
         if let Some(step) = scene.welcome {
-            for i in 0..3 {
-                let x = width - INSET - 74. + i as f32 * 26.;
-                self.fill(
-                    rect(x, 66., x + 22., 68.),
-                    1.,
-                    if i <= step { &p.text } else { &p.divider },
-                );
-            }
+            self.step_marks(step, 3, width - INSET, 67.);
         } else {
             self.draw_text("wisp.", rect(24., 26., 160., 60.), &self.fm.brand, &p.text, None, -1.08);
             self.line(point(SIDEBAR - 0.5, 0.), point(SIDEBAR - 0.5, height), 1., &p.divider);
@@ -487,12 +523,24 @@ impl Canvas<'_> {
                     &self.fm.body,
                     fg,
                 );
+                if PAGES[i - 1].0 == PLUGINS && scene.plugin_updates > 0 {
+                    let count = scene.plugin_updates.to_string();
+                    let label_width = text_width(self.dw, &self.fm.body, &c.label, 80., 20.)?;
+                    let x = r.left + 26. + label_width + 9.;
+                    let badge = rect(x, y - 8.5, x + 13. + count.len() as f32 * 6., y + 8.5);
+                    self.fill(badge, 8.5, &p.accent);
+                    let ink = if self.dark { &p.background } else { &color(0xFFFFFF, 1.) };
+                    self.text(&count, badge, &self.fm.center, ink);
+                }
             }
         }
 
+        t.plugin_bitmaps
+            .borrow_mut()
+            .retain(|_, (pixels, _)| pixels.strong_count() > 0);
         unsafe {
             t.rt.PushAxisAlignedClip(
-                &rect(main - 2., HEADER, width, height),
+                &rect(main - 6., scene.content_top, width, height),
                 D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
             );
         }
@@ -502,10 +550,10 @@ impl Canvas<'_> {
         }
         result?;
         if scene.extent > height {
-            let area = height - HEADER;
-            let total = scene.extent - HEADER;
+            let area = height - scene.content_top;
+            let total = scene.extent - scene.content_top;
             let thumb = area * area / total;
-            let y = HEADER + scene.scroll / total * area;
+            let y = scene.content_top + scene.scroll / total * area;
             self.fill(rect(width - 7., y + 2., width - 4., y + thumb - 2.), 1.5, &p.scrollbar);
         }
         unsafe { t.rt.FillRectangle(&bounds, &t.noise) };
@@ -567,87 +615,309 @@ impl Canvas<'_> {
                 previous = false;
                 continue;
             }
-            let inline = controls::inline(&c.id) || matches!(c.kind, Kind::PluginButton { .. });
+            let inline = controls::inline(&c.id)
+                || matches!(c.kind, Kind::PluginButton { .. })
+                || (self.query.is_empty() && c.id.starts_with("plugin:"));
+            let plugin_block = matches!(
+                c.kind,
+                Kind::PluginEntry(_) | Kind::PluginPicture(_) | Kind::PluginLink(_) | Kind::PluginPrompt
+            ) || c.id == controls::STORE_SEARCH;
             let channel = controls::is_channel(&c.id);
-            if r.bottom >= HEADER && r.top < scene.size.1 {
-                if previous && !inline && (!channel || !in_channel_row) {
+            if r.bottom >= scene.content_top && r.top < scene.size.1 {
+                if previous && !plugin_block && !inline && (!channel || !in_channel_row) {
                     self.line(point(r.left, r.top + 0.5), point(r.right, r.top + 0.5), 1., &p.divider);
                 }
                 let focus = scene.focus == Some(i);
-                let is_text = matches!(c.kind, Kind::Text(_));
-                let mut badge = c.badge_rect;
-                if let Some(r) = &mut badge {
-                    r.top -= scene.scroll;
-                    r.bottom -= scene.scroll;
-                }
-                let surface = if let Some(badge) = badge.filter(|_| matches!(c.kind, Kind::PluginListing { .. })) {
-                    rect(badge.left - 3., badge.top - 3., badge.right + 3., badge.bottom + 3.)
-                } else if matches!(c.kind, Kind::PluginButton { .. }) {
+                let is_text = matches!(c.kind, Kind::Text(_) | Kind::Color(_));
+                let badge = c.badge_rect.map(|mut badge| {
+                    badge.top -= scene.scroll;
+                    badge.bottom -= scene.scroll;
+                    badge
+                });
+                let chip = matches!(c.kind, Kind::PluginButton { .. });
+                let precise = chip || matches!(c.kind, Kind::PluginEntry(_) | Kind::PluginLink(_)) || inline;
+                let surface = if precise {
                     r
                 } else {
                     rect(r.left - 5., r.top + 3., r.right + 3., r.bottom - 3.)
                 };
-                let active = c.focusable() && (scene.hover == Some(i) || scene.pressed == Some(i));
-                let plugin_button = matches!(c.kind, Kind::PluginButton { .. });
-                if active && !is_text && !plugin_button {
-                    self.fill(surface, 6., &p.divider);
-                }
+                let pressed = c.focusable() && scene.pressed == Some(i);
+                let active = c.focusable() && (scene.hover == Some(i) || pressed);
                 let editor = if c.id == controls::STORE_SEARCH {
                     scene.store_query
                 } else {
                     scene.editor
                 };
-                if let Some(tile) = &c.plugin_tile {
-                    let pixels = match &tile.image {
-                        Some(PluginImage::Installed(pixels)) => Some(pixels),
-                        Some(PluginImage::Store(source)) => scene.plugin_icons.get(&source.sha256),
-                        None => None,
-                    };
-                    self.plugin_icon(c, r, tile, pixels);
+                let tile = c.plugin_tile.as_ref();
+                let pixels = tile.and_then(|tile| match &tile.image {
+                    Some(PluginImage::Installed(pixels)) => Some(pixels),
+                    Some(PluginImage::Store(source)) => scene.plugin_icons.get(&source.sha256),
+                    None => None,
+                });
+                let picture = || {
+                    c.picture_source()
+                        .and_then(|source| scene.plugin_pictures.get(&source.sha256))
+                };
+                match &c.kind {
+                    Kind::PluginEntry(entry) => {
+                        self.plugin_entry(c, r, entry, badge, (pixels, picture()), (active, pressed));
+                    }
+                    Kind::PluginPicture(_) => self.plugin_picture(r, tile, pixels, picture(), 52.),
+                    Kind::PluginLink(style) => self.plugin_link(c, r, *style, active, scene.size.0),
+                    _ => {
+                        if active && !is_text && !chip {
+                            self.fill(surface, 6., &p.divider);
+                        }
+                        if let Some(tile) = tile {
+                            let y = controls::label_top(c, r) + if c.hint.is_empty() { -2. } else { 8. };
+                            self.plugin_icon(r.left, y, c.icon_size(), tile, pixels);
+                        }
+                        self.row(c, r, badge, focus.then_some(editor), active)?;
+                    }
                 }
-                self.row(c, r, badge, focus.then_some(editor), active)?;
                 if let Some(badge) = badge {
                     self.official_badge(badge);
                 }
                 if focus && scene.focus_visible && !is_text {
-                    self.outline(surface, if plugin_button { 7. } else { 6. }, 1.5, &p.accent);
+                    let radius = if matches!(&c.kind, Kind::PluginEntry(e) if e.style == EntryStyle::Card) {
+                        10.
+                    } else {
+                        6.
+                    };
+                    self.outline(surface, radius, 1.5, &p.accent);
                 }
             }
             if !inline {
-                previous = true;
+                previous = !plugin_block;
             }
             in_channel_row = channel;
         }
         Ok(())
     }
 
-    fn plugin_icon(&self, c: &Control, row: D2D_RECT_F, tile: &PluginTile, pixels: Option<&Arc<IconPixels>>) {
+    fn plugin_bitmap(&self, pixels: &Arc<IconPixels>) -> Option<ID2D1Bitmap> {
+        let key = Arc::as_ptr(pixels) as usize;
+        let mut bitmaps = self.target.plugin_bitmaps.borrow_mut();
+        if let Some((_, bitmap)) = bitmaps.get(&key) {
+            return Some(bitmap.clone());
+        }
+        if bitmaps.len() >= 128 {
+            bitmaps.clear();
+        }
+        let bitmap = crate::render::bitmap_from_pixels(&self.target.rt, pixels)?;
+        bitmaps.insert(key, (Arc::downgrade(pixels), bitmap.clone()));
+        Some(bitmap)
+    }
+
+    fn plugin_icon(&self, x: f32, y: f32, size: f32, tile: &PluginTile, pixels: Option<&Arc<IconPixels>>) {
         let (mut dpi_x, mut dpi_y) = (96., 96.);
         let rt = &self.target.rt;
         unsafe { rt.GetDpi(&mut dpi_x, &mut dpi_y) };
         let snap = |dip: f32, dpi: f32| (dip * dpi / 96.).round() * 96. / dpi;
-        let x = snap(row.left, dpi_x);
-        let two_lines = !c.hint.is_empty() || matches!(c.kind, Kind::PluginListing { .. });
-        let y = snap(controls::label_top(c, row) + if two_lines { 8. } else { -2. }, dpi_y);
-        let r = rect(x, y, x + PLUGIN_ICON_SIZE, y + PLUGIN_ICON_SIZE);
-        if let Some(pixels) = pixels {
-            let key = Arc::as_ptr(pixels) as usize;
-            let mut bitmaps = self.target.plugin_bitmaps.borrow_mut();
-            if !bitmaps.contains_key(&key) {
-                if bitmaps.len() >= 128 {
-                    bitmaps.clear();
+        let r = rect(
+            snap(x, dpi_x),
+            snap(y, dpi_y),
+            snap(x + size, dpi_x),
+            snap(y + size, dpi_y),
+        );
+        if let Some(bitmap) = pixels.and_then(|pixels| self.plugin_bitmap(pixels)) {
+            unsafe { rt.DrawBitmap(&bitmap, Some(&r), 1., D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None) };
+            return;
+        }
+        self.fill(r, size * 0.22, &color(tile.color, 1.));
+        self.text(
+            &tile.letter,
+            r,
+            if size >= 40. {
+                &self.fm.plugin_initial
+            } else {
+                &self.fm.plugin_letter
+            },
+            &color(0xFFFFFF, 1.),
+        );
+    }
+
+    fn plugin_picture(
+        &self,
+        r: D2D_RECT_F,
+        tile: Option<&PluginTile>,
+        icon: Option<&Arc<IconPixels>>,
+        picture: Option<&Arc<IconPixels>>,
+        fallback_size: f32,
+    ) {
+        let rt = &self.target.rt;
+        if let Some(bitmap) = picture.and_then(|pixels| self.plugin_bitmap(pixels)) {
+            unsafe {
+                if let Ok(brush) = rt.CreateBitmapBrush(&bitmap, None, None) {
+                    let size = bitmap.GetSize();
+                    let scale = ((r.right - r.left) / size.width).max((r.bottom - r.top) / size.height);
+                    let x = (r.left + r.right - size.width * scale) / 2.;
+                    let y = (r.top + r.bottom - size.height * scale) / 2.;
+                    brush.SetTransform(&(Matrix3x2::scale(scale, scale) * Matrix3x2::translation(x, y)));
+                    rt.FillRoundedRectangle(&round(r, 9.), &brush);
+                    return;
                 }
-                if let Some(bitmap) = crate::render::bitmap_from_pixels(rt, pixels) {
-                    bitmaps.insert(key, (Arc::downgrade(pixels), bitmap));
-                }
-            }
-            if let Some((_, bitmap)) = bitmaps.get(&key) {
-                unsafe { rt.DrawBitmap(bitmap, Some(&r), 1., D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None) };
-                return;
             }
         }
-        self.fill(r, 6., &color(tile.color, 1.));
-        self.text(&tile.letter, r, &self.fm.plugin_letter, &color(0xFFFFFF, 1.));
+        let neutral = color(if self.dark { 0x2C2C29 } else { 0xE4E2DC }, 1.);
+        self.fill(r, 9., &neutral);
+        if let Some(tile) = tile {
+            let x = (r.left + r.right - fallback_size) / 2.;
+            let y = (r.top + r.bottom - fallback_size) / 2.;
+            self.plugin_icon(x, y, fallback_size, tile, icon);
+        }
+    }
+
+    fn plugin_entry(
+        &self,
+        c: &Control,
+        r: D2D_RECT_F,
+        entry: &PluginEntry,
+        badge: Option<D2D_RECT_F>,
+        (pixels, picture): (Option<&Arc<IconPixels>>, Option<&Arc<IconPixels>>),
+        pointer: (bool, bool),
+    ) {
+        let p = &self.palette;
+        let card = entry.style == EntryStyle::Card;
+        let detail = entry.style == EntryStyle::Detail;
+        let (active, pressed) = pointer;
+        let left = c.label_left(r);
+        let top = controls::label_top(c, r);
+        let title_h = if detail { 30. } else { 20. };
+        let title_right = badge.map_or(r.right - c.trailing - 5., |b| b.left - 5.);
+        if card {
+            self.fill(r, 10., &D2D1_COLOR_F { a: 0.63, ..p.tile });
+            self.plugin_picture(
+                rect(
+                    r.left + 1.,
+                    r.top + 1.,
+                    r.right - 1.,
+                    r.top + plugins_page::picture_height(r),
+                ),
+                c.plugin_tile.as_ref(),
+                pixels,
+                picture,
+                44.,
+            );
+        }
+        if active {
+            self.fill(
+                r,
+                if card { 10. } else { 6. },
+                &D2D1_COLOR_F {
+                    a: if pressed { 0.14 } else { 0.08 },
+                    ..p.text
+                },
+            );
+        }
+        if card {
+            self.outline(r, 10., 1., if active { &p.subtext } else { &p.divider });
+        } else if !detail {
+            self.line(
+                point(r.left, r.bottom - 0.5),
+                point(r.right, r.bottom - 0.5),
+                1.,
+                &p.divider,
+            );
+            let x = r.right - 10.;
+            let y = r.top + 31.;
+            let fg = if active { &p.text } else { &p.subtext };
+            self.line(point(x - 2., y - 4.), point(x + 2., y), 1.4, fg);
+            self.line(point(x + 2., y), point(x - 2., y + 4.), 1.4, fg);
+        }
+        if let Some(tile) = &c.plugin_tile {
+            let x = r.left + if card { 12. } else { 0. };
+            let y = top
+                + if card {
+                    4.
+                } else if detail {
+                    -3.
+                } else {
+                    1.
+                };
+            self.plugin_icon(x, y, c.icon_size(), tile, pixels);
+        }
+        let title = if detail {
+            &self.fm.plugin_title
+        } else {
+            &self.fm.plugin_name
+        };
+        self.row_text(&c.label, rect(left, top, title_right, top + title_h), title, &p.text);
+        let sub_right = r.right - if card { 12. } else { c.trailing };
+        let description = top + title_h + if card { 4. } else { 0. };
+        self.row_text(
+            &c.hint,
+            rect(left, description, sub_right, description + 20.),
+            &self.fm.plugin_line,
+            &p.subtext,
+        );
+        if !entry.state.is_empty() {
+            let right = r.right - if card { 12. } else { 0. };
+            self.text(
+                entry.state,
+                rect(right - 108., top + 4., right, top + 23.),
+                &self.fm.number,
+                &p.subtext,
+            );
+        }
+        let mut y = description + 22.;
+        if let Some(author) = &entry.author {
+            let tag = rect(left, y, left + 64., y + 19.);
+            self.fill(tag, 5., &p.divider);
+            self.text("Unofficial", tag, &self.fm.center, &p.subtext);
+            self.row_text(
+                author,
+                rect(tag.right + 7., y, sub_right, y + 19.),
+                &self.fm.plugin_line,
+                &p.subtext,
+            );
+            y += 23.;
+        }
+        self.row_text(
+            &entry.status,
+            rect(left, y, r.right - 12., r.bottom - 5.),
+            &self.fm.hint,
+            &p.subtext,
+        );
+    }
+
+    fn plugin_link(&self, c: &Control, r: D2D_RECT_F, style: PluginLink, active: bool, width: f32) {
+        let p = &self.palette;
+        if active {
+            self.fill(r, 6., &p.divider);
+        }
+        let danger = color(if self.dark { 0xF4A4A2 } else { 0x9E2A2A }, 1.);
+        let fg = if !c.enabled {
+            &p.placeholder
+        } else if style == PluginLink::Danger {
+            &danger
+        } else if c.selected || active {
+            &p.text
+        } else {
+            &p.subtext
+        };
+        if style == PluginLink::Tab {
+            if c.id == "plugins-yours" {
+                let inset = if width < 780. { 32. } else { INSET };
+                self.line(
+                    point(SIDEBAR + inset, r.bottom - 0.5),
+                    point(width - inset, r.bottom - 0.5),
+                    1.,
+                    &p.divider,
+                );
+            }
+            if c.selected {
+                self.fill(rect(r.left, r.bottom - 2., r.right, r.bottom), 1., &p.text);
+            }
+            self.text(&c.label, r, &self.fm.center, fg);
+        } else {
+            self.row_text(
+                &c.label,
+                rect(r.left + 2., r.top, r.right, r.bottom),
+                &self.fm.small,
+                fg,
+            );
+        }
     }
 
     fn official_badge(&self, badge: D2D_RECT_F) {
@@ -689,61 +959,7 @@ impl Canvas<'_> {
         let name_right = |right: f32| official.map_or(right, |b| right.min(b.left - 5.));
 
         match &c.kind {
-            Kind::PluginListing {
-                author,
-                unofficial,
-                status,
-                badge,
-                badge_offset,
-            } => {
-                // The same name and description lines as every other row.
-                let label_right = r.right - c.trailing - 12.;
-                let top = label_top;
-                self.row_text(
-                    &c.label,
-                    rect(label_left, top, name_right(label_right), top + 20.),
-                    &self.fm.body,
-                    fg,
-                );
-                self.row_text(
-                    &c.hint,
-                    rect(label_left, top + 20., label_right, top + 40.),
-                    &self.fm.small,
-                    &p.subtext,
-                );
-                let mut y = top + 44.;
-                if *unofficial {
-                    let tag = rect(label_left, y, label_left + 64., y + 19.);
-                    self.fill(tag, 5., &p.divider);
-                    self.text("Unofficial", tag, &self.fm.center, &p.subtext);
-                    self.row_text(
-                        author,
-                        rect(tag.right + 8., y, label_right, y + 19.),
-                        &self.fm.small,
-                        &p.subtext,
-                    );
-                    y += 24.;
-                }
-                if !status.is_empty() {
-                    self.row_text(
-                        status,
-                        rect(label_left, y, label_right, r.bottom - 4.),
-                        &self.fm.hint,
-                        &p.subtext,
-                    );
-                }
-                if !badge.is_empty() {
-                    let right = r.right - badge_offset;
-                    let mid = (r.top + r.bottom) / 2.;
-                    self.text(
-                        badge,
-                        rect(right - 110., mid - 10., right, mid + 10.),
-                        &self.fm.number,
-                        &p.subtext,
-                    );
-                }
-                return Ok(());
-            }
+            Kind::PluginEntry(_) | Kind::PluginPicture(_) | Kind::PluginLink(_) => return Ok(()),
             Kind::PluginPrompt => {
                 self.row_text(
                     &c.label,
@@ -753,24 +969,10 @@ impl Canvas<'_> {
                 );
                 return Ok(());
             }
-            Kind::PluginButton {
-                label,
-                icon,
-                destructive,
-                ..
-            } => {
-                self.chip_state(r, 7., active);
+            Kind::PluginButton { label, destructive, .. } => {
+                self.chip_state(r, 7., active || c.selected);
                 let red = color(if self.dark { 0xF4A4A2 } else { 0x9E2A2A }, 1.);
-                if let Some(icon) = icon {
-                    self.text(
-                        icon,
-                        r,
-                        &self.fm.icon,
-                        if c.selected && c.enabled { &p.accent } else { fg },
-                    );
-                } else {
-                    self.text(label, r, &self.fm.center, if *destructive { &red } else { fg });
-                }
+                self.text(label, r, &self.fm.center, if *destructive { &red } else { fg });
                 return Ok(());
             }
             Kind::Heading if c.hint.is_empty() => {

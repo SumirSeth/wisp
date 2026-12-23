@@ -234,7 +234,7 @@ pub fn run() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let flag = |name: &str| args.iter().any(|a| a == name);
     // Each of these opens Settings, on the page the arguments name.
-    let opens_settings = flag("--settings") || flag("--welcome") || flag("--page");
+    let opens_settings = flag("--settings") || flag("--welcome") || flag("--whats-new") || flag("--page");
 
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -469,6 +469,7 @@ pub fn run() -> Result<()> {
                 tray::notify(l.hwnd, "Wisp config", &error, true);
             }
             l.updates.notify(l.hwnd);
+            crate::whats_new_seen::startup(l.hwnd, first_run);
             if opens_settings {
                 let _ = PostMessageW(
                     Some(l.hwnd),
@@ -5430,6 +5431,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             with_launcher(Launcher::show);
         }
         WM_TIMER if capture::owns_timer(wparam.0) => capture::on_timer(hwnd, wparam.0),
+        WM_TIMER if wparam.0 == crate::whats_new_seen::TIMER => crate::whats_new_seen::tick(hwnd),
         WM_APP_QUIT => unsafe {
             crate::native_settings::close();
             let _ = DestroyWindow(hwnd);
@@ -5971,6 +5973,7 @@ mod tests {
             GLASS_TIMER,
             PLUGIN_QUERY_TIMER,
             PLUGIN_OPEN_TIMER,
+            crate::whats_new_seen::TIMER,
         ];
         ids.sort_unstable();
         assert!(ids.windows(2).all(|pair| pair[0] != pair[1]), "{ids:?}");

@@ -398,7 +398,7 @@ fn parse_sums(text: &str) -> Vec<(&str, &str)> {
 /// pre-release before its release, then the pre-release's dot-separated
 /// parts, where numbers sort by value and before words.
 #[derive(Debug, PartialEq, Eq)]
-struct Version<'a> {
+pub(crate) struct Version<'a> {
     numbers: [u64; 3],
     pre_release: Option<&'a str>,
 }
@@ -410,7 +410,7 @@ enum PreReleasePart<'a> {
 }
 
 impl<'a> Version<'a> {
-    fn parse(text: &'a str) -> Option<Self> {
+    pub(crate) fn parse(text: &'a str) -> Option<Self> {
         let text = text.trim();
         let text = text.strip_prefix('v').unwrap_or(text);
         let text = text.split_once('+').map_or(text, |(version, _build)| version);
