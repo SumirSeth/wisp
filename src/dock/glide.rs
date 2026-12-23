@@ -277,7 +277,8 @@ impl State {
         }
         let from = self.glide.as_ref().map_or(still, |glide| glide.at(now));
         let resting = self.glide.is_none();
-        self.left_row = Some(row);
+        // A section still closing from the change before this one keeps its row.
+        self.left_row = Some(self.left_row.map_or(row, |older| row.keeping(older)));
         self.glide = Glide::new(&from, layout, now);
         if self.glide.is_none() {
             self.drop_glide();

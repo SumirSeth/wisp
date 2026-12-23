@@ -1599,6 +1599,23 @@ pub struct RowLayout<'a> {
 }
 
 impl RowLayout<'_> {
+    /// This row, still able to lay out the built-in sections that `older`
+    /// had and this one lacks: they may not have closed yet.
+    pub fn keeping(self, older: Self) -> Self {
+        let mut status = self.status;
+        if !status.group.contains(&true) {
+            status.group = older.status.group;
+        }
+        for (icon, was) in status.icons.iter_mut().zip(older.status.icons) {
+            *icon |= was;
+        }
+        Self {
+            tray: self.tray.or(older.tray),
+            status,
+            ..self
+        }
+    }
+
     pub fn own_inner_gap(self, scale: f32) -> f32 {
         if self.edge.vertical() { 4.0 * scale } else { 2.0 * scale }
     }
@@ -2701,6 +2718,65 @@ mod tests {
         assert_eq!(flyout_size_with_columns(capacity, columns), (136.0, 96.0));
         assert_eq!(side_flyout_grid(12, 47.0, 96.0).1, 0);
         assert_eq!(flyout_size_with_columns(12, FLYOUT_COLUMNS), (216.0, 136.0));
+    }
+
+    #[test]
+    fn a_row_keeps_the_sections_an_older_row_was_closing() {
+        let row = |tray: bool, group: bool, icon: bool| RowLayout {
+            launcher: true,
+            button_width: None,
+            icon_only: 0,
+            apps: AppLayout {
+                count: 1,
+                pinned: 0,
+                edge: Edge::Bottom,
+            },
+            order: &[],
+            plugins: &[],
+            plugin_budget: f32::INFINITY,
+            tray: tray.then_some(TrayLayout {
+                inline: 2,
+                overflow: true,
+            }),
+            status: StatusPlacement {
+                group: [group, false, false, false],
+                icons: [false, icon, false, false],
+            },
+            percent_width: 34.0,
+            edge: Edge::Bottom,
+            shown: None,
+        };
+        // Drawn alone, as a section that left is while its place closes.
+        let lays_out = |row: RowLayout, section: Section| {
+            let order = [section];
+            let alone = RowLayout { order: &order, ..row };
+            alone
+                .sections(1.0)
+                .any(|(item, _, width)| item == section && width > 0.0)
+                && alone.parts().any(|part| part.section() == section)
+        };
+        let icon = Section::Icon(STATUS_ITEMS[1]);
+        let (first, second, third) = (row(true, true, true), row(false, true, true), row(false, false, false));
+        // The row before a second change no longer has what the first one closed.
+        assert!(!lays_out(second, Section::Tray));
+        let kept = second.keeping(first);
+        for section in [Section::Tray, Section::Status, icon] {
+            assert!(lays_out(kept, section), "{section:?}");
+        }
+        // A third change keeps what both changes before it closed.
+        let kept = third.keeping(kept);
+        for section in [Section::Tray, Section::Status, icon] {
+            assert!(lays_out(kept, section), "{section:?}");
+        }
+        // The newer row's own group wins while it has one.
+        let wider = RowLayout {
+            status: StatusPlacement {
+                group: [true; 4],
+                icons: [false; 4],
+            },
+            ..first
+        };
+        assert_eq!(second.keeping(wider).status.group, second.status.group);
     }
 
     #[test]
