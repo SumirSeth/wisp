@@ -62,9 +62,8 @@ hide_taskbar = true
 # Show the dock: running apps, notification icons, status and the clock.
 dock = true
 
-# Hide the dock until the pointer touches its screen edge. With false, the
-# dock stays on the main screen and windows stop clear of it while the taskbar
-# is hidden.
+# Lets the dock hide. With false, the dock stays on the main screen and
+# windows stop clear of it while the taskbar is hidden.
 dock_autohide = true
 # A shortcut such as "Alt+Shift+D" that locks the dock hidden so it won't show
 # up. Press it again to unlock. Empty turns it off.
@@ -72,7 +71,7 @@ dock_hotkey = ""
 # Let the configured dock edge show the dock over fullscreen apps.
 dock_over_fullscreen = false
 # With autohide on, stay visible until a window overlaps the dock.
-dock_dodge_windows = false
+dock_dodge_windows = true
 
 # The gap between the dock and its edge, in DIPs (0 to 24). 0 puts the dock
 # flush against the screen edge. With the dock kept visible, the space kept
@@ -123,4 +122,4 @@ highlight_color = ""
 
 # How much of the Acrylic or Mica backdrop shows through the launcher, Now and
 # the dock, from 0 (opaque) to 100 (only the blur). Solid ignores it.
-transparency = 70
+transparency = 75

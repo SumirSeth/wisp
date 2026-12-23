@@ -352,10 +352,24 @@ fn another_account_never_installs_for_that_account() {
 }
 
 #[test]
-fn an_install_without_a_startup_entry_adds_none() {
+fn a_new_install_enables_startup_once() {
     let test = Sandbox::new();
     test.run(&test.download, "accept", &[]);
     test.wait_for_log(&["start"]);
+    assert_eq!(test.value("Run", w!("Wisp")), Some(test.quoted_install()));
+
+    unsafe {
+        RegDeleteKeyValueW(HKEY_CURRENT_USER, &test.key("Run"), w!("Wisp"))
+            .ok()
+            .unwrap();
+    }
+    test.run(&test.installed, "accept", &[]);
+    test.wait_for_log(&["start", "start"]);
+    assert!(test.value("Run", w!("Wisp")).is_none());
+
+    let newer = test.copy("Newer.exe", Some(NEWER));
+    test.run(&newer, "cancel", &[]);
+    test.wait_for_log(&["start", "start", "start"]);
     assert!(test.value("Run", w!("Wisp")).is_none());
 }
 
@@ -500,6 +514,7 @@ fn a_copy_used_without_installing_is_not_asked_again() {
     test.run(&portable, "portable", &[]);
     assert_eq!(test.log(), ["start"]);
     assert!(!test.installed.exists() && !test.registered());
+    assert!(test.value("Run", w!("Wisp")).is_none());
     // Not again, not when it starts with Windows, and not after an update.
     test.run(&portable, "cancel", &[]);
     test.run_value(&portable);

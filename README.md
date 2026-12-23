@@ -129,7 +129,7 @@ Type `wifi` or `bluetooth` to go straight to a list.
 
 ### Dock
 
-The dock appears when the pointer touches its screen edge, and hides when you move away. In Settings:
+With a new config, the dock stays visible until a window overlaps it. Move the pointer to the screen edge to show it again. In Settings:
 
 - **Keep the dock visible** keeps it on screen. Maximized windows stop clear of it.
 - **Hide only when windows overlap** keeps it shown on an empty desktop.
@@ -169,6 +169,8 @@ If Wisp quits or crashes, the taskbar comes back with every tray icon.
 
 Type `settings` in the launcher, or edit `%APPDATA%\wisp\config.toml`. Wisp's tray icon also has **Settings**, **Rescan apps**, **Start with Windows** and **Quit**.
 
+The standalone installer turns on **Start with Windows** for new users.
+
 | Setting | Default | What it does |
 | --- | --- | --- |
 | `hotkey` | `"Alt+Space"` | Shows or hides the launcher |
@@ -177,7 +179,7 @@ Type `settings` in the launcher, or edit `%APPDATA%\wisp\config.toml`. Wisp's tr
 | `max_results` | `8` | Results visible at once |
 | `theme` | `"system"` | `"system"`, `"dark"` or `"light"` |
 | `backdrop` | `"acrylic"` | `"acrylic"`, `"mica"` or `"solid"` |
-| `transparency` | `70` | How much of acrylic or mica shows through, from 0 to 100 |
+| `transparency` | `75` | How much of acrylic or mica shows through, from 0 to 100 |
 | `highlight_color` | `""` | The selection color, as `"#RRGGBB"`. Empty uses the Windows accent. |
 | `position` | `"bottom"` | `"bottom"` grows the launcher from the dock; `"center"` opens it in the middle |
 | `show_recent` | `true` | Shows recent apps when the box is empty |
@@ -190,8 +192,8 @@ Type `settings` in the launcher, or edit `%APPDATA%\wisp\config.toml`. Wisp's tr
 | `check_for_updates` | `true` | Checks daily for new stable releases, except on metered connections |
 | `hide_taskbar` | `true` | Hides the Windows taskbar while Wisp runs |
 | `dock` | `true` | Shows the dock |
-| `dock_autohide` | `true` | Hides the dock until the pointer touches its edge. `false` keeps it visible. |
-| `dock_dodge_windows` | `false` | With autohide on, stays visible until a window overlaps the dock |
+| `dock_autohide` | `true` | Lets the dock hide. Move the pointer to its edge to show it. |
+| `dock_dodge_windows` | `true` | With autohide on, stays visible until a window overlaps the dock |
 | `dock_over_fullscreen` | `false` | Lets the dock's edge reveal it over fullscreen apps |
 | `dock_margin` | `9` | The gap between the dock and its edge, 0 to 24 DIP |
 | `dock_screen` | `"pointer"` | `"pointer"` follows the pointer, `"main"` is the main screen, or a screen chosen in Settings |

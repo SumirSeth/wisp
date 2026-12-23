@@ -203,7 +203,7 @@ fn open_path(page: usize, path: PathBuf, preview_dpi: Option<u32>, preview: bool
     let loaded = store.load();
     let (config, error) = match loaded {
         Ok(c) => (c, None),
-        Err(e) => (Config::default(), Some(e)),
+        Err(e) => (Config::unreadable_default(), Some(e)),
     };
     let renderer = crate::render::Renderer::new()?;
     unsafe {
@@ -1584,7 +1584,7 @@ mod tests {
         activate(&mut s, "dock_icon_size", 99);
         s.flush_slider();
         let c = s.store.load().unwrap();
-        assert!(c.dock_dodge_windows);
+        assert!(!c.dock_dodge_windows);
         assert!(!c.dock_search_button);
         assert_eq!(c.dock_icon_size, 40);
         assert_eq!(c.window_list, WindowListMode::Multiple);

@@ -8,6 +8,7 @@ User-facing changes in each release. Each release on GitHub lists these notes an
 
 - Now's media tile shows the track's cover art. It names installed web apps by their site, such as Spotify, and browsers by name, instead of "App" or a profile code.
 - App icons in the launcher and the dock are sharper when they are scaled down.
+- For new users, the dock hides only when windows overlap it, transparency starts at 75%, and the standalone installer turns on Start with Windows.
 - In Now, the brightness slider spans its whole row.
 - **Settings → About** also has **Check for updates**.
 

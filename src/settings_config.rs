@@ -289,10 +289,10 @@ dock_apps = [\"old.app\"]
         let dir = tempfile::tempdir().unwrap();
         let store = Store::new(dir.path().join("config.toml"));
         let config = store.load().unwrap();
-        assert!(!config.dock_dodge_windows);
-        store.set("dock_dodge_windows", true.into()).unwrap();
+        assert!(config.dock_dodge_windows);
+        store.set("dock_dodge_windows", false.into()).unwrap();
         let updated = store.load().unwrap();
-        assert!(updated.dock_dodge_windows);
+        assert!(!updated.dock_dodge_windows);
         assert_eq!(updated.dock_autohide, config.dock_autohide);
     }
 
