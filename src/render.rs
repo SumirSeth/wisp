@@ -790,6 +790,9 @@ impl Renderer {
                     format: DXGI_FORMAT_B8G8R8A8_UNORM,
                     alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
                 },
+                // Lets a debug build copy the Settings picture to a file.
+                #[cfg(debug_assertions)]
+                usage: D2D1_RENDER_TARGET_USAGE_GDI_COMPATIBLE,
                 ..Default::default()
             };
             let hwnd_props = D2D1_HWND_RENDER_TARGET_PROPERTIES {

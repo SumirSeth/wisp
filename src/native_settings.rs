@@ -5,6 +5,9 @@ mod controls;
 mod pages;
 #[path = "native_settings/plugin_store.rs"]
 mod plugin_store;
+#[cfg(debug_assertions)]
+#[path = "native_settings/shot.rs"]
+mod shot;
 #[path = "native_settings/tooltip.rs"]
 mod tooltip;
 #[path = "native_settings/visuals.rs"]
@@ -316,6 +319,10 @@ fn open_path(page: usize, path: PathBuf, preview_dpi: Option<u32>, preview: bool
         state.style();
         HANDLE.with(|h| h.set(hwnd));
         WINDOW.with(|w| *w.borrow_mut() = Some(state));
+        #[cfg(debug_assertions)]
+        if shot::requested() {
+            return Ok(());
+        }
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);
         // Windows may refuse the focus to a Wisp the installer just started,
@@ -350,7 +357,15 @@ pub fn preview(args: &[String]) -> Result<()> {
                 .ok_or_else(|| windows::core::Error::new(E_INVALIDARG, "Preview DPI must be between 96 and 288"))
         })
         .transpose()?;
+    #[cfg(debug_assertions)]
+    shot::prepare(args);
     open_path(page_arg(args), path, dpi, true)?;
+    #[cfg(debug_assertions)]
+    if shot::requested() {
+        shot::run(args)?;
+        // Skips tearing down the window that was never shown.
+        std::process::exit(0);
+    }
     unsafe {
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -1399,9 +1414,12 @@ impl Settings {
             pressed: self.pressed,
             tooltip: self.visible_tooltip(),
         };
-        let result = self
-            .renderer
-            .settings_canvas(self.hwnd, |rt, dw| renderer_state.draw(rt, dw, &scene));
+        let result = self.renderer.settings_canvas(self.hwnd, |rt, dw| {
+            renderer_state.draw(rt, dw, &scene)?;
+            #[cfg(debug_assertions)]
+            shot::save(rt)?;
+            Ok(())
+        });
         self.visuals = renderer_state;
         result
     }
