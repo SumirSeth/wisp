@@ -738,6 +738,8 @@ pub(crate) struct Host {
     closing: BTreeMap<Id, Worker>,
     waiting: BTreeMap<Id, PathBuf>,
     sections: Vec<Slots>,
+    /// Views that were replaced or removed, for the dock to fade out.
+    gone: Vec<(SectionKey, View)>,
     /// A fixed view for screenshots, shown without a companion.
     still: BTreeMap<SectionKey, View>,
     pub(crate) still_clock: Option<ClockFace>,
@@ -806,7 +808,8 @@ impl Host {
         if self.workers.keys().any(|id| !wanted.contains(id)) {
             let retiring: Vec<_> = self.workers.keys().copied().filter(|id| !wanted.contains(id)).collect();
             for id in retiring {
-                let worker = self.workers.remove(&id).unwrap();
+                let mut worker = self.workers.remove(&id).unwrap();
+                self.gone.extend(std::mem::take(&mut worker.views));
                 worker.stop();
                 self.closing.insert(id, worker);
             }
@@ -896,7 +899,7 @@ impl Host {
                     || !worker.attention.is_empty()
                     || !worker.icons.is_empty()
                     || !worker.tiles.is_empty();
-                worker.views.clear();
+                self.gone.extend(std::mem::take(&mut worker.views));
                 worker.clock = None;
                 worker.attention.clear();
                 worker.icons.clear();
@@ -922,7 +925,7 @@ impl Host {
                     let updated = previous
                         .filter(|old| old.body == *body)
                         .map_or_else(std::time::Instant::now, |old| old.updated);
-                    worker.views.insert(
+                    let old = worker.views.insert(
                         key,
                         View {
                             revision,
@@ -930,8 +933,10 @@ impl Host {
                             updated,
                         },
                     );
-                } else {
-                    changed |= worker.views.remove(&key).is_some();
+                    self.gone.extend(old.map(|old| (key, old)));
+                } else if let Some(old) = worker.views.remove(&key) {
+                    changed = true;
+                    self.gone.push((key, old));
                 }
             }
             for (section, active) in changes.attention {
@@ -1113,6 +1118,11 @@ impl Host {
                     .filter_map(|(id, worker)| worker.mailbox.failure().map(|failure| (*id, failure))),
             )
             .collect()
+    }
+
+    /// The views that left the dock or changed since the last call.
+    pub(crate) fn take_gone(&mut self) -> Vec<(SectionKey, View)> {
+        std::mem::take(&mut self.gone)
     }
 
     pub(crate) fn sections(&self) -> &[Slots] {

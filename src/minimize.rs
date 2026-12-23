@@ -371,6 +371,7 @@ mod tests {
             },
             percent_width: 0.0,
             edge,
+            shown: None,
         }
     }
 

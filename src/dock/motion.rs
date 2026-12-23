@@ -204,10 +204,11 @@ impl Motion {
 
     /// An item that leaves where it stands, fading out without sliding.
     pub fn departing(position: f32, opacity_from: f32, now: Instant) -> Self {
-        use crate::motion::{BASE, Curve};
+        // The curve its place closes on, so neighbours don't slide over it.
+        use crate::motion::{Curve, TRAVEL};
         Self {
-            position: crate::motion::Tween::new(now, position, position, BASE, Curve::Exit),
-            opacity: crate::motion::Tween::new(now, opacity_from, 0.0, BASE, Curve::Exit),
+            position: crate::motion::Tween::new(now, position, position, TRAVEL, Curve::Enter),
+            opacity: crate::motion::Tween::new(now, opacity_from, 0.0, TRAVEL, Curve::Enter),
         }
     }
 
@@ -323,12 +324,16 @@ mod tests {
     }
 
     #[test]
-    fn a_departure_is_shorter_than_an_arrival() {
+    fn a_departure_fades_as_neighbours_close_in() {
         let start = Instant::now();
         let leaving = Motion::departing(2.0, 1.0, start);
         let arriving = Motion::arriving(0.0, 2.0, 0.0, start);
-        assert_eq!(leaving.value(start + crate::motion::BASE), (2.0, 0.0, false));
-        assert!(arriving.value(start + crate::motion::BASE).2);
+        for ms in (0..=200).step_by(20) {
+            let now = start + Duration::from_millis(ms);
+            let (position, opacity, _) = leaving.value(now);
+            assert_eq!(position, 2.0);
+            assert!((opacity - (1.0 - arriving.value(now).1)).abs() < 1e-4);
+        }
     }
 
     #[test]

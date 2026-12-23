@@ -287,6 +287,11 @@ pub struct Frame<'a> {
     pub swipe: Option<(crate::plugins::SectionKey, f32)>,
     /// The held item's lift, from 0 at rest to 1 raised, while a reorder waits.
     pub lift: Option<(&'a super::LiftId, f32)>,
+    /// Plugin sections whose place is closing.
+    pub(super) leaving: &'a [super::Leaving],
+    /// The row before the last change, for the built-in sections it took away.
+    pub(super) left_row: Option<logic::RowLayout<'a>>,
+    pub(super) card_fades: &'a [super::CardFade],
 }
 
 /// The notification-area flyout.
@@ -2270,14 +2275,14 @@ fn draw_flyout_icon(target: &mut Target, frame: &FlyoutFrame, icon: &Shown, cell
 }
 
 /// A one-pixel rule across the row at `x`, turning with the dock's edge.
-fn separator(target: &Target, frame: &Frame, x: f32) {
+fn separator(target: &Target, frame: &Frame, x: f32, opacity: f32) {
     let hairline = frame.hairline();
     let x = frame.snap(x - hairline / 2.0);
     let center = frame.layout.cross(frame.layout_scale) / 2.0;
     let half = 6.0 * frame.layout_scale;
     unsafe {
         target.brush.SetColor(&D2D1_COLOR_F {
-            a: if frame.palette.text.r > 0.5 { 0.14 } else { 0.12 },
+            a: opacity * if frame.palette.text.r > 0.5 { 0.14 } else { 0.12 },
             ..frame.palette.text
         });
         let area = if frame.edge.vertical() {
@@ -2306,13 +2311,19 @@ unsafe fn draw(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
             target.rt.GetTransform(&mut base);
         }
         let running = frame.layout.apps.count;
+        // The apps stay inside their place while it opens or closes.
+        let place = |section| frame.layout.shown.and_then(|shown| shown.block(section)).copied();
+        let apps_place = place(logic::Section::Apps).filter(|block| block.resizing);
+        let apps_clip = begin_fade(target, frame, base, apps_place, 1.0);
+        let divider = frame.layout.shown.map_or(1.0, |shown| shown.divider);
+        let half = logic::separator_width(frame.layout_scale) / 2.0;
         if frame.layout.apps.divider() {
-            separator(
-                target,
-                frame,
-                frame.layout.left(frame.layout.apps.pinned + 1, frame.layout_scale)
-                    - logic::separator_width(frame.layout_scale) / 2.0,
-            );
+            let x = frame.layout.left(frame.layout.apps.pinned + 1, frame.layout_scale) - half;
+            separator(target, frame, x, divider);
+        } else if frame.layout.shown.is_some() && divider > 0.0 && running > 0 && frame.layout.apps.pinned == running {
+            let last = frame.layout.left(running, frame.layout_scale);
+            let x = last + frame.layout.button_step(running, frame.layout_scale) + half;
+            separator(target, frame, x, divider);
         }
         let foreground = GetForegroundWindow().0 as isize;
         let now = frame.now;
@@ -2324,7 +2335,8 @@ unsafe fn draw(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
         };
         let pulse_now = now;
         target.bitmaps.retain(|key, _| icons.contains_key(key));
-        for index in usize::from(!frame.layout.launcher)..=running {
+        draw_app_exits(target, formats, frame, base)?;
+        for index in 1..=running {
             let button = index
                 .checked_sub(1)
                 .and_then(|i| super::presenter::ButtonView::at(items, frame.buttons, i + scroll));
@@ -2332,7 +2344,11 @@ unsafe fn draw(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
             let windows = button.map_or(&[][..], super::presenter::ButtonView::windows);
             let labelled = frame.buttons.is_some() && item.is_some() && !frame.layout.icon_only(index);
             let transition = item.and_then(|item| frame.app_motion.get(&item.key));
-            let (draw_x, opacity) = motion::app_slot(frame.layout, index, *scroll, frame.layout_scale, transition, now);
+            let (draw_x, mut opacity) =
+                motion::app_slot(frame.layout, index, *scroll, frame.layout_scale, transition, now);
+            if let Some(button) = frame.layout.shown.and_then(|shown| shown.buttons.get(index - 1)) {
+                opacity *= button.opacity;
+            }
             let [_, cross, _, _] = frame.layout.button_rect(index, frame.layout_scale);
             let slot = if frame.edge.vertical() {
                 target.rt.SetTransform(&frame.band(base, draw_x, cross));
@@ -2396,14 +2412,7 @@ unsafe fn draw(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
                     .layout
                     .app_icon_bounds(index, draw_x, frame.layout_scale, icon_size, lift);
             let icon_rect = frame.snap_rect(left, top, right, bottom);
-            let Some(button) = button else {
-                // A quiet search affordance leaves the accent to the running indicator.
-                let lifted = begin_lift(target, frame, frame.lift_section(logic::Section::Launcher), icon_rect);
-                target.brush.SetColor(&p.icon);
-                text(&target.rt, &target.brush, &formats.search, "\u{E721}", icon_rect);
-                end_lift(target, lifted);
-                continue;
-            };
+            let Some(button) = button else { continue };
             let item = button.item;
             let lifted = begin_lift(target, frame, frame.lift_app(item.app.id.as_str()), icon_rect);
             let icon = if item.is_uac {
@@ -2433,7 +2442,9 @@ unsafe fn draw(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
                 let label_left = right + padding;
                 let label_right = draw_x + slot - padding;
                 if label_right > label_left {
-                    target.brush.SetColor(&p.text);
+                    let mut color = p.text;
+                    color.a *= opacity;
+                    target.brush.SetColor(&color);
                     let area = frame.snap_rect(label_left, 0.0, label_right, logic::height(frame.layout_scale));
                     target.rt.PushAxisAlignedClip(&area, D2D1_ANTIALIAS_MODE_ALIASED);
                     text(&target.rt, &target.brush, &formats.thumb_row, button.title(), area);
@@ -2501,6 +2512,23 @@ unsafe fn draw(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
                 }
             }
         }
+        if frame.edge.vertical() {
+            target.rt.SetTransform(&base);
+        }
+        end_fade(target, apps_clip);
+        draw_launcher(target, formats, frame, base);
+        if frame.edge.vertical() {
+            target.rt.SetTransform(&base);
+        }
+        Ok(())
+    }
+}
+
+/// Apps and labelled buttons that left, under the ones closing in on them.
+unsafe fn draw_app_exits(target: &mut Target, formats: &Formats, frame: &Frame, base: Matrix3x2) -> Result<()> {
+    unsafe {
+        let running = frame.layout.apps.count;
+        let p = frame.palette;
         let cross = frame
             .layout
             .cross_left(frame.layout.apps.cross(frame.layout_scale), frame.layout_scale);
@@ -2509,29 +2537,75 @@ unsafe fn draw(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
         } else {
             frame.layout.apps.step(frame.layout_scale)
         };
+        let apps_left = frame
+            .layout
+            .section_left(logic::Section::Apps, frame.layout_scale)
+            .unwrap_or_default();
+        // The place that closes keeps what left with it inside.
+        let closing = frame
+            .layout
+            .shown
+            .and_then(|shown| shown.block(logic::Section::Apps))
+            .is_some_and(|block| block.resizing);
+        let last = if closing { f32::INFINITY } else { running as f32 };
         for exit in frame.app_exits {
-            let (position, opacity, _) = exit.motion.value(now);
-            if opacity <= 0.0 || position - (*scroll as f32) < -1.0 || position - *scroll as f32 > running as f32 {
+            let (position, opacity, _) = exit.motion.value(frame.now);
+            let slot_at = position - frame.scroll as f32;
+            // A button leaves its place, or only its title when its pin stays.
+            let (button, pin_stays) = match (&exit.button, frame.layout.shown) {
+                (None, _) => (None, false),
+                (Some((key, title)), Some(shown)) => match (shown.closing(running, *key), shown.emptied(running, *key))
+                {
+                    (Some(place), _) => (Some((place, title)), false),
+                    (None, Some(place)) => (Some((place, title)), true),
+                    (None, None) => continue,
+                },
+                (Some(_), None) => continue,
+            };
+            if opacity <= 0.0 || button.is_none() && !(-1.0..=last).contains(&slot_at) {
                 continue;
             }
-            let along = frame.layout.app_exit_left(position, *scroll, frame.layout_scale);
+            let along = match button {
+                Some((place, _)) => apps_left + place.left,
+                None => frame.layout.app_exit_left(position, frame.scroll, frame.layout_scale),
+            };
             if frame.edge.vertical() {
+                let cross = button.map_or(cross, |_| frame.layout.button_rect(1, frame.layout_scale)[1]);
                 target.rt.SetTransform(&frame.band(base, along, cross));
             }
-            let size = *app_icon_size * motion::zoom(opacity);
+            let size = frame.app_icon_size * motion::zoom(opacity);
             let top = ICON_CENTER_Y * frame.layout_scale - size / 2.0;
-            let rect = frame.snap_rect(
-                along + (slot - size) / 2.0,
-                top,
-                along + (slot + size) / 2.0,
-                top + size,
-            );
+            let padding = super::presenter::PADDING * frame.layout_scale;
+            let labelled = button.filter(|(place, _)| pin_stays || place.key.window != 0);
+            let left = along + labelled.map_or((slot - size) / 2.0, |_| padding);
+            let rect = frame.snap_rect(left, top, left + size, top + size);
+            if let Some((place, title)) = labelled {
+                let end = if frame.edge.vertical() {
+                    frame.layout.button_cross(1, frame.layout_scale)
+                } else {
+                    place.width
+                };
+                let (start, end) = (left + size + padding, along + end - padding);
+                if end > start {
+                    let mut color = p.text;
+                    color.a *= opacity;
+                    target.brush.SetColor(&color);
+                    let area = frame.snap_rect(start, 0.0, end, logic::height(frame.layout_scale));
+                    target.rt.PushAxisAlignedClip(&area, D2D1_ANTIALIAS_MODE_ALIASED);
+                    text(&target.rt, &target.brush, &formats.thumb_row, title, area);
+                    target.rt.PopAxisAlignedClip();
+                }
+            }
+            if pin_stays {
+                continue;
+            }
             let icon = if exit.key.is_none() {
                 frame.shield.as_ref().map(|pixels| (None, pixels))
             } else {
-                icons
+                frame
+                    .icons
                     .get_key_value(&exit.app.id)
-                    .or_else(|| exit.exe_icon.as_ref().and_then(|key| icons.get_key_value(key)))
+                    .or_else(|| exit.exe_icon.as_ref().and_then(|key| frame.icons.get_key_value(key)))
                     .map(|(key, pixels)| (Some(key.as_str()), pixels))
             };
             if let Some((key, pixels)) = icon {
@@ -2553,6 +2627,44 @@ unsafe fn draw(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
         }
         Ok(())
     }
+}
+
+/// The search button, also while its place opens or closes.
+fn draw_launcher(target: &mut Target, formats: &Formats, frame: &Frame, base: Matrix3x2) {
+    let (row, scale) = (frame.layout, frame.layout_scale);
+    let block = row
+        .shown
+        .and_then(|shown| shown.block(logic::Section::Launcher))
+        .copied();
+    if !row.launcher && block.is_none() {
+        return;
+    }
+    let fade = block.filter(|block| block.opacity < 1.0);
+    let layer = begin_fade(target, frame, base, fade, fade.map_or(1.0, |block| block.opacity));
+    let along = block.map_or_else(|| row.left(0, scale), |block| block.left);
+    if frame.edge.vertical() {
+        let cross = row.button_rect(0, scale)[1];
+        unsafe { target.rt.SetTransform(&frame.band(base, along, cross)) };
+    }
+    let level = frame.hover_levels.first().map_or(0.0, |level| level.value(frame.now));
+    if level > 0.0 {
+        let slot = if frame.edge.vertical() {
+            row.button_cross(0, scale)
+        } else {
+            row.button_step(0, scale)
+        };
+        let mut color = frame.palette.row_selected;
+        color.a *= level;
+        tile(target, frame, along + 2.0 * scale, along + slot - 2.0 * scale, &color);
+    }
+    let [left, top, right, bottom] = row.app_icon_bounds(0, along, scale, frame.app_icon_size, 0.0);
+    let area = frame.snap_rect(left, top, right, bottom);
+    // A quiet search affordance leaves the accent to the running indicator.
+    let lifted = begin_lift(target, frame, frame.lift_section(logic::Section::Launcher), area);
+    unsafe { target.brush.SetColor(&frame.palette.icon) };
+    text(&target.rt, &target.brush, &formats.search, "\u{E721}", area);
+    end_lift(target, lifted);
+    end_fade(target, layer);
 }
 
 fn text(
@@ -3659,7 +3771,6 @@ fn art_bitmap(rt: &ID2D1HwndRenderTarget, art: &wisp_plugin_api::Art) -> Result<
 fn draw_status(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<()> {
     let Frame {
         palette: p,
-        status,
         hover_part,
         hover_part_level,
         ..
@@ -3672,12 +3783,25 @@ fn draw_status(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
     if frame.edge.vertical() {
         unsafe { target.rt.GetTransform(&mut base_transform) };
     }
-    let mut previous_right = None;
-    for (_, left, width) in frame.layout.sections(frame.layout_scale) {
-        if previous_right.is_some_and(|right| left - right > frame.layout.own_inner_gap(frame.layout_scale) + 0.01) {
-            separator(target, frame, left - logic::separator_width(frame.layout_scale) / 2.0);
+    let mut previous: Option<logic::Section> = None;
+    let mut seen: f32 = 0.0;
+    let mut divide = |section, left: f32, opacity: f32| {
+        use logic::Section::Icon;
+        if previous.is_some() && !matches!((previous, section), (Some(Icon(_)), Icon(_))) {
+            let x = left - logic::separator_width(frame.layout_scale) / 2.0;
+            separator(target, frame, x, opacity.min(seen));
         }
-        previous_right = Some(left + width);
+        previous = Some(section);
+        seen = seen.max(opacity);
+    };
+    if let Some(shown) = frame.layout.shown {
+        for block in &shown.blocks {
+            divide(block.key, block.left, block.opacity);
+        }
+    } else {
+        for (section, left, _) in frame.layout.sections(frame.layout_scale) {
+            divide(section, left, 1.0);
+        }
     }
     let scale = frame.layout_scale;
     let hovered_icons = frame.layout.hovered_icon_span(*hover_part, scale);
@@ -3699,405 +3823,80 @@ fn draw_status(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
         }
     }
     for part in frame.layout.parts() {
-        let Some(left) = frame.layout.part_left(part, frame.layout_scale) else {
+        let block = frame
+            .layout
+            .shown
+            .and_then(|shown| shown.block(part.section()))
+            .copied()
+            .filter(|block| block.opacity < 1.0 || block.resizing);
+        let opacity = block.map_or(1.0, |block| block.opacity);
+        // A changed card fades over the one it replaces.
+        let fade = match part {
+            Part::Plugin(id, 0) => frame.card_fades.iter().find(|fade| fade.id == id),
+            _ => None,
+        };
+        let level = fade.map_or(1.0, |fade| fade.level.value(frame.now));
+        let mut draw = |old, opacity: f32| -> Result<()> {
+            let layer = begin_fade(target, frame, base_transform, block, opacity);
+            let drawn = draw_part(target, formats, frame, part, old, base_transform, hovered_icons);
+            end_fade(target, layer);
+            drawn
+        };
+        if let Some(fade) = fade.filter(|_| level < 1.0) {
+            draw(Some(&fade.view), (1.0 - level) * opacity)?;
+        }
+        draw(None, level * opacity)?;
+    }
+    for leaving in frame.leaving {
+        let section = logic::Section::Plugin(leaving.slots.id);
+        let Some(block) = frame.layout.shown.and_then(|shown| shown.block(section)) else {
             continue;
         };
-        let tray_icon_at = if let Part::Tray(index) = part {
-            frame.inline.get(index).and_then(|&i| frame.tray.get(i)).map(|shown| {
-                let transition = frame
-                    .tray_motion
-                    .get(&shown.icon.key())
-                    .and_then(|motion| motion.inline);
-                (
-                    shown,
-                    motion::inline_slot(left, index, frame.edge, frame.layout_scale, transition, frame.now),
-                )
-            })
-        } else {
-            None
+        // Laid out alone, then moved to where its place is closing.
+        let (order, slots) = ([section], [leaving.slots]);
+        let alone = Frame {
+            layout: logic::RowLayout {
+                order: &order,
+                plugins: &slots,
+                plugin_budget: f32::INFINITY,
+                ..frame.layout
+            },
+            hover_part: None,
+            ..*frame
         };
-        let (along, opacity) = tray_icon_at.map_or((left, 1.0), |(_, position)| position);
-        let part_width = frame.layout.part_width(part, frame.layout_scale);
-        let left = along;
-        let right = left + part_width;
-        let lift = frame.lift_part(part);
-        // Down a side the chevron and tray icons keep their compact run, so
-        // their highlight is only as tall as that run.
-        let compact = frame.edge.vertical() && matches!(part, Part::Chevron | Part::Tray(_));
-        let run = if compact {
-            frame.layout.part_along(part, frame.layout_scale)
-        } else {
-            0.0
-        };
-        if frame.edge.vertical() {
-            let cross = frame.layout.cross_left(part_width, frame.layout_scale);
-            let transform = if compact {
-                frame.compact(base_transform, left, along, run, cross)
-            } else {
-                frame.band(base_transform, along, cross)
+        for part in (0..leaving.slots.parts).map(|index| Part::Plugin(leaving.slots.id, index)) {
+            let layer = begin_fade(target, &alone, base_transform, Some(*block), block.opacity);
+            let drawn = draw_part(target, formats, &alone, part, Some(&leaving.view), base_transform, None);
+            end_fade(target, layer);
+            drawn?;
+        }
+    }
+    if let Some((shown, row)) = frame.layout.shown.zip(frame.left_row) {
+        for block in &shown.blocks {
+            let builtin = !matches!(
+                block.key,
+                logic::Section::Plugin(_) | logic::Section::Apps | logic::Section::Launcher
+            );
+            if !builtin || (frame.layout.sections(scale)).any(|(section, ..)| section == block.key) {
+                continue;
+            }
+            let order = [block.key];
+            let alone = Frame {
+                layout: logic::RowLayout {
+                    order: &order,
+                    shown: Some(shown),
+                    ..row
+                },
+                hover_part: None,
+                ..*frame
             };
-            unsafe { target.rt.SetTransform(&transform) };
-        }
-        let highlight = |color: &D2D1_COLOR_F| {
-            let (left, right) = (left + 2.0 * frame.layout_scale, right - 2.0 * frame.layout_scale);
-            if compact {
-                let middle = (TILE_TOP + TILE_BOTTOM) / 2.0 * frame.layout_scale;
-                let half = run / 2.0 - 2.0 * frame.layout_scale;
-                tile_span(target, frame, (left, middle - half), (right, middle + half), color);
-            } else {
-                tile(target, frame, left, right, color);
-            }
-        };
-        let open_chevron = part == Part::Chevron && frame.flyout_open;
-        let part_level = hover_part_level.value(frame.now);
-        if !matches!(part, Part::Icon(_))
-            && *hover_part == Some(part)
-            && part_level > 0.0
-            && !(open_chevron && frame.edge.vertical())
-        {
-            let mut color = p.row_selected;
-            color.a *= part_level * opacity;
-            highlight(&color);
-        }
-        if open_chevron {
-            highlight(&p.row_selected);
-        }
-        match part {
-            Part::Chevron => {
-                let area = rect(
-                    left,
-                    TILE_TOP * frame.layout_scale,
-                    right,
-                    TILE_BOTTOM * frame.layout_scale,
-                );
-                let lifted = begin_lift(target, frame, lift, area);
-                unsafe { target.brush.SetColor(&p.icon) };
-                let glyph = chevron_glyph(frame.flyout_open, frame.edge);
-                text(&target.rt, &target.brush, &formats.chevron, glyph, area);
-                end_lift(target, lifted);
-                continue;
-            }
-            Part::Tray(_) => {
-                if let Some((shown, _)) = tray_icon_at {
-                    let middle = (TILE_TOP + TILE_BOTTOM) / 2.0 * frame.layout_scale;
-                    let area = rect(
-                        left,
-                        TILE_TOP * frame.layout_scale,
-                        right,
-                        TILE_BOTTOM * frame.layout_scale,
-                    );
-                    let lifted = begin_lift(target, frame, lift, area);
-                    tray_icon(target, frame.dpi, shown, (left + right) / 2.0, middle, opacity, 1.0)?;
-                    end_lift(target, lifted);
-                }
-                continue;
-            }
-            Part::Plugin(id, index) => {
-                let Some(view) = frame.plugins.view(id) else {
-                    continue;
-                };
-                let rt: ID2D1RenderTarget = (*target.rt).clone();
-                crate::draw_guard::section(&rt, id, view.revision, || {
-                    let card_compact = index == 0
-                        && view
-                            .body
-                            .card
-                            .as_ref()
-                            .is_some_and(|card| card.layout == wisp_plugin_api::CardLayout::Compact);
-                    let area = if index == 0 && view.body.card.is_some() {
-                        lift_area(frame, left, right, card_compact)
-                    } else {
-                        rect(
-                            left,
-                            TILE_TOP * frame.layout_scale,
-                            right,
-                            TILE_BOTTOM * frame.layout_scale,
-                        )
-                    };
-                    let lifted = begin_lift(target, frame, lift, area);
-                    if frame.plugins.attention(id) {
-                        tile(target, frame, left, right, &attention_tile_color(p, 1.0, 1.0));
-                    }
-                    let card = usize::from(view.body.card.is_some());
-                    match (&view.body.card, usize::from(index)) {
-                        (Some(card), 0) => draw_plugin_card(target, formats, frame, id, view, card, left, right)?,
-                        (_, index) => {
-                            if let Some(button) = view.body.buttons().get(index - card) {
-                                draw_plugin_button(
-                                    target,
-                                    formats,
-                                    frame,
-                                    id,
-                                    index as u8,
-                                    view.revision,
-                                    button,
-                                    (left, right),
-                                )?;
-                            }
-                        }
-                    }
-                    let button_badge = index
-                        .checked_sub(card as u8)
-                        .and_then(|button| view.body.buttons().get(usize::from(button)))
-                        .and_then(|button| button.badge);
-                    let badge = button_badge.or_else(|| (index == 0).then_some(view.body.badge).flatten());
-                    if let Some(badge) = badge {
-                        let scale = frame.layout_scale;
-                        let middle = (TILE_TOP + TILE_BOTTOM) / 2.0 * scale;
-                        let compact = index == 0
-                            && view
-                                .body
-                                .card
-                                .as_ref()
-                                .is_some_and(|card| card.layout == wisp_plugin_api::CardLayout::Compact);
-                        let (right, top) = if compact {
-                            let side = frame.app_icon_size;
-                            let center = (left + right) / 2.0;
-                            (
-                                frame.snap(center + side / 2.0),
-                                frame.snap(ICON_CENTER_Y * scale - side / 2.0),
-                            )
-                        } else if index == 0 && view.body.card.is_some() {
-                            let side = ART * scale;
-                            let x = if frame.edge.vertical() {
-                                frame.snap((left + right) / 2.0 - side / 2.0)
-                            } else {
-                                frame.snap(left + ART_INSET * scale)
-                            };
-                            (x + side, frame.snap(middle - side / 2.0))
-                        } else {
-                            let half = 9.0 * scale;
-                            ((left + right) / 2.0 + half, middle - half)
-                        };
-                        draw_badge(target, formats, frame, badge, right, top)?;
-                    }
-                    end_lift(target, lifted);
-                    Ok(())
-                });
-                continue;
-            }
-            _ => {}
-        }
-        let lifted = begin_lift(
-            target,
-            frame,
-            lift,
-            rect(
-                left,
-                TILE_TOP * frame.layout_scale,
-                right,
-                TILE_BOTTOM * frame.layout_scale,
-            ),
-        );
-        let (rt, brush) = (&target.rt, &target.brush);
-        let upper = rect(left, UPPER.0 * frame.layout_scale, right, UPPER.1 * frame.layout_scale);
-        let lower = rect(left, LOWER.0 * frame.layout_scale, right, LOWER.1 * frame.layout_scale);
-        // Levels live in the glyphs; numbers appear on hover, or when they need attention.
-        let hovering = hovered_icons.is_some_and(|(start, end)| (start..end).contains(&left));
-        let middle = rect(
-            left,
-            TILE_TOP * frame.layout_scale,
-            right,
-            TILE_BOTTOM * frame.layout_scale,
-        );
-        unsafe {
-            match part {
-                Part::Status | Part::Icon(_) => {
-                    let radios = frame.radios;
-                    let volume = status.volume.map_or("\u{E767}", |v| volume_glyph(v.percent, v.muted));
-                    let mut battery = [0u8; 4];
-                    let battery: &str = status
-                        .battery
-                        .map_or_else(|| battery_glyph(0, false), |b| battery_glyph(b.percent, b.charging))
-                        .map_or("", |glyph| glyph.encode_utf8(&mut battery));
-                    let wifi = super::status::wifi_icon(radios.read, radios.wired, radios.wifi.as_ref());
-                    let bluetooth = super::status::bluetooth_icon(radios.read, radios.bluetooth.as_ref());
-                    let cells = [
-                        (volume, status.volume.is_some(), false),
-                        (
-                            battery,
-                            status.battery.is_some(),
-                            status.battery.is_some_and(|b| b.percent <= 20 && !b.charging),
-                        ),
-                        // Until the first reading, the radios look present rather than missing.
-                        (wifi.glyph, true, false),
-                        (bluetooth.glyph, true, false),
-                    ];
-                    let group = match part {
-                        Part::Icon(item) => logic::STATUS_ITEMS.map(|candidate| candidate == item),
-                        _ => frame.layout.status.group,
-                    };
-                    for (item, mut x, y, size) in logic::status_cells(group, frame.edge) {
-                        let own = matches!(part, Part::Icon(_));
-                        if own {
-                            x = ((right - left) / frame.layout_scale - size) / 2.0;
-                        }
-                        let i = item as usize;
-                        // Exactly the stable upper/lower geometry, formats and colours.
-                        if own && i < 2 {
-                            let percent = if i == 0 {
-                                status.volume.map(|v| v.percent)
-                            } else {
-                                status.battery.map(|b| b.percent)
-                            };
-                            if let Some(percent) = percent {
-                                let low = cells[i].2;
-                                let muted = i == 0 && status.volume.is_some_and(|v| v.muted);
-                                let color = if low { &p.warning } else { &p.icon };
-                                // Hover lifts the glyph and brings its label up;
-                                // a low or muted icon always shows the label.
-                                let shown = if low || muted {
-                                    1.0
-                                } else if hovering {
-                                    part_level
-                                } else {
-                                    0.0
-                                };
-                                let between = |a: D2D_RECT_F, b: D2D_RECT_F| D2D_RECT_F {
-                                    left: a.left,
-                                    top: a.top + (b.top - a.top) * shown,
-                                    right: a.right,
-                                    bottom: a.bottom + (b.bottom - a.bottom) * shown,
-                                };
-                                brush.SetColor(color);
-                                text(rt, brush, &formats.glyph, cells[i].0, between(middle, upper));
-                                if shown > 0.0 {
-                                    let percent = Short::new(format_args!("{percent}%"));
-                                    let value = if muted { "Muted" } else { percent.as_str() };
-                                    let mut label = *color;
-                                    label.a *= shown;
-                                    brush.SetColor(&label);
-                                    // A small rise as the label appears.
-                                    let rise = (1.0 - shown) * 2.0 * frame.layout_scale;
-                                    let at = D2D_RECT_F {
-                                        top: lower.top + rise,
-                                        bottom: lower.bottom + rise,
-                                        ..lower
-                                    };
-                                    text(rt, brush, &formats.value, value, at);
-                                }
-                            }
-                            continue;
-                        }
-                        let (glyph, present, low) = cells[i];
-                        let full = size > logic::status_cell_size(frame.edge);
-                        let detail = size / 20.0;
-                        let scale = frame.layout_scale;
-                        let mut color = if low { p.warning } else { p.icon };
-                        let radio = match i {
-                            2 => Some(wifi),
-                            3 => Some(bluetooth),
-                            _ => None,
-                        };
-                        let off = radio.is_some_and(|r| r.crossed);
-                        if let Some(radio) = radio {
-                            color.a *= radio.opacity;
-                        } else if !present {
-                            color.a *= 0.3;
-                        }
-                        let format = if own {
-                            &formats.glyph
-                        } else if full {
-                            &formats.status_icon
-                        } else {
-                            &formats.matrix
-                        };
-                        let cell = rect(
-                            left + x * scale,
-                            y * scale,
-                            left + (x + size) * scale,
-                            (y + size) * scale,
-                        );
-                        if i == 2 && super::status::is_partial_wifi(glyph) {
-                            // The full fan, faint, behind the bars the signal fills, as
-                            // Windows draws it, so a weak signal keeps the icon's size.
-                            brush.SetColor(&D2D1_COLOR_F {
-                                a: color.a * 0.3,
-                                ..color
-                            });
-                            text(rt, brush, format, "\u{E701}", cell);
-                        }
-                        brush.SetColor(&color);
-                        text(rt, brush, format, glyph, cell);
-                        {
-                            if off {
-                                use windows_numerics::Vector2;
-                                rt.DrawLine(
-                                    Vector2 {
-                                        X: left + (x + 4.0 * detail) * scale,
-                                        Y: (y + 16.0 * detail) * scale,
-                                    },
-                                    Vector2 {
-                                        X: left + (x + 16.0 * detail) * scale,
-                                        Y: (y + 4.0 * detail) * scale,
-                                    },
-                                    brush,
-                                    scale,
-                                    None,
-                                );
-                            } else if i == 3 && bluetooth.badge {
-                                text(
-                                    rt,
-                                    brush,
-                                    &formats.badge,
-                                    "\u{E73E}",
-                                    rect(
-                                        left + (x + 12.0 * detail) * scale,
-                                        (y + 12.0 * detail) * scale,
-                                        left + (x + 20.0 * detail) * scale,
-                                        (y + 20.0 * detail) * scale,
-                                    ),
-                                );
-                            }
-                        }
-                    }
-                }
-                Part::Clock => {
-                    let face = frame.plugins.clock_face();
-                    if face.is_some_and(|face| face.attention) {
-                        tile(target, frame, left, right, &attention_tile_color(p, 1.0, 1.0));
-                    }
-                    let clock_text = face.and_then(|face| face.text.as_ref());
-                    let time = clock_text.map_or(status.time.as_str(), wisp_plugin_api::Text::as_str);
-                    brush.SetColor(if clock_text.is_some() { &p.accent } else { &p.text });
-                    if frame.edge.vertical()
-                        && let Some(side_time) = formats.side_time.get()
-                    {
-                        // The side dock keeps only the time, centered in its thin band.
-                        let area = rect(left, 14.0 * frame.layout_scale, right, 42.0 * frame.layout_scale);
-                        text(rt, brush, side_time, time, area);
-                    } else {
-                        text(rt, brush, &formats.time, time, upper);
-                        if let Some(progress) = face.and_then(|face| face.progress) {
-                            // A line under the countdown that shrinks to nothing.
-                            let scale = frame.layout_scale;
-                            let middle = (left + right) / 2.0;
-                            let half = 23.0 * scale;
-                            let thick = frame.snap(2.0 * scale).max(frame.hairline());
-                            let top = frame.snap((lower.top + lower.bottom) / 2.0 - thick / 2.0);
-                            let track = rect(frame.snap(middle - half), top, frame.snap(middle + half), top + thick);
-                            brush.SetColor(&D2D1_COLOR_F { a: 0.16, ..p.text });
-                            rt.FillRoundedRectangle(&rounded(track, thick / 2.0), brush);
-                            let fraction = f32::from(progress) / f32::from(wisp_plugin_api::PROGRESS_STEPS);
-                            let end = track.left + (track.right - track.left) * fraction;
-                            brush.SetColor(&p.accent);
-                            rt.FillRoundedRectangle(
-                                &rounded(rect(track.left, track.top, end, track.bottom), thick / 2.0),
-                                brush,
-                            );
-                        } else {
-                            brush.SetColor(&p.subtext);
-                            let caption = face
-                                .and_then(|face| face.caption.as_ref())
-                                .map_or(status.date.as_str(), wisp_plugin_api::Text::as_str);
-                            text(rt, brush, &formats.value, caption, lower);
-                        }
-                    }
-                }
-                Part::Chevron | Part::Tray(_) | Part::Plugin(..) => {}
+            for part in alone.layout.parts().filter(|part| part.section() == block.key) {
+                let layer = begin_fade(target, &alone, base_transform, Some(*block), block.opacity);
+                let drawn = draw_part(target, formats, &alone, part, None, base_transform, None);
+                end_fade(target, layer);
+                drawn?;
             }
         }
-        end_lift(target, lifted);
     }
     if let Some(base) = frame.layout.section_left(logic::Section::Tray, frame.layout_scale) {
         let chevron = frame.layout.tray.map_or(0.0, |tray| tray.chevron_width(frame.edge));
@@ -4131,6 +3930,482 @@ fn draw_status(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
     if frame.edge.vertical() {
         unsafe { target.rt.SetTransform(&base_transform) };
     }
+    Ok(())
+}
+
+/// Starts drawing at `opacity`, kept inside `block`'s place while that opens
+/// or closes. Returns what `end_fade` takes away again.
+fn begin_fade(
+    target: &Target,
+    frame: &Frame,
+    base: Matrix3x2,
+    block: Option<super::glide::Block>,
+    opacity: f32,
+) -> Fade {
+    if block.is_none() && opacity >= 1.0 {
+        return Fade::None;
+    }
+    const FAR: f32 = 1e5;
+    let (start, end) = block.map_or((-FAR, FAR), |block| (block.left, block.left + block.width));
+    let area = if frame.edge.vertical() {
+        rect(-FAR, start, FAR, end)
+    } else {
+        rect(start, -FAR, end, FAR)
+    };
+    unsafe {
+        if frame.edge.vertical() {
+            target.rt.SetTransform(&base);
+        }
+        if opacity >= 1.0 {
+            target.rt.PushAxisAlignedClip(&area, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            return Fade::Clip;
+        }
+        target.rt.PushLayer(
+            &D2D1_LAYER_PARAMETERS {
+                contentBounds: area,
+                geometricMask: std::mem::ManuallyDrop::new(None),
+                maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                maskTransform: Matrix3x2::identity(),
+                opacity,
+                opacityBrush: std::mem::ManuallyDrop::new(None),
+                layerOptions: D2D1_LAYER_OPTIONS_NONE,
+            },
+            None,
+        );
+    }
+    Fade::Layer
+}
+
+enum Fade {
+    None,
+    Clip,
+    Layer,
+}
+
+fn end_fade(target: &Target, fade: Fade) {
+    match fade {
+        Fade::None => {}
+        Fade::Clip => unsafe { target.rt.PopAxisAlignedClip() },
+        Fade::Layer => unsafe { target.rt.PopLayer() },
+    }
+}
+
+/// Draws one part of the row: `old` instead of a plugin's current view.
+fn draw_part(
+    target: &mut Target,
+    formats: &Formats,
+    frame: &Frame,
+    part: Part,
+    old: Option<&crate::plugins::View>,
+    base_transform: Matrix3x2,
+    hovered_icons: Option<(f32, f32)>,
+) -> Result<()> {
+    let Frame {
+        palette: p,
+        status,
+        hover_part,
+        hover_part_level,
+        ..
+    } = frame;
+    let Some(left) = frame.layout.part_left(part, frame.layout_scale) else {
+        return Ok(());
+    };
+    let tray_icon_at = if let Part::Tray(index) = part {
+        frame.inline.get(index).and_then(|&i| frame.tray.get(i)).map(|shown| {
+            let transition = frame
+                .tray_motion
+                .get(&shown.icon.key())
+                .and_then(|motion| motion.inline);
+            (
+                shown,
+                motion::inline_slot(left, index, frame.edge, frame.layout_scale, transition, frame.now),
+            )
+        })
+    } else {
+        None
+    };
+    let (along, opacity) = tray_icon_at.map_or((left, 1.0), |(_, position)| position);
+    let part_width = frame.layout.part_width(part, frame.layout_scale);
+    let left = along;
+    let right = left + part_width;
+    let lift = frame.lift_part(part);
+    // Down a side the chevron and tray icons keep their compact run, so
+    // their highlight is only as tall as that run.
+    let compact = frame.edge.vertical() && matches!(part, Part::Chevron | Part::Tray(_));
+    let run = if compact {
+        frame.layout.part_along(part, frame.layout_scale)
+    } else {
+        0.0
+    };
+    if frame.edge.vertical() {
+        let cross = frame.layout.cross_left(part_width, frame.layout_scale);
+        let transform = if compact {
+            frame.compact(base_transform, left, along, run, cross)
+        } else {
+            frame.band(base_transform, along, cross)
+        };
+        unsafe { target.rt.SetTransform(&transform) };
+    }
+    let highlight = |color: &D2D1_COLOR_F| {
+        let (left, right) = (left + 2.0 * frame.layout_scale, right - 2.0 * frame.layout_scale);
+        if compact {
+            let middle = (TILE_TOP + TILE_BOTTOM) / 2.0 * frame.layout_scale;
+            let half = run / 2.0 - 2.0 * frame.layout_scale;
+            tile_span(target, frame, (left, middle - half), (right, middle + half), color);
+        } else {
+            tile(target, frame, left, right, color);
+        }
+    };
+    let open_chevron = part == Part::Chevron && frame.flyout_open;
+    let part_level = hover_part_level.value(frame.now);
+    if !matches!(part, Part::Icon(_))
+        && *hover_part == Some(part)
+        && part_level > 0.0
+        && !(open_chevron && frame.edge.vertical())
+    {
+        let mut color = p.row_selected;
+        color.a *= part_level * opacity;
+        highlight(&color);
+    }
+    if open_chevron {
+        highlight(&p.row_selected);
+    }
+    match part {
+        Part::Chevron => {
+            let area = rect(
+                left,
+                TILE_TOP * frame.layout_scale,
+                right,
+                TILE_BOTTOM * frame.layout_scale,
+            );
+            let lifted = begin_lift(target, frame, lift, area);
+            unsafe { target.brush.SetColor(&p.icon) };
+            let glyph = chevron_glyph(frame.flyout_open, frame.edge);
+            text(&target.rt, &target.brush, &formats.chevron, glyph, area);
+            end_lift(target, lifted);
+            return Ok(());
+        }
+        Part::Tray(_) => {
+            if let Some((shown, _)) = tray_icon_at {
+                let middle = (TILE_TOP + TILE_BOTTOM) / 2.0 * frame.layout_scale;
+                let area = rect(
+                    left,
+                    TILE_TOP * frame.layout_scale,
+                    right,
+                    TILE_BOTTOM * frame.layout_scale,
+                );
+                let lifted = begin_lift(target, frame, lift, area);
+                tray_icon(target, frame.dpi, shown, (left + right) / 2.0, middle, opacity, 1.0)?;
+                end_lift(target, lifted);
+            }
+            return Ok(());
+        }
+        Part::Plugin(id, index) => {
+            let Some(view) = old.or_else(|| frame.plugins.view(id)) else {
+                return Ok(());
+            };
+            let rt: ID2D1RenderTarget = (*target.rt).clone();
+            crate::draw_guard::section(&rt, id, view.revision, || {
+                let card_compact = index == 0
+                    && view
+                        .body
+                        .card
+                        .as_ref()
+                        .is_some_and(|card| card.layout == wisp_plugin_api::CardLayout::Compact);
+                let area = if index == 0 && view.body.card.is_some() {
+                    lift_area(frame, left, right, card_compact)
+                } else {
+                    rect(
+                        left,
+                        TILE_TOP * frame.layout_scale,
+                        right,
+                        TILE_BOTTOM * frame.layout_scale,
+                    )
+                };
+                let lifted = begin_lift(target, frame, lift, area);
+                if frame.plugins.attention(id) {
+                    tile(target, frame, left, right, &attention_tile_color(p, 1.0, 1.0));
+                }
+                let card = usize::from(view.body.card.is_some());
+                match (&view.body.card, usize::from(index)) {
+                    (Some(card), 0) => draw_plugin_card(target, formats, frame, id, view, card, left, right)?,
+                    (_, index) => {
+                        if let Some(button) = view.body.buttons().get(index - card) {
+                            draw_plugin_button(
+                                target,
+                                formats,
+                                frame,
+                                id,
+                                index as u8,
+                                view.revision,
+                                button,
+                                (left, right),
+                            )?;
+                        }
+                    }
+                }
+                let button_badge = index
+                    .checked_sub(card as u8)
+                    .and_then(|button| view.body.buttons().get(usize::from(button)))
+                    .and_then(|button| button.badge);
+                let badge = button_badge.or_else(|| (index == 0).then_some(view.body.badge).flatten());
+                if let Some(badge) = badge {
+                    let scale = frame.layout_scale;
+                    let middle = (TILE_TOP + TILE_BOTTOM) / 2.0 * scale;
+                    let compact = index == 0
+                        && view
+                            .body
+                            .card
+                            .as_ref()
+                            .is_some_and(|card| card.layout == wisp_plugin_api::CardLayout::Compact);
+                    let (right, top) = if compact {
+                        let side = frame.app_icon_size;
+                        let center = (left + right) / 2.0;
+                        (
+                            frame.snap(center + side / 2.0),
+                            frame.snap(ICON_CENTER_Y * scale - side / 2.0),
+                        )
+                    } else if index == 0 && view.body.card.is_some() {
+                        let side = ART * scale;
+                        let x = if frame.edge.vertical() {
+                            frame.snap((left + right) / 2.0 - side / 2.0)
+                        } else {
+                            frame.snap(left + ART_INSET * scale)
+                        };
+                        (x + side, frame.snap(middle - side / 2.0))
+                    } else {
+                        let half = 9.0 * scale;
+                        ((left + right) / 2.0 + half, middle - half)
+                    };
+                    draw_badge(target, formats, frame, badge, right, top)?;
+                }
+                end_lift(target, lifted);
+                Ok(())
+            });
+            return Ok(());
+        }
+        _ => {}
+    }
+    let lifted = begin_lift(
+        target,
+        frame,
+        lift,
+        rect(
+            left,
+            TILE_TOP * frame.layout_scale,
+            right,
+            TILE_BOTTOM * frame.layout_scale,
+        ),
+    );
+    let (rt, brush) = (&target.rt, &target.brush);
+    let upper = rect(left, UPPER.0 * frame.layout_scale, right, UPPER.1 * frame.layout_scale);
+    let lower = rect(left, LOWER.0 * frame.layout_scale, right, LOWER.1 * frame.layout_scale);
+    // Levels live in the glyphs; numbers appear on hover, or when they need attention.
+    let hovering = hovered_icons.is_some_and(|(start, end)| (start..end).contains(&left));
+    let middle = rect(
+        left,
+        TILE_TOP * frame.layout_scale,
+        right,
+        TILE_BOTTOM * frame.layout_scale,
+    );
+    unsafe {
+        match part {
+            Part::Status | Part::Icon(_) => {
+                let radios = frame.radios;
+                let volume = status.volume.map_or("\u{E767}", |v| volume_glyph(v.percent, v.muted));
+                let mut battery = [0u8; 4];
+                let battery: &str = status
+                    .battery
+                    .map_or_else(|| battery_glyph(0, false), |b| battery_glyph(b.percent, b.charging))
+                    .map_or("", |glyph| glyph.encode_utf8(&mut battery));
+                let wifi = super::status::wifi_icon(radios.read, radios.wired, radios.wifi.as_ref());
+                let bluetooth = super::status::bluetooth_icon(radios.read, radios.bluetooth.as_ref());
+                let cells = [
+                    (volume, status.volume.is_some(), false),
+                    (
+                        battery,
+                        status.battery.is_some(),
+                        status.battery.is_some_and(|b| b.percent <= 20 && !b.charging),
+                    ),
+                    // Until the first reading, the radios look present rather than missing.
+                    (wifi.glyph, true, false),
+                    (bluetooth.glyph, true, false),
+                ];
+                let group = match part {
+                    Part::Icon(item) => logic::STATUS_ITEMS.map(|candidate| candidate == item),
+                    _ => frame.layout.status.group,
+                };
+                for (item, mut x, y, size) in logic::status_cells(group, frame.edge) {
+                    let own = matches!(part, Part::Icon(_));
+                    if own {
+                        x = ((right - left) / frame.layout_scale - size) / 2.0;
+                    }
+                    let i = item as usize;
+                    // Exactly the stable upper/lower geometry, formats and colours.
+                    if own && i < 2 {
+                        let percent = if i == 0 {
+                            status.volume.map(|v| v.percent)
+                        } else {
+                            status.battery.map(|b| b.percent)
+                        };
+                        if let Some(percent) = percent {
+                            let low = cells[i].2;
+                            let muted = i == 0 && status.volume.is_some_and(|v| v.muted);
+                            let color = if low { &p.warning } else { &p.icon };
+                            // Hover lifts the glyph and brings its label up;
+                            // a low or muted icon always shows the label.
+                            let shown = if low || muted {
+                                1.0
+                            } else if hovering {
+                                part_level
+                            } else {
+                                0.0
+                            };
+                            let between = |a: D2D_RECT_F, b: D2D_RECT_F| D2D_RECT_F {
+                                left: a.left,
+                                top: a.top + (b.top - a.top) * shown,
+                                right: a.right,
+                                bottom: a.bottom + (b.bottom - a.bottom) * shown,
+                            };
+                            brush.SetColor(color);
+                            text(rt, brush, &formats.glyph, cells[i].0, between(middle, upper));
+                            if shown > 0.0 {
+                                let percent = Short::new(format_args!("{percent}%"));
+                                let value = if muted { "Muted" } else { percent.as_str() };
+                                let mut label = *color;
+                                label.a *= shown;
+                                brush.SetColor(&label);
+                                // A small rise as the label appears.
+                                let rise = (1.0 - shown) * 2.0 * frame.layout_scale;
+                                let at = D2D_RECT_F {
+                                    top: lower.top + rise,
+                                    bottom: lower.bottom + rise,
+                                    ..lower
+                                };
+                                text(rt, brush, &formats.value, value, at);
+                            }
+                        }
+                        continue;
+                    }
+                    let (glyph, present, low) = cells[i];
+                    let full = size > logic::status_cell_size(frame.edge);
+                    let detail = size / 20.0;
+                    let scale = frame.layout_scale;
+                    let mut color = if low { p.warning } else { p.icon };
+                    let radio = match i {
+                        2 => Some(wifi),
+                        3 => Some(bluetooth),
+                        _ => None,
+                    };
+                    let off = radio.is_some_and(|r| r.crossed);
+                    if let Some(radio) = radio {
+                        color.a *= radio.opacity;
+                    } else if !present {
+                        color.a *= 0.3;
+                    }
+                    let format = if own {
+                        &formats.glyph
+                    } else if full {
+                        &formats.status_icon
+                    } else {
+                        &formats.matrix
+                    };
+                    let cell = rect(
+                        left + x * scale,
+                        y * scale,
+                        left + (x + size) * scale,
+                        (y + size) * scale,
+                    );
+                    if i == 2 && super::status::is_partial_wifi(glyph) {
+                        // The full fan, faint, behind the bars the signal fills, as
+                        // Windows draws it, so a weak signal keeps the icon's size.
+                        brush.SetColor(&D2D1_COLOR_F {
+                            a: color.a * 0.3,
+                            ..color
+                        });
+                        text(rt, brush, format, "\u{E701}", cell);
+                    }
+                    brush.SetColor(&color);
+                    text(rt, brush, format, glyph, cell);
+                    {
+                        if off {
+                            use windows_numerics::Vector2;
+                            rt.DrawLine(
+                                Vector2 {
+                                    X: left + (x + 4.0 * detail) * scale,
+                                    Y: (y + 16.0 * detail) * scale,
+                                },
+                                Vector2 {
+                                    X: left + (x + 16.0 * detail) * scale,
+                                    Y: (y + 4.0 * detail) * scale,
+                                },
+                                brush,
+                                scale,
+                                None,
+                            );
+                        } else if i == 3 && bluetooth.badge {
+                            text(
+                                rt,
+                                brush,
+                                &formats.badge,
+                                "\u{E73E}",
+                                rect(
+                                    left + (x + 12.0 * detail) * scale,
+                                    (y + 12.0 * detail) * scale,
+                                    left + (x + 20.0 * detail) * scale,
+                                    (y + 20.0 * detail) * scale,
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
+            Part::Clock => {
+                let face = frame.plugins.clock_face();
+                if face.is_some_and(|face| face.attention) {
+                    tile(target, frame, left, right, &attention_tile_color(p, 1.0, 1.0));
+                }
+                let clock_text = face.and_then(|face| face.text.as_ref());
+                let time = clock_text.map_or(status.time.as_str(), wisp_plugin_api::Text::as_str);
+                brush.SetColor(if clock_text.is_some() { &p.accent } else { &p.text });
+                if frame.edge.vertical()
+                    && let Some(side_time) = formats.side_time.get()
+                {
+                    // The side dock keeps only the time, centered in its thin band.
+                    let area = rect(left, 14.0 * frame.layout_scale, right, 42.0 * frame.layout_scale);
+                    text(rt, brush, side_time, time, area);
+                } else {
+                    text(rt, brush, &formats.time, time, upper);
+                    if let Some(progress) = face.and_then(|face| face.progress) {
+                        // A line under the countdown that shrinks to nothing.
+                        let scale = frame.layout_scale;
+                        let middle = (left + right) / 2.0;
+                        let half = 23.0 * scale;
+                        let thick = frame.snap(2.0 * scale).max(frame.hairline());
+                        let top = frame.snap((lower.top + lower.bottom) / 2.0 - thick / 2.0);
+                        let track = rect(frame.snap(middle - half), top, frame.snap(middle + half), top + thick);
+                        brush.SetColor(&D2D1_COLOR_F { a: 0.16, ..p.text });
+                        rt.FillRoundedRectangle(&rounded(track, thick / 2.0), brush);
+                        let fraction = f32::from(progress) / f32::from(wisp_plugin_api::PROGRESS_STEPS);
+                        let end = track.left + (track.right - track.left) * fraction;
+                        brush.SetColor(&p.accent);
+                        rt.FillRoundedRectangle(
+                            &rounded(rect(track.left, track.top, end, track.bottom), thick / 2.0),
+                            brush,
+                        );
+                    } else {
+                        brush.SetColor(&p.subtext);
+                        let caption = face
+                            .and_then(|face| face.caption.as_ref())
+                            .map_or(status.date.as_str(), wisp_plugin_api::Text::as_str);
+                        text(rt, brush, &formats.value, caption, lower);
+                    }
+                }
+            }
+            Part::Chevron | Part::Tray(_) | Part::Plugin(..) => {}
+        }
+    }
+    end_lift(target, lifted);
     Ok(())
 }
 

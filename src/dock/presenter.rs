@@ -121,6 +121,16 @@ impl<'a> ButtonView<'a> {
         }
     }
 
+    pub(super) fn key(self) -> super::glide::ButtonKey {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut app = DefaultHasher::new();
+        self.item.key.hash(&mut app);
+        super::glide::ButtonKey {
+            app: app.finish(),
+            window: self.window.map_or(0, |window| window.hwnd),
+        }
+    }
+
     pub(super) fn windows(self) -> &'a [Window] {
         self.window.map_or(self.item.windows.as_slice(), std::slice::from_ref)
     }
@@ -276,6 +286,7 @@ mod tests {
             status: StatusPlacement::default(),
             percent_width: 0.0,
             edge,
+            shown: None,
         }
     }
 

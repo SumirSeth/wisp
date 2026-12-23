@@ -25,6 +25,7 @@ User-facing changes in each release. Each release on GitHub lists these notes an
 - New users get the clock at the start of the dock. Your own order stays as it is.
 - The dock and the launcher stay readable at any transparency. They fit their glass to what is behind them, and a bright window nearby tints their edge. (#245)
 - Animations across the dock and the launcher share one set of timings, follow your screen's refresh rate and keep their speed when they turn around. (#243)
+- When an app, a song or anything else joins or leaves the dock, its place opens or closes and the rest slides along. A new song fades in over the last one.
 - Moving along the dock slides one tooltip or window list into the next, instead of flashing one per icon. (#243)
 - The launcher's results scroll smoothly as one list, and the highlight glides between them.
 - Wisp follows window moves only in the app in front and the ones beside the dock, once each, so moving the pointer wakes it less.

@@ -1238,6 +1238,7 @@ mod attention_tests {
             },
             percent_width: 0.0,
             edge: Edge::Left,
+            shown: None,
         };
         let available = row.width(1.0) - 6.0 * super::height(1.0) - row.apps.gap();
         let fit = |offset| {
@@ -1593,6 +1594,8 @@ pub struct RowLayout<'a> {
     pub percent_width: f32,
     /// Which screen edge it sits on: a side edge turns the row into a column.
     pub edge: Edge,
+    /// Where the blocks show while the dock changes layout, from the window's start.
+    pub shown: Option<&'a super::glide::Layout>,
 }
 
 impl RowLayout<'_> {
@@ -1640,7 +1643,8 @@ impl RowLayout<'_> {
             previous = Some(section);
             let left = x;
             x += width;
-            Some((section, left, width))
+            let shown = self.shown.and_then(|shown| shown.block(section));
+            Some(shown.map_or((section, left, width), |block| (section, block.left, block.width)))
         })
     }
 
@@ -1713,7 +1717,16 @@ impl RowLayout<'_> {
         self.button_width.is_some() && !self.edge.vertical() && index < 64 && self.icon_only >> index & 1 != 0
     }
 
+    /// Where a labelled button shows while the dock changes layout.
+    fn shown_button(self, index: usize) -> Option<super::glide::Block<super::glide::ButtonKey>> {
+        let at = index.checked_sub(1).filter(|&at| at < self.apps.count)?;
+        self.shown?.buttons.get(at).copied()
+    }
+
     pub fn button_step(self, index: usize, scale: f32) -> f32 {
+        if let Some(button) = self.shown_button(index) {
+            return button.width;
+        }
         match self.button_width {
             Some(width) if index != 0 && !self.edge.vertical() && !self.icon_only(index) => width * scale,
             _ => self.apps.step(scale),
@@ -1754,6 +1767,9 @@ impl RowLayout<'_> {
             return self.section_left(Section::Launcher, scale).unwrap_or(pad(scale));
         }
         let start = self.section_left(Section::Apps, scale).unwrap_or(pad(scale));
+        if let Some(button) = self.shown_button(index) {
+            return start + button.left;
+        }
         if self.button_width.is_some() && !self.edge.vertical() {
             let gap = if index > self.apps.pinned {
                 self.apps.gap() * scale
@@ -1800,8 +1816,10 @@ impl RowLayout<'_> {
 
     pub fn app_exit_left(self, position: f32, scroll: usize, scale: f32) -> f32 {
         let index = position - scroll as f32;
-        let gap = if index >= self.apps.pinned as f32 {
-            self.apps.gap() * scale
+        // An app that left with the last divider keeps its distance from the pins.
+        let divided = self.apps.divider() || self.shown.is_some_and(|shown| shown.divider > 0.0);
+        let gap = if index >= self.apps.pinned as f32 && divided {
+            separator_width(scale)
         } else {
             0.0
         };
@@ -2709,6 +2727,7 @@ mod tests {
             },
             percent_width: 34.0,
             edge: Edge::Left,
+            shown: None,
         };
         // The side tray keeps a shorter run than the full-height bands.
         let (_, _, run) = row
@@ -2752,6 +2771,7 @@ mod tests {
             },
             percent_width: 34.0,
             edge: Edge::Left,
+            shown: None,
         };
         let scale = 1.0;
         assert_eq!(row.apps.step(scale), HEIGHT);
@@ -2898,6 +2918,7 @@ mod tests {
             },
             percent_width: 34.0,
             edge: Edge::Bottom,
+            shown: None,
         };
         for scale in [0.75, 1.0, 1.25, 2.0] {
             let mut end = None;
@@ -2982,6 +3003,7 @@ mod tests {
                 group: [true, false, false, false],
                 icons: [false, false, true, true],
             },
+            shown: None,
         };
         for size in [24.0, 32.0, 40.0] {
             let scale = layout_scale(size);
@@ -3066,6 +3088,7 @@ mod tests {
                 plugin_budget: f32::INFINITY,
                 tray: None,
                 status: StatusPlacement { group, icons },
+                shown: None,
             };
             assert_eq!(row.width(scale), width);
         }
@@ -3100,6 +3123,7 @@ mod tests {
                     plugin_budget: f32::INFINITY,
                     tray: None,
                     status: StatusPlacement { group, icons },
+                    shown: None,
                 };
                 for scale in [0.75, 1.0, 1.25, 2.0] {
                     assert_eq!(row.part_left(Part::Status, scale).is_some(), mask != 0);
@@ -3219,6 +3243,7 @@ mod tests {
                             plugins: &[],
                             plugin_budget: f32::INFINITY,
                             tray,
+                            shown: None,
                         };
                         let parts: Vec<_> = parts(tray).collect();
                         let mut end = pad(scale);
@@ -3291,6 +3316,7 @@ mod tests {
                     status: StatusPlacement::default(),
                     percent_width: 28.0,
                     edge,
+                    shown: None,
                 };
                 let (_, start, width) = row.sections(scale).find(|&(item, _, _)| item == section).unwrap();
                 let part = Part::Plugin(media, 1);
@@ -3342,6 +3368,7 @@ mod tests {
                 status: StatusPlacement::default(),
                 percent_width: 28.0,
                 edge,
+                shown: None,
             };
             let part = Part::Plugin(media, 1);
             let plain = Part::Plugin(media, 1).width(edge);
@@ -3402,6 +3429,7 @@ mod tests {
                 status: StatusPlacement::default(),
                 percent_width: 28.0,
                 edge,
+                shown: None,
             };
             assert_eq!(
                 row.parts()
@@ -3459,6 +3487,7 @@ mod tests {
                 status: StatusPlacement::default(),
                 percent_width: 28.0,
                 edge,
+                shown: None,
             };
             let expected = if edge.vertical() { SIDE_SLOT } else { SLOT };
             assert_eq!(row.part_width(part, 1.0), expected, "{edge:?}");
@@ -3504,6 +3533,7 @@ mod tests {
                         inline: 2,
                         overflow: true,
                     }),
+                    shown: None,
                 };
                 let (_, left, width) = row.sections(1.0).find(|&(item, _, _)| item == target).unwrap();
                 let from = row.order.iter().position(|&item| item == source).unwrap();
@@ -3538,6 +3568,7 @@ mod tests {
                 plugins: &[],
                 plugin_budget: f32::INFINITY,
                 tray: None,
+                shown: None,
             };
             let left = row.part_left(Part::Status, scale).unwrap();
             for (i, expected) in [(3.0, 10.0), (21.0, 10.0), (3.0, 28.0), (21.0, 28.0)]
@@ -3969,6 +4000,7 @@ mod tests {
             plugins: &[],
             plugin_budget: f32::INFINITY,
             tray: None,
+            shown: None,
         };
         let (shown, hidden) = (row(true), row(false));
         assert_eq!(shown.section_left(Section::Launcher, 1.0), Some(pad(1.0)));
@@ -4014,6 +4046,7 @@ mod tests {
                     plugins: &[],
                     plugin_budget: f32::INFINITY,
                     tray: None,
+                    shown: None,
                 };
                 assert_eq!(row.width(scale), row.width(1.0) * scale);
                 let first = row.left(1, scale);
@@ -4356,6 +4389,7 @@ mod tests {
             plugins: &[],
             plugin_budget: f32::INFINITY,
             tray: None,
+            shown: None,
         };
         let span = |section| {
             let (_, left, width) = row.sections(1.0).find(|&(item, _, _)| item == section).unwrap();
@@ -4413,6 +4447,7 @@ mod tests {
                 inline: 2,
                 overflow: true,
             }),
+            shown: None,
         };
         let chevron = row.part_left(Part::Chevron, 1.0).unwrap();
         assert_eq!(chevron, 147.0);
@@ -4471,6 +4506,7 @@ mod tests {
             status: StatusPlacement::default(),
             percent_width: 28.0,
             edge: Edge::Bottom,
+            shown: None,
         };
         for (inline, overflow, width, status_left) in [
             (0, false, 135.0, 5.0),

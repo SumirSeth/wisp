@@ -76,10 +76,11 @@ impl State {
     /// The window's corner at slide `value`: 0 at rest, 1 off its edge.
     pub(super) fn slid_origin(&self, value: f32) -> (i32, i32) {
         let offset = self.slide_offset_at(self.cross_px(), value);
+        let (left, top) = self.corner();
         match self.edge {
-            logic::Edge::Bottom => (self.left, self.top + offset),
-            logic::Edge::Left => (self.left - offset, self.top),
-            logic::Edge::Right => (self.left + offset, self.top),
+            logic::Edge::Bottom => (left, top + offset),
+            logic::Edge::Left => (left - offset, top),
+            logic::Edge::Right => (left + offset, top),
         }
     }
 

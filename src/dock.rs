@@ -17,6 +17,8 @@ mod flyout;
 mod flyout_menu;
 #[path = "dock/flyout_presenter.rs"]
 mod flyout_presenter;
+#[path = "dock/glide.rs"]
+mod glide;
 pub(crate) use flyout_presenter::Presenter as TrayFlyoutPresenter;
 #[path = "dock/fullscreen.rs"]
 pub(crate) mod fullscreen;
@@ -563,11 +565,34 @@ struct Lift {
     level: crate::motion::Tween,
 }
 
+/// A plugin section that left the dock, shown while its place closes.
+pub(super) struct Leaving {
+    pub slots: crate::plugins::Slots,
+    pub view: crate::plugins::View,
+}
+
+/// A plugin card fading out under the one that replaced it.
+pub(super) struct CardFade {
+    pub id: crate::plugins::SectionKey,
+    pub view: crate::plugins::View,
+    pub level: crate::motion::Tween,
+}
+
+/// Where the dock last came to rest. A dock that moved to another screen or
+/// changed scale starts over there.
+struct Rest {
+    place: (isize, logic::Edge, u32, u32),
+    layout: glide::Layout,
+    row: logic::RowLayout<'static>,
+}
+
 #[derive(Clone)]
 pub(super) struct AppExit {
     pub(super) app: AppEntry,
     pub(super) key: Option<String>,
     pub(super) exe_icon: Option<String>,
+    /// A labelled button's key and title.
+    pub(super) button: Option<(glide::ButtonKey, String)>,
     pub(super) motion: motion::Motion,
 }
 
@@ -668,6 +693,17 @@ struct State {
     motion_sample: Instant,
     app_motion: HashMap<Option<String>, motion::Motion>,
     app_exits: Vec<AppExit>,
+    /// The dock's own move from one layout to the next.
+    glide: Option<glide::Glide>,
+    /// This frame of it, measured from the window's start.
+    shown: Option<glide::Layout>,
+    rest: Option<Rest>,
+    leaving: Vec<Leaving>,
+    /// The row before the last change, for the built-in sections it took away.
+    left_row: Option<logic::RowLayout<'static>>,
+    card_fades: Vec<CardFade>,
+    /// When a card's text last changed, so one that keeps changing doesn't keep fading.
+    card_changed: HashMap<crate::plugins::SectionKey, Instant>,
     palette: Palette,
     /// The palette before `behind` thickened its fill.
     base_palette: Palette,
@@ -1203,6 +1239,13 @@ impl Dock {
             motion_sample: Instant::now(),
             app_motion: HashMap::new(),
             app_exits: Vec::new(),
+            glide: None,
+            shown: None,
+            rest: None,
+            leaving: Vec::new(),
+            left_row: None,
+            card_fades: Vec::new(),
+            card_changed: HashMap::new(),
             palette: Palette::new(true, true),
             base_palette: Palette::new(true, true),
             glass_fade: None,
@@ -1655,6 +1698,7 @@ impl Dock {
             .map(|s| {
                 s.slide.is_some()
                     || s.hover_tick.is_some()
+                    || s.gliding()
                     || s.attention_pulse
                     || s.flyout_reveal.active()
                     || s.windows_reveal.active()
@@ -1685,6 +1729,10 @@ impl Dock {
                 s.step_lift(now);
             }
             s.step_reveals(now);
+            // Last: it paints, so nothing above needs a second drawing.
+            if s.gliding() {
+                s.step_glide(now);
+            }
         });
     }
 
@@ -1692,6 +1740,7 @@ impl Dock {
     pub fn suspend(&mut self) -> RECT {
         self.update(Some("suspend"), move |s| {
             s.retract();
+            s.finish_glide();
             let mut rect = RECT::default();
             unsafe {
                 let _ = GetWindowRect(s.hwnd, &mut rect);
@@ -1948,6 +1997,7 @@ impl Dock {
                 }
             }
             append_plugin_sections(&mut order, s.plugins.sections());
+            s.keep_gone_views();
             s.renderer.prune_plugin_assets(&s.plugins);
             if !plugins_changed
                 && s.presenter == presenter
@@ -2426,6 +2476,27 @@ impl State {
         self.hover_tick = None;
     }
 
+    /// Keeps the labelled buttons that just closed, to fade them out.
+    fn keep_closed_buttons(&mut self, items: &[Item], buttons: &[presenter::Button]) {
+        let now = Instant::now();
+        self.app_exits.retain(|exit| exit.motion.value(now).2);
+        let shown = buttons.iter().enumerate().skip(self.scroll).take(self.capacity);
+        for (index, old) in shown.filter_map(|(at, _)| Some((at, presenter::ButtonView::at(items, Some(buttons), at)?)))
+        {
+            let key = old.key();
+            if (0..self.buttons.len()).any(|at| self.button(at).is_some_and(|new| new.key() == key)) {
+                continue;
+            }
+            self.app_exits.push(AppExit {
+                app: old.item.app.clone(),
+                key: old.item.key.clone(),
+                exe_icon: old.item.exe_icon.clone(),
+                button: Some((key, old.title().to_owned())),
+                motion: motion::Motion::departing(index as f32, 1.0, now),
+            });
+        }
+    }
+
     fn update_app_motion(&mut self, old: &[Item]) {
         if !self.animations_enabled
             || old
@@ -2473,6 +2544,7 @@ impl State {
                     app: item.app.clone(),
                     key: item.key.clone(),
                     exe_icon: item.exe_icon.clone(),
+                    button: None,
                     motion: motion::Motion::departing(position, opacity, now),
                 });
             }
@@ -2596,6 +2668,10 @@ impl State {
             buttons,
             app_motion,
             app_exits,
+            shown,
+            leaving,
+            left_row,
+            card_fades,
             icons,
             apps,
             shield,
@@ -2625,6 +2701,7 @@ impl State {
             layout: logic::RowLayout {
                 order,
                 plugins: plugins.sections(),
+                shown: shown.as_ref(),
                 ..metrics
             },
             plugins,
@@ -2656,6 +2733,9 @@ impl State {
             flyout_open: *flyout_open,
             swipe,
             lift,
+            leaving,
+            left_row: *left_row,
+            card_fades,
         };
         match rt {
             Some(rt) => renderer.draw_on(rt, frame),
@@ -2715,6 +2795,7 @@ impl State {
         if !enabled {
             self.stop_hover_tick();
             self.finish_glass_fade();
+            self.finish_glide();
             self.attention_pulse = false;
             self.app_motion.clear();
             self.app_exits.clear();
@@ -2968,6 +3049,9 @@ impl State {
             })
         {
             self.hide_windows();
+        }
+        if separate && self.animations_enabled {
+            self.keep_closed_buttons(&old_items, &old_buttons);
         }
         let status = status::read(self.status_placement);
         let unchanged = may_skip && same_apps_and_windows(&old_items, &self.items) && status == self.status;
@@ -3267,6 +3351,14 @@ impl State {
         }
     }
 
+    /// The row as it shows now, on its way to a new layout or at rest.
+    fn shown_row(&self) -> logic::RowLayout<'_> {
+        logic::RowLayout {
+            shown: self.shown.as_ref(),
+            ..self.row_layout()
+        }
+    }
+
     fn row_metrics(&self) -> logic::RowLayout<'static> {
         logic::RowLayout {
             launcher: self.search_button,
@@ -3289,6 +3381,7 @@ impl State {
             status: self.status_placement,
             percent_width: self.percent_width,
             edge: self.edge,
+            shown: None,
             tray: self.has_tray().then_some(logic::TrayLayout {
                 inline: self.inline.len(),
                 overflow: !self.hidden.is_empty() || self.flyout_open,
@@ -3791,7 +3884,7 @@ impl State {
 
     fn step_glass(&mut self) {
         let _span = crate::util::perf::Span::new("dock_step_glass");
-        if self.glass_paused || self.slide.is_some() || self.suspended || !self.revealed {
+        if self.glass_paused || self.slide.is_some() || self.glide.is_some() || self.suspended || !self.revealed {
             return;
         }
         let Some(fade) = &self.glass_fade else {
@@ -3900,6 +3993,7 @@ impl State {
             || !self.revealed
             || self.suspended
             || self.slide.is_some()
+            || self.glide.is_some()
             || !unsafe { IsWindowVisible(self.hwnd).as_bool() }
         {
             if GLASS_BOUNDS.get().is_some() {
@@ -4111,7 +4205,7 @@ impl State {
         let Some((behind, edge)) = self.behind_reader.take_with_edge() else {
             return;
         };
-        if self.slide.is_some() || self.suspended || self.own_popup_out() {
+        if self.slide.is_some() || self.glide.is_some() || self.suspended || self.own_popup_out() {
             self.set_leak_poll(false);
             return;
         }
@@ -4290,11 +4384,13 @@ impl State {
             // The thickness is what slides off the edge when it hides.
             let dock = self.dock_rect(info.rcMonitor, along, cross, margin_px);
             let window_width = dock.right - dock.left;
-            let window_height = dock.bottom - dock.top;
             self.left = dock.left;
             self.top = dock.top;
             self.width = window_width;
             self.publish_minimize_target(monitor, dock, self.dpi, self.scroll, self.row_layout());
+            self.lay_out(monitor, along);
+            let shown = self.shown_rect();
+            let (window_width, window_height) = (shown.right - shown.left, shown.bottom - shown.top);
             let (slide_x, slide_y) = self.slid_origin(self.slide_value());
             let mut old = RECT::default();
             let known = GetWindowRect(self.hwnd, &mut old).is_ok();
@@ -4344,7 +4440,7 @@ impl State {
     /// A part's animated rectangle on screen, in physical pixels.
     fn part_rect(&self, part: logic::Part) -> Option<RECT> {
         let scale = self.layout_scale();
-        let row = self.row_layout();
+        let row = self.shown_row();
         let (left, _) = self.part_position(row, part, scale)?;
         let cross = row.part_cross(part, scale);
         Some(self.span_rect(left, row.part_along(part, scale), row.cross_left(cross, scale), cross))
@@ -4358,7 +4454,7 @@ impl State {
     /// An app's animated slot rectangle on screen, in physical pixels.
     fn item_rect(&self, slot: usize) -> RECT {
         let scale = self.layout_scale();
-        let row = self.row_layout();
+        let row = self.shown_row();
         let (left, _) = self.item_position(row, slot, scale);
         let [_, cross, _, _] = row.button_rect(slot, scale);
         self.span_rect(left, row.button_step(slot, scale), cross, row.button_cross(slot, scale))
@@ -4379,7 +4475,7 @@ impl State {
                     rect.left
                         + (px(dip) as f32 * (rect.right - rect.left) as f32 / self.width.max(1) as f32).round() as i32
                 }
-                None => self.left + px(dip),
+                None => self.corner().0 + px(dip),
             };
             let top = rect.map_or(self.top + self.slide_offset(thickness), |r| r.bottom - thickness);
             return RECT {
@@ -4394,7 +4490,7 @@ impl State {
                 rect.top
                     + (px(dip) as f32 * (rect.bottom - rect.top) as f32 / self.along_px().max(1) as f32).round() as i32
             }
-            None => self.top + px(dip),
+            None => self.corner().1 + px(dip),
         };
         let left = match (rect, self.edge) {
             (Some(r), logic::Edge::Left) => r.left,
@@ -4694,7 +4790,7 @@ impl State {
 
     fn hit(&self, lp: LPARAM) -> Option<usize> {
         let (along, cross) = self.row_point(lp);
-        let row = self.row_layout();
+        let row = self.shown_row();
         let scale = self.layout_scale();
         if self.app_motion.is_empty() {
             return row.hit(along, cross, scale);
@@ -4708,7 +4804,7 @@ impl State {
 
     fn hit_part(&self, lp: LPARAM) -> Option<logic::Part> {
         let (along, cross) = self.row_point(lp);
-        let row = self.row_layout();
+        let row = self.shown_row();
         let scale = self.layout_scale();
         if self.tray_motion.is_empty() {
             return row.part_hit(along, cross, row.parts(), scale);
@@ -4880,6 +4976,7 @@ impl State {
                 let _ = PostMessageW(Some(self.owner), WM_PLUGIN_RESULTS, WPARAM(0), LPARAM(0));
             }
         }
+        self.keep_gone_views();
         self.renderer.prune_plugin_assets(&self.plugins);
         // The tray icon lives on the launcher's window, which may differ from
         // this dock's own window.
@@ -6586,7 +6683,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
                     let hover = s.hit(lp);
                     let hover_part = s.hit_part(lp).or_else(|| {
                         let (along, cross) = s.row_point(lp);
-                        s.row_layout().icon_gap_hover(along, cross, s.layout_scale())
+                        s.shown_row().icon_gap_hover(along, cross, s.layout_scale())
                     });
                     if s.hover != hover || s.hover_part != hover_part {
                         s.hover = hover;
