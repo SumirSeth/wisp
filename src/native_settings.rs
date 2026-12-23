@@ -299,6 +299,13 @@ fn open_path(page: usize, path: PathBuf, preview_dpi: Option<u32>, preview: bool
         WINDOW.with(|w| *w.borrow_mut() = Some(state));
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);
+        // Windows may refuse the focus to a Wisp the installer just started,
+        // which would leave the welcome page behind the browser it came from.
+        if page == WELCOME && GetForegroundWindow() != hwnd {
+            for above in [HWND_TOPMOST, HWND_NOTOPMOST] {
+                let _ = SetWindowPos(hwnd, Some(above), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            }
+        }
         let _ = InvalidateRect(Some(hwnd), None, false);
     }
     Ok(())
