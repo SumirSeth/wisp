@@ -573,7 +573,7 @@ fn windows_media_pause_and_resume() {
 /// built packages, all enabled at once.
 #[test]
 #[ignore = "requires an isolated APPDATA and WISP_PLUGIN_PACKAGES, a folder of built packages"]
-fn windows_built_packages_survive_their_whole_life() {
+fn built_packages_survive_their_whole_life() {
     use crate::plugins::store::{self, LocalPackage};
     use windows::Win32::System::Threading::{PROCESS_TERMINATE, TerminateProcess};
 

@@ -122,4 +122,4 @@ jobs:
           [IO.Directory]::CreateDirectory($env:APPDATA) | Out-Null
           [IO.Directory]::CreateDirectory($env:LOCALAPPDATA) | Out-Null
           $env:WISP_PLUGIN_TEST_FIXTURE = (Resolve-Path 'target/debug/examples/plugin_test_companion.exe').Path
-          cargo test --locked --bin wisp windows_tests -- --ignored --nocapture --test-threads=1 --skip media
+          cargo test --locked --bin wisp windows_tests::windows_ -- --ignored --nocapture --test-threads=1 --skip media
