@@ -4,26 +4,29 @@ User-facing changes in each release. Each release on GitHub lists these notes an
 
 ## Unreleased
 
+## 0.11.2 - 2026-12-23
+
 ### Changes
 
-- Now's media tile shows the track's cover art. It names installed web apps by their site, such as Spotify, and browsers by name, instead of "App" or a profile code.
-- App icons in the launcher and the dock are sharper when they are scaled down.
-- For new users, the dock hides only when windows overlap it, transparency starts at 75%, and the standalone installer turns on Start with Windows.
-- In Now, the brightness slider spans its whole row.
-- **Settings → About** also has **Check for updates**.
+- Now's media tile shows the track's cover art. It names installed web apps by their site, such as Spotify, and browsers by name, instead of "App" or a profile code. (#246)
+- App icons in the launcher and the dock are sharper when they are scaled down. (#246)
+- New users start with **Hide only when windows overlap** on and **Transparency** at 75, and installing Wisp for the first time turns on **Start with Windows**. Your own settings stay as they are. (#258)
+- In Now, the brightness slider spans its whole row. (#246)
+- **Settings → About** also has **Check for updates**. (#233)
 
 ### Fixes
 
-- Maximized apps leave a one-pixel gap at the dock edge when the Windows taskbar is hidden and the dock auto-hides, to prevent cursor stutter on mixed-refresh displays. (fixes #241, reported by @Web-Zhaba)
-- An auto-hidden dock no longer stays up when the pointer is on a screen below its own, such as after switching screen resolution. (#237, reported by @acheton)
-- With **Hide only when windows overlap** on, the dock no longer gets stuck in front of windows until you restart Wisp. (#237, reported by @acheton)
-- **Run as administrator** under another account no longer installs Wisp into that account. Wisp asks you to open it normally, which installs it for you without admin rights. (#236, reported by @oleua)
+- Maximized apps leave a one-pixel gap at the dock edge when the Windows taskbar is hidden and the dock auto-hides, to prevent cursor stutter on mixed-refresh displays. (#251, fixes #241, reported by @Web-Zhaba)
+- An auto-hidden dock no longer stays up when the pointer is on a screen below its own, such as after switching screen resolution. (#250, for #237, reported by @acheton)
+- With **Hide only when windows overlap** on, the dock no longer gets stuck in front of windows until you restart Wisp. (#253, for #237, reported by @acheton)
+- **Run as administrator** under another account no longer installs Wisp into that account. Wisp asks you to open it normally, which installs it for you without admin rights. (#249, for #236, reported by @oleua)
 - WPF apps and installers, such as Discord's, no longer crash on startup while **Hide the taskbar** is on. (#240, by @Web-Zhaba, fixes #239)
-- ProtonVPN's tray icon no longer appears and then disappears after you close and reopen ProtonVPN. (fixes #235, reported by @RyoKokutou)
+- ProtonVPN's tray icon no longer appears and then disappears after you close and reopen ProtonVPN. (#247, fixes #235, reported by @RyoKokutou)
 - The dock slides in when no window covers it any more, such as after switching desktops away from a full-screen app, instead of appearing at once. (#252)
 - Search continues resizing from its current height when results change again, without extending the opening fade. (#218, by @lukas0711)
-- Tapping the Windows key opens Wisp again after sleep, a display change, unlocking or an Explorer restart, instead of sometimes opening Start. (fixes #244, reported by @acheton)
-- Now names media apps from the Microsoft Store by the app, not by part of its package name.
+- Tapping the Windows key opens Wisp again after sleep, a display change, unlocking or an Explorer restart, instead of sometimes opening Start. (#248, #254, fixes #244, reported by @acheton)
+- Now names media apps from the Microsoft Store by the app, not by part of its package name. (#254)
+- The welcome page opens in front of other windows the first time Wisp starts. (#259)
 
 ## 0.11.1 - 2026-12-18
 
