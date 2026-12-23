@@ -2706,13 +2706,19 @@ impl State {
             return false;
         }
         if !self.revealed {
-            // The switcher's end brings a foreground event.
-            if is_switcher(unsafe { GetForegroundWindow() }) {
-                self.overlapped = true;
-                return false;
-            }
-            if let Some(left) = self.dodge_watch.as_ref().and_then(dodge::Watch::switching) {
-                unsafe { SetTimer(Some(self.hwnd), DODGE_TIMER, left.as_millis() as u32 + 1, None) };
+            // The switcher's end brings a foreground event. The slow check is
+            // for one that got lost.
+            let wait = if is_switcher(unsafe { GetForegroundWindow() }) {
+                Some(1000)
+            } else {
+                let left = self.dodge_watch.as_ref().and_then(dodge::Watch::switching);
+                left.map(|left| left.as_millis() as u32 + 1)
+            };
+            if let Some(wait) = wait
+                && unsafe { SetTimer(Some(self.hwnd), DODGE_TIMER, wait, None) } != 0
+            {
+                // Let the next event shorten the wait.
+                dodge::ready();
                 self.overlapped = true;
                 return false;
             }

@@ -81,6 +81,10 @@ const PREVIEW_UNSAID: u8 = 10;
 const PREVIEW_TUCK: f32 = 12.0;
 /// Watches where the focus is while the preview has it.
 const FOCUS_TIMER: usize = 7;
+/// Tries again to reinstall the Win key hook once a held Win is released.
+const WIN_KEY_TIMER: usize = 8;
+const WIN_KEY_MS: u32 = 1000;
+const WIN_KEY_ATTEMPTS: u32 = 10;
 const FOCUS_MS: u32 = 60;
 const TASKBAR_ATTEMPTS: u32 = 5;
 /// File results shown after apps, and for a query that starts with `?`.
@@ -349,6 +353,7 @@ pub fn run() -> Result<()> {
             registered_dock_hotkey: None,
             dock_locked: false,
             win_key_hook: None,
+            win_key_attempts: 0,
             explorer_tray: crate::tray_host::explorer_tray(),
             tray_icon: small_icon,
             palette: Palette::new(true, true),
@@ -507,6 +512,8 @@ struct Launcher {
     /// stays locked, and only while a dock shortcut can unlock it.
     dock_locked: bool,
     win_key_hook: Option<crate::win_key::Hook>,
+    /// Tries left while a held Win puts off a new hook.
+    win_key_attempts: u32,
     /// Explorer's tray window when the Win key hook last restarted. Our own
     /// tray host broadcasts `TaskbarCreated` too, without a new Explorer.
     explorer_tray: Option<(HWND, u32)>,
@@ -1002,14 +1009,30 @@ impl Launcher {
     /// Reinstalls the Win key hook after the desktop changed. Windows silently
     /// removes a low-level hook that misses its timeout, and nothing tells the
     /// app, so a fresh hook is the only way back. A held Win keeps its chord,
-    /// and the next signal tries again.
+    /// and a timer tries again for a few seconds.
     fn restart_win_key(&mut self) -> bool {
-        if unsafe { GetAsyncKeyState(VK_LWIN.0 as i32) < 0 || GetAsyncKeyState(VK_RWIN.0 as i32) < 0 } {
-            return false;
+        self.win_key_attempts = WIN_KEY_ATTEMPTS;
+        self.try_win_key()
+    }
+
+    fn try_win_key(&mut self) -> bool {
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), WIN_KEY_TIMER);
         }
-        self.win_key_hook = None;
-        self.sync_win_key(false);
-        self.win_key_hook.is_some() || !(self.config.win_key || self.config.win_number_keys)
+        let wanted = self.config.win_key || self.config.win_number_keys;
+        let held = unsafe { GetAsyncKeyState(VK_LWIN.0 as i32) < 0 || GetAsyncKeyState(VK_RWIN.0 as i32) < 0 };
+        if !held {
+            self.win_key_hook = None;
+            self.sync_win_key(false);
+        }
+        let done = !wanted || !held && self.win_key_hook.is_some();
+        if !done && self.win_key_attempts > 0 {
+            self.win_key_attempts -= 1;
+            unsafe {
+                SetTimer(Some(self.hwnd), WIN_KEY_TIMER, WIN_KEY_MS, None);
+            }
+        }
+        done
     }
 
     fn reload_config_if_changed(&mut self) {
@@ -4357,6 +4380,11 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
         }
         WM_ACTIVATE if loword(wparam.0) == WA_INACTIVE => {
             with_launcher_or_requeue(hwnd, msg, wparam, lparam, Launcher::focus_lost)
+        }
+        WM_TIMER if wparam.0 == WIN_KEY_TIMER => {
+            with_launcher(|l| {
+                l.try_win_key();
+            });
         }
         WM_TIMER if wparam.0 == FOCUS_TIMER => {
             with_launcher(Launcher::watch_focus);

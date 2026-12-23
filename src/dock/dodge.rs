@@ -68,15 +68,13 @@ impl Watch {
     /// or hides its own window doesn't move it to another desktop.
     pub fn switching(&self) -> Option<Duration> {
         let desktop = self.desktop.as_ref()?;
-        CLOAKED.with_borrow_mut(|cloaked| {
-            cloaked.retain(|(_, at)| at.elapsed() < SWITCH);
-            let left = cloaked.iter().rev().find(|(hwnd, _)| unsafe {
-                desktop
-                    .IsWindowOnCurrentVirtualDesktop(*hwnd)
-                    .is_ok_and(|current| !current.as_bool())
-            });
-            left.and_then(|(_, at)| SWITCH.checked_sub(at.elapsed()))
-        })
+        // The COM call can let another cloak event in, so it runs on a copy.
+        let cloaked = CLOAKED.with_borrow(Clone::clone);
+        let (_, at) = cloaked.iter().rev().find(|(hwnd, at)| {
+            at.elapsed() < SWITCH
+                && unsafe { desktop.IsWindowOnCurrentVirtualDesktop(*hwnd) }.is_ok_and(|current| !current.as_bool())
+        })?;
+        SWITCH.checked_sub(at.elapsed())
     }
     pub fn overlaps(&self, rect: RECT) -> bool {
         let mut check = Check {

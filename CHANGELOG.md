@@ -9,6 +9,7 @@ User-facing changes in each release. Each release on GitHub lists these notes an
 - Now's media tile shows the track's cover art. It names installed web apps by their site, such as Spotify, and browsers by name, instead of "App" or a profile code.
 - App icons in the launcher and the dock are sharper when they are scaled down.
 - In Now, the brightness slider spans its whole row.
+- **Settings → About** also has **Check for updates**.
 
 ### Fixes
 
@@ -21,6 +22,7 @@ User-facing changes in each release. Each release on GitHub lists these notes an
 - The dock slides in when no window covers it any more, such as after switching desktops away from a full-screen app, instead of appearing at once. (#252)
 - Search continues resizing from its current height when results change again, without extending the opening fade. (#218, by @lukas0711)
 - Tapping the Windows key opens Wisp again after sleep, a display change, unlocking or an Explorer restart, instead of sometimes opening Start. (fixes #244, reported by @acheton)
+- Now names media apps from the Microsoft Store by the app, not by part of its package name.
 
 ## 0.11.1 - 2026-12-18
 
