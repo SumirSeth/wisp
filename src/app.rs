@@ -2317,10 +2317,11 @@ impl Launcher {
         }
     }
 
-    fn step_morph(&mut self) {
+    /// Steps the morph, and says whether it drew this frame.
+    fn step_morph(&mut self) -> bool {
         let _span = util::perf::Span::new("morph");
         let Some(morph) = &self.morph else {
-            return;
+            return false;
         };
         util::perf::event("morph_frame");
         let timing = util::perf::hook_on("WISP_FRAME_TIMING").then(|| (Instant::now(), morph.start.elapsed()));
@@ -2329,7 +2330,7 @@ impl Launcher {
         }
         // Typing can change the target.
         let Some(morph) = &mut self.morph else {
-            return;
+            return false;
         };
         let (start, at) = (morph.start, crate::frame::shown_at());
         let clock = morph.clock(at, self.animations_enabled);
@@ -2348,7 +2349,8 @@ impl Launcher {
             self.outline = Some(rect);
             self.place_bounds(rect, false);
         }
-        if moved || faded {
+        let painted = moved || faded;
+        if painted {
             self.paint();
             // The frame is drawn: a WM_PAINT for the resize would draw it again.
             unsafe {
@@ -2368,6 +2370,7 @@ impl Launcher {
                 at.saturating_duration_since(start).as_secs_f64() * 1000.0
             );
         }
+        painted
     }
 
     fn read_update_notice(&mut self) {
@@ -5493,19 +5496,20 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                 }
             });
             with_launcher(|l| {
-                l.step_morph();
-                if l.highlight.is_some() || l.rows_shift.is_some() || l.arrival.is_some() {
-                    let now = Instant::now();
-                    l.highlight = l.highlight.filter(|glide| !glide.done(now));
-                    l.rows_shift = l.rows_shift.filter(|glide| !glide.done(now));
-                    l.arrival = l.arrival.filter(|fade| !fade.done(now));
-                    l.invalidate();
-                }
+                // Ended moves go first, so the frame that follows draws them at rest.
+                let now = Instant::now();
+                let mut moving = l.highlight.is_some() || l.rows_shift.is_some() || l.arrival.is_some();
+                l.highlight = l.highlight.filter(|glide| !glide.done(now));
+                l.rows_shift = l.rows_shift.filter(|glide| !glide.done(now));
+                l.arrival = l.arrival.filter(|fade| !fade.done(now));
                 if let Some(open) = &mut l.surface
                     && open.slides.iter().any(Option::is_some)
                 {
-                    let now = Instant::now();
                     open.slides = open.slides.map(|slide| slide.filter(|slide| !slide.done(now)));
+                    moving = true;
+                }
+                // A morph's frame draws them too: one paint a frame.
+                if !l.step_morph() && moving {
                     l.invalidate();
                 }
                 if let Some(dock) = &mut l.dock {
