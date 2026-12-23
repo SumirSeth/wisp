@@ -528,6 +528,45 @@ mod tests {
     }
 
     #[test]
+    fn several_blocks_arrive_or_leave_at_once_without_overlapping() {
+        let start = Instant::now();
+        let all = [
+            (Section::Launcher, 44.0),
+            (Section::Apps, 200.0),
+            (Section::Tray, 90.0),
+            (Section::Status, 120.0),
+            (Section::Clock, 60.0),
+        ];
+        let pick = |mask: u32| {
+            let blocks: Vec<_> = (0..all.len())
+                .filter(|at| mask & (1 << at) != 0)
+                .map(|at| all[at])
+                .collect();
+            layout(&blocks)
+        };
+        // Every smaller row, with every larger row that holds all of it.
+        for few in 1..32u32 {
+            for many in (few + 1..32).filter(|many| many & few == few) {
+                let (few, many) = (pick(few), pick(many));
+                for (from, to) in [(&few, &many), (&many, &few)] {
+                    let glide = Glide::new(from, to.clone(), start).unwrap();
+                    for ms in (0..=200).step_by(10) {
+                        let shown = sample(&glide, start, ms);
+                        check(&shown);
+                        let order: Vec<_> = shown.blocks.iter().map(|block| block.key).collect();
+                        assert_eq!(order, many.blocks.iter().map(|block| block.key).collect::<Vec<_>>());
+                    }
+                    let end = sample(&glide, start, 200);
+                    assert_eq!(end.along, to.along);
+                    for block in &to.blocks {
+                        assert_eq!(end.block(block.key), Some(block));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn a_change_midway_goes_on_from_what_shows() {
         let start = Instant::now();
         let small = layout(&[(Section::Apps, 200.0), (Section::Clock, 60.0)]);
