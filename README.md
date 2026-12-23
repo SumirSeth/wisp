@@ -30,10 +30,8 @@ Wisp is opinionated: the dock and the launcher are one window, the keyboard come
 ### Dock
 
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/dock-dark.webp">
-    <img src="assets/dock-light.webp" width="880" alt="The dock with the clock, apps, a playing song, a CPU graph, notes and status icons">
-  </picture>
+  <img src="assets/dock-dark.webp" width="880" alt="The dock with the clock, apps, a playing song, a CPU graph, notes and status icons, in the dark theme">
+  <img src="assets/dock-light.webp" width="880" alt="The dock with the clock, apps, a playing song, a CPU graph, notes and status icons, in the light theme">
 </p>
 
 - Grows into the launcher and the Now panel.
@@ -48,10 +46,8 @@ Wisp is opinionated: the dock and the launcher are one window, the keyboard come
 ### Launcher
 
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/launcher-dark.webp">
-    <img src="assets/launcher-light.webp" width="880" alt="The launcher finding Calculator, Calendar and Camera">
-  </picture>
+  <img src="assets/launcher-dark.webp" width="49%" alt="The launcher finding Calculator, Calendar and Camera, in the dark theme">
+  <img src="assets/launcher-light.webp" width="49%" alt="The launcher finding Calculator, Calendar and Camera, in the light theme">
 </p>
 
 - Finds apps, files and open windows. With [Everything](https://www.voidtools.com/) running, it finds files on every drive.
@@ -64,10 +60,8 @@ Wisp is opinionated: the dock and the launcher are one window, the keyboard come
 ### Now
 
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/now-dark.webp">
-    <img src="assets/now-light.webp" width="880" alt="The Now panel with Wi-Fi, Bluetooth, the playing song, brightness and volume">
-  </picture>
+  <img src="assets/now-dark.webp" width="49%" alt="The Now panel with Wi-Fi, Bluetooth, the playing song, brightness and volume, in the dark theme">
+  <img src="assets/now-light.webp" width="49%" alt="The Now panel with Wi-Fi, Bluetooth, the playing song, brightness and volume, in the light theme">
 </p>
 
 **Now** shows Wi-Fi networks, Bluetooth devices, brightness, volume for each app, what's playing and power controls in one panel.
@@ -82,10 +76,8 @@ Wisp is opinionated: the dock and the launcher are one window, the keyboard come
 ### Plugins
 
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/plugins-dark.webp">
-    <img src="assets/plugins-light.webp" width="880" alt="Plugins to add in Settings">
-  </picture>
+  <img src="assets/plugins-dark.webp" width="49%" alt="Plugins to add in Settings, in the dark theme">
+  <img src="assets/plugins-light.webp" width="49%" alt="Plugins to add in Settings, in the light theme">
 </p>
 
 Add them from **Settings → Plugins**. Each one is off until you add it. Their programs run outside Wisp, so one that crashes doesn't take the dock with it.
