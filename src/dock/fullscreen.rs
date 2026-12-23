@@ -31,6 +31,9 @@ pub(super) fn is_fullscreen_on_monitor(monitor: HMONITOR, dock: HWND) -> bool {
 
 pub(super) fn sample_fullscreen_foreground(dock: HWND) -> bool {
     let hwnd = unsafe { GetForegroundWindow() };
+    if is_switcher(hwnd) {
+        return fullscreen_foreground();
+    }
     let previous = LAST_FULLSCREEN.with(Cell::get);
     let fullscreen = fullscreen_window(dock, hwnd, previous == hwnd);
     LAST_FULLSCREEN.with(|cell| cell.set(if fullscreen { hwnd } else { HWND::default() }));
@@ -70,11 +73,20 @@ pub(super) fn edge_blocked_by_fullscreen(screen: RECT) -> bool {
 /// Whether `hwnd` is the desktop or a taskbar: they cover a screen without
 /// being an app in front of the dock.
 pub(super) fn is_shell_surface(hwnd: HWND) -> bool {
-    const CLASSES: [&str; 4] = ["Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"];
+    has_class(hwnd, &["Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"])
+}
+
+/// Whether `hwnd` is Task View, Alt+Tab or a desktop swipe. They cover the
+/// screen only until the user has chosen, so the dock stays as it was.
+pub(super) fn is_switcher(hwnd: HWND) -> bool {
+    has_class(hwnd, &["XamlExplorerHostIslandWindow", "ForegroundStaging"])
+}
+
+fn has_class(hwnd: HWND, names: &[&str]) -> bool {
     let mut class = [0u16; 128];
     let len = unsafe { GetClassNameW(hwnd, &mut class) }.max(0) as usize;
     let class = &class[..len];
-    CLASSES.iter().any(|name| name.encode_utf16().eq(class.iter().copied()))
+    names.iter().any(|name| name.encode_utf16().eq(class.iter().copied()))
 }
 
 fn fullscreen_window(dock: HWND, hwnd: HWND, was_fullscreen: bool) -> bool {
