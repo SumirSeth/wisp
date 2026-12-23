@@ -17,7 +17,7 @@ pub fn set_highlight(rgb: Option<u32>) {
 
 /// How much of the acrylic or mica backdrop shows through, 0 to 100.
 static TRANSPARENCY: AtomicU32 = AtomicU32::new(DEFAULT_TRANSPARENCY);
-pub const DEFAULT_TRANSPARENCY: u32 = 70;
+pub const DEFAULT_TRANSPARENCY: u32 = 75;
 /// Gives each theme its usual fill: 40% light, 30% dark.
 const USUAL_TRANSPARENCY: u32 = 60;
 

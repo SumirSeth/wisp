@@ -280,12 +280,15 @@ impl Locations {
         set_string(&self.run_key, channel::RUN_VALUE, command).map_err(registration_error)
     }
 
-    fn repoint_run(&self) -> Result<(), String> {
-        // Any copy that started with Windows is replaced by the installed one.
-        if self.run_target()?.is_some_and(|target| !same_path(&target, &self.exe)) {
+    /// Points an existing entry to the installed copy, or adds one for a new user.
+    /// Returns whether it added an entry so a failed install can remove it.
+    fn register_startup(&self, new_user: bool) -> Result<bool, String> {
+        let target = self.run_target()?;
+        if target.as_ref().map_or(new_user, |target| !same_path(target, &self.exe)) {
             self.set_run_command(&format!("\"{}\"", self.exe.display()))?;
+            return Ok(target.is_none());
         }
-        Ok(())
+        Ok(false)
     }
 
     fn unregister(&self) -> Result<(), String> {
@@ -786,9 +789,11 @@ fn install(paths: &Locations, source: &Path, version: Option<Version>, mode: Mod
     })?;
     let _ = stale_uninstallers(folder);
     let swapped = update::stage_and_swap(&paths.exe, |staged| io::copy(&mut source_file, staged).map(|_| ()));
+    let mut added_run = false;
     let result = swapped.clone().and_then(|()| {
         paths.register(version, false)?;
-        paths.repoint_run()?;
+        let new_user = mode == Mode::Fresh && matches!(paths.settings.join("config.toml").try_exists(), Ok(false));
+        added_run = paths.register_startup(new_user)?;
         update::restart(&paths.exe).map_err(|e| format!("Cannot start Wisp: {e}"))
     });
     if result.is_err() {
@@ -797,7 +802,11 @@ fn install(paths: &Locations, source: &Path, version: Option<Version>, mode: Mod
             let _ = paths.register(file_version(&paths.exe), false);
         } else if swapped.is_ok() {
             // Nothing of a failed first install stays behind.
-            let _ = paths.remove_registration();
+            if added_run {
+                let _ = paths.unregister();
+            } else {
+                let _ = paths.remove_registration();
+            }
             let _ = remove_file(&paths.exe);
         }
         if let Ok(Some(command)) = &run_before {
