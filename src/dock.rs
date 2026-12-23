@@ -3593,13 +3593,15 @@ impl State {
         let publish_list = self.flyout_open
             && self.flyout_presenter.is_list()
             && (self.flyout_reveal.active() || !self.tray_motion.is_empty());
+        // The last step takes the motion away, and still has to be drawn.
+        let flyout_moves = self.flyout_open && !(self.tray_motion.is_empty() && self.tray_exits.is_empty());
         moving |= self.step_collection_motion();
         if publish_list {
             self.publish_rects();
         }
         unsafe {
             let _ = InvalidateRect(Some(self.hwnd), None, false);
-            if self.flyout_open {
+            if flyout_moves {
                 let _ = InvalidateRect(Some(self.flyout), None, false);
             }
         }
@@ -3936,7 +3938,7 @@ impl State {
                 let selected = changed(old.row_selected, palette.row_selected);
                 let text = changed(old.text, palette.text);
                 let changed = if hwnd == self.flyout {
-                    self.flyout_hover.is_some() && selected
+                    self.flyout_hover.is_some() && selected || text && self.flyout_presenter.is_list()
                 } else if hwnd == self.windows {
                     text || selected || changed(old.warning, palette.warning)
                 } else {

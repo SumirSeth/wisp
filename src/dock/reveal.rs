@@ -281,9 +281,6 @@ impl State {
 
         if self.flyout_reveal.active() {
             self.flyout_reveal.apply(self.flyout, self.dpi, now);
-            unsafe {
-                let _ = InvalidateRect(Some(self.flyout), None, false);
-            }
             if self.flyout_reveal.done(now) {
                 let hiding = self.flyout_reveal.hiding();
                 self.flyout_reveal.finish();
