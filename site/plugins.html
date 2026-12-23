@@ -67,6 +67,8 @@ function parse(text) {
     if (!line || line.startsWith('#')) continue
     if (line === '[[plugin]]') { list.push(target = { files: [] }); continue }
     if (line === '[[plugin.file]]') { target = {}; list.at(-1)?.files.push(target); continue }
+    const image = line.match(/^\[plugin\.(icon|preview)\]$/)
+    if (image) { target = {}; if (list.length) list.at(-1)[image[1]] = target; continue }
     const m = line.match(/^([\w-]+)\s*=\s*(.+)$/)
     if (!m || !target) continue
     let value = m[2]
@@ -95,10 +97,13 @@ function render() {
   cards.innerHTML = shown.map((p, i) => {
     const ok = official(p)
     const home = safe(p.homepage)
+    const icon = safe(p.icon?.url)
+    const preview = safe(p.preview?.url)
     const initials = (p.name || p.id).split(/\s+/).map(w => w[0]).join('').slice(0, 2)
     return `<article class="card" style="--i:${i}">
+      ${preview ? `<img class="preview" src="${esc(preview)}" width="840" height="300" alt="" loading="lazy">` : ''}
       <header>
-        <span class="glyph" style="--h:${hue(p.id)}" aria-hidden="true">${esc(initials)}</span>
+        ${icon ? `<img class="glyph" src="${esc(icon)}" width="44" height="44" alt="">` : `<span class="glyph" style="--h:${hue(p.id)}" aria-hidden="true">${esc(initials)}</span>`}
         <div>
           <h3>${esc(p.name || p.id)}${ok ? `<svg class="check" viewBox="0 0 24 24" role="img" aria-label="Official plugin"><title>Official plugin</title><circle cx="12" cy="12" r="10" fill="currentColor"/><path d="m7.5 12.5 3 3 6-6.5" fill="none" stroke="#fff" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg>` : ''}</h3>
           <span class="by">${esc(p.author)}</span>
