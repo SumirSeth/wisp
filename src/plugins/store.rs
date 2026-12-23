@@ -364,4 +364,6 @@ pub(crate) fn clear_removed_data(data: &Path, id: Id) -> Result<(), String> {
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+pub(super) use tests::LocalPackage;
+#[cfg(test)]
 pub(super) use tests::update_running_fixture;

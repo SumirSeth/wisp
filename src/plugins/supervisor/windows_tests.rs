@@ -568,3 +568,144 @@ fn windows_media_pause_and_resume() {
     assert!(control(Icon::Pause).0.number > paused.number);
     stop(worker);
 }
+
+/// Installs, runs, crashes, updates and removes every plugin in a folder of
+/// built packages, all enabled at once.
+#[test]
+#[ignore = "requires an isolated APPDATA and WISP_PLUGIN_PACKAGES, a folder of built packages"]
+fn windows_built_packages_survive_their_whole_life() {
+    use crate::plugins::store::{self, LocalPackage};
+    use windows::Win32::System::Threading::{PROCESS_TERMINATE, TerminateProcess};
+
+    let folders: Vec<_> = std::fs::read_dir(std::env::var_os("WISP_PLUGIN_PACKAGES").expect("WISP_PLUGIN_PACKAGES"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    let read = |version| -> Vec<_> { folders.iter().map(|path| LocalPackage::read(path, version)).collect() };
+    let (current, next) = (read("0.1.0"), read("0.1.1"));
+    let root = tempfile::Builder::new().prefix("plugin data ").tempdir().unwrap();
+    let plugins = root.path().join("plugins");
+    let installed = || std::fs::read_dir(&plugins).unwrap().count();
+    for package in &current {
+        assert!(package.install_offline(root.path()).is_err());
+    }
+    assert_eq!(installed(), 0, "an interrupted install leaves nothing behind");
+    for package in &current {
+        package.install(root.path()).unwrap();
+        assert!(package.install(root.path()).is_err());
+    }
+    assert_eq!(installed(), current.len());
+
+    let programs = folders
+        .iter()
+        .filter(|path| {
+            std::fs::read_dir(path)
+                .unwrap()
+                .any(|file| file.unwrap().path().extension().is_some_and(|e| e == "exe"))
+        })
+        .count();
+    let baseline = children();
+    let running = || -> Vec<u32> { children().into_iter().filter(|pid| !baseline.contains(pid)).collect() };
+    let config: BTreeMap<_, _> = current.iter().map(|p| (p.id().as_str().to_owned(), true)).collect();
+    let mut host = Host::default();
+    let configure = |host: &mut Host, config: &BTreeMap<String, bool>| {
+        let (sections, _) = crate::plugins::resolve(config, &Default::default(), root.path());
+        host.configure_with(
+            &sections,
+            || false,
+            |root, id| Worker::start_with(HWND::default(), root, id, None, None, RETRY),
+            || root.path().to_path_buf(),
+        );
+    };
+    let settle = |host: &mut Host, step: &str, gone: &[u32]| {
+        wait_for(step, Duration::from_secs(20), || {
+            host.take_updates(HWND::default());
+            let now = running();
+            (now.len() == programs && !now.iter().any(|pid| gone.contains(pid)) && !host.sections().is_empty())
+                .then_some(())
+        });
+        // Long enough for a program that stops again to be seen.
+        thread::sleep(Duration::from_secs(1));
+        host.take_updates(HWND::default());
+        assert!(host.failures().is_empty(), "{step}: {:?}", host.failures());
+        assert_eq!(running().len(), programs, "{step}");
+    };
+    configure(&mut host, &config);
+    settle(&mut host, "every plugin runs", &[]);
+    let sections = host.sections().len();
+
+    let usage = || -> Vec<(u64, usize)> {
+        running()
+            .into_iter()
+            .map(|pid| unsafe {
+                let access = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ;
+                let process = Owned::new(OpenProcess(access, false, pid).unwrap());
+                (cpu_ticks(*process), private_bytes(*process))
+            })
+            .collect()
+    };
+    let (before, started) = (usage(), Instant::now());
+    thread::sleep(Duration::from_secs(10));
+    let (after, elapsed) = (usage(), started.elapsed());
+    let cpu: u64 = after.iter().map(|u| u.0).sum::<u64>() - before.iter().map(|u| u.0).sum::<u64>();
+    eprintln!(
+        "{programs} programs: {:.2}% of one core, {:.1} MB",
+        cpu as f64 / 1e5 / elapsed.as_secs_f64(),
+        after.iter().map(|u| u.1).sum::<usize>() as f64 / 1048576.
+    );
+
+    for round in 0..3 {
+        let killed = running();
+        for &pid in &killed {
+            unsafe {
+                let process = Owned::new(OpenProcess(PROCESS_TERMINATE, false, pid).unwrap());
+                TerminateProcess(*process, 1).unwrap();
+            }
+        }
+        settle(&mut host, &format!("crash {round}"), &killed);
+        assert_eq!(host.sections().len(), sections);
+    }
+
+    // A failed download leaves the running copy alone.
+    let untouched = running();
+    for package in &next {
+        assert!(package.update_offline(root.path()).is_err());
+    }
+    assert_eq!(running(), untouched);
+    assert_eq!(installed(), current.len());
+
+    let data = root.path().join(manifest::PLUGIN_DATA);
+    for package in &current {
+        let folder = data.join(package.id().as_str());
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("kept.txt"), "kept").unwrap();
+    }
+    for package in &next {
+        package.update(root.path()).unwrap();
+        assert!(
+            package.update(root.path()).is_err(),
+            "the same version is not an update"
+        );
+    }
+    assert!(running().is_empty());
+    configure(&mut host, &config);
+    settle(&mut host, "every updated plugin runs", &untouched);
+    for package in &next {
+        let id = package.id();
+        let manifest = std::fs::read_to_string(plugins.join(id.as_str()).join("plugin.toml")).unwrap();
+        assert!(manifest.contains("0.1.1"));
+        assert!(data.join(id.as_str()).join("kept.txt").is_file());
+    }
+
+    for package in &next {
+        store::uninstall(package.id(), root.path()).unwrap();
+    }
+    assert!(running().is_empty());
+    assert_eq!(installed(), 0);
+    for package in &next {
+        assert!(!data.join(package.id().as_str()).exists());
+    }
+    configure(&mut host, &BTreeMap::new());
+    host.take_updates(HWND::default());
+    assert!(host.sections().is_empty());
+}

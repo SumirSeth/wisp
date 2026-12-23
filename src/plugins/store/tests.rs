@@ -518,6 +518,67 @@ fn update_keeps_config_and_replaces_the_complete_package_after_verification() {
     assert_eq!(fs::read_to_string(note).unwrap(), "keep this note");
 }
 
+/// A built package on disk, offered as the store would offer it.
+pub(in crate::plugins) struct LocalPackage {
+    listing: Listing,
+    files: std::collections::BTreeMap<String, Vec<u8>>,
+}
+
+impl LocalPackage {
+    pub(in crate::plugins) fn read(folder: &Path, version: &str) -> Self {
+        let id = folder.file_name().unwrap().to_str().unwrap();
+        let mut files = std::collections::BTreeMap::new();
+        for file in fs::read_dir(folder).unwrap() {
+            let path = file.unwrap().path();
+            let name = path.file_name().unwrap().to_str().unwrap().to_owned();
+            let mut bytes = fs::read(&path).unwrap();
+            if name == "plugin.toml" {
+                let mut manifest: toml_edit::DocumentMut = String::from_utf8(bytes).unwrap().parse().unwrap();
+                manifest["version"] = toml_edit::value(version);
+                bytes = manifest.to_string().into_bytes();
+            }
+            files.insert(format!("{SOURCE}/{name}"), bytes);
+        }
+        let mut entry = header(id).replace("version = '1.0'", &format!("version = '{version}'"));
+        for (url, bytes) in &files {
+            let hash: String = download::sha256(bytes).iter().map(|b| format!("{b:02x}")).collect();
+            entry += &asset(url.rsplit('/').next().unwrap(), url, &hash);
+        }
+        Self {
+            listing: parse(&entry).remove(0),
+            files,
+        }
+    }
+
+    pub(in crate::plugins) fn id(&self) -> Id {
+        self.listing.id
+    }
+
+    pub(in crate::plugins) fn install(&self, data: &Path) -> Result<(), String> {
+        package::install_with(&self.listing, data, |url, _| Ok(self.files[url].clone()))
+    }
+
+    pub(in crate::plugins) fn update(&self, data: &Path) -> Result<(), String> {
+        package::update_with(&self.listing, data, |url, _| Ok(self.files[url].clone()))
+    }
+
+    /// Loses the connection after the first file.
+    pub(in crate::plugins) fn update_offline(&self, data: &Path) -> Result<(), String> {
+        let mut first = true;
+        package::update_with(&self.listing, data, |url, _| {
+            if std::mem::take(&mut first) {
+                Ok(self.files[url].clone())
+            } else {
+                Err("offline".into())
+            }
+        })
+    }
+
+    pub(in crate::plugins) fn install_offline(&self, data: &Path) -> Result<(), String> {
+        package::install_with(&self.listing, data, |_, _| Err("offline".into()))
+    }
+}
+
 pub(in crate::plugins) fn update_running_fixture(
     id: Id,
     data: &Path,
