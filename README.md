@@ -18,7 +18,7 @@
 </p>
 
 <p align="center">
-  <img src="assets/dock-to-launcher.webp" width="700" alt="The dock slides up, then grows into the launcher">
+  <img src="assets/dock-to-launcher.webp" width="880" alt="The dock grows into the launcher, finds an app and turns back into the dock">
 </p>
 
 Wisp replaces the Windows taskbar with a dock. Press <kbd>Alt</kbd>+<kbd>Space</kbd> and the dock grows into a launcher: type to open an app, a file, a window, a setting or a web search, with bangs such as `!yt cats`.
@@ -28,6 +28,13 @@ Wisp is opinionated: the dock and the launcher are one window, the keyboard come
 ## Features
 
 ### Dock
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/dock-dark.webp">
+    <img src="assets/dock-light.webp" width="880" alt="The dock with the clock, apps, a playing song, a CPU graph, notes and status icons">
+  </picture>
+</p>
 
 - Grows into the launcher and the Now panel.
 - Hides until the pointer reaches its edge, hides only when a window overlaps it, or stays visible and keeps maximized windows clear of it. It sits on the bottom, left or right edge.
@@ -40,6 +47,13 @@ Wisp is opinionated: the dock and the launcher are one window, the keyboard come
 
 ### Launcher
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/launcher-dark.webp">
+    <img src="assets/launcher-light.webp" width="880" alt="The launcher finding Calculator, Calendar and Camera">
+  </picture>
+</p>
+
 - Finds apps, files and open windows. With [Everything](https://www.voidtools.com/) running, it finds files on every drive.
 - Calculates, runs commands and shows the time in any city.
 - Turns Wi-Fi, Bluetooth, Night Light and dark mode on or off, and controls volume, audio output, media and power.
@@ -48,6 +62,13 @@ Wisp is opinionated: the dock and the launcher are one window, the keyboard come
 - Opens with the Windows key instead of Start, if you turn that on.
 
 ### Now
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/now-dark.webp">
+    <img src="assets/now-light.webp" width="880" alt="The Now panel with Wi-Fi, Bluetooth, the playing song, brightness and volume">
+  </picture>
+</p>
 
 **Now** shows Wi-Fi networks, Bluetooth devices, brightness, volume for each app, what's playing and power controls in one panel.
 
@@ -59,6 +80,13 @@ Wisp is opinionated: the dock and the launcher are one window, the keyboard come
 - Show the dock and the launcher, or only the launcher beside the Windows taskbar.
 
 ### Plugins
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/plugins-dark.webp">
+    <img src="assets/plugins-light.webp" width="880" alt="Plugins to add in Settings">
+  </picture>
+</p>
 
 Add them from **Settings → Plugins**. Each one is off until you add it. Their programs run outside Wisp, so one that crashes doesn't take the dock with it.
 
@@ -89,10 +117,6 @@ To update, open Wisp Settings, select **Check for updates** under **General**, t
 ## Usage
 
 ### Launcher
-
-<p align="center">
-  <img src="assets/screenshot-launcher.png" width="700" alt="The launcher searching for apps">
-</p>
 
 Apps you opened recently rank higher. With the box empty, the launcher shows them.
 
