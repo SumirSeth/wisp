@@ -1,6 +1,7 @@
 //! Window overlap checks run after window events, never from the pointer poll.
 use crate::messages::WM_DOCK_DODGE;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::time::{Duration, Instant};
 use windows::{
     Win32::{
         Foundation::*,
@@ -18,7 +19,12 @@ thread_local! {
     static TARGET: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
     static FOREGROUND_HOOK: Cell<(HWINEVENTHOOK, u32)> = const { Cell::new((HWINEVENTHOOK(std::ptr::null_mut()), 0)) };
     static PENDING: Cell<bool> = const { Cell::new(false) };
+    /// Windows hidden by the shell within the last `SWITCH`.
+    static CLOAKED: RefCell<Vec<(HWND, Instant)>> = const { RefCell::new(Vec::new()) };
 }
+/// How long Windows animates a virtual desktop switch. A dock that slides in
+/// meanwhile is seen only once it is already in place.
+const SWITCH: Duration = Duration::from_millis(400);
 pub fn ready() {
     PENDING.set(false);
 }
@@ -56,6 +62,21 @@ impl Watch {
         track_foreground();
         let desktop = unsafe { CoCreateInstance(&VirtualDesktopManager, None, CLSCTX_INPROC_SERVER) }.ok();
         Self { hooks, desktop }
+    }
+    /// The time left until a virtual desktop switch has settled, if one runs.
+    /// A switch hides the windows of the desktop it leaves; an app that closes
+    /// or hides its own window doesn't move it to another desktop.
+    pub fn switching(&self) -> Option<Duration> {
+        let desktop = self.desktop.as_ref()?;
+        CLOAKED.with_borrow_mut(|cloaked| {
+            cloaked.retain(|(_, at)| at.elapsed() < SWITCH);
+            let left = cloaked.iter().rev().find(|(hwnd, _)| unsafe {
+                desktop
+                    .IsWindowOnCurrentVirtualDesktop(*hwnd)
+                    .is_ok_and(|current| !current.as_bool())
+            });
+            left.and_then(|(_, at)| SWITCH.checked_sub(at.elapsed()))
+        })
     }
     pub fn overlaps(&self, rect: RECT) -> bool {
         let mut check = Check {
@@ -129,6 +150,12 @@ unsafe extern "system" fn changed(_: HWINEVENTHOOK, event: u32, hwnd: HWND, obje
             || event != EVENT_OBJECT_DESTROY && unsafe { GetAncestor(hwnd, GA_ROOT) } != hwnd)
     {
         return;
+    }
+    if event == EVENT_OBJECT_CLOAKED {
+        CLOAKED.with_borrow_mut(|cloaked| {
+            cloaked.retain(|(_, at)| at.elapsed() < SWITCH);
+            cloaked.push((hwnd, Instant::now()));
+        });
     }
     if !PENDING.replace(true) {
         unsafe {
