@@ -219,11 +219,16 @@ impl Glide {
         self.level.done(now)
     }
 
+    /// The dock's length alone: placing the window needs no layout.
+    pub fn along(&self, now: Instant) -> f32 {
+        self.from.0 + (self.to.along - self.from.0) * self.level.value(now)
+    }
+
     pub fn at(&self, now: Instant) -> Layout {
         let level = self.level.value(now);
         let between = |from: f32, to: f32| from + (to - from) * level;
         Layout {
-            along: between(self.from.0, self.to.along),
+            along: self.along(now),
             divider: between(self.from.1, self.to.divider),
             blocks: (self.runs.iter())
                 .map(|&(from, to)| Block::between(from, to, level))
@@ -298,7 +303,7 @@ impl State {
     fn shown_span(&self) -> (i32, i32) {
         let (start, along) = self.rest_span();
         self.glide.as_ref().map_or((start, along), |glide| {
-            let shown = (glide.at(self.motion_sample).along * self.scale()).round() as i32;
+            let shown = (glide.along(self.motion_sample) * self.scale()).round() as i32;
             (start + (along - shown).div_euclid(2), shown)
         })
     }
@@ -500,6 +505,7 @@ mod tests {
                 for ms in (0..=200).step_by(5) {
                     let shown = sample(&glide, start, ms);
                     check(&shown);
+                    assert_eq!(glide.along(start + Duration::from_millis(ms)), shown.along);
                     let order: Vec<_> = shown.blocks.iter().map(|block| block.key).collect();
                     assert_eq!(order, blocks.iter().map(|block| block.0).collect::<Vec<_>>());
                     // The dock only ever heads for its new length.
