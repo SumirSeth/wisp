@@ -115,6 +115,19 @@ impl Store {
         self.save_document(&doc)
     }
 
+    /// Shows the dock in place of the Windows taskbar, or only the launcher.
+    pub fn set_layout(&self, dock: bool) -> Result<Config, String> {
+        let _edit = EDIT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let text = self.text()?;
+        parse(&text)?;
+        let mut doc: DocumentMut = text
+            .parse()
+            .map_err(|error| format!("Cannot parse config.toml: {error}"))?;
+        write::replace(doc.as_table_mut(), "dock", dock.into());
+        write::replace(doc.as_table_mut(), "hide_taskbar", dock.into());
+        self.save_document(&doc)
+    }
+
     pub fn set_plugin(&self, id: &str, enabled: bool) -> Result<Config, String> {
         self.edit_plugin(id, Some(enabled), false).map(|(config, _)| config)
     }

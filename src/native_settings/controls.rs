@@ -441,7 +441,7 @@ pub fn is_channel(id: &str) -> bool {
 }
 
 pub fn segmented(id: &str) -> bool {
-    matches!(id, "theme" | "backdrop" | "dock_edge")
+    matches!(id, "theme" | "backdrop" | "dock_edge" | "layout")
 }
 
 pub fn swatches(id: &str) -> bool {

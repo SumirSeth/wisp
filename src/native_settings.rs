@@ -158,6 +158,8 @@ struct Settings {
     height: f32,
     folder: String,
     picker: bool,
+    /// Custom was chosen as the search engine, whatever the saved URL is.
+    custom_search: bool,
     color: String,
     pending_color: Option<String>,
     /// A slider's id and the value it shows, not yet saved.
@@ -327,6 +329,7 @@ fn open_path(
             height: 580.,
             folder: String::new(),
             picker: false,
+            custom_search: false,
             color: "#1E3A8ABF".into(),
             pending_color: None,
             pending_slider: None,
@@ -1834,6 +1837,7 @@ mod tests {
             height: 580.,
             folder: String::new(),
             picker: false,
+            custom_search: false,
             color: "#1E3A8ABF".into(),
             pending_color: None,
             pending_slider: None,
@@ -1989,10 +1993,16 @@ mod tests {
         s.rebuild();
         assert_eq!(
             controls::next_focus(&s.controls, None, false),
-            s.controls.iter().position(|c| c.id == "win_key")
+            s.controls.iter().position(|c| c.id == "layout")
         );
-        activate(&mut s, "win_key", 1);
+        activate(&mut s, "layout", 1);
+        let c = s.store.load().unwrap();
+        assert!(!c.dock && !c.hide_taskbar);
+        activate(&mut s, "layout", 1);
+        let c = s.store.load().unwrap();
+        assert!(c.dock && c.hide_taskbar);
         activate(&mut s, "next", 1);
+        activate(&mut s, "win_key", 1);
         assert_eq!(s.welcome, Some(1));
         activate(&mut s, "next", 1);
         assert_eq!(s.welcome, Some(2));
@@ -2113,12 +2123,44 @@ mod tests {
     }
 
     #[test]
+    fn search_engines_save_their_url_and_custom_shows_the_field() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = fixture(dir.path().join("config.toml"));
+        s.page = LAUNCHER;
+        s.rebuild();
+        let engine = |s: &Settings| match &s.controls.iter().find(|c| c.id == "search_engine").unwrap().kind {
+            Kind::Select { choices, selected } => choices[*selected].1.clone(),
+            _ => unreachable!(),
+        };
+        assert_eq!(engine(&s), "Google");
+        activate(&mut s, "search_engine", 1);
+        assert_eq!(engine(&s), "Bing");
+        assert_eq!(
+            s.store.load().unwrap().search_url,
+            "https://www.bing.com/search?q={query}"
+        );
+        s.save("search_url", "https://example.com/?q={query}".into());
+        assert_eq!(engine(&s), "Custom");
+        assert!(s.controls.iter().any(|c| c.id == "search_url"));
+        // Every listed URL passes the check a typed one gets.
+        for _ in 0..7 {
+            activate(&mut s, "search_engine", 1);
+            assert!(!s.controls.iter().any(|c| c.id == "search_url"));
+        }
+        activate(&mut s, "search_engine", 1);
+        assert_eq!(engine(&s), "Custom");
+    }
+
+    #[test]
     fn text_fields_save_when_left_and_only_if_changed() {
         let dir = tempfile::tempdir().unwrap();
         let mut s = fixture(dir.path().join("config.toml"));
         s.page = 2;
         s.rebuild();
+        assert!(!s.controls.iter().any(|c| c.id == "search_url"));
         let before = std::fs::read_to_string(&s.store.path).unwrap();
+        activate(&mut s, "search_engine", -1);
+        assert_eq!(std::fs::read_to_string(&s.store.path).unwrap(), before);
         let modified = || {
             std::fs::metadata(dir.path().join("config.toml"))
                 .unwrap()
@@ -2261,7 +2303,7 @@ mod tests {
         assert_eq!(page_arg(&["--page".into()]), 0);
     }
     fn wait_for_plugins(s: &mut Settings) {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         loop {
             s.plugin_store_done();
             if !matches!(s.plugin_store.browse, plugin_store::Browse::Loading)

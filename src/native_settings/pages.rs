@@ -10,6 +10,16 @@ const PRESETS: [&str; 9] = [
     "#B45309BF",
     "#475569BF",
 ];
+/// The search engines offered by name. Any other URL is Custom.
+const ENGINES: [(&str, &str); 7] = [
+    ("https://www.google.com/search?q={query}", "Google"),
+    ("https://www.bing.com/search?q={query}", "Bing"),
+    ("https://duckduckgo.com/?q={query}", "DuckDuckGo"),
+    ("https://search.brave.com/search?q={query}", "Brave"),
+    ("https://kagi.com/search?q={query}", "Kagi"),
+    ("https://yandex.com/search/?text={query}", "Yandex"),
+    ("https://www.baidu.com/s?wd={query}", "Baidu"),
+];
 impl Settings {
     pub(super) fn page_rows(&self, page: usize, rows: &mut Vec<Control>) {
         if let Some(step) = self.welcome {
@@ -31,22 +41,25 @@ impl Settings {
         let mut add =
             |id: &str, label: &str, hint: &str, kind: Kind| rows.push(Control::new(id, label, hint, kind, true));
         if step == 0 {
-            add(
-                "intro",
-                &format!(
-                    "Move the pointer to the {edge_name} edge of the screen to see the dock. Press the shortcut, type a few letters of an app or file, and press Enter."
-                ),
-                "",
-                Kind::Heading,
-            );
-        }
-        if step < 2 {
+            let launcher = "Press the shortcut, type a few letters of an app or file, and press Enter.";
+            let intro = if self.config.dock {
+                format!("Move the pointer to the {edge_name} edge of the screen to see the dock. {launcher}")
+            } else {
+                launcher.into()
+            };
+            add("intro", &intro, "", Kind::Heading);
+            rows.push(self.layout_row());
+        } else if step == 1 {
             self.shortcut_rows(rows, true);
         } else {
             add("autostart", "Start with Windows", "", Kind::Toggle(self.autostart));
             add(
                 "tray-hint",
-                "To change settings later, right-click the Wisp icon in the notification area and select Settings. With the dock, the icon is behind the \u{2304} button.",
+                if self.config.dock {
+                    "To change settings later, right-click the Wisp icon in the notification area and select Settings. With the dock, the icon is behind the \u{2304} button."
+                } else {
+                    "To change settings later, right-click the Wisp icon in the notification area and select Settings."
+                },
                 "",
                 Kind::Heading,
             );
@@ -61,6 +74,22 @@ impl Settings {
             Kind::Button(if step == 2 { "Done" } else { "Next" }.into()),
             self.error.is_none(),
         ));
+    }
+
+    fn layout_row(&self) -> Control {
+        Control::new(
+            "layout",
+            "Show",
+            "",
+            Kind::Select {
+                choices: vec![
+                    ("dock".into(), "Dock and launcher".into()),
+                    ("launcher".into(), "Launcher only".into()),
+                ],
+                selected: usize::from(!self.config.dock),
+            },
+            true,
+        )
     }
 
     fn shortcut_rows(&self, rows: &mut Vec<Control>, welcome: bool) {
@@ -114,6 +143,8 @@ impl Settings {
     fn general_rows(&self, rows: &mut Vec<Control>) {
         rows.push(Control::new("group:shortcut", "shortcut", "", Kind::Heading, true));
         self.shortcut_rows(rows, false);
+        rows.push(Control::new("group:layout", "layout", "", Kind::Heading, true));
+        rows.push(self.layout_row());
         let c = &self.config;
         let mut add_enabled = |id: &str, label: &str, hint: &str, kind, enabled| {
             rows.push(Control::new(id, label, hint, kind, enabled));
@@ -521,13 +552,31 @@ impl Settings {
             !c.dock || !edge.vertical(),
         );
         add("group:web", "web", "", Kind::Heading, true);
+        let engine = ENGINES
+            .iter()
+            .position(|(url, _)| !self.custom_search && *url == c.search_url)
+            .unwrap_or(ENGINES.len());
+        let mut engines: Vec<_> = ENGINES.map(|(url, name)| (url.into(), name.into())).into();
+        engines.push((String::new(), "Custom".into()));
         add(
-            "search_url",
-            "Web search URL",
-            "Use {query} for the search text.",
-            Kind::Text(c.search_url.clone()),
+            "search_engine",
+            "Search engine",
+            "",
+            Kind::Select {
+                choices: engines,
+                selected: engine,
+            },
             true,
         );
+        if engine == ENGINES.len() {
+            add(
+                "search_url",
+                "Web search URL",
+                "Use {query} for the search text.",
+                Kind::Text(c.search_url.clone()),
+                true,
+            );
+        }
         add("group:files", "files", "", Kind::Heading, true);
         add("file_search", "File search", "", Kind::Toggle(c.file_search), true);
         add(
@@ -755,6 +804,29 @@ impl Settings {
                     && let Some(i) = self.choose(&c.rect, choices, *selected, delta, popup, choice)
                 {
                     self.queue_color(choices[i].0.clone());
+                }
+            }
+            "layout" => {
+                if let Kind::Select { choices, selected } = &c.kind
+                    && let Some(i) = self.choose(&c.rect, choices, *selected, delta, popup, choice)
+                {
+                    let dock = i == 0;
+                    // Choosing the dock again keeps a taskbar shown beside it.
+                    if !dock || !self.config.dock {
+                        self.flush_slider();
+                        let saved = self.store.set_layout(dock);
+                        self.finish_save(saved);
+                    }
+                }
+            }
+            "search_engine" => {
+                if let Kind::Select { choices, selected } = &c.kind
+                    && let Some(i) = self.choose(&c.rect, choices, *selected, delta, popup, choice)
+                {
+                    self.custom_search = i == ENGINES.len();
+                    if !self.custom_search {
+                        self.save("search_url", choices[i].0.as_str().into());
+                    }
                 }
             }
             "add-folder" => {
