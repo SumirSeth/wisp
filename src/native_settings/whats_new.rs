@@ -29,6 +29,8 @@ const HOLD: Duration = motion::BASE;
 const TOTAL: Duration = Duration::from_millis(
     (HOLD.as_millis() + motion::BASE.as_millis() + motion::TRAVEL.as_millis() + motion::SETTLE.as_millis()) as u64,
 );
+/// How long a finished figure stays still before it plays back.
+const REST: Duration = Duration::from_millis(1400);
 
 pub(in crate::native_settings) struct Tour {
     release: &'static Release,
@@ -250,19 +252,17 @@ impl Settings {
             return;
         };
         let visible = unsafe { IsWindowVisible(self.hwnd).as_bool() && !IsIconic(self.hwnd).as_bool() };
-        let moving = visible
-            && tour.slide() != Slide::Plugins
-            && tour.started.is_some()
-            && tour.elapsed() < TOTAL
-            && !motion::reduced();
+        let moving = visible && tour.slide() != Slide::Plugins && tour.started.is_some() && !motion::reduced();
         unsafe {
-            if moving && !tour.animating {
-                tour.animating = SetTimer(Some(self.hwnd), ANIMATION_TIMER, 16, None) != 0;
-            } else if !moving && tour.animating {
+            if moving {
+                // One long wait covers the pause, so a resting figure costs nothing.
+                let wait = frame_wait(tour.elapsed()).as_millis() as u32;
+                tour.animating = SetTimer(Some(self.hwnd), ANIMATION_TIMER, wait, None) != 0;
+            } else if tour.animating {
                 let _ = KillTimer(Some(self.hwnd), ANIMATION_TIMER);
                 tour.animating = false;
             }
-            if !moving {
+            if motion::reduced() {
                 tour.started = None;
             }
         }
@@ -586,6 +586,7 @@ impl Canvas<'_> {
         let cx = (r.left + r.right) / 2.;
         let y = r.top + 121.;
         let x = cx - 100.;
+        let (time, back) = leg(time);
         let lift = progress(time, HOLD, motion::BASE);
         let travel = progress(time, HOLD + motion::BASE, motion::TRAVEL);
         let settle = progress(time, HOLD + motion::BASE + motion::TRAVEL, motion::SETTLE);
@@ -597,8 +598,7 @@ impl Canvas<'_> {
         for i in 0..5 {
             self.disc(x + 50. + i as f32 * 25., y - 16., 1.5, &p.placeholder);
         }
-        let from = x + 50.;
-        let to = x + 150.;
+        let (from, to) = if back { (x + 150., x + 50.) } else { (x + 50., x + 150.) };
         self.disc(x, y + 20., 8., &p.subtext);
         self.fill(rect(x + 93., y + 13., x + 107., y + 27.), 3., &p.subtext);
         self.fill(rect(x + 191., y + 17., x + 209., y + 23.), 3., &p.subtext);
@@ -612,7 +612,9 @@ impl Canvas<'_> {
         let p = &self.palette;
         let cx = (r.left + r.right) / 2.;
         let base = r.bottom - 38.;
+        let (time, back) = leg(time);
         let expand = progress(time, HOLD + motion::BASE, motion::TRAVEL);
+        let expand = if back { 1. - expand } else { expand };
         let half = 100. + 34. * expand;
         let top = base - 42. - 104. * expand;
         self.chip(rect(cx - half, top, cx + half, base), 14.);
@@ -650,6 +652,33 @@ impl Canvas<'_> {
     }
 }
 
+/// The time within the current leg, and whether that leg plays back to the start.
+fn leg(time: Duration) -> (Duration, bool) {
+    let leg = (TOTAL + REST).as_millis();
+    let time = time.as_millis();
+    (Duration::from_millis((time % leg) as u64), time / leg % 2 == 1)
+}
+
+fn frame_wait(time: Duration) -> Duration {
+    let (time, _) = leg(time);
+    let wait = if time < TOTAL {
+        HOLD.saturating_sub(time)
+    } else {
+        TOTAL + REST + HOLD - time
+    };
+    wait.max(Duration::from_millis(16))
+}
+
 fn progress(time: Duration, start: Duration, duration: Duration) -> f32 {
     motion::enter(time.saturating_sub(start).as_secs_f32() / duration.as_secs_f32())
+}
+
+#[test]
+fn figures_loop_there_and_back_and_rest_without_frames() {
+    let cycle = TOTAL + REST;
+    assert_eq!(leg(TOTAL), (TOTAL, false));
+    assert_eq!(leg(cycle), (Duration::ZERO, true));
+    assert_eq!(leg(cycle * 2), (Duration::ZERO, false));
+    assert_eq!(frame_wait(HOLD), Duration::from_millis(16));
+    assert_eq!(frame_wait(TOTAL), REST + HOLD);
 }
