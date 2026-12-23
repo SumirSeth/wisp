@@ -2478,7 +2478,7 @@ impl State {
 
     /// Keeps the labelled buttons that just closed, to fade them out.
     fn keep_closed_buttons(&mut self, items: &[Item], buttons: &[presenter::Button]) {
-        let now = Instant::now();
+        let now = self.sample_motion();
         self.app_exits.retain(|exit| exit.motion.value(now).2);
         let shown = buttons.iter().enumerate().skip(self.scroll).take(self.capacity);
         for (index, old) in shown.filter_map(|(at, _)| Some((at, presenter::ButtonView::at(items, Some(buttons), at)?)))
@@ -2506,7 +2506,7 @@ impl State {
         {
             return;
         }
-        let now = Instant::now();
+        let now = self.sample_motion();
         let mut prior: HashMap<_, _> = old
             .iter()
             .enumerate()
@@ -2563,7 +2563,7 @@ impl State {
         if !self.animations_enabled || &old_positions == new_positions {
             return;
         }
-        let now = Instant::now();
+        let now = self.sample_motion();
         let mut prior: HashMap<_, _> = old_positions
             .into_iter()
             .map(|(key, position)| {
