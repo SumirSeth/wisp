@@ -6,15 +6,26 @@ User-facing changes in each release. Each release on GitHub lists these notes an
 
 ### New
 
-- Plugins can now show a compact, app-icon-sized card in the dock. The Media plugin's new **Layout** setting uses it for a single art slot: click to play or pause, or drag the cover sideways to skip tracks. The wheel no longer skips tracks, so scrolling over it still switches desktops.
-- Full-width plugin cards can be dragged sideways too. The card follows the pointer and fades, revealing a Previous/Next glyph or a chevron. Quick Notes uses it to browse your notes while one is shown in the dock.
-- Press and hold any dock item to lift it, then drag it to a new place in the dock. A quick sideways drag on a plugin card still swipes it instead.
+- Plugins add to the dock, the launcher and Now. **Settings → Plugins** lists them with pictures, installs them and keeps them up to date. All of them are off until you add them. (#226)
+  - **Media** shows what's playing. Click the cover to play or pause, and drag it sideways to skip tracks. (#71)
+  - **Quick Notes** saves a note from the launcher and shows it in the dock.
+  - **System Monitor** shows CPU and memory in the dock.
+  - **Focus Timer** counts down on the clock. It replaces the built-in timer.
+  - **Tray List** shows hidden tray icons as a list with their names. (#195)
+  - **Labelled Icons** gives each window its own button with its title. (#156)
+- Anyone can write a plugin. The [guide](https://github.com/SumirSeth/wisp-plugins/blob/main/BUILDING.md) starts from a working example.
+- Setup asks whether to show the dock and the launcher, or only the launcher. The same choice is under **Settings → General**. **Launcher only** also brings back the Windows taskbar. (#193)
+- Choose a search engine under **Settings → Launcher**: Google, Bing, DuckDuckGo, Brave, Kagi, Yandex, Baidu, or your own URL. (#193)
+- Press and hold any dock item to lift it, then drag it to a new place in the dock.
+- After a major update, Wisp shows what's new once.
 
 ### Changes
 
-- Animations across the dock and launcher now share one short, consistent set of timings and easing.
-- Once a dock tooltip or window list shows, moving along the dock swaps the next one in after a short pause and slides it into place, instead of flashing one per icon.
-- The focus timer is now the **Focus Timer** plugin. Install it from **Settings → Plugins**, then scroll over it in the dock to set a countdown.
+- The dock and the launcher stay readable at any transparency. They fit their glass to what is behind them, and a bright window nearby tints their edge. (#245)
+- Animations across the dock and the launcher share one set of timings, follow your screen's refresh rate and keep their speed when they turn around. (#243)
+- Moving along the dock slides one tooltip or window list into the next, instead of flashing one per icon. (#243)
+- The launcher's results scroll smoothly as one list, and the highlight glides between them.
+- When a track has no cover art, Now shows the icon of the app that plays it, including Yandex Music. (#242)
 
 ## 0.11.2 - 2026-12-23
 

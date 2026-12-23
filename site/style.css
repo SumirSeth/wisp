@@ -214,6 +214,8 @@ kbd {
   font-size: 19px;
   letter-spacing: -.04em;
 }
+img.glyph { background: none }
+.preview { width: calc(100% + 48px); max-width: none; height: auto; margin: -24px -24px 24px; border-radius: 18px 18px 0 0 }
 .card h3 { display: flex; align-items: center; gap: 6px; font-weight: 700; font-size: 19px; line-height: 1.2 }
 .check { width: 17px; height: 17px; color: #0f8a6a }
 .by { font-size: 14px; color: var(--ink-3) }

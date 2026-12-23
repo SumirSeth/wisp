@@ -31,6 +31,7 @@ Wisp is opinionated: the dock and the launcher are one window, the keyboard come
 
 - Grows into the launcher and the Now panel.
 - Hides until the pointer reaches its edge, hides only when a window overlaps it, or stays visible and keeps maximized windows clear of it. It sits on the bottom, left or right edge.
+- Stays readable over any wallpaper or window, at any transparency.
 - Drag apps and whole sections, such as the tray, the status icons and the clock, into any order.
 - Shows sound, battery, Wi-Fi and Bluetooth in one group, or as separate icons.
 - Scroll over sound to change the volume or elsewhere on the dock to switch virtual desktops.
@@ -55,7 +56,22 @@ Wisp is opinionated: the dock and the launcher are one window, the keyboard come
 - Light or dark theme, acrylic, mica or solid backdrop, your own colors, icon size and transparency.
 - Settings has search: press <kbd>/</kbd> to find a setting and change it in place.
 - Install Wisp for your account, or use it without installing.
-- Browse and manage plugins in Settings. Plugin authors can [supply a Settings icon](docs/plugin-icons.md).
+- Show the dock and the launcher, or only the launcher beside the Windows taskbar.
+
+### Plugins
+
+Add them from **Settings → Plugins**. Each one is off until you add it. Their programs run outside Wisp, so one that crashes doesn't take the dock with it.
+
+| Plugin | What it adds |
+| --- | --- |
+| Media | What's playing, with art and controls |
+| Quick Notes | Notes you type in the launcher and see in the dock |
+| System Monitor | CPU and memory, live in the dock |
+| Focus Timer | A countdown on the clock |
+| Tray List | Hidden tray icons as a list, with their names |
+| Labelled Icons | A button with its title for each window |
+
+To write your own, follow the [plugin guide](https://github.com/SumirSeth/wisp-plugins/blob/main/BUILDING.md).
 
 ## Install
 
@@ -148,6 +164,7 @@ With a new config, the dock stays visible until a window overlaps it. Move the p
 | <kbd>Win</kbd>+<kbd>1</kbd> to <kbd>Win</kbd>+<kbd>0</kbd> | Open or switch to the first ten apps. Add <kbd>Shift</kbd> for a new window. |
 | Drag an app sideways | Rearrange it; drop among pins to pin it, or among running apps to unpin it |
 | Drag the search button, a gap beside the apps, **⌄**, a status icon or the clock | Move that whole section |
+| Press and hold any item, then drag | Lift it and move it |
 | Click a tray icon | Use it as you would on the taskbar |
 | Click **⌄** | Show the hidden tray icons |
 | Right-click **⌄** | Show the taskbar, or open taskbar settings |
@@ -184,7 +201,7 @@ The standalone installer turns on **Start with Windows** for new users.
 | `position` | `"bottom"` | `"bottom"` grows the launcher from the dock; `"center"` opens it in the middle |
 | `show_recent` | `true` | Shows recent apps when the box is empty |
 | `clear_search` | `false` | Starts with an empty box after you open a result |
-| `search_url` | Google | Web search URL. `{query}` is replaced by your search. |
+| `search_url` | Google | Web search URL. `{query}` is replaced by your search. Settings lists common search engines. |
 | `[[bangs]]` | none | Your own bangs, in the format of [Kagi's list](https://github.com/kagisearch/bangs): `t` is the trigger, `ts` more triggers, `s` the site's name and `u` the URL with `{{{s}}}` for your search. They take priority over the 10,875 built-in bangs from Kagi's open list. Its site searches, such as `!4chan`, use `search_url`. |
 | `file_search` | `true` | Searches file names |
 | `file_search_everything` | `true` | Uses [Everything](https://www.voidtools.com/) when it's running, on every drive. Otherwise the Windows Search index. |
