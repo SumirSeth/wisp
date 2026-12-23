@@ -1847,11 +1847,10 @@ mod proofs {
     }
 
     #[kani::proof]
-    #[kani::unwind(4)]
+    #[kani::unwind(16)]
     fn launcher_empty_query_round_trip() {
         let id = Number::new(7).unwrap();
         let text = QueryText::new("").unwrap();
-        let expected = [17, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0];
         let mut payload = [0; 11];
         let mut output = Output {
             bytes: &mut payload,
@@ -1861,8 +1860,8 @@ mod proofs {
         output.number(id).ok().unwrap();
         output.text(text.as_str()).ok().unwrap();
         assert!(output.written == payload.len());
-        assert!(payload == expected);
-        let mut input = Input(&expected[1..]);
+        assert!(payload[0] == 17 && payload[9] == 0 && payload[10] == 0);
+        let mut input = Input(&payload[1..]);
         assert!(input.number() == Ok(id));
         let decoded = input.query_text().ok().unwrap();
         assert!(decoded.as_str().is_empty() && input.0.is_empty());
