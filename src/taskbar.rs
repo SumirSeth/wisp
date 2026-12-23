@@ -559,7 +559,7 @@ pub struct TaskbarHider {
     /// space, instead of reclaiming the taskbar's strip there.
     keep_edge: Option<Edge>,
     autohide: Option<AutohideDock>,
-    insets: HashMap<Rect, Edge>,
+    insets: HashMap<Rect, state::Inset>,
     _thread: PhantomData<Rc<()>>,
 }
 
@@ -781,12 +781,10 @@ impl TaskbarHider {
             clip(HWND(bar.hwnd as _));
         }
         // The dock's screen: the main one unless the user chose another.
-        let dock_bounds = match crate::dock::fixed_screen() {
-            Some(bounds) => Rect::from(bounds),
-            None => Rect::from(
-                monitor_info(unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) })?.rcMonitor,
-            ),
-        };
+        let main_bounds = Rect::from(
+            monitor_info(unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) })?.rcMonitor,
+        );
+        let dock_bounds = crate::dock::fixed_screen().map_or(main_bounds, Rect::from);
         let autohide_bounds = self
             .autohide
             .as_ref()
@@ -794,8 +792,8 @@ impl TaskbarHider {
             .map(Rect::from);
         for monitor in monitors()? {
             let mut target = monitor.work;
-            if let Some(&edge) = self.insets.get(&monitor.bounds) {
-                state::release_autohide_edge(monitor.bounds, &mut target, edge);
+            if let Some(inset) = self.insets.get(&monitor.bounds) {
+                state::release_autohide_edge(monitor.bounds, &mut target, inset.edge);
             }
             for bar in current.iter().filter(|bar| bar.monitor == monitor.bounds) {
                 let reclaimed = state::reclaimed_work(monitor.bounds, target, bar.rect);
@@ -819,20 +817,33 @@ impl TaskbarHider {
                     target = reclaimed;
                 }
             }
-            // Some apps can enter fullscreen composition when maximized over
-            // the whole monitor. Keep one pixel free at the dock's edge.
-            let inset = self
+            // On a second screen, some apps can enter fullscreen composition
+            // when maximized over all of it. Keep one pixel free at the
+            // dock's edge there.
+            let now = Instant::now();
+            let mut inset = self
                 .autohide
                 .as_ref()
-                .filter(|_| autohide_bounds.is_none_or(|bounds| bounds == monitor.bounds))
-                .map(|dock| dock.edge)
-                .filter(|&edge| state::reserve_autohide_edge(monitor.bounds, &mut target, edge));
+                .filter(|_| {
+                    monitor.bounds != main_bounds && autohide_bounds.is_none_or(|bounds| bounds == monitor.bounds)
+                })
+                .map(|dock| match self.insets.get(&monitor.bounds) {
+                    Some(&inset) if inset.edge == dock.edge => (inset, true),
+                    _ => (state::Inset::new(dock.edge, now), false),
+                });
+            if let Some((new, known)) = &mut inset
+                && (!*known || new.wanted(monitor.bounds, monitor.work, now))
+                && !state::reserve_autohide_edge(monitor.bounds, &mut target, new.edge)
+            {
+                // Something else already keeps this edge free.
+                inset = None;
+            }
             if target != monitor.work {
                 println!("reclaim work area {:?} -> {:?}", monitor.work, target);
                 set_work(target)?;
             }
-            if let Some(edge) = inset {
-                self.insets.insert(monitor.bounds, edge);
+            if let Some((inset, _)) = inset {
+                self.insets.insert(monitor.bounds, inset);
             } else {
                 self.insets.remove(&monitor.bounds);
             }

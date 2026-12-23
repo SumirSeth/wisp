@@ -4,6 +4,10 @@ User-facing changes in each release. Each release on GitHub lists these notes an
 
 ## Unreleased
 
+### Fixes
+
+- Moving the pointer and everything else on the PC no longer stutters while the dock auto-hides and the Windows taskbar is hidden. Wisp 0.11.2 and Windows kept changing the desktop size back and forth. The one-pixel gap for maximized apps is now only on second screens.
+
 ## 0.11.2 - 2026-12-23
 
 ### Changes
