@@ -269,9 +269,7 @@ impl State {
                 && !self.suspended
                 && unsafe { IsWindowVisible(self.hwnd) }.as_bool()
         }) else {
-            self.glide = None;
-            self.shown = None;
-            self.leaving.clear();
+            self.drop_glide();
             return;
         };
         if self.glide.as_ref().is_some_and(|glide| *glide.target() == layout) {
@@ -282,8 +280,7 @@ impl State {
         self.left_row = Some(row);
         self.glide = Glide::new(&from, layout, now);
         if self.glide.is_none() {
-            self.shown = None;
-            self.leaving.clear();
+            self.drop_glide();
             return;
         }
         self.show_glide(now);
@@ -335,6 +332,14 @@ impl State {
         }
     }
 
+    /// Forgets a glide and all it kept to draw: the dock is at rest.
+    fn drop_glide(&mut self) {
+        self.glide = None;
+        self.shown = None;
+        self.left_row = None;
+        self.leaving.clear();
+    }
+
     /// Samples the glide for this frame, measured from the window's start.
     fn show_glide(&mut self, now: Instant) {
         self.motion_sample = now;
@@ -350,8 +355,7 @@ impl State {
         self.card_fades.retain(|fade| !fade.level.done(now));
         let ended = self.glide.as_ref().is_some_and(|glide| glide.done(now));
         if ended {
-            self.glide = None;
-            self.leaving.clear();
+            self.drop_glide();
         }
         self.show_glide(now);
         self.move_window();
@@ -372,9 +376,9 @@ impl State {
     /// Ends any glide where it was heading.
     pub(super) fn finish_glide(&mut self) {
         self.card_fades.clear();
-        self.leaving.clear();
-        if self.glide.take().is_some() {
-            self.shown = None;
+        let gliding = self.glide.is_some();
+        self.drop_glide();
+        if gliding {
             self.move_window();
             self.paint_now();
         }
@@ -407,6 +411,7 @@ impl State {
         let now = self.sample_motion();
         for (id, view) in gone {
             let Some(new) = self.plugins.view(id) else {
+                self.card_changed.remove(&id);
                 self.card_fades.retain(|fade| fade.id != id);
                 self.leaving.retain(|leaving| leaving.slots.id != id);
                 self.leaving.push(Leaving {
