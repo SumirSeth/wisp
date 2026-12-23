@@ -51,8 +51,13 @@ pub(super) fn decode(bytes: &[u8]) -> Option<IconPixels> {
 }
 
 pub(super) fn decode_preview(bytes: &[u8]) -> Option<IconPixels> {
-    let size = png_size(bytes, PREVIEW_MAX_BYTES)?;
-    (size == PREVIEW_SIZE).then(|| decode_png(bytes, size, size)).flatten()
+    is_preview(bytes)
+        .then(|| decode_png(bytes, PREVIEW_SIZE, PREVIEW_SIZE))
+        .flatten()
+}
+
+pub(super) fn is_preview(bytes: &[u8]) -> bool {
+    png_size(bytes, PREVIEW_MAX_BYTES) == Some(PREVIEW_SIZE)
 }
 
 fn decode_png(bytes: &[u8], (width, height): (u32, u32), (out_w, out_h): (u32, u32)) -> Option<IconPixels> {

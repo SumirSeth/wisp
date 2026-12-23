@@ -532,6 +532,7 @@ pub(crate) struct InstalledPackage {
     pub version: Option<String>,
     pub launcher_keyword: Option<String>,
     pub icon: Option<Arc<crate::indexer::IconPixels>>,
+    pub preview: Option<super::store::IconSource>,
     pub status: Option<Status>,
 }
 
@@ -566,6 +567,7 @@ pub(crate) fn installed(data: &Path) -> BTreeMap<String, InstalledPackage> {
             version: None,
             launcher_keyword: None,
             icon: None,
+            preview: None,
             status: Some(Status::InvalidPackage),
         };
         if let Ok(package) = package {
@@ -579,6 +581,9 @@ pub(crate) fn installed(data: &Path) -> BTreeMap<String, InstalledPackage> {
                 .and_then(|path| icon::read(&path).ok())
                 .and_then(|bytes| icon::decode(&bytes))
                 .map(Arc::new);
+            row.preview = child(&folder, "preview.png", false)
+                .ok()
+                .and_then(|path| super::store::installed_preview(&path));
             if package.contribution.is_ok() {
                 row.settings = package.settings;
                 row.shortcuts = package.shortcuts;
@@ -674,6 +679,31 @@ mod tests {
         ] {
             assert!(read_icon(declaration).is_none(), "{declaration}");
         }
+    }
+
+    #[test]
+    fn installed_plugin_shows_its_own_picture() {
+        let data = tempfile::tempdir().unwrap();
+        let id = "media@wisp";
+        let folder = create_plugins_dir(data.path()).unwrap().join(id);
+        fs::create_dir(&folder).unwrap();
+        fs::write(
+            folder.join("plugin.toml"),
+            "id = 'media@wisp'\napi = '0.1'\nextension = 'tray-flyout'\npresentation = 'list'\n",
+        )
+        .unwrap();
+        let preview = || installed(data.path()).remove(id).unwrap().preview;
+        assert!(preview().is_none());
+
+        // An icon has the wrong shape for the picture.
+        let icon = include_bytes!("../../tests/fixtures/plugins/media-icon.png");
+        fs::write(folder.join("preview.png"), icon).unwrap();
+        assert!(preview().is_none());
+
+        let png = include_bytes!("../../tests/fixtures/plugins/store/media-preview.png");
+        fs::write(folder.join("preview.png"), png).unwrap();
+        let pixels = crate::plugins::store::fetch_preview(&preview().unwrap(), data.path()).unwrap();
+        assert_eq!((pixels.width, pixels.height), (840, 300));
     }
 
     fn contribution_from_text(text: &str, id: Id) -> Result<Contribution, String> {

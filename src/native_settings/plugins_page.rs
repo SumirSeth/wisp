@@ -1,6 +1,6 @@
 //! The installed list, store grid, and plugin details.
 use super::*;
-use crate::plugins::store::Channel;
+use crate::plugins::store::{Channel, IconSource};
 use controls::{EntryStyle, PluginEntry, PluginImage, PluginLink, rect, right_field};
 use plugin_store::{Action, Browse, Offer};
 
@@ -234,6 +234,12 @@ fn image(package: Option<&InstalledPackage>, offer: Option<Offer<'_>>) -> Option
         .and_then(|package| package.icon.clone())
         .map(PluginImage::Installed)
         .or_else(|| offer?.icon.cloned().map(PluginImage::Store))
+}
+
+fn picture(package: Option<&InstalledPackage>, offer: Option<Offer<'_>>) -> Option<IconSource> {
+    package
+        .and_then(|package| package.preview.clone())
+        .or_else(|| offer?.preview.cloned())
 }
 
 fn push_notice(status: &mut String, notice: &str) {
@@ -611,7 +617,7 @@ impl Settings {
                             status,
                             author: (offer.channel == Channel::Unofficial).then(|| offer.author.to_owned()),
                             state,
-                            picture: offer.preview.cloned(),
+                            picture: picture(package, Some(offer)),
                         },
                         trailing,
                     ));
@@ -724,7 +730,7 @@ impl Settings {
                 "plugin-picture",
                 name,
                 "",
-                Kind::PluginPicture(offer.and_then(|o| o.preview.cloned())),
+                Kind::PluginPicture(picture(package, offer)),
                 true,
             )
             .with_plugin_tile(id.as_str(), image(package, offer)),

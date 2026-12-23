@@ -79,7 +79,22 @@ pub(crate) fn fetch_icon(source: &IconSource, data: &Path) -> Option<crate::inde
 }
 
 pub(crate) fn fetch_preview(source: &IconSource, data: &Path) -> Option<crate::indexer::IconPixels> {
-    fetch_image_with(ImageKind::Preview, source, data, download::get)
+    fetch_image_with(ImageKind::Preview, source, data, |url, limit| {
+        if download::is_https_url(url) {
+            return download::get(url, limit);
+        }
+        icon::read_bounded(Path::new(url), limit).map_err(|error| error.to_string())
+    })
+}
+
+/// The picture inside an installed package. Its URL is a path, which the
+/// index can't hold: every URL there must be HTTPS.
+pub(super) fn installed_preview(path: &Path) -> Option<IconSource> {
+    let bytes = icon::read_bounded(path, icon::PREVIEW_MAX_BYTES).ok()?;
+    icon::is_preview(&bytes).then(|| IconSource {
+        url: path.to_string_lossy().into_owned(),
+        sha256: download::sha256(&bytes),
+    })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
