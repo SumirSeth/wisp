@@ -219,7 +219,7 @@ The standalone installer turns on **Start with Windows** for new users.
 | `dock_search_button` | `true` | Shows the search button at the start of the dock |
 | `window_list` | `"thumbnails"` | What hovering an app shows: `"thumbnails"` for previews, `"multiple"` for titles when it has several windows, `"always"` for titles, or `"off"` |
 | `dock_icon_size` | `32` | App icon size in the dock, 24–40 DIP |
-| `dock_order` | `["launcher", "apps", "tray", "status", "sound", "battery", "wifi", "bluetooth", "clock"]` | Sections from left to right |
+| `dock_order` | `["clock", "launcher", "apps", "tray", "status", "sound", "battery", "wifi", "bluetooth"]` | Sections from left to right |
 | `dock_status_group` | `["sound", "battery", "wifi", "bluetooth"]` | Items in the status group |
 | `dock_status_icons` | `[]` | Items with their own icon. Items in neither list are hidden. |
 | `dock_color` | `""` | The color of the dock and the launcher, as `"#RRGGBB"` or `"#RRGGBBAA"`. Empty uses the theme's colors. |

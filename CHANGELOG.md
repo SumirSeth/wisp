@@ -21,6 +21,7 @@ User-facing changes in each release. Each release on GitHub lists these notes an
 
 ### Changes
 
+- New users get the clock at the start of the dock. Your own order stays as it is.
 - The dock and the launcher stay readable at any transparency. They fit their glass to what is behind them, and a bright window nearby tints their edge. (#245)
 - Animations across the dock and the launcher share one set of timings, follow your screen's refresh rate and keep their speed when they turn around. (#243)
 - Moving along the dock slides one tooltip or window list into the next, instead of flashing one per icon. (#243)

@@ -213,6 +213,7 @@ impl Config {
         Self {
             dock_dodge_windows: false,
             transparency: 70,
+            dock_order: Self::parse("").expect("valid default config").dock_order,
             ..Self::default()
         }
     }
@@ -564,6 +565,7 @@ mod tests {
         assert_eq!(config, Config::default());
         assert!(config.dock && config.dock_autohide && config.dock_dodge_windows);
         assert_eq!(config.transparency, 75);
+        assert_eq!(config.dock_order[..2], ["clock", "launcher"]);
         assert!(config.check_for_updates);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), DEFAULT_CONFIG);
     }
@@ -592,6 +594,7 @@ mod tests {
             let (config, warning) = Config::read_at(&path).unwrap();
             assert!(warning.is_none());
             assert!(config.dock_autohide);
+            assert_eq!(config.dock_order.last().unwrap(), "clock");
             assert_eq!(
                 (config.dock_dodge_windows, config.transparency, config.check_for_updates),
                 (dodge, transparency, updates)
