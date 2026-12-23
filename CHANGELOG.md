@@ -26,6 +26,7 @@ User-facing changes in each release. Each release on GitHub lists these notes an
 - Animations across the dock and the launcher share one set of timings, follow your screen's refresh rate and keep their speed when they turn around. (#243)
 - Moving along the dock slides one tooltip or window list into the next, instead of flashing one per icon. (#243)
 - The launcher's results scroll smoothly as one list, and the highlight glides between them.
+- Wisp follows window moves only in the app in front and the ones beside the dock, once each, so moving the pointer wakes it less.
 - When a track has no cover art, Now shows the icon of the app that plays it, including Yandex Music. (#242)
 
 ### Fixes

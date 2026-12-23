@@ -32,6 +32,8 @@ mod menu;
 pub(crate) mod mock;
 #[path = "dock/motion.rs"]
 mod motion;
+#[path = "dock/moves.rs"]
+mod moves;
 #[path = "dock/pins.rs"]
 pub(crate) mod pins;
 #[path = "dock/poll.rs"]
@@ -238,7 +240,6 @@ const DESKTOP_PAUSE: Duration = Duration::from_millis(300);
 thread_local! {
     static EVENT_TARGET: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
     /// The hook on the foreground app's window moves, and that app's process.
-    static FOREGROUND_HOOK: Cell<(HWINEVENTHOOK, u32)> = const { Cell::new((HWINEVENTHOOK(std::ptr::null_mut()), 0)) };
     /// Whether the foreground window covered its screen at the last move.
     static FOREGROUND_FULLSCREEN: Cell<bool> = const { Cell::new(false) };
     /// The flyout while an icon's menu opened from it is shown. Window events
@@ -1477,22 +1478,6 @@ impl Dock {
             if hook.is_invalid() {
                 return Err(Error::from_thread());
             }
-            dock.hooks.push(hook);
-        }
-        // Any app's window moving past the dock, active or not, can leave a
-        // smear in its blur.
-        let hook = unsafe {
-            SetWinEventHook(
-                EVENT_OBJECT_LOCATIONCHANGE,
-                EVENT_OBJECT_LOCATIONCHANGE,
-                None,
-                Some(nearby_moved),
-                0,
-                0,
-                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
-            )
-        };
-        if !hook.is_invalid() {
             dock.hooks.push(hook);
         }
         dock.apply_theme(true, Backdrop::Acrylic, None);
@@ -5856,6 +5841,7 @@ unsafe extern "system" fn window_event(
             )
     };
     if sample {
+        moves::follow();
         schedule_strip();
     }
     EVENT_TARGET.with(|target| unsafe {
@@ -6040,19 +6026,16 @@ fn note_near_dock(bounds: GlassBounds) {
             let _ = EnumWindows(Some(each), LPARAM(&mut found as *mut _ as isize));
         }
     });
+    moves::follow();
 }
 
 /// How far around the dock a moving window can reach into its blur, in
 /// physical pixels.
 const BLUR_REACH: i32 = 48;
 
-/// A window moved. Only one near the dock, or one that just was, matters:
-/// the cursor and every other move return after a comparison or two.
-unsafe extern "system" fn nearby_moved(_: HWINEVENTHOOK, _: u32, hwnd: HWND, object: i32, child: i32, _: u32, _: u32) {
-    let _span = crate::util::perf::Span::new("nearby_moved");
-    if object != OBJID_WINDOW.0 || child != 0 || hwnd.is_invalid() {
-        return;
-    }
+/// A window moved. Only one near the dock, or one that just was, matters: it
+/// can leave a smear in the blur.
+fn nearby_moved(hwnd: HWND) {
     let Some(bounds) = GLASS_BOUNDS.get() else { return };
     let mut window = RECT::default();
     if unsafe { GetWindowRect(hwnd, &mut window) }.is_err() {

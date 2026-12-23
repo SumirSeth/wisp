@@ -138,8 +138,31 @@ pub(crate) fn fetch_image_with(
 
 /// Reads the index. Listings that fail validation are left out rather than
 /// failing the whole index.
-pub(crate) fn fetch() -> Result<Vec<Listing>, String> {
-    parse_index(&download::get(INDEX_URL, MAX_INDEX_BYTES)?)
+///
+/// Without a connection it reads the last index that loaded. Every download
+/// is checked against a hash, so an old index can't install a wrong file.
+pub(crate) fn fetch(data: &Path) -> Result<Vec<Listing>, String> {
+    fetch_with(data, || download::get(INDEX_URL, MAX_INDEX_BYTES))
+}
+
+fn fetch_with(data: &Path, get: impl Fn() -> Result<Vec<u8>, String>) -> Result<Vec<Listing>, String> {
+    let dir = data.join("plugin-store-cache");
+    let path = dir.join("index.toml");
+    let load = || get().and_then(|bytes| Ok((parse_index(&bytes)?, bytes)));
+    let (listings, bytes) = match load() {
+        Ok(live) => live,
+        Err(_) => match icon::read_bounded(&path, MAX_INDEX_BYTES).map(|bytes| parse_index(&bytes)) {
+            Ok(Ok(last)) => return Ok(last),
+            _ => load()?,
+        },
+    };
+    if fs::create_dir_all(&dir).is_ok()
+        && let Ok(mut entry) = tempfile::NamedTempFile::new_in(&dir)
+        && entry.write_all(&bytes).is_ok()
+    {
+        let _ = entry.persist(path);
+    }
+    Ok(listings)
 }
 
 #[derive(Deserialize)]

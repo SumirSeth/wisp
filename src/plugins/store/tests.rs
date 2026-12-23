@@ -739,6 +739,24 @@ fn uninstall_requires_the_exact_id_and_a_directory() {
 }
 
 #[test]
+fn the_last_index_stands_in_when_the_connection_drops() {
+    let data = tempfile::tempdir().unwrap();
+    let offline = || Err("offline".to_string());
+    assert!(fetch_with(data.path(), offline).is_err());
+    // One dropped connection is not the end of a first visit.
+    let calls = std::cell::Cell::new(0);
+    let live = || {
+        calls.set(calls.get() + 1);
+        match calls.get() {
+            1 => Err("dropped".to_string()),
+            _ => Ok(format!("schema = 1\n{}", entry(ID)).into_bytes()),
+        }
+    };
+    assert_eq!(ids(&fetch_with(data.path(), live).unwrap()), [ID]);
+    assert_eq!(ids(&fetch_with(data.path(), offline).unwrap()), [ID]);
+}
+
+#[test]
 fn a_later_listing_cannot_replace_an_id() {
     let later = entry(ID).replace("name = 'Media'", "name = 'Impostor'");
     let entries = parse(&format!("{}{later}", entry(ID)));
@@ -752,7 +770,8 @@ fn a_later_listing_cannot_replace_an_id() {
 #[test]
 #[ignore = "uses the network"]
 fn live_store_reads_the_index_and_installs_a_real_package() {
-    fetch().expect("the public index should load");
+    let cache = tempfile::tempdir().unwrap();
+    fetch(cache.path()).expect("the public index should load");
     let url = "https://raw.githubusercontent.com/SumirSeth/wisp-plugins/69f03f5/plugins/tray-list/plugin.toml";
     let index = format!(
         "schema = 1\n[[plugin]]\nid = 'tray-list@wisp'\nname = 'Tray List'\ndescription = 'List'\n\

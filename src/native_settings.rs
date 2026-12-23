@@ -1852,7 +1852,7 @@ mod tests {
             update_rx: None,
             visuals: visuals::Resources::default(),
         };
-        s.plugin_store.backend.fetch = plugin_store::fixture_index;
+        s.plugin_store.backend.fetch = |_| plugin_store::fixture_index();
         s.rebuild();
         s
     }
@@ -2333,7 +2333,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut s = fixture(dir.path().join("config.toml"));
         s.store.set("theme", "dark".into()).unwrap();
-        s.plugin_store.backend.fetch = || {
+        s.plugin_store.backend.fetch = |_| {
             let offer = |id, name, channel| plugin_store::Offer {
                 id: PluginId::parse(id).unwrap(),
                 name,
@@ -2387,10 +2387,70 @@ mod tests {
         assert_eq!(s.page, ABOUT);
     }
 
+    #[test]
+    fn a_picture_that_fails_to_load_is_tried_again() {
+        use crate::plugins::store::{Channel, IconSource};
+        use std::time::{Duration, Instant};
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = fixture(dir.path().join("config.toml"));
+        s.plugin_store.backend.fetch = |_| {
+            let offer = |id, name, hash| plugin_store::Offer {
+                id: PluginId::parse(id).unwrap(),
+                name,
+                description: "",
+                author: "Wisp",
+                version: "0.1.0",
+                channel: Channel::Official,
+                compatible: true,
+                homepage: None,
+                icon: None,
+                preview: Some(Box::leak(Box::new(IconSource {
+                    url: name.into(),
+                    sha256: [hash; 32],
+                }))),
+            };
+            Ok(plugin_store::Index::Fixture(vec![
+                offer("focus-timer@wisp", "Focus Timer", 1),
+                offer("media@wisp", "Media", 2),
+            ]))
+        };
+        // Media loads the third time, Focus Timer never does.
+        s.plugin_store.backend.preview = |source, data| {
+            let log = data.join("tries");
+            let mut tries = std::fs::read_to_string(&log).unwrap_or_default();
+            tries.push_str(&source.url[..1]);
+            std::fs::write(log, &tries).unwrap();
+            (tries.matches('M').count() == 3 && source.url == "Media").then(|| crate::indexer::IconPixels {
+                width: 1,
+                height: 1,
+                bgra: vec![0; 4],
+            })
+        };
+        s.show_page(PLUGINS);
+        wait_for_plugins(&mut s);
+        activate(&mut s, "plugins-discover", 1);
+        let end = Instant::now() + Duration::from_secs(5);
+        let tries = || std::fs::read_to_string(dir.path().join("tries")).unwrap_or_default();
+        while tries().len() < 7 && Instant::now() < end {
+            s.fetch_visible_plugin_art();
+            std::thread::sleep(Duration::from_millis(5));
+            s.plugin_store_done();
+        }
+        for _ in 0..20 {
+            s.plugin_store_done();
+            s.fetch_visible_plugin_art();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // They take turns, and one that never loads is given up.
+        assert_eq!(tries(), "FMFMFMF");
+        assert!(s.plugin_store.pictures.contains_key(&[2; 32]));
+        assert!(!s.plugin_store.pictures.contains_key(&[1; 32]));
+    }
+
     fn plugin_fixture(path: PathBuf) -> Settings {
         let mut s = fixture(path);
         s.plugin_store.backend = plugin_store::Backend {
-            fetch: plugin_store::fixture_index,
+            fetch: |_| plugin_store::fixture_index(),
             install: |id, _, data| {
                 if id.as_str() == "weather@northwind" {
                     return Err("Download failed.".into());
@@ -2847,11 +2907,11 @@ show = true
     fn failed_browse_load_retries_and_fetches_again_on_the_next_visit() {
         let dir = tempfile::tempdir().unwrap();
         let mut s = plugin_fixture(dir.path().join("config.toml"));
-        s.plugin_store.backend.fetch = || Err("Offline".into());
+        s.plugin_store.backend.fetch = |_| Err("Offline".into());
         s.show_page(PLUGINS);
         wait_for_plugins(&mut s);
         assert!(plugin_control(&s, "store-retry").focusable());
-        s.plugin_store.backend.fetch = plugin_store::fixture_index;
+        s.plugin_store.backend.fetch = |_| plugin_store::fixture_index();
         s.rebuild();
         assert!(matches!(s.plugin_store.browse, plugin_store::Browse::Failed));
         activate(&mut s, "store-retry", 1);

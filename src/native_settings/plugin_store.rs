@@ -16,6 +16,9 @@ use std::{
 pub(super) const STORE_DONE: u32 = WM_APP + 32;
 pub(super) const CONFIRM_TIMER: usize = 44;
 const CONFIRM_FOR: Duration = Duration::from_secs(10);
+/// A dropped connection is common enough to try a picture again.
+const ART_TRIES: u32 = 4;
+const ART_RETRY_AFTER: Duration = Duration::from_millis(if cfg!(test) { 1 } else { 1500 });
 static PACKAGE_EDIT: Mutex<()> = Mutex::new(());
 
 #[derive(Clone, Copy)]
@@ -98,7 +101,7 @@ impl Index {
 type EditPackage = fn(PluginId, Option<Listing>, &Path) -> Result<(), String>;
 
 pub(super) struct Backend {
-    pub fetch: fn() -> Result<Index, String>,
+    pub fetch: fn(&Path) -> Result<Index, String>,
     pub icon: fn(&IconSource, &Path) -> Option<IconPixels>,
     pub preview: fn(&IconSource, &Path) -> Option<IconPixels>,
     pub install: EditPackage,
@@ -110,7 +113,7 @@ pub(super) struct Backend {
 impl Default for Backend {
     fn default() -> Self {
         Self {
-            fetch: || store::fetch().map(Index::Live),
+            fetch: |data| store::fetch(data).map(Index::Live),
             icon: store::fetch_icon,
             preview: store::fetch_preview,
             install: |_, listing, data| store::install(&listing.ok_or("Plugin listing unavailable.")?, data),
@@ -168,7 +171,8 @@ pub(super) struct PluginStore {
     pub checking_updates: bool,
     pub icons: BTreeMap<[u8; 32], Arc<IconPixels>>,
     pub pictures: BTreeMap<[u8; 32], Arc<IconPixels>>,
-    failed_art: BTreeSet<(ImageKind, IconSource)>,
+    /// How often each picture failed to load.
+    failed_art: BTreeMap<(ImageKind, IconSource), u32>,
     fetching_art: bool,
     update_generation: u64,
     update_queue: VecDeque<PluginId>,
@@ -194,7 +198,7 @@ impl PluginStore {
             checking_updates: false,
             icons: BTreeMap::new(),
             pictures: BTreeMap::new(),
-            failed_art: BTreeSet::new(),
+            failed_art: BTreeMap::new(),
             fetching_art: false,
             update_generation: 0,
             update_queue: VecDeque::new(),
@@ -259,29 +263,40 @@ impl Settings {
         if state.fetching_art {
             return;
         }
-        let missing = |kind, source: &IconSource, cache: &BTreeMap<_, _>| {
-            !cache.contains_key(&source.sha256) && !state.failed_art.contains(&(kind, source.clone()))
-        };
-        let icon = self.controls.iter().filter(visible).find_map(|row| {
-            let Some(PluginImage::Store(source)) = row.plugin_tile.as_ref().and_then(|tile| tile.image.as_ref()) else {
-                return None;
-            };
-            missing(ImageKind::Icon, source, &state.icons).then_some(source)
+        let icons = self.controls.iter().filter(visible).filter_map(|row| {
+            match row.plugin_tile.as_ref().and_then(|tile| tile.image.as_ref()) {
+                Some(PluginImage::Store(source)) => Some((ImageKind::Icon, source, state.backend.icon)),
+                _ => None,
+            }
         });
-        let job = icon
-            .map(|source| (ImageKind::Icon, source, state.backend.icon))
-            .or_else(|| {
-                pictures
-                    .into_iter()
-                    .find(|source| missing(ImageKind::Preview, source, &state.pictures))
-                    .map(|source| (ImageKind::Preview, source, state.backend.preview))
-            });
-        let Some((kind, source, fetch)) = job else { return };
+        let pictures = pictures
+            .into_iter()
+            .map(|source| (ImageKind::Preview, source, state.backend.preview));
+        // One that failed waits behind the ones not tried yet.
+        let job = icons
+            .chain(pictures)
+            .filter(|(kind, source, _)| {
+                let loaded = match kind {
+                    ImageKind::Icon => &state.icons,
+                    ImageKind::Preview => &state.pictures,
+                };
+                !loaded.contains_key(&source.sha256)
+            })
+            .map(|(kind, source, fetch)| {
+                let failed = state.failed_art.get(&(kind, source.clone())).copied().unwrap_or(0);
+                (failed, kind, source, fetch)
+            })
+            .filter(|(failed, ..)| *failed < ART_TRIES)
+            .min_by_key(|(failed, ..)| *failed);
+        let Some((failed, kind, source, fetch)) = job else {
+            return;
+        };
         let source = source.clone();
         let generation = state.fetch_generation;
         let data = self.store.path.parent().unwrap_or_else(|| Path::new(".")).to_owned();
         state.fetching_art = true;
         state.work(self.hwnd, move || {
+            std::thread::sleep(ART_RETRY_AFTER * failed);
             let pixels = std::panic::catch_unwind(|| fetch(&source, &data)).ok().flatten();
             Event::ArtFetched(generation, kind, source, pixels)
         });
@@ -316,6 +331,7 @@ impl Settings {
     }
 
     pub(super) fn fetch_plugins(&mut self) {
+        let data = self.plugins_data().to_owned();
         let state = &mut self.plugin_store;
         state.fetch_generation += 1;
         let generation = state.fetch_generation;
@@ -328,7 +344,8 @@ impl Settings {
         state.update_generation += 1;
         state.checking_updates = false;
         state.work(self.hwnd, move || {
-            let result = std::panic::catch_unwind(fetch).unwrap_or_else(|_| Err("Couldn't load plugins.".into()));
+            let result =
+                std::panic::catch_unwind(|| fetch(&data)).unwrap_or_else(|_| Err("Couldn't load plugins.".into()));
             Event::Fetched(generation, result)
         });
     }
@@ -389,7 +406,7 @@ impl Settings {
                             };
                             cache.insert(source.sha256, Arc::new(pixels));
                         } else {
-                            self.plugin_store.failed_art.insert((kind, source));
+                            *self.plugin_store.failed_art.entry((kind, source)).or_default() += 1;
                         }
                     }
                     icon_changed = true;
@@ -722,10 +739,10 @@ fn preview_backend() -> Backend {
             ..Backend::default()
         };
         backend.fetch = match preset.as_str() {
-            "icons" => || catalog_fixture(false),
-            "ready" | "updates" | "update" | "whats-new" | "whats-new-failed" => || catalog_fixture(true),
-            "failed" => || Err("Couldn't load plugins.".into()),
-            "loading" => || {
+            "icons" => |_| catalog_fixture(false),
+            "ready" | "updates" | "update" | "whats-new" | "whats-new-failed" => |_| catalog_fixture(true),
+            "failed" => |_| Err("Couldn't load plugins.".into()),
+            "loading" => |_| {
                 std::thread::sleep(Duration::from_secs(8));
                 catalog_fixture(true)
             },
