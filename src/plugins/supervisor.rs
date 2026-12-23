@@ -544,7 +544,8 @@ fn run(
             .spawn(move || {
                 #[cfg(test)]
                 let _thread = windows_tests::PluginThread::start();
-                let mut budget = FrameBudget::new(64.0, 64.0);
+                // Room for a full launcher answer to every query while a key repeats.
+                let mut budget = FrameBudget::new(64.0, 256.0);
                 let error = loop {
                     match super::read_message(&mut pipe, || budget.charge("too many plugin frames")) {
                         Ok(message) => match events.try_send(Event::Received(epoch, message)) {

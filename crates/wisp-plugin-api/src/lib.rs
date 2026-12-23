@@ -678,7 +678,7 @@ pub enum MenuItem {
         label: Text<MAX_LABEL>,
         /// The icon shown for the row or control.
         icon: Option<Icon>,
-        /// Returns the row's configured action, if any.
+        /// The action sent when the user picks the entry.
         action: Action,
         /// Whether this row displays a check mark.
         checked: bool,
