@@ -928,7 +928,7 @@ impl Settings {
     pub(super) fn hit(&self, lp: LPARAM) -> Option<usize> {
         let (x, y) = self.pointer(lp);
         self.controls.iter().enumerate().rposition(|(i, c)| {
-            let yy = y + if i >= SIDEBAR_COUNT { self.scroll } else { 0. };
+            let yy = y + if i >= SIDEBAR_COUNT { self.moves.scroll() } else { 0. };
             c.focusable() && (i < SIDEBAR_COUNT || y >= self.content_top()) && controls::contains(c.rect, x, yy)
         })
     }

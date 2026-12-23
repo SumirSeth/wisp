@@ -28,7 +28,9 @@ pub(super) struct Scene<'a> {
     pub plugin_pictures: &'a BTreeMap<[u8; 32], Arc<IconPixels>>,
     pub plugin_updates: usize,
     pub content_top: f32,
+    /// Where the page shows now, on its way to where it was scrolled.
     pub scroll: f32,
+    pub moves: &'a moves::Moves,
     pub extent: f32,
     pub editor: &'a Editor,
     pub filter: &'a Editor,
@@ -283,6 +285,16 @@ impl Resources {
     }
 }
 
+fn between(from: &D2D1_COLOR_F, to: &D2D1_COLOR_F, level: f32) -> D2D1_COLOR_F {
+    let mix = |from: f32, to: f32| from + (to - from) * level;
+    D2D1_COLOR_F {
+        r: mix(from.r, to.r),
+        g: mix(from.g, to.g),
+        b: mix(from.b, to.b),
+        a: mix(from.a, to.a),
+    }
+}
+
 fn text_width(dw: &IDWriteFactory, format: &IDWriteTextFormat, text: &str, width: f32, height: f32) -> Result<f32> {
     let units: Vec<_> = text.encode_utf16().collect();
     unsafe {
@@ -468,12 +480,17 @@ impl Canvas<'_> {
             None if !self.query.is_empty() => "find.".into(),
             None => format!("{title}."),
         };
+        let arrival = scene.moves.arrival();
         if scene.content_top == HEADER {
+            let ink = D2D1_COLOR_F {
+                a: p.text.a * arrival,
+                ..p.text
+            };
             self.draw_text(
                 &heading,
                 rect(main, 30., width - inset, 118.),
                 &self.fm.title,
-                &p.text,
+                &ink,
                 None,
                 -2.9,
             );
@@ -544,8 +561,29 @@ impl Canvas<'_> {
                 D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
             );
         }
+        // A new page fades in.
+        let arriving = arrival < 1.;
+        if arriving {
+            unsafe {
+                t.rt.PushLayer(
+                    &D2D1_LAYER_PARAMETERS {
+                        contentBounds: bounds,
+                        geometricMask: std::mem::ManuallyDrop::new(None),
+                        maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                        maskTransform: Matrix3x2::identity(),
+                        opacity: arrival,
+                        opacityBrush: std::mem::ManuallyDrop::new(None),
+                        layerOptions: D2D1_LAYER_OPTIONS_NONE,
+                    },
+                    None,
+                );
+            }
+        }
         let result = self.rows(scene);
         unsafe {
+            if arriving {
+                t.rt.PopLayer();
+            }
             t.rt.PopAxisAlignedClip();
         }
         result?;
@@ -672,7 +710,7 @@ impl Canvas<'_> {
                             let y = controls::label_top(c, r) + if c.hint.is_empty() { -2. } else { 8. };
                             self.plugin_icon(r.left, y, c.icon_size(), tile, pixels);
                         }
-                        self.row(c, r, badge, focus.then_some(editor), active)?;
+                        self.row(c, r, badge, focus.then_some(editor), active, scene.moves)?;
                     }
                 }
                 if let Some(badge) = badge {
@@ -949,6 +987,7 @@ impl Canvas<'_> {
         official: Option<D2D_RECT_F>,
         editor: Option<&Editor>,
         active: bool,
+        moves: &moves::Moves,
     ) -> Result<()> {
         let p = &self.palette;
         let fg = if c.enabled { &p.text } else { &p.placeholder };
@@ -1017,18 +1056,16 @@ impl Canvas<'_> {
                 let track = controls::right_field(&r, 34., 20.);
                 content_left = content_left.min(track.left);
                 let accent = if c.enabled { &p.accent } else { fg };
-                let fill = if *on { accent } else { &p.divider };
-                self.fill(track, 10., fill);
-                let x = if *on { track.right - 10. } else { track.left + 10. };
+                let level = moves.switch(&c.id, *on);
+                self.fill(track, 10., &between(&p.divider, accent, level));
+                let x = track.left + 10. + (track.right - track.left - 20.) * level;
                 self.disc(x, mid + 1., 8.3, &color(0, 0.23));
-                let knob = if self.dark && *on {
-                    &p.background
-                } else if self.dark {
-                    &p.subtext
+                let knob = if self.dark {
+                    between(&p.subtext, &p.background, level)
                 } else {
-                    &color(0xFFFFFF, 1.)
+                    color(0xFFFFFF, 1.)
                 };
-                self.disc(x, mid, 8., knob);
+                self.disc(x, mid, 8., &knob);
             }
             Kind::Select { choices, selected } => {
                 let field = controls::choice_field(c, &r, choices);

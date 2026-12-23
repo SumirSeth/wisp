@@ -1,6 +1,8 @@
 //! Native Settings. Update workers post completions without borrowing UI state.
 #[path = "native_settings/controls.rs"]
 mod controls;
+#[path = "native_settings/moves.rs"]
+mod moves;
 #[path = "native_settings/pages.rs"]
 mod pages;
 #[path = "native_settings/plugin_store.rs"]
@@ -175,6 +177,7 @@ struct Settings {
     update_notice: crate::update_notice::State,
     update_rx: Option<std::sync::mpsc::Receiver<UpdateEvent>>,
     visuals: visuals::Resources,
+    moves: moves::Moves,
 }
 /// A registered chord is delivered to the launcher even while Settings records.
 pub fn record_hotkey(lp: LPARAM) -> bool {
@@ -349,6 +352,7 @@ fn open_path(
             update_notice: Default::default(),
             update_rx: None,
             visuals: visuals::Resources::default(),
+            moves: moves::Moves::default(),
         };
         state.renderer.set_dpi(state.dpi());
         if !preview {
@@ -1465,6 +1469,7 @@ impl Settings {
             self.rebuild();
         }
         self.fetch_visible_plugin_art();
+        self.update_moves();
         let mut renderer_state = std::mem::take(&mut self.visuals);
         // The renderer owns BeginDraw/EndDraw and recreates a lost target.
         // Drawing needs the rest of Settings as read-only state.
@@ -1496,7 +1501,8 @@ impl Settings {
             plugin_pictures: &self.plugin_store.pictures,
             plugin_updates: self.plugin_store.updates.len(),
             content_top: self.content_top(),
-            scroll: self.scroll,
+            scroll: self.moves.scroll(),
+            moves: &self.moves,
             extent: self.extent,
             editor: &self.editor,
             filter: &self.filter,
@@ -1585,6 +1591,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
                 unsafe {
                     let _ = EndPaint(hwnd, &ps);
+                    if s.moves.active() {
+                        // Input comes before the next frame, and a refresh passes between two.
+                        if windows::Win32::Graphics::Dwm::DwmFlush().is_err() {
+                            std::thread::sleep(std::time::Duration::from_millis(16));
+                        }
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    }
                 }
                 return true;
             }
@@ -1851,6 +1864,7 @@ mod tests {
             update_notice: Default::default(),
             update_rx: None,
             visuals: visuals::Resources::default(),
+            moves: moves::Moves::default(),
         };
         s.plugin_store.backend.fetch = |_| plugin_store::fixture_index();
         s.rebuild();

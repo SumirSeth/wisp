@@ -288,6 +288,25 @@ impl Settings {
         self.plugins_page.tab = Some(self.plugin_tab());
     }
 
+    /// Takes in what changed since the last paint, to ease it.
+    pub(super) fn update_moves(&mut self) {
+        let place = moves::Place {
+            page: self.page,
+            detail: self.plugins_page.detail.as_ref().map(|detail| detail.id),
+            tab: self.plugin_tab() as usize,
+            welcome: self.welcome,
+            tour: self.tour.is_some(),
+            finding: !self.filter.text().trim().is_empty(),
+        };
+        let switches = self.controls.iter().filter_map(|c| match c.kind {
+            Kind::Toggle(on) => Some((c.id.as_str(), on)),
+            _ => None,
+        });
+        let animate = !crate::motion::reduced();
+        self.moves
+            .update(crate::frame::shown_at(), place, self.scroll, switches, animate);
+    }
+
     pub(super) fn is_plugin_detail(&self) -> bool {
         self.plugins_page.detail.is_some() && self.page == PLUGINS && self.filter.text().trim().is_empty()
     }
