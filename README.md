@@ -91,7 +91,7 @@ Add them from **Settings → Plugins**. Each one is off until you add it. Their 
 | Tray List | Hidden tray icons as a list, with their names |
 | Labelled Icons | A button with its title for each window |
 
-To write your own, follow the [plugin guide](https://github.com/SumirSeth/wisp-plugins/blob/main/BUILDING.md).
+To write your own, follow the [plugin guide](https://github.com/SumirSeth/wisp-plugins/blob/main/BUILDING.md), then [submit it](https://github.com/SumirSeth/wisp-plugins/blob/main/CONTRIBUTING.md).
 
 ## Install
 

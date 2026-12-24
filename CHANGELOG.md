@@ -13,7 +13,7 @@ User-facing changes in each release. Each release on GitHub lists these notes an
   - **Focus Timer** counts down on the clock. It replaces the built-in timer.
   - **Tray List** shows hidden tray icons as a list with their names. (#195, suggested by @wdhairyaa)
   - **Labelled Icons** gives each window its own button with its title. (#156, suggested by @the-phuctran)
-- Anyone can write a plugin. The [guide](https://github.com/SumirSeth/wisp-plugins/blob/main/BUILDING.md) starts from a working example. (#226)
+- Anyone can write a plugin and submit it to [wisp-plugins](https://github.com/SumirSeth/wisp-plugins/blob/main/CONTRIBUTING.md), which lists it in Wisp for everyone. The [guide](https://github.com/SumirSeth/wisp-plugins/blob/main/BUILDING.md) starts from a working example. (#226)
 - Setup asks whether to show the dock and the launcher, or only the launcher. The same choice is under **Settings → General**. **Launcher only** also brings back the Windows taskbar. (#193, suggested by @IORT-DOIT)
 - Choose a search engine under **Settings → Launcher**: Google, Bing, DuckDuckGo, Brave, Kagi, Yandex, Baidu, or your own URL. (#193, suggested by @IORT-DOIT)
 - Press and hold any dock item to lift it, then drag it to a new place in the dock. (#226)
