@@ -37,66 +37,121 @@ pub fn reclaimed_work(monitor: Rect, work: Rect, bar: Rect) -> Rect {
     target
 }
 
-/// Keeps maximized windows one pixel inside the dock's edge.
-pub fn reserve_autohide_edge(monitor: Rect, work: &mut Rect, edge: Edge) -> bool {
-    let (side, outer, inner) = autohide_edge(monitor, work, edge);
-    if *side != outer {
-        return false;
-    }
-    *side = inner;
-    true
-}
-
-/// The pixel kept free at the dock's edge of one screen.
-///
-/// Explorer can put the full work area back right after we change it, and
-/// every change reaches all open windows. Answering each time would never end
-/// and slows the whole desktop down, so the pixel is given up instead.
-#[derive(Clone, Copy, Debug)]
-pub struct Inset {
-    pub edge: Edge,
-    set: Instant,
-    undone: u8,
-}
-
-impl Inset {
-    /// An inset undone sooner than this was undone in answer to it.
-    const SOON: Duration = Duration::from_secs(5);
-    const MOST: u8 = 2;
-
-    pub fn new(edge: Edge, now: Instant) -> Self {
-        Self {
-            edge,
-            set: now,
-            undone: 0,
-        }
-    }
-
-    /// Whether to keep the pixel free, given the screen's current work area.
-    pub fn wanted(&mut self, monitor: Rect, mut work: Rect, now: Instant) -> bool {
-        let (side, outer, _) = autohide_edge(monitor, &mut work, self.edge);
-        if self.undone < Self::MOST && *side == outer {
-            let soon = now.saturating_duration_since(self.set) < Self::SOON;
-            self.undone = if soon { self.undone + 1 } else { 0 };
-            self.set = now;
-        }
-        self.undone < Self::MOST
-    }
-}
-
-/// Gives back the pixel if the work area still has our inset.
-pub fn release_autohide_edge(monitor: Rect, work: &mut Rect, edge: Edge) {
-    let (side, outer, inner) = autohide_edge(monitor, work, edge);
-    if *side == inner {
-        *side = outer;
-    }
-}
-
-fn autohide_edge(monitor: Rect, work: &mut Rect, edge: Edge) -> (&mut i32, i32, i32) {
+/// Whether a work area leaves `edge` of its screen free, by a pixel or more.
+pub fn edge_is_free(monitor: Rect, work: Rect, edge: Edge) -> bool {
     match edge {
-        Edge::Bottom => (&mut work.bottom, monitor.bottom, monitor.bottom - 1),
-        Edge::Left => (&mut work.left, monitor.left, monitor.left + 1),
-        Edge::Right => (&mut work.right, monitor.right, monitor.right - 1),
+        Edge::Bottom => work.bottom < monitor.bottom,
+        Edge::Left => work.left > monitor.left,
+        Edge::Right => work.right < monitor.right,
+    }
+}
+
+/// The outermost pixel along `edge` of a screen.
+pub fn edge_pixel(monitor: Rect, edge: Edge) -> Rect {
+    match edge {
+        Edge::Bottom => Rect {
+            top: monitor.bottom - 1,
+            ..monitor
+        },
+        Edge::Left => Rect {
+            right: monitor.left + 1,
+            ..monitor
+        },
+        Edge::Right => Rect {
+            left: monitor.right - 1,
+            ..monitor
+        },
+    }
+}
+
+/// Reclaiming the hidden taskbar's strip must not take the pixel an app bar
+/// keeps on the same edge. Where the pixel is lost already, this leaves the
+/// work area alone: [`Retry`] decides when to claim it again.
+pub fn keep_edge_pixel(monitor: Rect, before: Rect, target: &mut Rect, edge: Edge) {
+    if !edge_is_free(monitor, before, edge) {
+        return;
+    }
+    let pixel = edge_pixel(monitor, edge);
+    match edge {
+        Edge::Bottom => target.bottom = target.bottom.min(pixel.top),
+        Edge::Left => target.left = target.left.max(pixel.right),
+        Edge::Right => target.right = target.right.min(pixel.left),
+    }
+}
+
+/// When to claim a lost pixel again.
+///
+/// Every claim changes the work area, which reaches all open windows.
+/// Answering each loss at once would never end where something keeps undoing
+/// it, and slows the whole desktop down. So the wait doubles with each quick
+/// loss, but the pixel is never given up for good.
+#[derive(Clone, Copy, Debug)]
+pub struct Retry {
+    claimed: Instant,
+    wait: Duration,
+}
+
+impl Retry {
+    const FIRST: Duration = Duration::from_secs(2);
+    const MOST: Duration = Duration::from_secs(600);
+
+    pub fn new(now: Instant) -> Self {
+        Self {
+            claimed: now,
+            wait: Self::FIRST,
+        }
+    }
+
+    /// The pixel is gone. `None` to claim it now, otherwise how long to wait.
+    pub fn lost(&mut self, now: Instant) -> Option<Duration> {
+        let held = now.saturating_duration_since(self.claimed);
+        if held < self.wait {
+            return Some(self.wait - held);
+        }
+        self.wait = if held > self.wait * 2 {
+            Self::FIRST
+        } else {
+            (self.wait * 2).min(Self::MOST)
+        };
+        self.claimed = now;
+        None
+    }
+}
+
+/// Limits how often a screen's work area is set directly, for the same reason
+/// as [`Retry`]. A few changes in a row are normal, such as while Explorer
+/// starts or a screen is added; after those, each has to wait.
+#[derive(Clone, Copy, Debug)]
+pub struct Writes {
+    last: Instant,
+    quick: u32,
+    retry: Retry,
+}
+
+impl Writes {
+    const QUICK: u32 = 4;
+
+    pub fn new(now: Instant) -> Self {
+        Self {
+            last: now,
+            quick: 0,
+            retry: Retry::new(now),
+        }
+    }
+
+    /// `None` to write now, otherwise how long to wait.
+    pub fn next(&mut self, now: Instant) -> Option<Duration> {
+        if now.saturating_duration_since(self.last) > self.retry.wait * 2 {
+            *self = Self::new(now);
+        }
+        if self.quick < Self::QUICK {
+            self.quick += 1;
+            self.retry.claimed = now;
+        } else if let Some(wait) = self.retry.lost(now) {
+            return Some(wait);
+        }
+        self.last = now;
+        None
     }
 }
 
@@ -213,71 +268,110 @@ mod tests {
     }
 
     #[test]
-    fn autohide_insets_only_the_dock_edge_and_gives_it_back() {
+    fn the_pixel_is_the_outermost_one_on_the_docks_edge() {
         let monitor = Rect {
             left: -1920,
             top: -1080,
             right: 0,
             bottom: 0,
         };
-        let work = Rect { top: -1040, ..monitor };
-        for (edge, expected) in [
-            (Edge::Bottom, Rect { bottom: -1, ..work }),
-            (Edge::Left, Rect { left: -1919, ..work }),
-            (Edge::Right, Rect { right: -1, ..work }),
+        for (edge, pixel, work) in [
+            (
+                Edge::Bottom,
+                Rect { top: -1, ..monitor },
+                Rect { bottom: -1, ..monitor },
+            ),
+            (
+                Edge::Left,
+                Rect {
+                    right: -1919,
+                    ..monitor
+                },
+                Rect { left: -1919, ..monitor },
+            ),
+            (Edge::Right, Rect { left: -1, ..monitor }, Rect { right: -1, ..monitor }),
         ] {
-            let mut target = work;
-            assert!(reserve_autohide_edge(monitor, &mut target, edge));
-            assert_eq!(target, expected);
-            assert!(!reserve_autohide_edge(monitor, &mut target, edge));
-            release_autohide_edge(monitor, &mut target, edge);
-            assert_eq!(target, work);
+            assert_eq!(edge_pixel(monitor, edge), pixel);
+            assert!(!edge_is_free(monitor, monitor, edge));
+            assert!(edge_is_free(monitor, work, edge));
         }
     }
 
     #[test]
-    fn an_inset_explorer_keeps_undoing_is_given_up() {
+    fn reclaiming_the_taskbars_strip_leaves_the_pixel() {
         let monitor = Rect {
-            right: 1920,
+            left: 1920,
+            right: 3840,
             bottom: 1080,
             ..Rect::default()
         };
-        let mut kept = monitor;
-        assert!(reserve_autohide_edge(monitor, &mut kept, Edge::Bottom));
-        let start = Instant::now();
-        let mut inset = Inset::new(Edge::Bottom, start);
-        // While the pixel stays free, nothing counts against it.
-        for seconds in 0..10 {
-            assert!(inset.wanted(monitor, kept, start + Duration::from_secs(seconds)));
-        }
-        // Undone once in a while, such as after a display change: set it again.
-        for hours in 1..10 {
-            assert!(inset.wanted(monitor, monitor, start + Duration::from_secs(hours * 3600)));
-        }
-        // Undone at once every time: a couple of tries, then never again.
-        let fight = start + Duration::from_secs(100 * 3600);
-        let mut inset = Inset::new(Edge::Bottom, fight);
-        let tries = (1..1000u32)
-            .filter(|&n| inset.wanted(monitor, monitor, fight + Duration::from_secs(1) * n))
-            .count();
-        assert_eq!(tries, 1);
-        assert!(!inset.wanted(monitor, monitor, fight + Duration::from_secs(24 * 3600)));
-    }
-
-    #[test]
-    fn autohide_preserves_a_larger_reservation_on_the_same_edge() {
-        let monitor = Rect {
-            right: 1920,
-            bottom: 1080,
-            ..Rect::default()
-        };
-        let work = Rect {
-            bottom: 1040,
+        let bar = Rect { top: 1032, ..monitor };
+        let kept = Rect {
+            bottom: 1079,
             ..monitor
         };
-        let mut target = work;
-        assert!(!reserve_autohide_edge(monitor, &mut target, Edge::Bottom));
-        release_autohide_edge(monitor, &mut target, Edge::Bottom);
-        assert_eq!(target, work);
+        // Reclaiming alone would take it.
+        let mut target = reclaimed_work(monitor, kept, bar);
+        assert_eq!(target, monitor);
+        keep_edge_pixel(monitor, kept, &mut target, Edge::Bottom);
+        assert_eq!(target, kept);
+        // The taskbar's own strip is reclaimed up to the pixel.
+        let taskbar = Rect {
+            bottom: 1032,
+            ..monitor
+        };
+        let mut target = reclaimed_work(monitor, taskbar, bar);
+        keep_edge_pixel(monitor, taskbar, &mut target, Edge::Bottom);
+        assert_eq!(target, kept);
+        // A lost pixel must not be set directly, or Explorer and Wisp would
+        // undo each other without end.
+        let mut target = reclaimed_work(monitor, monitor, bar);
+        keep_edge_pixel(monitor, monitor, &mut target, Edge::Bottom);
+        assert_eq!(target, monitor);
+    }
+
+    /// Checks once a second for `hours`, with the pixel lost at every check.
+    fn claims(retry: &mut Retry, from: Instant, hours: u64) -> usize {
+        (1..hours * 3600)
+            .filter(|&second| retry.lost(from + Duration::from_secs(second)).is_none())
+            .count()
+    }
+
+    #[test]
+    fn a_pixel_lost_at_once_every_time_is_claimed_ever_less_often() {
+        let start = Instant::now();
+        let mut retry = Retry::new(start);
+        assert!(claims(&mut retry, start, 1) <= 14);
+        // Never given up, and at most every ten minutes from then on.
+        let later = start + Duration::from_secs(3600);
+        assert!((5..=6).contains(&claims(&mut retry, later, 1)));
+    }
+
+    #[test]
+    fn work_area_writes_come_in_short_bursts_and_then_slow_down() {
+        let start = Instant::now();
+        let mut writes = Writes::new(start);
+        // Undone ten times a second for an hour.
+        let count = (0..36_000u64)
+            .filter(|&tick| writes.next(start + Duration::from_millis(tick * 100)).is_none())
+            .count();
+        assert!(count <= 18, "{count}");
+        // Quiet for a while: a burst goes through again.
+        let later = start + Duration::from_secs(3 * 3600);
+        for tick in 0..4 {
+            assert_eq!(writes.next(later + Duration::from_millis(tick)), None);
+        }
+        assert!(writes.next(later + Duration::from_millis(5)).is_some());
+    }
+
+    #[test]
+    fn a_pixel_lost_once_in_a_while_is_claimed_at_once() {
+        let start = Instant::now();
+        let mut retry = Retry::new(start);
+        for hour in 1..10 {
+            assert_eq!(retry.lost(start + Duration::from_secs(hour * 3600)), None);
+        }
+        let soon = start + Duration::from_secs(9 * 3600 + 1);
+        assert_eq!(retry.lost(soon), Some(Duration::from_secs(1)));
     }
 }

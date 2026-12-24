@@ -17,10 +17,13 @@ use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BOOL, Error, HSTRING, Result, w};
 
+#[path = "taskbar/pixel.rs"]
+mod pixel;
 #[path = "taskbar/state.rs"]
 mod state;
 #[path = "taskbar/worker.rs"]
 mod worker;
+use pixel::Pixel;
 use state::Rect;
 pub use worker::{Outcome, TaskbarWorker, WM_TASKBAR_RESULT};
 
@@ -559,7 +562,15 @@ pub struct TaskbarHider {
     /// space, instead of reclaiming the taskbar's strip there.
     keep_edge: Option<Edge>,
     autohide: Option<AutohideDock>,
-    insets: HashMap<Rect, state::Inset>,
+    /// The pixel kept free at the dock's edge of each second screen.
+    pixels: Vec<Pixel>,
+    /// How often each screen's work area was set lately.
+    writes: HashMap<Rect, state::Writes>,
+    /// Whether a second screen wants a pixel, which takes a periodic look.
+    looks: bool,
+    /// Explorer's process and main taskbar, to tell its restart from the tray
+    /// proxy's own broadcast.
+    explorer: (u32, usize),
     _thread: PhantomData<Rc<()>>,
 }
 
@@ -586,14 +597,14 @@ impl TaskbarHider {
             bars: bars()?,
             monitors: monitors()?,
         };
-        let Some(explorer) = primary(&snapshot.bars).map(|bar| bar.pid) else {
+        let Some(explorer) = primary(&snapshot.bars).map(|bar| (bar.pid, bar.hwnd)) else {
             return Err(failure("Primary taskbar was not found"));
         };
         let watchdog = Watchdog::start(&snapshot)?;
         *RECOVERY.lock().unwrap_or_else(|e| e.into_inner()) = Some(snapshot.clone());
         TARGET.store(notification_window.0 as usize, Ordering::SeqCst);
         ACTIVE.store(true, Ordering::SeqCst);
-        let hook = hook_shows(explorer);
+        let hook = hook_shows(explorer.0);
         let controller = Self {
             snapshot,
             hook,
@@ -604,7 +615,10 @@ impl TaskbarHider {
             peek: None,
             keep_edge: None,
             autohide: None,
-            insets: HashMap::new(),
+            pixels: Vec::new(),
+            writes: HashMap::new(),
+            looks: false,
+            explorer,
             _thread: PhantomData,
         };
         if hook.is_invalid() {
@@ -617,10 +631,10 @@ impl TaskbarHider {
     pub fn on_message(&mut self, msg: u32) -> Result<bool> {
         if self.taskbar_created != 0 && msg == self.taskbar_created {
             // Explorer's new process needs its own hook; never retain the old PID.
-            let pid = primary(&bars()?)
-                .map(|bar| bar.pid)
+            let explorer = primary(&bars()?)
+                .map(|bar| (bar.pid, bar.hwnd))
                 .ok_or_else(|| failure("Primary taskbar was not found"))?;
-            let hook = hook_shows(pid);
+            let hook = hook_shows(explorer.0);
             if hook.is_invalid() {
                 return Err(Error::from_thread());
             }
@@ -628,6 +642,12 @@ impl TaskbarHider {
                 let _ = UnhookWinEvent(self.hook);
             }
             self.hook = hook;
+            if self.explorer != explorer {
+                // The new Explorer knows none of the app bars.
+                self.explorer = explorer;
+                self.pixels.clear();
+                self.writes.clear();
+            }
         }
         if msg == WM_RECOVERY_DONE {
             self.restore()?;
@@ -790,11 +810,28 @@ impl TaskbarHider {
             .as_ref()
             .and_then(|dock| dock.screen.fixed_bounds(true))
             .map(Rect::from);
+        // On a second screen, some apps can enter fullscreen composition when
+        // maximized over all of it. Keep one pixel free at the dock's edge
+        // there.
+        let wanted = |bounds: Rect| {
+            self.autohide
+                .as_ref()
+                .filter(|_| bounds != main_bounds && autohide_bounds.is_none_or(|dock| dock == bounds))
+                .map(|dock| dock.edge)
+        };
+        let present = monitors()?;
+        let now = Instant::now();
+        self.pixels.retain(|pixel| {
+            wanted(pixel.monitor) == Some(pixel.edge) && present.iter().any(|monitor| monitor.bounds == pixel.monitor)
+        });
+        self.writes
+            .retain(|bounds, _| present.iter().any(|monitor| monitor.bounds == *bounds));
+        self.looks = present.iter().any(|monitor| wanted(monitor.bounds).is_some());
+        if self.looks {
+            pixel::check_in(pixel::LOOK);
+        }
         for monitor in monitors()? {
             let mut target = monitor.work;
-            if let Some(inset) = self.insets.get(&monitor.bounds) {
-                state::release_autohide_edge(monitor.bounds, &mut target, inset.edge);
-            }
             for bar in current.iter().filter(|bar| bar.monitor == monitor.bounds) {
                 let reclaimed = state::reclaimed_work(monitor.bounds, target, bar.rect);
                 // The dock's app bar owns its strip; reclaiming would erase it.
@@ -817,35 +854,22 @@ impl TaskbarHider {
                     target = reclaimed;
                 }
             }
-            // On a second screen, some apps can enter fullscreen composition
-            // when maximized over all of it. Keep one pixel free at the
-            // dock's edge there.
-            let now = Instant::now();
-            let mut inset = self
-                .autohide
-                .as_ref()
-                .filter(|_| {
-                    monitor.bounds != main_bounds && autohide_bounds.is_none_or(|bounds| bounds == monitor.bounds)
-                })
-                .map(|dock| match self.insets.get(&monitor.bounds) {
-                    Some(&inset) if inset.edge == dock.edge => (inset, true),
-                    _ => (state::Inset::new(dock.edge, now), false),
-                });
-            if let Some((new, known)) = &mut inset
-                && (!*known || new.wanted(monitor.bounds, monitor.work, now))
-                && !state::reserve_autohide_edge(monitor.bounds, &mut target, new.edge)
+            if let Some(pixel) = self.pixels.iter().find(|pixel| pixel.monitor == monitor.bounds) {
+                state::keep_edge_pixel(monitor.bounds, monitor.work, &mut target, pixel.edge);
+            }
+            if target != monitor.work
+                && let Some(wait) = self
+                    .writes
+                    .entry(monitor.bounds)
+                    .or_insert_with(|| state::Writes::new(now))
+                    .next(now)
             {
-                // Something else already keeps this edge free.
-                inset = None;
+                pixel::check_in(wait);
+                continue;
             }
             if target != monitor.work {
                 println!("reclaim work area {:?} -> {:?}", monitor.work, target);
                 set_work(target)?;
-            }
-            if let Some((inset, _)) = inset {
-                self.insets.insert(monitor.bounds, inset);
-            } else {
-                self.insets.remove(&monitor.bounds);
             }
             if target != monitor.work
                 && !monitors()?
@@ -855,6 +879,17 @@ impl TaskbarHider {
                 return Err(failure("SPI_SETWORKAREA did not take effect"));
             }
         }
+        // Only once the taskbar's strip is reclaimed: something else may keep
+        // the edge free already.
+        for monitor in monitors()? {
+            if let Some(edge) = wanted(monitor.bounds)
+                && !self.pixels.iter().any(|pixel| pixel.monitor == monitor.bounds)
+                && !state::edge_is_free(monitor.bounds, monitor.work, edge)
+            {
+                self.pixels.push(Pixel::new(monitor.bounds, edge)?);
+            }
+        }
+        self.check_pixels()?;
         let primary = monitor_info(unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) })?;
         if primary_work()? != Rect::from(primary.rcWork) {
             return Err(failure("SPI_GETWORKAREA disagrees with primary monitor rcWork"));
@@ -864,9 +899,36 @@ impl TaskbarHider {
             ACTIVE.store(false, Ordering::SeqCst);
         }
         if !self.is_active() {
+            self.pixels.clear();
             restore_snapshot(&self.snapshot)?;
         }
         Ok(())
+    }
+
+    /// Claims pixels that were lost, and sets the timer for the next look.
+    fn check_pixels(&mut self) -> Result<()> {
+        let current = monitors()?;
+        let now = Instant::now();
+        for pixel in &mut self.pixels {
+            if let Some(monitor) = current.iter().find(|monitor| monitor.bounds == pixel.monitor)
+                && !state::edge_is_free(monitor.bounds, monitor.work, pixel.edge)
+            {
+                pixel::check_in(pixel.lost(now));
+            }
+        }
+        Ok(())
+    }
+
+    /// The periodic look at the work areas.
+    pub fn look(&mut self) -> Result<()> {
+        if !self.is_active() {
+            return Ok(());
+        }
+        // First, so an error cannot end the looking.
+        if self.looks {
+            pixel::check_in(pixel::LOOK);
+        }
+        self.reapply()
     }
 
     pub fn restore(&mut self) -> Result<()> {
@@ -881,6 +943,8 @@ impl TaskbarHider {
                 Err(e) => error = Some(e),
             }
         }
+        // Before the work areas: giving an app bar's space back changes them.
+        self.pixels.clear();
         restore_snapshot(&self.snapshot)?;
         if let Some(error) = error {
             return Err(error);
