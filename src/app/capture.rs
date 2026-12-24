@@ -104,6 +104,8 @@ pub(super) fn on_timer(hwnd: HWND, id: usize) {
             });
         }
         END_TIMER => unsafe {
+            // As quitting does: an open Settings window crashes Direct2D at exit.
+            crate::native_settings::close();
             let _ = DestroyWindow(hwnd);
         },
         _ => {}

@@ -469,7 +469,10 @@ pub fn run() -> Result<()> {
             }
             l.updates.notify(l.hwnd);
             crate::install::standalone::repair_startup();
-            crate::whats_new_seen::startup(l.hwnd, first_run);
+            // A scripted run keeps to its scenario: no What's New window.
+            if !capture::active() {
+                crate::whats_new_seen::startup(l.hwnd, first_run);
+            }
             if opens_settings {
                 let _ = PostMessageW(
                     Some(l.hwnd),
