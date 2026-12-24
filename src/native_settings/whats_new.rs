@@ -131,6 +131,13 @@ impl Settings {
         self.rebuild();
     }
 
+    /// The tour has the focus, so the user has seen it.
+    pub(in crate::native_settings) fn tour_reached(&self) {
+        if let Some(tour) = self.tour.as_ref().filter(|_| !self.preview) {
+            whats_new_seen::opened(tour.release);
+        }
+    }
+
     pub(in crate::native_settings) fn leave_tour(&mut self) {
         if self.tour.take().is_some() {
             self.sync_tour_motion();

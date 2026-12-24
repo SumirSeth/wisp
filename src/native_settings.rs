@@ -395,7 +395,8 @@ fn open_path(
         }
         // Windows may refuse the focus to a Wisp the installer just started,
         // which would leave the welcome page behind the browser it came from.
-        if page == WELCOME && GetForegroundWindow() != hwnd {
+        // What's new never asks for it, and must not open behind the app in use.
+        if (page == WELCOME || startup.is_some()) && GetForegroundWindow() != hwnd {
             for above in [HWND_TOPMOST, HWND_NOTOPMOST] {
                 let _ = SetWindowPos(hwnd, Some(above), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
             }
@@ -1634,6 +1635,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 s.sync_tour_motion();
             }
             WM_ACTIVATE if wp.0 & 0xffff != WA_INACTIVE as usize => {
+                s.tour_reached();
                 s.rebuild();
             }
             WM_SYSKEYDOWN

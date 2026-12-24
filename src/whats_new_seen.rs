@@ -113,7 +113,8 @@ pub fn tick(hwnd: HWND) {
         }
         match native_settings::open_startup_tour(release) {
             Ok(false) => return, // The foreground entered fullscreen while preparing the window.
-            Ok(true) => opened(release),
+            // Counts as seen once it is clicked, not for having opened.
+            Ok(true) => {}
             Err(error) => eprintln!("What's new: {error}"),
         }
     }
