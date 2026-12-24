@@ -5,7 +5,7 @@
 <h1 align="center">Wisp</h1>
 
 <p align="center">
-  <b>A fast, lean, opinionated dock and launcher for Windows, in one 3.5 MB program.</b>
+  <b>A fast, lean, opinionated dock and launcher for Windows, in one 5.2 MB program.</b>
 </p>
 
 <p align="center">
@@ -23,7 +23,7 @@
 
 Wisp replaces the Windows taskbar with a dock. Press <kbd>Alt</kbd>+<kbd>Space</kbd> and the dock grows into a launcher: type to open an app, a file, a window, a setting or a web search, with bangs such as `!yt cats`.
 
-Wisp is opinionated: the dock and the launcher are one window, the keyboard comes first, and a feature ships only if Wisp stays fast. The 3.5 MB holds a dock, a launcher, the Now panel, file search, a calculator, 10,875 bangs and file previews. Wisp is written in Rust and needs no .NET, Visual C++ runtime, web view or PowerToys.
+Wisp is opinionated: the dock and the launcher are one window, the keyboard comes first, and a feature ships only if Wisp stays fast. The 5.2 MB holds a dock, a launcher, the Now panel, file search, a calculator, 10,875 bangs and file previews. Wisp is written in Rust and needs no .NET, Visual C++ runtime, web view or PowerToys.
 
 ## Features
 
@@ -248,10 +248,10 @@ Wisp against PowerToys Run 0.94 on the same PC, median of 30 runs:
 
 | | Wisp | PowerToys Run |
 | --- | --- | --- |
-| Typing → first results | **13 ms** | 200 ms |
-| Shortcut → launcher drawn | **23 ms** | 30 ms |
-| Memory | **24 MB** | 302 MB |
-| Size on disk | **3.5 MB** | 794 MB |
+| Typing → first results | **14 ms** | 200 ms |
+| Shortcut → launcher drawn | **18 ms** | 30 ms |
+| Memory | **25 MB** | 302 MB |
+| Size on disk | **5.2 MB** | 794 MB |
 
 The dock grows into the launcher in 155 ms. A hidden dock uses almost no CPU. [`bench/`](bench) has the method and full results.
 
