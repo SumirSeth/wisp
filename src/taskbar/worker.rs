@@ -227,6 +227,12 @@ fn run(owner: HWND, inbox: Receiver<Job>, outcomes: Sender<Outcome>, started: Se
         if msg.hwnd.is_invalid() && msg.message == WM_JOB {
             continue;
         }
+        if super::pixel::is_check(&msg) {
+            if let Some(Err(error)) = hider.as_mut().map(TaskbarHider::look) {
+                eprintln!("could not check the work areas: {error}");
+            }
+            continue;
+        }
         unsafe {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);

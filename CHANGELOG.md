@@ -4,6 +4,10 @@ User-facing changes in each release. Each release on GitHub lists these notes an
 
 ## Unreleased
 
+### Fixes
+
+- The pointer no longer stutters over maximized Chromium and Electron apps on a second screen while the dock auto-hides and the Windows taskbar is hidden. Wisp 0.11.3 could stop preventing it after a while. (#241, reported by @Web-Zhaba)
+
 ## 0.11.3 - 2026-12-23
 
 ### Fixes

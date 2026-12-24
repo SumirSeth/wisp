@@ -378,9 +378,13 @@ struct WireMessage {
 /// `ABM_SETPOS` without working the work area out again, so maximized
 /// windows would cover the dock until something else made it.
 fn send(message: u32, data: &mut APPBARDATA) -> usize {
-    let Some((tray, explorer)) = crate::tray_host::explorer_tray() else {
-        return unsafe { SHAppBarMessage(message, data) };
-    };
+    send_within(message, data, 5000).unwrap_or_else(|| unsafe { SHAppBarMessage(message, data) })
+}
+
+/// [`send`] with a time limit in milliseconds. `None` while Explorer has no
+/// taskbar, zero if it did not answer in time.
+pub(crate) fn send_within(message: u32, data: &mut APPBARDATA, limit: u32) -> Option<usize> {
+    let (tray, explorer) = crate::tray_host::explorer_tray()?;
     let wire = WireData {
         cb_size: size_of::<WireData>() as u32,
         hwnd: data.hWnd.0 as usize as u32,
@@ -414,7 +418,7 @@ fn send(message: u32, data: &mut APPBARDATA) -> usize {
             WPARAM(data.hWnd.0 as usize),
             LPARAM(&copy as *const _ as isize),
             SMTO_ABORTIFHUNG,
-            5000,
+            limit,
             Some(&mut result),
         );
         if !shared.is_invalid() && !shared.0.is_null() {
@@ -426,7 +430,7 @@ fn send(message: u32, data: &mut APPBARDATA) -> usize {
             let _ = SHFreeShared(shared, explorer);
         }
     }
-    result
+    Some(result)
 }
 
 /// The dock's screen's bounds and work area, and its extent for the space in
