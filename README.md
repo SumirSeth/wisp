@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/icon.svg" width="96" height="96" alt="Wisp logo">
+  <img src="assets/icon.png" width="96" height="96" alt="Wisp logo">
 </p>
 
 <h1 align="center">Wisp</h1>
