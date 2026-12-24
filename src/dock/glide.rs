@@ -118,24 +118,51 @@ impl Layout {
             opacity: 1.0,
             resizing: false,
         };
-        let apps = row.section_left(Section::Apps, scale).unwrap_or_default();
         Self {
             along,
             blocks: row
                 .sections(scale)
                 .map(|(section, left, width)| place(section, left - along / 2.0, width))
                 .collect(),
-            buttons: (1..=row.apps.count)
-                .zip(buttons)
-                .map(|(slot, key)| Block {
-                    key,
-                    left: row.left(slot, scale) - apps,
-                    width: row.button_step(slot, scale),
-                    opacity: 1.0,
-                    resizing: false,
-                })
-                .collect(),
+            buttons: Self::buttons(row, scale, 0.0, buttons),
             divider: f32::from(u8::from(row.apps.divider())),
+        }
+    }
+
+    /// The row's apps as buttons, each moved along by `shift`.
+    fn buttons(row: RowLayout, scale: f32, shift: f32, keys: impl Iterator<Item = ButtonKey>) -> Vec<Block<ButtonKey>> {
+        let apps = row.section_left(Section::Apps, scale).unwrap_or_default();
+        (1..=row.apps.count)
+            .zip(keys)
+            .map(|(slot, key)| Block {
+                key,
+                left: row.left(slot, scale) - apps + shift,
+                width: row.button_step(slot, scale),
+                opacity: 1.0,
+                resizing: false,
+            })
+            .collect()
+    }
+
+    /// Lets plain icons slide apart into labelled buttons, and back. `icon` is
+    /// how far a plain icon sits from the start of its slot, and `label` how
+    /// far a labelled one does; `row` is the one with plain icons.
+    fn follow_labels(
+        &mut self,
+        to: &mut Self,
+        row: RowLayout,
+        scale: f32,
+        [icon, label]: [f32; 2],
+        keys: impl Iterator<Item = ButtonKey>,
+    ) {
+        if self.buttons.is_empty() {
+            self.buttons = Self::buttons(row, scale, icon - label, keys);
+        } else {
+            for button in &mut self.buttons {
+                button.left += label - icon;
+                button.width = row.apps.step(scale);
+            }
+            to.buttons = Self::buttons(row, scale, 0.0, keys);
         }
     }
 
@@ -211,8 +238,13 @@ impl Glide {
         })
     }
 
-    pub fn target(&self) -> &Layout {
-        &self.to
+    /// Whether this ends in `layout`. Icons that just lost their labels slide
+    /// as buttons, which the dock's own layout no longer has.
+    fn reaches(&self, layout: &Layout, labelled: bool) -> bool {
+        self.to.along == layout.along
+            && self.to.blocks == layout.blocks
+            && self.to.divider == layout.divider
+            && (self.to.buttons == layout.buttons || !labelled)
     }
 
     pub fn done(&self, now: Instant) -> bool {
@@ -252,7 +284,7 @@ impl State {
         let scale = self.scale();
         let count = if self.presenter.is_some() { self.count() } else { 0 };
         let buttons = (1..=count).filter_map(|slot| self.button_at(slot).map(|button| button.key()));
-        let layout = Layout::of(self.row_layout(), self.layout_scale(), along as f32 / scale, buttons);
+        let mut layout = Layout::of(self.row_layout(), self.layout_scale(), along as f32 / scale, buttons);
         let place = (monitor.0 as isize, self.edge, self.dpi, self.layout_scale().to_bits());
         let old = self.rest.replace(Rest {
             place,
@@ -272,10 +304,26 @@ impl State {
             self.drop_glide();
             return;
         };
-        if self.glide.as_ref().is_some_and(|glide| *glide.target() == layout) {
+        let labelled = self.presenter.is_some();
+        if self
+            .glide
+            .as_ref()
+            .is_some_and(|glide| glide.reaches(&layout, labelled))
+        {
             return;
         }
-        let from = self.glide.as_ref().map_or(still, |glide| glide.at(now));
+        let mut from = self.glide.as_ref().map_or(still, |glide| glide.at(now));
+        if labelled == from.buttons.is_empty() {
+            let icons = if labelled { row } else { self.row_metrics() };
+            let scale = self.layout_scale();
+            let inset = [
+                (icons.apps.step(scale) - self.app_icon_size) / 2.0,
+                presenter::PADDING * scale,
+            ];
+            let items = self.items.iter().skip(self.scroll);
+            let keys = items.map(|item| presenter::ButtonView { item, window: None }.key());
+            from.follow_labels(&mut layout, icons, scale, inset, keys);
+        }
         let resting = self.glide.is_none();
         // A section still closing from the change before this one keeps its row.
         self.left_row = Some(self.left_row.map_or(row, |older| row.keeping(older)));
@@ -598,6 +646,66 @@ mod tests {
             assert_eq!(from.block(block.key), Some(&block));
         }
         assert_eq!(sample(&glide, start, 200), to);
+    }
+
+    #[test]
+    fn icons_slide_into_labelled_buttons_and_back_without_fading() {
+        let plain = RowLayout {
+            launcher: false,
+            button_width: None,
+            icon_only: 0,
+            apps: logic::AppLayout {
+                count: 3,
+                pinned: 3,
+                edge: logic::Edge::Bottom,
+            },
+            order: &logic::DEFAULT_ORDER,
+            plugins: &[],
+            plugin_budget: f32::INFINITY,
+            tray: None,
+            status: logic::StatusPlacement {
+                group: [false; 4],
+                icons: [false; 4],
+            },
+            percent_width: 0.0,
+            edge: logic::Edge::Bottom,
+            shown: None,
+        };
+        let wide = RowLayout {
+            button_width: Some(160.0),
+            ..plain
+        };
+        let icon = |app| ButtonKey { app, window: 0 };
+        let window = |app| ButtonKey { app, window: 9 };
+        let bare = |row| Layout::of(row, 1.0, 300.0, std::iter::empty());
+        let start = Instant::now();
+
+        let mut from = bare(plain);
+        let mut to = Layout::of(wide, 1.0, 600.0, (1..=3).map(window));
+        from.follow_labels(&mut to, plain, 1.0, [6.0, 8.0], (1..=3).map(icon));
+        let on = Glide::new(&from, to.clone(), start).unwrap();
+        for (at, button) in sample(&on, start, 0).buttons.iter().enumerate() {
+            assert_eq!(button.key, window(at as u64 + 1));
+            assert_eq!(button.left + 8.0, plain.left(at + 1, 1.0) - plain.left(1, 1.0) + 6.0);
+        }
+        for ms in [0, 60, 120, 200] {
+            assert!(
+                sample(&on, start, ms)
+                    .buttons
+                    .iter()
+                    .all(|button| button.opacity == 1.0)
+            );
+        }
+        assert_eq!(sample(&on, start, 200), to);
+
+        let (mut from, mut to) = (to, bare(plain));
+        from.follow_labels(&mut to, plain, 1.0, [6.0, 8.0], (1..=3).map(icon));
+        let off = Glide::new(&from, to, start).unwrap();
+        assert!(off.reaches(&bare(plain), false));
+        let first = sample(&off, start, 0);
+        assert_eq!(first.buttons.len(), 3);
+        assert_eq!(first.buttons[1].left + 6.0, wide.left(2, 1.0) - wide.left(1, 1.0) + 8.0);
+        assert!(first.buttons.iter().all(|button| button.opacity == 1.0));
     }
 
     #[test]

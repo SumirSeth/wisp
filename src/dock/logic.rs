@@ -1813,6 +1813,9 @@ impl RowLayout<'_> {
         let size = if labelled {
             let width = if self.edge.vertical() {
                 self.button_cross(index, scale)
+            } else if self.shown_button(index).is_some_and(|button| button.resizing) {
+                // The icon keeps the size it ends with while its title opens.
+                self.button_width.unwrap_or_default() * scale
             } else {
                 self.button_step(index, scale)
             };
