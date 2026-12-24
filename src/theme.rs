@@ -601,8 +601,6 @@ pub type GlassFade = Fade<Palette>;
 
 impl<T: Blend> Fade<T> {
     const MS: f32 = 288.0;
-    /// How often a fading surface repaints.
-    pub const TICK_MS: u32 = 15;
 
     pub fn new(from: T, to: T) -> Self {
         Self {
@@ -617,9 +615,9 @@ impl<T: Blend> Fade<T> {
         &self.to
     }
 
-    /// The look to draw now, and whether the fade has finished.
-    pub fn now(&self) -> (T, bool) {
-        let t = (self.start.elapsed().as_secs_f32() * 1000.0 / Self::MS).min(1.0);
+    /// The look to draw at `at`, and whether the fade has finished.
+    pub fn at(&self, at: std::time::Instant) -> (T, bool) {
+        let t = (at.saturating_duration_since(self.start).as_secs_f32() * 1000.0 / Self::MS).min(1.0);
         if t >= 1.0 {
             // The exact end, so a hairline fading out is gone, not clear.
             return (self.to, true);

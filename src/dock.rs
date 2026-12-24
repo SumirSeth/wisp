@@ -153,8 +153,6 @@ const CARD_ANIM_MS: u32 = 50;
 const CARD_ANIM_REDUCED_MS: u32 = 1000;
 /// Fires once when a held press on a swipeable card may reorder.
 const LIFT_TIMER: usize = 116;
-/// Steps a fade between glasses.
-const GLASS_TIMER: usize = 117;
 /// Reads beside the dock once a newly active window has settled.
 const STRIP_TIMER: usize = 118;
 /// How long the screen must settle before the strip is read.
@@ -168,7 +166,6 @@ const STRIP_AGAIN_MS: u32 = 350;
 /// A desktop switch slides the old desktop away first, so its reading waits
 /// longer.
 const STRIP_DESKTOP_MS: u32 = 300;
-/// The last timer ID handled by the dock's wndproc.
 /// Looks again at the light past the dock's edge while a window sits there,
 /// since a tab switch or a scrolled page changes it without moving anything.
 const LEAK_TIMER: usize = STRIP_TIMER + 1;
@@ -176,6 +173,7 @@ const LEAK_POLL_MS: u32 = 500;
 /// The slowest the leak poll gets while what covers the edge holds still.
 const LEAK_POLL_MAX_MS: u32 = 2000;
 const DESKTOP_GLASS_TIMER: usize = LEAK_TIMER + 1;
+/// The last timer ID handled by the dock's wndproc.
 const LAST_TIMER: usize = DESKTOP_GLASS_TIMER;
 const REFRESH_TIMER: usize = 101;
 /// WM_REFRESH's wParam when only other apps' windows changed.
@@ -1699,6 +1697,7 @@ impl Dock {
                 s.slide.is_some()
                     || s.hover_tick.is_some()
                     || s.gliding()
+                    || s.glass_fading()
                     || s.attention_pulse
                     || s.flyout_reveal.active()
                     || s.windows_reveal.active()
@@ -1728,6 +1727,7 @@ impl Dock {
             if s.lift.is_some() {
                 s.step_lift(now);
             }
+            s.step_glass(now);
             s.step_reveals(now);
             // Last: it paints, so nothing above needs a second drawing.
             if s.gliding() {
@@ -2756,11 +2756,7 @@ impl State {
         self.backdrop = backdrop;
         self.tint = tint;
         self.dark = dark;
-        if self.glass_fade.take().is_some() {
-            unsafe {
-                let _ = KillTimer(Some(self.hwnd), GLASS_TIMER);
-            }
-        }
+        self.glass_fade = None;
         self.glass_paused = false;
         self.base_palette = crate::theme::apply_backdrop(self.hwnd, dark, backdrop, true, tint);
         self.dusk = false;
@@ -3867,49 +3863,47 @@ impl State {
             self.dusk = !self.dark && target.0.text.r > 0.5;
             crate::theme::dock_glass_changed(self.material.map(|key| (key, target.0)));
         }
-        let paused = std::mem::take(&mut self.glass_paused);
-        if shown
-            && self.animations_enabled
-            && ((!paused && self.glass_fade.is_some())
-                || unsafe { SetTimer(Some(self.hwnd), GLASS_TIMER, crate::theme::GlassFade::TICK_MS, None) } != 0)
-        {
-            self.glass_fade = Some(crate::theme::Fade::new((self.palette, self.leak), target));
+        self.glass_paused = false;
+        if shown && self.animations_enabled {
+            self.fade_glass(target);
         } else {
-            if self.glass_fade.take().is_some() {
-                unsafe {
-                    let _ = KillTimer(Some(self.hwnd), GLASS_TIMER);
-                }
-            }
+            self.glass_fade = None;
             self.show_glass(target.0, target.1);
         }
     }
 
-    fn step_glass(&mut self) {
-        let _span = crate::util::perf::Span::new("dock_step_glass");
-        if self.glass_paused || self.slide.is_some() || self.glide.is_some() || self.suspended || !self.revealed {
+    fn fade_glass(&mut self, target: (Palette, crate::theme::Leak)) {
+        self.glass_fade = Some(crate::theme::Fade::new((self.palette, self.leak), target));
+        self.request_frame();
+    }
+
+    /// Whether the glass's fade needs frames: it waits while the dock moves or is away.
+    fn glass_fading(&self) -> bool {
+        self.glass_fade.is_some()
+            && !self.glass_paused
+            && self.slide.is_none()
+            && self.glide.is_none()
+            && !self.suspended
+            && self.revealed
+    }
+
+    fn step_glass(&mut self, now: Instant) {
+        if !self.glass_fading() {
             return;
         }
+        let _span = crate::util::perf::Span::new("dock_step_glass");
         let Some(fade) = &self.glass_fade else {
-            unsafe {
-                let _ = KillTimer(Some(self.hwnd), GLASS_TIMER);
-            }
             return;
         };
-        let ((palette, leak), done) = fade.now();
+        let ((palette, leak), done) = fade.at(now);
         self.show_glass(palette, leak);
         if done {
             self.glass_fade = None;
-            unsafe {
-                let _ = KillTimer(Some(self.hwnd), GLASS_TIMER);
-            }
         }
     }
 
     fn finish_glass_fade(&mut self) {
         if let Some(fade) = self.glass_fade.take() {
-            unsafe {
-                let _ = KillTimer(Some(self.hwnd), GLASS_TIMER);
-            }
             let (palette, leak) = *fade.to();
             self.show_glass(palette, leak);
         }
@@ -3959,11 +3953,8 @@ impl State {
     fn pause_glass(&mut self) {
         self.stop_glass_reads();
         self.behind_reader.cancel();
-        if self.glass_fade.is_some() && !self.glass_paused {
+        if self.glass_fade.is_some() {
             self.glass_paused = true;
-            unsafe {
-                let _ = KillTimer(Some(self.hwnd), GLASS_TIMER);
-            }
         }
     }
 
@@ -3973,10 +3964,8 @@ impl State {
         }
         if let Some(fade) = self.glass_fade.take() {
             let (palette, leak) = *fade.to();
-            if self.animations_enabled
-                && unsafe { SetTimer(Some(self.hwnd), GLASS_TIMER, crate::theme::GlassFade::TICK_MS, None) } != 0
-            {
-                self.glass_fade = Some(crate::theme::Fade::new((self.palette, self.leak), (palette, leak)));
+            if self.animations_enabled {
+                self.fade_glass((palette, leak));
             } else {
                 self.show_glass(palette, leak);
             }
@@ -6478,10 +6467,6 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
                 }
                 WM_TIMER if wp.0 == LEAK_TIMER => {
                     s.poll_leak();
-                    return LRESULT(0);
-                }
-                WM_TIMER if wp.0 == GLASS_TIMER => {
-                    s.step_glass();
                     return LRESULT(0);
                 }
                 WM_DOCK_WAKE => {

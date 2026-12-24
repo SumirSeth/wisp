@@ -91,8 +91,6 @@ const PREVIEW_UNSAID: u8 = 10;
 const PREVIEW_TUCK: f32 = 12.0;
 /// Watches where the focus is while the preview has it.
 const FOCUS_TIMER: usize = 7;
-/// Steps a fade between glasses.
-const GLASS_TIMER: usize = 8;
 const PLUGIN_QUERY_TIMER: usize = 9;
 const PLUGIN_OPEN_TIMER: usize = 10;
 /// Tries again to reinstall the Win key hook once a held Win is released.
@@ -170,6 +168,7 @@ fn request_frames() {
 fn sync_frames() {
     let animating = with_launcher(|l| {
         l.morph.is_some()
+            || l.glass_fade.is_some()
             || l.highlight.is_some()
             || l.rows_shift.is_some()
             || l.arrival.is_some()
@@ -1664,27 +1663,21 @@ impl Launcher {
         crate::theme::launcher_palette(&glass, material, &self.behind)
     }
 
-    fn step_glass(&mut self) {
-        let _span = util::perf::Span::new("launcher_glass_tick");
-        let Some(fade) = &self.glass_fade else {
-            unsafe {
-                let _ = KillTimer(Some(self.hwnd), GLASS_TIMER);
-            }
-            return;
-        };
+    /// Steps the glass's fade, and returns whether there is one to draw. A
+    /// morph's own frames step it instead.
+    fn step_glass(&mut self) -> bool {
         if self.morph.is_some() {
-            // Its frames step the fade.
-            return;
+            return false;
         }
-        let (palette, done) = fade.now();
+        let Some(fade) = &self.glass_fade else {
+            return false;
+        };
+        let (palette, done) = fade.at(crate::frame::shown_at());
         self.palette = palette;
         if done {
             self.glass_fade = None;
-            unsafe {
-                let _ = KillTimer(Some(self.hwnd), GLASS_TIMER);
-            }
         }
-        self.invalidate();
+        true
     }
 
     /// Fits the launcher to the latest reading of the screen behind it, or
@@ -1705,30 +1698,15 @@ impl Launcher {
         // One that has barely left the dock eases from the dock's glass anyway.
         const BARELY: f32 = 0.35;
         let leaving = self.morph.as_ref().is_some_and(|morph| morph.opacity() < BARELY);
-        if self.visible
-            && !leaving
-            && crate::theme::animations_enabled()
-            && (self.glass_fade.is_some()
-                || unsafe { SetTimer(Some(self.hwnd), GLASS_TIMER, crate::theme::GlassFade::TICK_MS, None) } != 0)
-        {
+        if self.visible && !leaving && crate::theme::animations_enabled() {
             self.glass_fade = Some(crate::theme::GlassFade::new(self.palette, target));
+            request_frames();
         } else {
-            if self.glass_fade.take().is_some() {
-                unsafe {
-                    let _ = KillTimer(Some(self.hwnd), GLASS_TIMER);
-                }
-            }
+            self.glass_fade = None;
             self.palette = target;
             if self.visible {
                 self.invalidate();
             }
-        }
-    }
-
-    fn stop_glass_fade(&mut self) {
-        self.glass_fade = None;
-        unsafe {
-            let _ = KillTimer(Some(self.hwnd), GLASS_TIMER);
         }
     }
 
@@ -1925,7 +1903,7 @@ impl Launcher {
         self.trim_file_icons();
         self.clear_plugin_query();
         self.visible = false;
-        self.stop_glass_fade();
+        self.glass_fade = None;
         // Ready by the next open.
         preview::look_for_previewer();
         if let Some(open) = &mut self.surface {
@@ -2339,7 +2317,7 @@ impl Launcher {
         // The open launcher changing size has nothing to fade but its glass.
         let faded = morph.opacity() != opacity || self.glass_fade.is_some();
         if let Some(fade) = &self.glass_fade {
-            self.palette = fade.now().0;
+            self.palette = fade.at(at).0;
         }
         let rect = morph.place(at, self.animations_enabled);
         // Near the end the size moves less than a pixel a frame: such a frame
@@ -5508,6 +5486,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                     open.slides = open.slides.map(|slide| slide.filter(|slide| !slide.done(now)));
                     moving = true;
                 }
+                moving |= l.step_glass();
                 // A morph's frame draws them too: one paint a frame.
                 if !l.step_morph() && moving {
                     l.invalidate();
@@ -5732,9 +5711,6 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
         }
         WM_TIMER if wparam.0 == SURFACE_TIMER => {
             with_launcher(Launcher::surface_tick);
-        }
-        WM_TIMER if wparam.0 == GLASS_TIMER => {
-            with_launcher(Launcher::step_glass);
         }
         WM_TIMER if wparam.0 == CARET_TIMER => {
             with_launcher(|l| {
@@ -5991,7 +5967,6 @@ mod tests {
             update_notice::TIMER,
             PREVIEW_TIMER,
             FOCUS_TIMER,
-            GLASS_TIMER,
             PLUGIN_QUERY_TIMER,
             PLUGIN_OPEN_TIMER,
             crate::whats_new_seen::TIMER,
