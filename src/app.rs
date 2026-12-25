@@ -4151,13 +4151,13 @@ impl Launcher {
             self.invalidate();
             return false;
         }
-        let dock_light = if self.morph.is_some() { 1.0 - expanded } else { 0.0 };
-        // The open launcher may have fitted its glass to what it covers, so
-        // it eases into the dock's glass on the way back.
-        let palette = self
-            .morph
-            .as_ref()
-            .and_then(|_| self.dock.as_ref()?.painted_palette())
+        let dock_light = 1.0 - expanded;
+        // While the dock shows, even at rest, the glass is the dock's. The open
+        // launcher may have fitted its glass to what it covers, so it eases
+        // into the dock's on the way back.
+        let palette = (expanded < 1.0)
+            .then(|| self.dock.as_ref()?.painted_palette())
+            .flatten()
             .map_or(self.palette, |dock| Palette::between(&dock, &self.palette, expanded));
         let sections = self.visible_sections();
         let cover = self.preview_shape.as_ref().map(|shape| {
