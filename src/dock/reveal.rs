@@ -118,6 +118,16 @@ impl Reveal {
             .retarget(now, 0.0, crate::motion::QUICK, crate::motion::Curve::Exit);
     }
 
+    /// Turns a hide that is still fading back into a show. True if there was
+    /// one: a popup already hidden stays as it is.
+    pub fn cancel_hide(&mut self, now: Instant) -> bool {
+        let Some(rest) = self.rest.filter(|_| self.running && self.hiding()) else {
+            return false;
+        };
+        self.show(now, rest);
+        true
+    }
+
     /// Ends the reveal where it is heading at once.
     pub fn snap(&mut self) {
         self.amount.snap();
@@ -401,6 +411,28 @@ mod tests {
         assert!(reveal.done(middle + crate::motion::QUICK));
         reveal.show(middle + crate::motion::QUICK, (0, 0, logic::Edge::Bottom));
         assert!(!reveal.hiding());
+    }
+
+    #[test]
+    fn only_a_hide_still_fading_can_be_cancelled() {
+        let now = Instant::now();
+        let rest = (0, 0, logic::Edge::Bottom);
+        let mut reveal = Reveal::default();
+        reveal.settle_shown(rest);
+        reveal.hide(now);
+        let middle = now + crate::motion::QUICK / 2;
+        assert!(reveal.cancel_hide(middle));
+        assert!(!reveal.hiding());
+        assert!(reveal.active());
+        // Once the popup is hidden there is nothing to bring back: a reveal
+        // begun here would run unseen, and count as a popup that shows.
+        reveal.hide(middle);
+        reveal.finish();
+        reveal.reset(HWND::default());
+        let later = middle + crate::motion::QUICK;
+        assert!(!reveal.cancel_hide(later));
+        assert!(!reveal.active());
+        assert_eq!(reveal.amount(later + crate::motion::BASE), 0.0);
     }
 
     #[test]

@@ -150,11 +150,7 @@ impl State {
 
     /// Reverses a fade out if the pointer came back before it finished.
     pub(super) fn cancel_thumb_hide(&mut self) {
-        let now = Instant::now();
-        if self.windows_reveal.hiding()
-            && let Some(rest) = self.windows_reveal.rest()
-        {
-            self.windows_reveal.show(now, rest);
+        if self.windows_reveal.cancel_hide(Instant::now()) {
             self.request_frame();
         }
     }
