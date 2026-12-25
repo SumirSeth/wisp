@@ -1667,11 +1667,9 @@ fn composition_accent(hwnd: windows::Win32::Foundation::HWND, accent: Accent, pa
 
 /// Makes Windows redo the blur behind a persistent surface. It can keep a
 /// stale image of a window that moved past it, which no repaint clears;
-/// briefly changing the blur's flags does, without a visible flash.
+/// briefly changing the blur's flags does.
 pub fn refresh_blur(hwnd: windows::Win32::Foundation::HWND, backdrop: crate::config::Backdrop, palette: &Palette) {
     if backdrop != crate::config::Backdrop::Solid && transparency_available() {
-        // The flag shows the tint over the blur; a clear tint keeps a frame
-        // composed between the two calls looking the same.
         let clear = Palette {
             acrylic_tint: D2D1_COLOR_F {
                 a: 0.0,
@@ -1679,6 +1677,9 @@ pub fn refresh_blur(hwnd: windows::Win32::Foundation::HWND, backdrop: crate::con
             },
             ..*palette
         };
+        // With the flag the surface is dark, whatever the tint: both calls
+        // have to reach Windows for the same frame.
+        crate::frame::past_refresh();
         set_accent(hwnd, Accent::Blur, &clear, &[2, 0]);
     }
 }

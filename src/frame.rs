@@ -2,7 +2,7 @@
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::HWND;
-use windows::Win32::Graphics::Dwm::{DWM_TIMING_INFO, DwmGetCompositionTimingInfo};
+use windows::Win32::Graphics::Dwm::{DWM_TIMING_INFO, DwmFlush, DwmGetCompositionTimingInfo};
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 
 /// The screen refresh the frame being drawn is for. Animations placed by it
@@ -14,6 +14,14 @@ pub fn shown_at() -> Instant {
 }
 
 fn until_refresh() -> Option<Duration> {
+    let (ticks, refresh, period, frequency) = clock()?;
+    let left = ticks_until(ticks, refresh, period)?;
+    Some(Duration::from_secs_f64(left as f64 / frequency.max(1) as f64))
+}
+
+/// Now, one refresh, and the time from one refresh to the next, in ticks,
+/// with the ticks in a second.
+fn clock() -> Option<(i64, i64, i64, i64)> {
     let mut info = DWM_TIMING_INFO {
         cbSize: size_of::<DWM_TIMING_INFO>() as u32,
         ..Default::default()
@@ -24,8 +32,25 @@ fn until_refresh() -> Option<Duration> {
         QueryPerformanceCounter(&mut ticks).ok()?;
         QueryPerformanceFrequency(&mut frequency).ok()?;
     }
-    let left = ticks_until(ticks, info.qpcVBlank as i64, info.qpcRefreshPeriod as i64)?;
-    Some(Duration::from_secs_f64(left as f64 / frequency.max(1) as f64))
+    Some((ticks, info.qpcVBlank as i64, info.qpcRefreshPeriod as i64, frequency))
+}
+
+/// Waits for a refresh and a little past it. Windows takes up each window's
+/// look as a frame begins, within a millisecond of a refresh: of two calls
+/// either side of that, the screen shows the first without the second for a
+/// frame. Calls made right after this are taken up together.
+pub fn past_refresh() {
+    if unsafe { DwmFlush() }.is_err() {
+        return;
+    }
+    let Some((mut ticks, _, period, frequency)) = clock() else {
+        return;
+    };
+    // A third of the way to the next refresh, and 2 ms at most.
+    let until = ticks + (period / 3).min(frequency / 500);
+    while ticks < until && unsafe { QueryPerformanceCounter(&mut ticks) }.is_ok() {
+        std::hint::spin_loop();
+    }
 }
 
 /// Ticks from `now` to the first refresh after it, given any one refresh.
