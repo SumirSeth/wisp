@@ -310,6 +310,8 @@ impl State {
             .as_ref()
             .is_some_and(|glide| glide.reaches(&layout, labelled))
         {
+            // The window is placed for this sample next: the row follows it.
+            self.show_glide(now);
             return;
         }
         let mut from = self.glide.as_ref().map_or(still, |glide| glide.at(now));
