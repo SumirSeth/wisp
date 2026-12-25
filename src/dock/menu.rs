@@ -1,6 +1,6 @@
 //! The dock's native popup menus run with its state released, see `Outside`.
 
-use windows::core::HSTRING;
+use windows::core::{HSTRING, PCWSTR};
 
 use super::*;
 
@@ -46,6 +46,289 @@ pub(super) fn track_popup(hwnd: HWND, menu: HMENU, point: POINT, flags: TRACK_PO
         let _ = DestroyMenu(menu);
         command.0 as usize
     }
+}
+
+/// A snapshot of a section's menu for the native menu loop.
+pub(super) struct PluginMenu {
+    items: Vec<wisp_plugin_api::MenuItem>,
+    icons: Vec<Option<MenuIcon>>,
+    accent: [u8; 3],
+    dpi: u32,
+}
+
+/// What a plugin menu offers: the plugin's own action, or the host's item that
+/// opens Settings. The host item never reaches the plugin.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum PluginMenuChoice {
+    Plugin(wisp_plugin_api::Action),
+    OpenPlugins,
+}
+
+enum MenuIcon {
+    Registered(std::sync::Arc<crate::plugins::Bitmap>),
+    App(std::sync::Arc<crate::indexer::IconPixels>),
+    Glyph,
+}
+
+impl PluginMenu {
+    pub(super) fn new(state: &State, key: crate::plugins::SectionKey, items: &[wisp_plugin_api::MenuItem]) -> Self {
+        use wisp_plugin_api::{Icon, MenuItem};
+        let icons = items
+            .iter()
+            .map(|item| match item {
+                MenuItem::Item {
+                    icon: Some(Icon::Custom(id) | Icon::CustomAccent(id)),
+                    ..
+                } => state.plugins.icon(key.plugin(), *id).cloned().map(MenuIcon::Registered),
+                MenuItem::Item {
+                    icon: Some(Icon::App(app)),
+                    ..
+                } => Some(
+                    state
+                        .icons
+                        .get(app.as_str())
+                        .or_else(|| {
+                            state
+                                .icons
+                                .iter()
+                                .find(|(id, _)| id.eq_ignore_ascii_case(app.as_str()))
+                                .map(|(_, pixels)| pixels)
+                        })
+                        .map_or(MenuIcon::Glyph, |pixels| MenuIcon::App(pixels.clone())),
+                ),
+                MenuItem::Item { icon: Some(_), .. } => Some(MenuIcon::Glyph),
+                _ => None,
+            })
+            .collect();
+        let accent = state.palette.accent;
+        Self {
+            items: items.to_vec(),
+            icons,
+            accent: [accent.r, accent.g, accent.b].map(|channel| (channel * 255.0).round() as u8),
+            dpi: state.dpi,
+        }
+    }
+
+    /// The command the host's Settings item carries: it follows the plugin's
+    /// own rows, whether or not the plugin has any.
+    fn host_command(items: &[wisp_plugin_api::MenuItem]) -> usize {
+        items.len() + 1
+    }
+
+    /// What a picked command means. The host item maps to Settings, never to
+    /// a plugin action.
+    fn choice(items: &[wisp_plugin_api::MenuItem], picked: usize) -> Option<PluginMenuChoice> {
+        if picked == 0 {
+            return None;
+        }
+        if picked == Self::host_command(items) {
+            return Some(PluginMenuChoice::OpenPlugins);
+        }
+        items
+            .get(picked - 1)
+            .and_then(wisp_plugin_api::MenuItem::action)
+            .map(PluginMenuChoice::Plugin)
+    }
+
+    pub(super) fn track(self, hwnd: HWND) -> Option<PluginMenuChoice> {
+        use windows::Win32::Graphics::Gdi::{COLOR_GRAYTEXT, COLOR_MENUTEXT, DeleteObject, GetSysColor};
+        use wisp_plugin_api::{Icon, MenuItem};
+        unsafe {
+            let menu = CreatePopupMenu().ok()?;
+            let mut bitmaps = Vec::new();
+            for (index, item) in self.items.iter().enumerate() {
+                let command = index + 1;
+                let result = match item {
+                    MenuItem::Separator => AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null()),
+                    MenuItem::Item {
+                        label,
+                        icon,
+                        checked,
+                        disabled,
+                        ..
+                    } => {
+                        let mut flags = MF_STRING;
+                        if *checked {
+                            flags |= MF_CHECKED;
+                        }
+                        if *disabled {
+                            flags |= MF_GRAYED;
+                        }
+                        if let (Some(icon), Some(source)) = (icon, &self.icons[index]) {
+                            let tint = if *disabled || !matches!(icon, Icon::CustomAccent(_) | Icon::Label(_)) {
+                                let color = GetSysColor(if *disabled { COLOR_GRAYTEXT } else { COLOR_MENUTEXT });
+                                let [r, g, b, _] = color.to_le_bytes();
+                                [r, g, b]
+                            } else {
+                                self.accent
+                            };
+                            let size = ((self.dpi * 16 + 48) / 96).clamp(1, 128);
+                            let bitmap = match source {
+                                MenuIcon::Registered(source) => {
+                                    let pixels = crate::indexer::IconPixels {
+                                        width: source.side,
+                                        height: source.side,
+                                        bgra: source.bgra(tint).into_owned(),
+                                    };
+                                    menu_bitmap(&pixels, size, *disabled && !source.mask)
+                                }
+                                MenuIcon::App(pixels) => menu_bitmap(pixels, size, *disabled),
+                                MenuIcon::Glyph => menu_glyph(icon, size, tint),
+                            };
+                            if let Some(bitmap) = bitmap {
+                                bitmaps.push((command as u32, bitmap));
+                            }
+                        }
+                        let label = HSTRING::from(label.as_str().replace('&', "&&"));
+                        AppendMenuW(menu, flags, command, &label)
+                    }
+                };
+                if result.is_err() {
+                    let _ = DestroyMenu(menu);
+                    for (_, bitmap) in bitmaps {
+                        let _ = DeleteObject(bitmap.into());
+                    }
+                    return None;
+                }
+            }
+            // The host's item ends the menu. It is added here, never sent to
+            // the plugin as a menu action.
+            let mut appended: windows::core::Result<()> = Ok(());
+            if !self.items.is_empty() {
+                appended = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+            }
+            if appended.is_ok() {
+                appended = AppendMenuW(menu, MF_STRING, Self::host_command(&self.items), w!("Open plugins"));
+            }
+            if appended.is_err() {
+                let _ = DestroyMenu(menu);
+                for (_, bitmap) in bitmaps {
+                    let _ = DeleteObject(bitmap.into());
+                }
+                return None;
+            }
+            for &(command, bitmap) in &bitmaps {
+                let info = MENUITEMINFOW {
+                    cbSize: size_of::<MENUITEMINFOW>() as u32,
+                    fMask: MIIM_BITMAP,
+                    hbmpItem: bitmap,
+                    ..Default::default()
+                };
+                let _ = SetMenuItemInfoW(menu, command, false, &info);
+            }
+            let picked = track_popup(hwnd, menu, cursor_pos().unwrap_or_default(), TPM_LEFTBUTTON);
+            for (_, bitmap) in bitmaps {
+                let _ = DeleteObject(bitmap.into());
+            }
+            Self::choice(&self.items, picked)
+        }
+    }
+}
+
+fn menu_bitmap(
+    source: &crate::indexer::IconPixels,
+    size: u32,
+    dim: bool,
+) -> Option<windows::Win32::Graphics::Gdi::HBITMAP> {
+    let scaled;
+    let source = if source.width == size && source.height == size {
+        source
+    } else {
+        scaled = tray::resample(source, size);
+        &scaled
+    };
+    let (bitmap, bits) = menu_dib(size)?;
+    // The top-down DIB and the source have the same dimensions.
+    let destination = unsafe { std::slice::from_raw_parts_mut(bits, source.bgra.len()) };
+    if dim {
+        for (output, &channel) in destination.iter_mut().zip(&source.bgra) {
+            *output = channel / 2;
+        }
+    } else {
+        destination.copy_from_slice(&source.bgra);
+    }
+    Some(bitmap)
+}
+
+fn menu_dib(size: u32) -> Option<(windows::Win32::Graphics::Gdi::HBITMAP, *mut u8)> {
+    use windows::Win32::Graphics::Gdi::*;
+    let info = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: size as i32,
+            biHeight: -(size as i32),
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    unsafe {
+        let mut bits = std::ptr::null_mut();
+        let bitmap = CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut bits, None, 0).ok()?;
+        Some((bitmap, bits.cast()))
+    }
+}
+
+fn menu_glyph(
+    icon: &wisp_plugin_api::Icon,
+    size: u32,
+    tint: [u8; 3],
+) -> Option<windows::Win32::Graphics::Gdi::HBITMAP> {
+    use windows::Win32::Foundation::COLORREF;
+    use windows::Win32::Graphics::Gdi::*;
+    use wisp_plugin_api::Icon;
+
+    let (bitmap, bits) = menu_dib(size)?;
+    unsafe {
+        let dc = CreateCompatibleDC(None);
+        if dc.is_invalid() {
+            let _ = DeleteObject(bitmap.into());
+            return None;
+        }
+        let label = matches!(icon, Icon::Label(_));
+        let height = if label { size * 2 / 3 } else { size * 7 / 8 };
+        let mut font = LOGFONTW {
+            lfHeight: -(height as i32),
+            lfQuality: ANTIALIASED_QUALITY,
+            ..Default::default()
+        };
+        let family = if label { "Segoe UI" } else { "Segoe Fluent Icons" };
+        for (slot, unit) in font.lfFaceName.iter_mut().zip(family.encode_utf16()) {
+            *slot = unit;
+        }
+        let font = CreateFontIndirectW(&font);
+        let old_font = SelectObject(dc, font.into());
+        let old_bitmap = SelectObject(dc, bitmap.into());
+        let pixels = std::slice::from_raw_parts_mut(bits, (size * size * 4) as usize);
+        pixels.fill(0);
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, COLORREF(0x00ff_ffff));
+        let mut glyph: Vec<_> = render::plugin_glyph(icon).encode_utf16().collect();
+        let mut area = RECT {
+            right: size as i32,
+            bottom: size as i32,
+            ..Default::default()
+        };
+        DrawTextW(
+            dc,
+            &mut glyph,
+            &mut area,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        );
+        let _ = GdiFlush();
+        for pixel in pixels.as_chunks_mut::<4>().0 {
+            let alpha = pixel[0];
+            let [r, g, b] = tint.map(|channel| ((u16::from(channel) * u16::from(alpha) + 127) / 255) as u8);
+            *pixel = [b, g, r, alpha];
+        }
+        SelectObject(dc, old_font);
+        SelectObject(dc, old_bitmap);
+        let _ = DeleteObject(font.into());
+        let _ = DeleteDC(dc);
+    }
+    Some(bitmap)
 }
 
 /// An app's menu, built and ready to open.
@@ -218,7 +501,7 @@ impl State {
 
     /// Builds an app's menu from the state. It opens outside, see [`AppMenu::track`].
     pub(super) fn menu_plan(&mut self, index: usize) -> Option<AppMenu> {
-        let item = index.checked_sub(1).and_then(|i| self.items.get(i + self.scroll))?;
+        let item = self.item_at(index)?;
         if item.is_uac {
             return None;
         }
@@ -268,10 +551,15 @@ impl State {
         let elevatable = !shell
             && !hosted
             && !packaged
-            && location.as_deref().is_some_and(|path| {
-                let lower = path.to_ascii_lowercase();
-                lower.ends_with(".exe") || lower.ends_with(".lnk")
-            });
+            && if let Some(file) = app.shortcut_file() {
+                crate::launch::shortcut_identity(file).target.is_some_and(|target| {
+                    crate::launch::has_extension(&target, "exe") && logic::package_family(&target).is_none()
+                })
+            } else {
+                location
+                    .as_deref()
+                    .is_some_and(|path| crate::launch::has_extension(path, "exe"))
+            };
         let jumps = jump_lists::read(&id, path.as_deref(), &windows);
         {
             unsafe {
@@ -377,5 +665,21 @@ mod tests {
             assert_eq!(context_hit(None, Some(part)), ContextHit::Part(part));
             assert_eq!(context_hit(Some(1), Some(part)), ContextHit::App(1));
         }
+    }
+
+    #[test]
+    fn a_plugin_menu_ends_with_the_hosts_open_plugins_item() {
+        use wisp_plugin_api::{Action, MenuItem, Text};
+
+        let items = [MenuItem::new(Text::new("Do").expect("valid label"), Action::Plugin(1))];
+        let host = PluginMenu::host_command(&items);
+        assert_eq!(host, 2);
+        assert_eq!(
+            PluginMenu::choice(&items, 1),
+            Some(PluginMenuChoice::Plugin(Action::Plugin(1)))
+        );
+        assert_eq!(PluginMenu::choice(&items, host), Some(PluginMenuChoice::OpenPlugins));
+        // An empty plugin menu still offers the host's item.
+        assert_eq!(PluginMenu::choice(&[], 1), Some(PluginMenuChoice::OpenPlugins));
     }
 }

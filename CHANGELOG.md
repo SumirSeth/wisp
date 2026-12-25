@@ -4,6 +4,39 @@ User-facing changes in each release. Each release on GitHub lists these notes an
 
 ## Unreleased
 
+### New
+
+- Plugins add to the dock, the launcher and Now. **Settings → Plugins** lists them with pictures, installs them and keeps them up to date. All of them are off until you add them. (#226)
+  - **Media** shows what's playing. Click the cover to play or pause, and drag it sideways to skip tracks. (#71)
+  - **Quick Notes** saves a note from the launcher and shows it in the dock.
+  - **System Monitor** shows CPU and memory in the dock.
+  - **Focus Timer** counts down on the clock. It replaces the built-in timer.
+  - **Tray List** shows hidden tray icons as a list with their names. (#195, suggested by @wdhairyaa)
+  - **Labelled Icons** gives each window its own button with its title. (#156, suggested by @the-phuctran)
+- Anyone can write a plugin and submit it to [wisp-plugins](https://github.com/SumirSeth/wisp-plugins/blob/main/CONTRIBUTING.md), which lists it in Wisp for everyone. The [guide](https://github.com/SumirSeth/wisp-plugins/blob/main/BUILDING.md) starts from a working example. (#226)
+- Setup asks whether to show the dock and the launcher, or only the launcher. The same choice is under **Settings → General**. **Launcher only** also brings back the Windows taskbar. (#193, suggested by @IORT-DOIT)
+- Choose a search engine under **Settings → Launcher**: Google, Bing, DuckDuckGo, Brave, Kagi, Yandex, Baidu, or your own URL. (#193, suggested by @IORT-DOIT)
+- Press and hold any dock item to lift it, then drag it to a new place in the dock. (#226)
+- Windows shortcuts pinned to the dock keep their launch arguments. Edit them in the pin's Properties. (fixes #234, reported by @acheton)
+- After a major update, Wisp shows what's new once. (#226)
+
+### Changes
+
+- Wisp has a new icon.
+- New users get the clock at the start of the dock. Your own order stays as it is. (#226)
+- The dock and the launcher stay readable at any transparency. They fit their glass to what is behind them, and a bright window nearby tints their edge. (#245)
+- Animations across the dock and the launcher share one set of timings, follow your screen's refresh rate and keep their speed when they turn around. (#243, suggested by @Web-Zhaba)
+- When an app, a song or anything else joins or leaves the dock, its place opens or closes and the rest slides along. A new song fades in over the last one. (#226)
+- Settings scrolls smoothly, its switches slide and its pages fade in. (#226)
+- Moving along the dock slides one tooltip or window list into the next, instead of flashing one per icon. (#243, suggested by @Web-Zhaba)
+- The launcher's results scroll smoothly as one list, and the highlight glides between them. (#226)
+- Wisp follows window moves only in the app in front and the ones beside the dock, once each, so moving the pointer wakes it less. (#226)
+- When a track has no cover art, Now shows the icon of the app that plays it, including Yandex Music. (#242, reported by @Web-Zhaba)
+
+### Fixes
+
+- **Start with Windows** keeps working after you move or rename a portable copy. Open Wisp once from its new place. (#193)
+
 ## 0.11.4 - 2026-12-25
 
 ### Fixes

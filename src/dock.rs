@@ -15,10 +15,13 @@ mod desktops;
 mod flyout;
 #[path = "dock/flyout_menu.rs"]
 mod flyout_menu;
-#[path = "dock/focus.rs"]
-mod focus;
+#[path = "dock/flyout_presenter.rs"]
+mod flyout_presenter;
+#[path = "dock/glide.rs"]
+mod glide;
+pub(crate) use flyout_presenter::Presenter as TrayFlyoutPresenter;
 #[path = "dock/fullscreen.rs"]
-mod fullscreen;
+pub(crate) mod fullscreen;
 #[path = "dock/jump_lists.rs"]
 mod jump_lists;
 #[path = "dock/keys.rs"]
@@ -28,21 +31,29 @@ pub(crate) mod logic;
 #[path = "dock/menu.rs"]
 mod menu;
 #[path = "dock/mock.rs"]
-mod mock;
+pub(crate) mod mock;
 #[path = "dock/motion.rs"]
 mod motion;
+#[path = "dock/moves.rs"]
+mod moves;
 #[path = "dock/pins.rs"]
 pub(crate) mod pins;
 #[path = "dock/poll.rs"]
 mod poll;
+#[path = "dock/presenter.rs"]
+mod presenter;
 #[path = "dock/quick_link.rs"]
 mod quick_link;
 #[path = "dock/render.rs"]
 mod render;
+#[path = "dock/reveal.rs"]
+mod reveal;
 #[path = "dock/slide.rs"]
 mod slide;
 #[path = "dock/space.rs"]
 pub mod space;
+#[path = "dock/swipe.rs"]
+mod swipe;
 #[path = "dock/tips.rs"]
 mod tips;
 
@@ -52,11 +63,12 @@ mod status;
 mod thumbnails;
 #[path = "dock/tray.rs"]
 mod tray;
+#[path = "dock/warmth.rs"]
+mod warmth;
 #[path = "dock/window_list.rs"]
 mod window_list;
 
 use flyout_menu::{ProcessIdentity, forward_flyout_menu_event, poll_flyout_clicks};
-use focus::FocusTimer;
 use fullscreen::{
     edge_blocked_by_fullscreen, fullscreen_foreground, is_fullscreen_on_monitor, is_shell_surface, is_switcher,
     sample_fullscreen_foreground, track_foreground, untrack_foreground,
@@ -95,6 +107,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     TRACKMOUSEEVENT, TrackMouseEvent, VK_ESCAPE, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON, VK_SHIFT,
 };
 use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow};
+use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{Error, GUID, Result, w};
 
@@ -119,9 +132,9 @@ use crate::messages::WM_RADIOS;
 use crate::messages::WM_REFRESH;
 pub use crate::messages::WM_SHOW_LAUNCHER;
 pub use crate::messages::WM_SHOW_NOW;
+use crate::messages::{WM_DOCK_BEHIND, WM_DOCK_DESKTOP, WM_DOCK_DODGE, WM_DOCK_NUMBER, WM_DOCK_STATUS};
 /// The tray host's icons changed.
-use crate::messages::WM_TRAY_CHANGED;
-use crate::messages::{WM_DOCK_DODGE, WM_DOCK_NUMBER, WM_DOCK_STATUS};
+use crate::messages::{WM_PLUGIN_RESULTS, WM_PLUGINS_CHANGED, WM_TRAY_CHANGED};
 /// Shows a notification icon's tooltip after a short hover.
 const TIP_TIMER: usize = 104;
 const TIP_MS: u32 = 450;
@@ -132,14 +145,36 @@ const TIP_MAX: f32 = 320.0;
 const WINDOWS_TIMER: usize = 107;
 const WINDOWS_HIDE_TIMER: usize = 108;
 const WINDOWS_HIDE_MS: u32 = 220;
-/// Ticks each second while a focus timer runs, and clears the lit clock a
-/// moment after one ends.
-const FOCUS_TIMER: usize = 112;
-const FOCUS_DONE_TIMER: usize = 113;
-const FOCUS_DONE_MS: u32 = 6000;
 const CARD_HIDE_TIMER: usize = 114;
+/// Advances a hover card's marquee and live timeline while it shows.
+const CARD_ANIM_TIMER: usize = 115;
+const CARD_ANIM_MS: u32 = 50;
+/// A playing timeline still updates under reduced motion, once a second.
+const CARD_ANIM_REDUCED_MS: u32 = 1000;
+/// Fires once when a held press on a swipeable card may reorder.
+const LIFT_TIMER: usize = 116;
+/// Reads beside the dock once a newly active window has settled.
+const STRIP_TIMER: usize = 118;
+/// How long the screen must settle before the strip is read.
+const STRIP_MS: u32 = 120;
+/// A steady stream of changes, such as a dragged window, still gets a
+/// reading this often.
+const STRIP_MOST: Duration = Duration::from_millis(400);
+/// A second reading follows each first one, after window and desktop
+/// animations Windows plays on its own have ended.
+const STRIP_AGAIN_MS: u32 = 350;
+/// A desktop switch slides the old desktop away first, so its reading waits
+/// longer.
+const STRIP_DESKTOP_MS: u32 = 300;
+/// Looks again at the light past the dock's edge while a window sits there,
+/// since a tab switch or a scrolled page changes it without moving anything.
+const LEAK_TIMER: usize = STRIP_TIMER + 1;
+const LEAK_POLL_MS: u32 = 500;
+/// The slowest the leak poll gets while what covers the edge holds still.
+const LEAK_POLL_MAX_MS: u32 = 2000;
+const DESKTOP_GLASS_TIMER: usize = LEAK_TIMER + 1;
 /// The last timer ID handled by the dock's wndproc.
-const LAST_TIMER: usize = CARD_HIDE_TIMER;
+const LAST_TIMER: usize = DESKTOP_GLASS_TIMER;
 const REFRESH_TIMER: usize = 101;
 /// WM_REFRESH's wParam when only other apps' windows changed.
 const REFRESH_WINDOWS: usize = 1;
@@ -181,8 +216,6 @@ fn init_shell_hook_message() -> u32 {
 /// Watches the pointer for the bottom edge while the dock is hidden, and
 /// for leaving while it shows.
 const POLL_TIMER: usize = 102;
-/// 10 ms tick that steps the dock's entry and collection animations.
-const HOVER_TIMER: usize = 105;
 const POLL_MS: u32 = 100;
 /// Polls faster while the pointer moves in the lower part of a screen and the
 /// dock is hidden, so the dock starts to slide in soon after the pointer
@@ -194,10 +227,6 @@ const NEAR_POLL_MS: u32 = 15;
 const STILL_POLLS: u8 = 4;
 /// Polls the pointer may spend away from the dock before it hides.
 const HIDE_AFTER: u8 = 5;
-/// The slide and the hover take this long. The owner's frames step them
-/// (`Dock::frame`), so no timer here does.
-const SLIDE_MS: f32 = 180.0;
-const HOVER_MS: f32 = 110.0;
 /// Hides the desktop pill after a scroll.
 const DESKTOP_TIMER: usize = 106;
 /// Fires as each minute starts, for the clock.
@@ -212,7 +241,6 @@ const DESKTOP_PAUSE: Duration = Duration::from_millis(300);
 thread_local! {
     static EVENT_TARGET: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
     /// The hook on the foreground app's window moves, and that app's process.
-    static FOREGROUND_HOOK: Cell<(HWINEVENTHOOK, u32)> = const { Cell::new((HWINEVENTHOOK(std::ptr::null_mut()), 0)) };
     /// Whether the foreground window covered its screen at the last move.
     static FOREGROUND_FULLSCREEN: Cell<bool> = const { Cell::new(false) };
     /// The flyout while an icon's menu opened from it is shown. Window events
@@ -307,10 +335,6 @@ impl Item {
             title => title.to_string(),
         }
     }
-
-    fn window_rows(&self) -> Vec<String> {
-        self.windows.iter().map(|window| self.window_row(window)).collect()
-    }
 }
 
 /// Work that waits on the user or another program: menus and launches,
@@ -318,6 +342,7 @@ impl Item {
 /// keeps painting and updating, and Windows can't reenter a borrowed state.
 enum Outside {
     AppMenu(Box<AppMenu>),
+    PluginMenu(crate::plugins::SectionKey, crate::plugins::Revision, menu::PluginMenu),
     Chevron { owner: HWND },
     QuickLink { point: POINT, edge: logic::Edge },
     Launch(Launch),
@@ -326,12 +351,23 @@ enum Outside {
 /// What a menu choice asks of the dock's state afterwards.
 enum AfterMenu {
     TogglePin(String),
+    Plugin(
+        crate::plugins::SectionKey,
+        crate::plugins::Revision,
+        wisp_plugin_api::Action,
+    ),
+    /// The host's own menu item, which opens Settings on its Plugins page.
+    OpenPlugins,
 }
 
 impl Outside {
     fn run(self, hwnd: HWND) -> Option<AfterMenu> {
         match self {
             Outside::AppMenu(menu) => (*menu).track(hwnd),
+            Outside::PluginMenu(id, revision, items) => items.track(hwnd).map(|choice| match choice {
+                menu::PluginMenuChoice::Plugin(action) => AfterMenu::Plugin(id, revision, action),
+                menu::PluginMenuChoice::OpenPlugins => AfterMenu::OpenPlugins,
+            }),
             Outside::Chevron { owner } => {
                 chevron_track(hwnd, owner);
                 None
@@ -364,7 +400,10 @@ impl Launch {
             admin,
             owner,
         } = self;
-        let result = if known {
+        let shortcut = app.shortcut_file();
+        let result = if let Some(file) = shortcut {
+            crate::launch::shortcut(file, admin)
+        } else if known {
             crate::launch::app(&app.id, app.path.as_deref(), admin)
         } else if let Some(path) = &app.path {
             if admin {
@@ -379,11 +418,15 @@ impl Launch {
             && !crate::launch::is_cancelled(&error)
         {
             eprintln!("Dock launch: {error}");
-            if admin {
+            if admin || shortcut.is_some() {
                 // Some apps, such as most Store apps, cannot run elevated.
                 crate::tray::notify(
                     owner,
-                    &format!("Could not run {} as administrator", app.name),
+                    &if admin {
+                        format!("Could not run {} as administrator", app.name)
+                    } else {
+                        format!("Could not open {}", app.name)
+                    },
                     &error.message(),
                     true,
                 );
@@ -436,6 +479,7 @@ fn pins_key(pins: &[AppEntry]) -> u64 {
     for pin in pins {
         pin.id.hash(&mut hasher);
         pin.path.hash(&mut hasher);
+        pin.shortcut.hash(&mut hasher);
     }
     hasher.finish()
 }
@@ -445,13 +489,99 @@ enum PressTarget {
     Section(logic::Section),
 }
 
+/// What a held press lifts: an app slot or a dock part, or a part-less section
+/// such as the launcher.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum LiftId {
+    App(String),
+    Part(logic::Part),
+    Section(logic::Section),
+}
+
+impl LiftId {
+    /// Whether this lift belongs to the app slot `id`.
+    fn lifts_app(&self, id: &str) -> bool {
+        matches!(self, Self::App(lifted) if lifted == id)
+    }
+
+    /// Whether this lift belongs to `part`, directly or by its section.
+    fn lifts_part(&self, part: logic::Part) -> bool {
+        match self {
+            Self::Part(lifted) => *lifted == part,
+            Self::Section(lifted) => *lifted == part.section(),
+            Self::App(_) => false,
+        }
+    }
+
+    /// Whether this lift belongs to the part-less `section`.
+    fn lifts_section(&self, section: logic::Section) -> bool {
+        matches!(self, Self::Section(lifted) if *lifted == section)
+    }
+}
+
 struct Press {
     target: PressTarget,
-    sections: [logic::Section; 9],
-    x: i32,
+    sections: Vec<logic::Section>,
+    /// The pointer's screen coordinate along the row when pressed, so a dock
+    /// relayout under it cannot look like travel.
+    origin: i32,
+    /// When the press began, so a drag can tell a swipe from a held reorder.
+    started: Instant,
     dragging: bool,
+    /// A press on a card that offers a swipe.
+    swipe: Option<SwipePress>,
+    /// What this press lifts once held or dragged.
+    lift: Option<LiftId>,
+    /// An app press that now carries the whole apps section instead of
+    /// reordering inside it.
+    group: bool,
     order: Vec<Option<String>>,
     pins: Vec<AppEntry>,
+}
+
+/// A press on a card that can swipe, until it becomes one.
+#[derive(Clone, Copy)]
+struct SwipePress {
+    id: crate::plugins::SectionKey,
+    revision: crate::plugins::Revision,
+    actions: wisp_plugin_api::Swipe,
+    /// The cover's offset from rest, in DIPs, following the pointer.
+    offset: f32,
+    /// Set once the press is a swipe rather than a click or a reorder.
+    active: bool,
+}
+
+/// The cover settling back to rest after a swipe is released.
+struct SwipeSettle {
+    id: crate::plugins::SectionKey,
+    offset: crate::motion::Tween,
+}
+
+/// A held item lifting while it waits to be reordered.
+struct Lift {
+    id: LiftId,
+    level: crate::motion::Tween,
+}
+
+/// A plugin section that left the dock, shown while its place closes.
+pub(super) struct Leaving {
+    pub slots: crate::plugins::Slots,
+    pub view: crate::plugins::View,
+}
+
+/// A plugin card fading out under the one that replaced it.
+pub(super) struct CardFade {
+    pub id: crate::plugins::SectionKey,
+    pub view: crate::plugins::View,
+    pub level: crate::motion::Tween,
+}
+
+/// Where the dock last came to rest. A dock that moved to another screen or
+/// changed scale starts over there.
+struct Rest {
+    place: (isize, logic::Edge, u32, u32),
+    layout: glide::Layout,
+    row: logic::RowLayout<'static>,
 }
 
 #[derive(Clone)]
@@ -459,6 +589,8 @@ pub(super) struct AppExit {
     pub(super) app: AppEntry,
     pub(super) key: Option<String>,
     pub(super) exe_icon: Option<String>,
+    /// A labelled button's key and title.
+    pub(super) button: Option<(glide::ButtonKey, String)>,
     pub(super) motion: motion::Motion,
 }
 
@@ -485,14 +617,14 @@ fn tray_positions(
     shown: &[tray::Shown],
     inline: &[usize],
     hidden: &[usize],
-    columns: usize,
+    layout: motion::FlyoutLayout,
 ) -> HashMap<tray_host::Key, TrayPosition> {
     inline
         .iter()
         .enumerate()
         .map(|(rank, &index)| (shown[index].icon.key(), TrayPosition::Inline(rank as f32)))
         .chain(hidden.iter().enumerate().map(|(rank, &index)| {
-            let (x, y) = logic::flyout_cell_with_columns(rank, columns);
+            let (x, y) = layout.origin(rank);
             (shown[index].icon.key(), TrayPosition::Hidden(x, y))
         }))
         .collect()
@@ -509,7 +641,7 @@ impl TrayMotion {
     }
 
     fn between(from: TrayPosition, to: TrayPosition, fade: motion::Motion) -> Self {
-        let axis = |from, to| motion::Motion { from, to, ..fade };
+        let axis = |from, to| fade.axis(from, to);
         let mut transition = Self {
             fade,
             cell: None,
@@ -526,6 +658,14 @@ impl TrayMotion {
     }
 }
 
+/// What the tip popup shows over a dock part.
+enum Card {
+    /// The clock's month, cities and timer.
+    Clock(calendar::Card),
+    /// A plugin section's hover card, already measured.
+    Hover(render::HoverLayout),
+}
+
 struct State {
     win_number_keys: bool,
     hwnd: HWND,
@@ -535,15 +675,54 @@ struct State {
     shield: Option<Arc<IconPixels>>,
     artwork: artwork::Artwork,
     items: Vec<Item>,
+    presenter: Option<presenter::Labelled>,
+    buttons: Vec<presenter::Button>,
+    button_width: f32,
+    window_order: presenter::WindowOrder,
+    labelled_foreground: isize,
     pinned: Vec<AppEntry>,
-    order: [logic::Section; 9],
+    order: Vec<logic::Section>,
     press: Option<Press>,
     suppress_click: bool,
+    /// The cover settling back after a swipe release.
+    swipe_settle: Option<SwipeSettle>,
+    /// The held card lifting, then settling back.
+    lift: Option<Lift>,
     motion_sample: Instant,
-    motion_timer: bool,
     app_motion: HashMap<Option<String>, motion::Motion>,
     app_exits: Vec<AppExit>,
+    /// The dock's own move from one layout to the next.
+    glide: Option<glide::Glide>,
+    /// This frame of it, measured from the window's start.
+    shown: Option<glide::Layout>,
+    rest: Option<Rest>,
+    leaving: Vec<Leaving>,
+    /// The row before the last change, for the built-in sections it took away.
+    left_row: Option<logic::RowLayout<'static>>,
+    card_fades: Vec<CardFade>,
+    /// When a card's text last changed, so one that keeps changing doesn't keep fading.
+    card_changed: HashMap<crate::plugins::SectionKey, Instant>,
     palette: Palette,
+    /// The palette before `behind` thickened its fill.
+    base_palette: Palette,
+    glass_fade: Option<crate::theme::Fade<(Palette, crate::theme::Leak)>>,
+    /// The light drawn spilling onto the glass from just past its inner edge.
+    leak: crate::theme::Leak,
+    /// The light last read along that edge, drawn only on light glass.
+    leak_read: crate::theme::Leak,
+    /// The glass last chosen: dusk, or the theme's own.
+    dusk: bool,
+    /// What was last seen where the dock rests, which sets how thick its fill must be.
+    behind: crate::theme::Behind,
+    /// Which reading of the screen is the latest asked for, and where a
+    /// reading lands when the thread that takes it is done.
+    behind_reader: crate::theme::BehindReader,
+    leak_poll: bool,
+    /// The leak poll's current interval: it slows while the light holds.
+    leak_poll_ms: u32,
+    desktop_glass_pending: bool,
+    deferred_material: Option<(bool, Backdrop, Option<Tint>)>,
+    glass_paused: bool,
     backdrop: Backdrop,
     /// The user's dock color, kept so system theme changes reapply it.
     tint: Option<Tint>,
@@ -568,7 +747,7 @@ struct State {
     percent_width: f32,
     radio_worker: status::RadioWorker,
     hover_part: Option<logic::Part>,
-    hover_part_level: f32,
+    hover_part_level: crate::motion::Tween,
     /// The pointer touched the bottom edge, so the dock slid in.
     revealed: bool,
     away: u8,
@@ -578,7 +757,7 @@ struct State {
     /// there.
     last_cursor: POINT,
     still_polls: u8,
-    /// Separate from idle polling: valid only since the last eligible poll.
+    /// Labelled from idle polling: valid only since the last eligible poll.
     edge_previous: Option<(POINT, Instant)>,
     /// Where the pointer revealed the dock: it stays on that screen while it
     /// shows, even if the pointer carries on to the screen below.
@@ -620,7 +799,9 @@ struct State {
     slide: Option<Instant>,
     slide_from: f32,
     slide_to: f32,
-    hover_levels: Vec<f32>,
+    /// How fast it already moved as the slide began, per whole slide.
+    slide_speed: f32,
+    hover_levels: Vec<crate::motion::Tween>,
     hover_tick: Option<Instant>,
     /// Wheel delta over the volume not yet spent on a whole percent.
     wheel: i32,
@@ -637,6 +818,8 @@ struct State {
     surface_rect: Option<RECT>,
     /// Hosts the notification area while the taskbar is hidden.
     tray_host: Option<TrayHost>,
+    plugins: crate::plugins::Host,
+    plugin_budget: f32,
     tray: Vec<tray::Shown>,
     tray_motion: HashMap<tray_host::Key, TrayMotion>,
     tray_exits: Vec<TrayExit>,
@@ -647,11 +830,18 @@ struct State {
     /// Lists the notification icons missing from the dock above the chevron.
     flyout: HWND,
     flyout_open: bool,
-    /// When the flyout began settling in, for its opening bounce.
-    flyout_settle: Option<Instant>,
+    flyout_reveal: reveal::Reveal,
+    windows_reveal: reveal::Reveal,
+    tip_reveal: reveal::Reveal,
+    /// Keeps hover popups warm while the pointer moves along the dock.
+    hover_warmth: warmth::Warmth,
     flyout_hover: Option<usize>,
     flyout_columns: usize,
     flyout_limit: usize,
+    flyout_presenter: TrayFlyoutPresenter,
+    flyout_scroll: f32,
+    flyout_list_size: (f32, f32),
+    flyout_labels: Vec<(String, f32)>,
     /// The process whose menu was opened from the flyout. The flyout stays
     /// open beside it, and closes when the menu closes or on a click outside both.
     flyout_menu: Option<ProcessIdentity>,
@@ -671,24 +861,25 @@ struct State {
     tip_renderer: render::Renderer,
     /// What the pointer rests on, and the text the tooltip shows for it.
     tip_target: Option<tray::Tip>,
+    /// The item a warm pause is waiting to swap the tooltip to.
+    tip_pending: Option<tray::Tip>,
     tip_text: String,
-    /// The clock's card while its tooltip shows it.
-    card: Option<calendar::Card>,
+    /// The clock's calendar or a plugin's hover card while its tooltip shows it.
+    card: Option<Card>,
     card_aim: logic::PointerTrail,
     card_hover: Option<usize>,
     /// Cities the clock's card shows the time in.
     clock_zones: Vec<String>,
-    focus: Option<FocusTimer>,
-    /// The last focus timer ended a moment ago.
-    focus_done: bool,
-    /// Wheel travel on the clock short of a whole notch.
-    focus_wheel: i32,
+    plugin_wheel: Option<(logic::Part, i32)>,
+    clock_wheel: Option<((crate::plugins::Id, u64), i32)>,
     /// The window list above the hovered app icon: which slot it belongs to,
     /// its rows and their windows, and the row under the pointer.
     windows: HWND,
     windows_renderer: render::Renderer,
     name_hook: HWINEVENTHOOK,
     windows_slot: Option<usize>,
+    /// The app a warm pause is waiting to swap the window list to.
+    windows_pending: Option<usize>,
     windows_rows: Vec<String>,
     windows_targets: Vec<isize>,
     /// How the window titles fill the list's columns.
@@ -724,6 +915,8 @@ struct State {
     tray_click: Option<(tray_host::Key, Instant)>,
     /// The demo's flyout and its hovered icon, applied as icons arrive.
     held_flyout: Option<Option<usize>>,
+    /// The demo's held plugin part, applied again as plugin sections arrive.
+    held_plugin: Option<logic::Part>,
 }
 
 type DockMessage = (HWND, u32, WPARAM, LPARAM);
@@ -756,15 +949,29 @@ impl StateCell {
 
     /// Runs `outside` with the state released, then applies what it asks of the state.
     fn run_outside(&self, hwnd: HWND, outside: Outside) {
+        let refresh = !matches!(&outside, Outside::PluginMenu(..));
         self.modal.set(self.modal.get() + 1);
         let after = outside.run(hwnd);
         self.modal.set(self.modal.get() - 1);
         self.run(None, move |s| {
-            if let Some(AfterMenu::TogglePin(id)) = &after {
-                s.toggle_pin(id);
+            match &after {
+                Some(AfterMenu::TogglePin(id)) => s.toggle_pin(id),
+                Some(AfterMenu::Plugin(id, revision, action)) => {
+                    if let Some(host) = s.plugins.menu(*id, *revision, *action) {
+                        s.host_action(*id, host);
+                    }
+                }
+                Some(AfterMenu::OpenPlugins) => {
+                    if let Err(error) = crate::launch::settings_page(crate::native_settings::PLUGINS) {
+                        crate::tray::notify(s.owner, "Could not open Settings", &error.message(), true);
+                    }
+                }
+                _ => {}
             }
-            // The menu's choice may have closed, started or ended apps.
-            s.refresh();
+            if refresh {
+                // The menu's choice may have closed, started or ended apps.
+                s.refresh();
+            }
         });
         if self.modal.get() == 0 {
             for (owner, msg, wp, lp) in self.owner_messages.take() {
@@ -827,9 +1034,12 @@ pub(crate) fn retain_message(msg: u32) -> bool {
             | WM_REFRESH
             | WM_DOCK_DODGE
             | WM_ARTWORK
+            | WM_DOCK_BEHIND
+            | WM_DOCK_DESKTOP
             | WM_DOCK_STATUS
             | WM_DOCK_NUMBER
             | WM_TRAY_CHANGED
+            | WM_PLUGINS_CHANGED
             | WM_RADIOS
             | WM_CLOSE_FLYOUT
             | WM_FLYOUT_MENU
@@ -897,10 +1107,15 @@ pub fn chosen_screen() -> Option<RECT> {
 /// Dock settings prepared before entering the state mutation.
 #[derive(Clone)]
 pub struct DockConfig {
+    presenter: Option<presenter::Labelled>,
+    tray: TrayFlyoutPresenter,
     win_number_keys: bool,
     clock_zones: Vec<String>,
     placement: logic::StatusPlacement,
-    order: [logic::Section; 9],
+    order: Vec<logic::Section>,
+    plugins: std::collections::BTreeMap<String, bool>,
+    plugin_settings: crate::plugins::settings::ConfigValues,
+    launcher: Vec<crate::plugins::LauncherPlugin>,
     size: f32,
     mode: WindowListMode,
     search: bool,
@@ -911,10 +1126,21 @@ pub struct DockConfig {
     margin: f32,
     edge: logic::Edge,
 }
+fn append_plugin_sections(order: &mut Vec<logic::Section>, slots: &[crate::plugins::Slots]) {
+    for slot in slots {
+        let section = logic::Section::Plugin(slot.id);
+        if !order.contains(&section) {
+            order.push(section);
+        }
+    }
+}
+
 impl From<&crate::config::Config> for DockConfig {
     fn from(config: &crate::config::Config) -> Self {
         let placement = logic::StatusPlacement::new(&config.dock_status_group, &config.dock_status_icons);
         let order = logic::section_order(config.dock_order.iter().map(String::as_str));
+        let (plugins, presenters) =
+            crate::plugins::resolve(&config.plugins, &config.plugin_settings, &crate::util::data_path());
         let size = (config.dock_icon_size as f32).clamp(logic::MIN_APP_ICON_SIZE, logic::MAX_APP_ICON_SIZE);
         let mode = config.window_list;
         let search = config.dock_search_button;
@@ -924,10 +1150,19 @@ impl From<&crate::config::Config> for DockConfig {
         let margin = (config.dock_margin as f32).min(logic::MAX_MARGIN);
         let edge = logic::Edge::parse(&config.dock_edge);
         Self {
+            presenter: presenters.labelled_icons.map(presenter::Labelled::new),
+            tray: presenters
+                .tray_list
+                .map_or(TrayFlyoutPresenter::Grid, |max_width| TrayFlyoutPresenter::List {
+                    max_width,
+                }),
+            plugin_settings: config.plugin_settings.clone(),
+            launcher: presenters.launcher,
             win_number_keys: config.win_number_keys,
             clock_zones: config.clock_zones.clone(),
             placement,
             order,
+            plugins,
             size,
             mode,
             search,
@@ -949,11 +1184,15 @@ pub struct Dock {
     popups: Vec<HWND>,
     state: Box<StateCell>,
     hooks: Vec<HWINEVENTHOOK>,
+    desktop_watch: Option<desktops::Watch>,
     autohide: Cell<bool>,
     locked: Cell<bool>,
     app_icon_size: Cell<f32>,
+    presenter: Cell<Option<presenter::Labelled>>,
     margin: Cell<f32>,
     edge: Cell<logic::Edge>,
+    /// Launcher providers among the enabled plugins.
+    launcher_plugins: Vec<crate::plugins::LauncherPlugin>,
 }
 
 impl Dock {
@@ -984,15 +1223,40 @@ impl Dock {
             shield: None,
             artwork: artwork::Artwork::default(),
             items: Vec::new(),
+            presenter: None,
+            buttons: Vec::new(),
+            button_width: 0.0,
+            window_order: presenter::WindowOrder::default(),
+            labelled_foreground: 0,
             pinned: load_pins(),
-            order: logic::DEFAULT_ORDER,
+            order: logic::DEFAULT_ORDER.to_vec(),
             press: None,
             suppress_click: false,
+            swipe_settle: None,
+            lift: None,
             motion_sample: Instant::now(),
-            motion_timer: false,
             app_motion: HashMap::new(),
             app_exits: Vec::new(),
+            glide: None,
+            shown: None,
+            rest: None,
+            leaving: Vec::new(),
+            left_row: None,
+            card_fades: Vec::new(),
+            card_changed: HashMap::new(),
             palette: Palette::new(true, true),
+            base_palette: Palette::new(true, true),
+            glass_fade: None,
+            leak: crate::theme::Leak::default(),
+            leak_read: crate::theme::Leak::default(),
+            dusk: false,
+            behind: crate::theme::Behind::any(),
+            behind_reader: Default::default(),
+            leak_poll: false,
+            leak_poll_ms: LEAK_POLL_MS,
+            desktop_glass_pending: false,
+            deferred_material: None,
+            glass_paused: false,
             backdrop: Backdrop::Acrylic,
             tint: None,
             dark: true,
@@ -1022,7 +1286,7 @@ impl Dock {
             percent_width: 28.0,
             radio_worker: status::RadioWorker::default(),
             hover_part: None,
-            hover_part_level: 0.0,
+            hover_part_level: crate::motion::Tween::rest(0.0),
             revealed: false,
             away: 0,
             poll_ms: POLL_MS,
@@ -1045,12 +1309,13 @@ impl Dock {
             dodge_windows: false,
             search_button: true,
             suspended: false,
-            animations_enabled: crate::theme::animations_enabled(),
+            animations_enabled: !crate::motion::reduced(),
             held_dpi: None,
             top: 0,
             slide: None,
             slide_from: 0.0,
             slide_to: 0.0,
+            slide_speed: 0.0,
             hover_levels: Vec::new(),
             hover_tick: None,
             wheel: 0,
@@ -1062,6 +1327,8 @@ impl Dock {
             width: 0,
             surface_rect: None,
             tray_host: None,
+            plugins: crate::plugins::Host::default(),
+            plugin_budget: f32::INFINITY,
             tray: Vec::new(),
             tray_motion: HashMap::new(),
             tray_exits: Vec::new(),
@@ -1069,10 +1336,17 @@ impl Dock {
             hidden: Vec::new(),
             flyout: HWND::default(),
             flyout_open: false,
-            flyout_settle: None,
+            flyout_reveal: reveal::Reveal::default(),
+            windows_reveal: reveal::Reveal::default(),
+            tip_reveal: reveal::Reveal::default(),
+            hover_warmth: warmth::Warmth::default(),
             flyout_hover: None,
             flyout_columns: logic::FLYOUT_COLUMNS,
             flyout_limit: usize::MAX,
+            flyout_presenter: TrayFlyoutPresenter::Grid,
+            flyout_scroll: 0.0,
+            flyout_list_size: (0.0, 0.0),
+            flyout_labels: Vec::new(),
             flyout_menu: None,
             flyout_kin: Vec::new(),
             flyout_menus: Vec::new(),
@@ -1082,18 +1356,19 @@ impl Dock {
             tip: HWND::default(),
             tip_renderer: render::Renderer::new()?,
             tip_target: None,
+            tip_pending: None,
             tip_text: String::new(),
             card: None,
             card_aim: logic::PointerTrail::default(),
             card_hover: None,
             clock_zones: Vec::new(),
-            focus: None,
-            focus_done: false,
-            focus_wheel: 0,
+            plugin_wheel: None,
+            clock_wheel: None,
             windows: HWND::default(),
             windows_renderer: render::Renderer::new()?,
             name_hook: HWINEVENTHOOK::default(),
             windows_slot: None,
+            windows_pending: None,
             windows_rows: Vec::new(),
             windows_targets: Vec::new(),
             windows_list: logic::ListGrid::default(),
@@ -1113,6 +1388,7 @@ impl Dock {
             windows_close_hover: None,
             tray_click: None,
             held_flyout: None,
+            held_plugin: None,
         }));
         let instance = unsafe { GetModuleHandleW(None)? };
         let class = WNDCLASSEXW {
@@ -1150,6 +1426,7 @@ impl Dock {
             }
         };
         init_shell_hook_message();
+        unsafe { DragAcceptFiles(hwnd, true) };
         let shell_hook = unsafe { RegisterShellHookWindow(hwnd) }.as_bool();
         state.borrow_mut().hwnd = hwnd;
         let mut dock = Self {
@@ -1159,11 +1436,14 @@ impl Dock {
             popups: Vec::new(),
             state,
             hooks: Vec::new(),
+            desktop_watch: None,
             autohide: Cell::new(true),
             locked: Cell::new(false),
             app_icon_size: Cell::new(logic::DEFAULT_APP_ICON_SIZE),
+            presenter: Cell::new(None),
             margin: Cell::new(logic::MARGIN),
             edge: Cell::new(logic::Edge::Bottom),
+            launcher_plugins: Vec::new(),
         };
         // The flyout and tooltips are owned by the dock, so they stay above it.
         let popup = WNDCLASSEXW {
@@ -1222,6 +1502,7 @@ impl Dock {
             }
         }
         EVENT_TARGET.with(|target| target.set(hwnd));
+        dock.desktop_watch = desktops::Watch::new(hwnd, WM_DOCK_DESKTOP);
         crate::commands::audio::notify_level_changes(hwnd, WM_DOCK_STATUS);
         arm_clock(hwnd);
         remember_foreground(unsafe { GetForegroundWindow() });
@@ -1229,6 +1510,8 @@ impl Dock {
         for (first, last) in [
             (EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE),
             (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
+            // Minimizing and restoring changes what shows beside the dock.
+            (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
             // Windows on other desktops are cloaked, so switching desktops changes the apps.
             (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED),
         ] {
@@ -1247,12 +1530,6 @@ impl Dock {
                 return Err(Error::from_thread());
             }
             dock.hooks.push(hook);
-        }
-        {
-            // The dock before this one may have left a focus timer running.
-            let mut s = dock.state.borrow_mut();
-            s.focus = FocusTimer::resume();
-            s.arm_focus();
         }
         dock.apply_theme(true, Backdrop::Acrylic, None);
         dock.refresh();
@@ -1294,11 +1571,17 @@ impl Dock {
         true
     }
 
+    /// Whether the dock is in the middle of a change and cannot draw now.
+    pub fn busy(&self) -> bool {
+        self.state.try_borrow_mut().is_err()
+    }
+
     pub fn draw_on(&mut self, rt: &windows::Win32::Graphics::Direct2D::ID2D1HwndRenderTarget) -> Result<()> {
         // A render target belongs to this frame: skip it while busy and invalidate for a later paint.
         let result = if let Ok(mut s) = self.state.try_borrow_mut() {
             s.paint(Some(rt))
         } else {
+            crate::flicker_log::note(crate::flicker_log::Event::RowSkipped, [0; 5]);
             unsafe {
                 let _ = InvalidateRect(Some(self.hwnd), None, false);
             }
@@ -1306,6 +1589,22 @@ impl Dock {
         };
         self.state.drain();
         result
+    }
+
+    /// Draws the dock's light on the launcher's glass at `opacity`.
+    pub fn light_on(
+        &mut self,
+        rt: &windows::Win32::Graphics::Direct2D::ID2D1HwndRenderTarget,
+        opacity: f32,
+    ) -> Result<()> {
+        let Ok(mut s) = self.state.try_borrow_mut() else {
+            return Ok(());
+        };
+        if s.leak.is_none() {
+            return Ok(());
+        }
+        let (edge, leak, palette) = (s.edge, s.leak, s.palette);
+        s.renderer.light_on(rt, edge, &leak, &palette, opacity)
     }
 
     pub fn shared(&self) -> bool {
@@ -1325,9 +1624,18 @@ impl Dock {
     /// dock on the owner's window has no window of its own to hear one, so it
     /// would miss animation effects turning off and the battery's changes.
     /// A dock with its own window hears the broadcast itself.
-    pub fn on_broadcast(&self, msg: u32, wp: WPARAM) {
-        if self.shared {
-            // The broadcast's text is the sender's and may be gone by now.
+    pub fn on_broadcast(&self, msg: u32, wp: WPARAM, morphing: bool) {
+        if !self.shared {
+            return;
+        }
+        if morphing {
+            // The launcher applies both materials when the morph ends.
+            self.update(Some("broadcast_during_morph"), move |s| match msg {
+                WM_POWERBROADCAST => s.update_status(),
+                WM_SETTINGCHANGE => s.sync_animations(),
+                _ => {}
+            });
+        } else {
             self.dispatch(msg, wp, LPARAM(0));
         }
     }
@@ -1340,14 +1648,21 @@ impl Dock {
                 WM_DOCK_DODGE
                     | WM_REFRESH
                     | WM_ARTWORK
+                    | WM_DOCK_BEHIND
+                    | WM_DOCK_DESKTOP
                     | WM_DOCK_STATUS
                     | WM_TRAY_CHANGED
+                    | WM_PLUGINS_CHANGED
                     | WM_RADIOS
                     | WM_INPUT
                     | WM_DOCK_DRAIN
                     | WM_DOCK_WAKE
                     | WM_CLOSE_FLYOUT
             )
+    }
+
+    pub fn painted_palette(&self) -> Option<Palette> {
+        self.state.try_borrow().ok().map(|state| state.palette)
     }
 
     pub fn mostly_visible(&self) -> bool {
@@ -1384,28 +1699,59 @@ impl Dock {
         // While a handler holds the state, assume so: the frame is applied once it lets go.
         self.state
             .try_borrow()
-            .map(|s| s.slide.is_some() || s.hover_tick.is_some() || s.attention_pulse)
+            .map(|s| {
+                s.slide.is_some()
+                    || s.hover_tick.is_some()
+                    || s.gliding()
+                    || s.glass_fading()
+                    || s.attention_pulse
+                    || s.flyout_reveal.active()
+                    || s.windows_reveal.active()
+                    || s.tip_reveal.active()
+                    || s.swipe_settle.is_some()
+                    || s.lift.as_ref().is_some_and(|lift| !lift.level.done(Instant::now()))
+            })
             .unwrap_or(true)
     }
 
     pub fn frame(&mut self) {
         self.update(Some("frame"), move |s| {
+            let now = crate::frame::shown_at();
+            if crate::flicker_log::ON && now < s.motion_sample {
+                let back = (s.motion_sample - now).as_micros() as i32;
+                crate::flicker_log::note(crate::flicker_log::Event::ClockBack, [back, 0, 0, 0, 0]);
+            }
+            s.motion_sample = now;
             if s.slide.is_some() {
                 s.step_slide();
             }
             if s.hover_tick.is_some() {
-                s.step_hover();
+                s.step_hover(now);
             }
             if s.attention_pulse {
-                s.step_attention();
+                s.step_attention(now);
+            }
+            if s.swipe_settle.is_some() {
+                s.step_swipe(now);
+            }
+            if s.lift.is_some() {
+                s.step_lift(now);
+            }
+            s.step_glass(now);
+            s.step_reveals(now);
+            // Last: it paints, so nothing above needs a second drawing.
+            if s.gliding() {
+                s.step_glide(now);
             }
         });
     }
 
     /// Pauses placement without hiding the shared surface.
     pub fn suspend(&mut self) -> RECT {
+        crate::flicker_log::note(crate::flicker_log::Event::Suspend, [0; 5]);
         self.update(Some("suspend"), move |s| {
             s.retract();
+            s.finish_glide();
             let mut rect = RECT::default();
             unsafe {
                 let _ = GetWindowRect(s.hwnd, &mut rect);
@@ -1440,6 +1786,7 @@ impl Dock {
     }
 
     pub fn resume(&mut self) {
+        crate::flicker_log::note(crate::flicker_log::Event::Resume, [0; 5]);
         self.update(Some("resume"), move |s| {
             s.suspended = false;
             s.surface_rect = None;
@@ -1482,6 +1829,50 @@ impl Dock {
         s.resting_rect()
     }
 
+    pub(crate) fn plugin_failures(&self) -> std::collections::BTreeMap<crate::plugins::Id, crate::plugins::Status> {
+        self.state
+            .try_borrow()
+            .map(|s| s.plugins.failures())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn plugin_tiles(&self) -> Vec<crate::plugins::TileEntry> {
+        self.state.try_borrow().map(|s| s.plugins.tiles()).unwrap_or_default()
+    }
+
+    pub(crate) fn plugin_icon(
+        &self,
+        plugin: crate::plugins::Id,
+        id: u16,
+    ) -> Option<std::sync::Arc<crate::plugins::Bitmap>> {
+        self.state
+            .try_borrow()
+            .ok()
+            .and_then(|s| s.plugins.icon(plugin, id).cloned())
+    }
+
+    pub(crate) fn plugin_tile_activate(
+        &self,
+        plugin: crate::plugins::Id,
+        tile: wisp_plugin_api::TileIndex,
+        action: u16,
+    ) -> bool {
+        self.state
+            .try_borrow()
+            .is_ok_and(|s| s.plugins.activate_tile(plugin, tile, action))
+    }
+
+    pub(crate) fn plugin_notification_activate(
+        &self,
+        plugin: crate::plugins::Id,
+        generation: u64,
+        action: u16,
+    ) -> bool {
+        self.state
+            .try_borrow()
+            .is_ok_and(|s| s.plugins.notification_activate(plugin, generation, action))
+    }
+
     /// Call after index or icon batches.
     pub fn set_apps(&mut self, apps: &[AppEntry], icons: &HashMap<String, Arc<IconPixels>>) {
         // Usually the state is free: update it from the borrowed lists, and
@@ -1496,12 +1887,73 @@ impl Dock {
         self.update(Some("set_apps"), move |s| s.apply_apps(&apps, &icons));
     }
 
+    pub fn take_plugins(&mut self) -> crate::plugins::Host {
+        let mut state = self.state.borrow_mut();
+        let plugins = std::mem::take(&mut state.plugins);
+        plugins.retarget(HWND::default());
+        plugins
+    }
+
+    pub fn restore_plugins(&mut self, plugins: crate::plugins::Host) {
+        plugins.retarget(self.hwnd);
+        self.update(Some("restore_plugins"), |s| {
+            s.plugins = plugins;
+            append_plugin_sections(&mut s.order, s.plugins.sections());
+            s.sync_plugin_environment();
+            s.layout_stale = true;
+        });
+    }
+
+    /// Delivers a plugin shortcut press to its running companion.
+    pub(crate) fn plugin_shortcut(&self, plugin: crate::plugins::Id, shortcut: u8) -> bool {
+        self.update(Some("plugin-shortcut"), move |s| s.plugins.shortcut(plugin, shortcut))
+            .unwrap_or(false)
+    }
+
+    /// Launcher providers among the enabled plugins.
+    pub fn launcher_plugins(&self) -> &[crate::plugins::LauncherPlugin] {
+        &self.launcher_plugins
+    }
+
+    /// Sends a launcher query to one plugin. The plugin host supersedes it.
+    pub fn query_launcher(
+        &mut self,
+        plugin: crate::plugins::Id,
+        id: wisp_plugin_api::Number,
+        text: wisp_plugin_api::QueryText,
+    ) {
+        // A reentrant call drops the query; the next keystroke asks again.
+        if let Ok(mut state) = self.state.try_borrow_mut() {
+            state.plugins.query(plugin, id, text);
+        }
+    }
+
+    /// Opens a launcher result, reusing the activation request and reply.
+    pub fn open_launcher_result(&mut self, plugin: crate::plugins::Id, id: wisp_plugin_api::Number, action: u16) {
+        if let Ok(mut state) = self.state.try_borrow_mut() {
+            state.plugins.open_result(plugin, id, action);
+        }
+    }
+
+    /// Rows that arrived since the launcher last asked.
+    pub fn take_launcher_results(&mut self) -> Vec<(crate::plugins::Id, crate::plugins::LauncherUpdate)> {
+        self.state
+            .try_borrow_mut()
+            .map(|mut state| state.plugins.take_launcher_results())
+            .unwrap_or_default()
+    }
+
     pub fn configure(&mut self, config: &DockConfig) {
         let DockConfig {
+            presenter,
+            tray,
             win_number_keys,
             clock_zones,
             placement,
-            order,
+            mut order,
+            plugins,
+            plugin_settings,
+            launcher,
             size,
             mode,
             search,
@@ -1513,9 +1965,12 @@ impl Dock {
             edge,
         } = config.clone();
         self.app_icon_size.set(size);
+        self.presenter.set(presenter);
+        self.set_tray_flyout_presenter(tray);
         self.autohide.set(autohide);
         self.margin.set(margin);
         self.edge.set(edge);
+        self.launcher_plugins = launcher;
         self.update(Some("configure"), move |s| {
             s.clock_zones = clock_zones;
             let numbers_changed = s.win_number_keys != win_number_keys;
@@ -1525,7 +1980,40 @@ impl Dock {
                     crate::win_key::DOCK_SLOTS.store(0, Ordering::Relaxed);
                 }
             }
-            if s.status_placement == placement
+            let still = mock::on().then(mock::media).flatten();
+            let mut plugins = plugins;
+            if let Some((id, _)) = &still {
+                // The still view stands in for the companion.
+                plugins.remove(id.plugin().as_str());
+            }
+            if crate::plugins::enabled_ids(&plugins).next().is_some() && !crate::plugins::disabled() {
+                let bounds = screen.fixed_bounds(autohide);
+                let monitor = unsafe {
+                    if let Some(bounds) = bounds {
+                        MonitorFromRect(&bounds, MONITOR_DEFAULTTOPRIMARY)
+                    } else {
+                        MonitorFromPoint(cursor_pos().unwrap_or_default(), MONITOR_DEFAULTTOPRIMARY)
+                    }
+                };
+                s.set_plugin_environment(edge, s.plugin_monitor_dpi(monitor));
+            }
+            let mut plugins_changed = s
+                .plugins
+                .configure(s.hwnd, &plugins, plugin_settings, crate::util::data_path);
+            if let Some((id, view)) = still {
+                plugins_changed |= s.plugins.show_still(id, view);
+                if let Some((id, view, [mask, color])) = mock::media_status() {
+                    s.plugins.still_icon(id.plugin(), 1, &mask);
+                    s.plugins.still_icon(id.plugin(), 2, &color);
+                    plugins_changed |= s.plugins.show_still(id, view);
+                }
+            }
+            append_plugin_sections(&mut order, s.plugins.sections());
+            s.keep_gone_views();
+            s.renderer.prune_plugin_assets(&s.plugins);
+            if !plugins_changed
+                && s.presenter == presenter
+                && s.status_placement == placement
                 && s.order == order
                 && s.app_icon_size == size
                 && s.window_list_mode == mode
@@ -1554,6 +2042,18 @@ impl Dock {
                 s.radio_worker.hide();
                 s.radios = status::Radios::default();
             }
+            if s.presenter != presenter {
+                s.presenter = presenter;
+                s.window_order = presenter::WindowOrder::default();
+                s.button_width = presenter.map_or(0.0, presenter::Labelled::preferred_width);
+                s.scroll = 0;
+                s.scroll_wheel = 0;
+                s.app_motion.clear();
+                s.app_exits.clear();
+                s.sync_name_hook();
+                s.project_buttons();
+                s.layout_stale = true;
+            }
             s.status_placement = placement;
             s.order = order;
             s.app_icon_size = size;
@@ -1569,14 +2069,14 @@ impl Dock {
             s.margin = margin;
             if s.edge != edge {
                 s.close_flyout();
-                let old = tray_positions(&s.tray, &s.inline, s.flyout_icons(), s.flyout_columns);
+                let old = tray_positions(&s.tray, &s.inline, s.flyout_icons(), s.flyout_layout());
                 s.flyout_columns = logic::FLYOUT_COLUMNS;
                 s.flyout_limit = usize::MAX;
                 if !edge.vertical() {
                     s.inline = tray::inline_indices(&s.tray).collect();
                     s.hidden = tray::hidden_indices(s.tray.len(), &s.inline);
                 }
-                let next = tray_positions(&s.tray, &s.inline, &s.hidden, s.flyout_columns);
+                let next = tray_positions(&s.tray, &s.inline, &s.hidden, s.flyout_layout());
                 s.update_tray_motion(&[], old, &next);
             }
             s.edge = edge;
@@ -1603,6 +2103,7 @@ impl Dock {
             s.pinned = pins;
             s.migrate_pins();
             s.update_pins();
+            s.refresh();
         });
     }
 
@@ -1617,6 +2118,30 @@ impl Dock {
         self.update(Some("apply_theme"), move |s| {
             s.finish_press(false);
             s.apply_material(dark, backdrop, tint);
+            s.sync_plugin_environment();
+        });
+    }
+
+    /// Applies the tray-flyout presenter chosen by the plugin host.
+    pub(crate) fn set_tray_flyout_presenter(&self, presenter: TrayFlyoutPresenter) {
+        self.update(Some("set_tray_flyout_presenter"), move |s| {
+            if s.flyout_presenter == presenter {
+                return;
+            }
+            let reopen = s.flyout_open;
+            s.close_flyout();
+            s.flyout_presenter = presenter;
+            s.flyout_columns = logic::FLYOUT_COLUMNS;
+            s.flyout_limit = usize::MAX;
+            for transition in s.tray_motion.values_mut() {
+                transition.cell = None;
+            }
+            for exit in &mut s.tray_exits {
+                exit.motion.cell = None;
+            }
+            if reopen {
+                s.open_flyout();
+            }
         });
     }
 
@@ -1702,14 +2227,36 @@ impl Dock {
             s.animate_hover();
             s.hover_part = match hover_part {
                 Some("volume" | "battery" | "status") => Some(logic::Part::Status),
-                Some("clock" | "clock-timer" | "clock-done") => Some(logic::Part::Clock),
+                // The standalone icons, when the order gives each its own part.
+                Some("icon-sound") => Some(logic::Part::Icon(logic::StatusItem::Sound)),
+                Some("icon-battery") => Some(logic::Part::Icon(logic::StatusItem::Battery)),
+                Some("clock") => Some(logic::Part::Clock),
                 Some("chevron") => Some(logic::Part::Chevron),
+                // "media0" and "media1" hover the still media view's buttons.
+                Some(part) if part.starts_with("media") => part
+                    .strip_prefix("media")
+                    .and_then(|i| i.parse().ok())
+                    .zip(mock::media())
+                    .map(|(index, (id, _))| logic::Part::Plugin(id, index)),
+                // "plugin:notes@wisp/main#0" hovers a live plugin's first part.
+                Some(part) if part.starts_with("plugin:") => {
+                    let (key, index) = part.split_once('#').unwrap_or((part, "0"));
+                    crate::plugins::SectionKey::parse(key)
+                        .zip(index.parse().ok())
+                        .map(|(id, index)| logic::Part::Plugin(id, index))
+                }
                 Some(part) => part
                     .strip_prefix("tray")
                     .and_then(|i| i.parse().ok())
                     .map(logic::Part::Tray),
                 _ => None,
             };
+            s.held_plugin = s.hover_part.filter(|part| {
+                hover_part.is_some_and(|p| p.starts_with("plugin:")) && matches!(part, logic::Part::Plugin(..))
+            });
+            if mock::on() {
+                s.plugins.still_clock = mock::clock_face(hover_part);
+            }
             // "flyout" opens the flyout, "flyout2" also hovers its third icon.
             s.held_flyout = hover_part
                 .and_then(|part| part.strip_prefix("flyout"))
@@ -1717,17 +2264,6 @@ impl Dock {
             // Captures fill the clock card without a config of their own.
             if let Some(zones) = crate::util::perf::hook("WISP_CAPTURE_ZONES") {
                 s.clock_zones = zones.split(',').map(str::to_owned).collect();
-            }
-            match hover_part {
-                // A 30 minute timer, a little under six minutes in.
-                Some("clock-timer") => {
-                    s.set_focus(24 * 60 + 12);
-                    if let Some(focus) = &mut s.focus {
-                        focus.total = Duration::from_secs(30 * 60);
-                    }
-                }
-                Some("clock-done") => s.focus_done = true,
-                _ => {}
             }
             s.reveal();
             s.stop_slide();
@@ -1793,7 +2329,11 @@ impl Dock {
         let scale = logic::layout_scale(self.app_icon_size.get());
         let margin = self.margin.get();
         // On the edge, the dock needs no room below it, and none above.
-        logic::dock_cross(self.edge.get(), scale)
+        let cross = self.presenter.get().filter(|_| self.edge.get().vertical()).map_or_else(
+            || logic::dock_cross(self.edge.get(), scale),
+            |presenter| presenter.preferred_width() * scale,
+        );
+        cross
             + if margin > 0.0 {
                 2.0 * logic::margin(margin, scale)
             } else {
@@ -1819,20 +2359,31 @@ impl Dock {
 impl Drop for Dock {
     fn drop(&mut self) {
         crate::minimize::clear();
+        crate::theme::dock_glass_changed(None);
         EVENT_TARGET.with(|target| target.set(HWND::default()));
+        self.desktop_watch = None;
+        GLASS_BOUNDS.set(None);
+        GLASS_FOREGROUND_NEAR.set(false);
+        NEAR_DOCK.with(|near| near.borrow_mut().clear());
+        STRIP_SINCE.set(None);
+        STRIP_LAST.set(None);
+        STRIP_FULL.set(false);
+        STRIP_AGAIN.set(false);
+        STRIP_EDGE_AGAIN.set(false);
+        BLUR_STALE.set(false);
         RECENT_FOREGROUND.with(|recent| recent.borrow_mut().clear());
         if let Ok(mut s) = self.state.try_borrow_mut() {
             if s.win_number_keys {
                 crate::win_key::DOCK_SLOTS.store(0, Ordering::Relaxed);
             }
+            s.behind_reader.cancel();
             s.finish_press(false);
             s.listen(false);
+            s.presenter = None;
             s.hide_windows();
-            if let Some(timer) = s.focus.take() {
-                timer.carry();
-            }
         }
         unsafe {
+            DragAcceptFiles(self.hwnd, false);
             if self.shell_hook {
                 let _ = DeregisterShellHookWindow(self.hwnd);
             }
@@ -1841,7 +2392,7 @@ impl Drop for Dock {
             }
             untrack_foreground();
             // A shared dock's window is the launcher's and outlives it, so
-            // every timer must stop here, a running focus timer included.
+            // every dock timer must stop here.
             for timer in REFRESH_TIMER..=LAST_TIMER {
                 let _ = KillTimer(Some(self.hwnd), timer);
             }
@@ -1918,23 +2469,43 @@ impl State {
         }
     }
 
+    /// Brings the motion clock up to now. The last frame was drawn for a
+    /// refresh that may still be ahead, and nothing may move back from there.
+    fn sample_motion(&mut self) -> Instant {
+        self.motion_sample = self.motion_sample.max(Instant::now());
+        self.motion_sample
+    }
+
     fn request_motion_tick(&mut self) {
-        self.motion_sample = Instant::now();
-        self.hover_tick.get_or_insert(self.motion_sample);
-        if !self.motion_timer {
-            self.motion_timer = unsafe { SetTimer(Some(self.hwnd), HOVER_TIMER, 10, None) } != 0;
-            if !self.motion_timer {
-                self.request_frame();
-            }
+        self.sample_motion();
+        if self.hover_tick.is_none() {
+            self.hover_tick = Some(self.motion_sample);
+            self.request_frame();
         }
     }
 
     fn stop_hover_tick(&mut self) {
         self.hover_tick = None;
-        if std::mem::take(&mut self.motion_timer) {
-            unsafe {
-                let _ = KillTimer(Some(self.hwnd), HOVER_TIMER);
+    }
+
+    /// Keeps the labelled buttons that just closed, to fade them out.
+    fn keep_closed_buttons(&mut self, items: &[Item], buttons: &[presenter::Button]) {
+        let now = self.sample_motion();
+        self.app_exits.retain(|exit| exit.motion.value(now).2);
+        let shown = buttons.iter().enumerate().skip(self.scroll).take(self.capacity);
+        for (index, old) in shown.filter_map(|(at, _)| Some((at, presenter::ButtonView::at(items, Some(buttons), at)?)))
+        {
+            let key = old.key();
+            if (0..self.buttons.len()).any(|at| self.button(at).is_some_and(|new| new.key() == key)) {
+                continue;
             }
+            self.app_exits.push(AppExit {
+                app: old.item.app.clone(),
+                key: old.item.key.clone(),
+                exe_icon: old.item.exe_icon.clone(),
+                button: Some((key, old.title().to_owned())),
+                motion: motion::Motion::departing(index as f32, 1.0, now),
+            });
         }
     }
 
@@ -1947,7 +2518,7 @@ impl State {
         {
             return;
         }
-        let now = Instant::now();
+        let now = self.sample_motion();
         let mut prior: HashMap<_, _> = old
             .iter()
             .enumerate()
@@ -1973,16 +2544,10 @@ impl State {
         self.app_motion.clear();
         for (index, item) in self.items.iter().enumerate() {
             let target = index as f32;
-            let (from, opacity, duration) = prior
-                .remove(&item.key.as_deref())
-                .map_or((target, 0.0, motion::ENTER_MS), |(from, opacity)| {
-                    (from, opacity, motion::MOVE_MS)
-                });
+            let (from, opacity) = prior.remove(&item.key.as_deref()).unwrap_or((target, 0.0));
             if from != target || opacity < 1.0 {
-                self.app_motion.insert(
-                    item.key.clone(),
-                    motion::Motion::arriving(from, target, opacity, Duration::from_millis(duration), now),
-                );
+                self.app_motion
+                    .insert(item.key.clone(), motion::Motion::arriving(from, target, opacity, now));
             }
         }
         for item in old {
@@ -1991,7 +2556,8 @@ impl State {
                     app: item.app.clone(),
                     key: item.key.clone(),
                     exe_icon: item.exe_icon.clone(),
-                    motion: motion::Motion::departing(position, opacity, Duration::from_millis(motion::EXIT_MS), now),
+                    button: None,
+                    motion: motion::Motion::departing(position, opacity, now),
                 });
             }
         }
@@ -2009,7 +2575,7 @@ impl State {
         if !self.animations_enabled || &old_positions == new_positions {
             return;
         }
-        let now = Instant::now();
+        let now = self.sample_motion();
         let mut prior: HashMap<_, _> = old_positions
             .into_iter()
             .map(|(key, position)| {
@@ -2041,12 +2607,7 @@ impl State {
                 .filter(|(from, _)| std::mem::discriminant(from) == std::mem::discriminant(&to))
                 .unwrap_or((to, 0.0));
             if from != to || opacity < 1.0 {
-                let duration = Duration::from_millis(if opacity < 1.0 {
-                    motion::ENTER_MS
-                } else {
-                    motion::MOVE_MS
-                });
-                let fade = motion::Motion::arriving(0.0, 0.0, opacity, duration, now);
+                let fade = motion::Motion::arriving(0.0, 0.0, opacity, now);
                 self.tray_motion.insert(key, TrayMotion::between(from, to, fade));
             }
         }
@@ -2055,7 +2616,7 @@ impl State {
             if !new_positions.contains_key(&key)
                 && let Some(&(position, opacity)) = prior.get(&key)
             {
-                let fade = motion::Motion::departing(0.0, opacity, Duration::from_millis(motion::EXIT_MS), now);
+                let fade = motion::Motion::departing(0.0, opacity, now);
                 self.tray_exits.push(TrayExit {
                     shown: shown.clone(),
                     motion: TrayMotion::between(position, position, fade),
@@ -2091,35 +2652,49 @@ impl State {
 
     fn paint(&mut self, rt: Option<&windows::Win32::Graphics::Direct2D::ID2D1HwndRenderTarget>) -> Result<()> {
         let _span = crate::util::perf::Span::new("dock_paint");
-        let focus = match &self.focus {
-            Some(focus) => Some(render::Focus {
-                left: calendar::Countdown(focus.left_secs()),
-                fraction: focus.left().as_secs_f32() / focus.total.as_secs_f32().max(1.0),
-                done: false,
-            }),
-            None => self.focus_done.then_some(render::Focus {
-                left: calendar::Countdown(0),
-                fraction: 0.0,
-                done: true,
-            }),
-        };
+        let (log_started, gliding) = (crate::flicker_log::ticks(), self.glide.is_some());
         let hwnd = self.hwnd;
         let now = self.motion_sample;
-        let layout = self.row_layout();
+        let metrics = self.row_metrics();
+        let separate = self.presenter.is_some();
+        // A cover follows the pointer while its card is pressed, then settles.
+        let swipe = self
+            .press
+            .as_ref()
+            .and_then(|press| {
+                press
+                    .swipe
+                    .filter(|drag| drag.active)
+                    .map(|drag| (drag.id, drag.offset))
+            })
+            .or_else(|| {
+                self.swipe_settle
+                    .as_ref()
+                    .map(|settle| (settle.id, settle.offset.value(now)))
+            })
+            .filter(|_| self.animations_enabled);
         let State {
             renderer,
+            order,
+            plugins,
             items,
+            buttons,
             app_motion,
             app_exits,
+            shown,
+            leaving,
+            left_row,
+            card_fades,
             icons,
+            apps,
             shield,
             attention,
             animations_enabled,
             palette,
+            leak,
             dpi,
             hover_levels,
             app_icon_size,
-            capacity,
             scroll,
             status,
             radios,
@@ -2130,25 +2705,35 @@ impl State {
             tray_exits,
             inline,
             flyout_open,
+            lift,
             ..
         } = self;
+        let lift = lift.as_ref().map(|lift| (&lift.id, lift.level.value(now)));
         let frame = &render::Frame {
             now,
-            layout,
+            layout: logic::RowLayout {
+                order,
+                plugins: plugins.sections(),
+                shown: shown.as_ref(),
+                ..metrics
+            },
+            plugins,
             edge: self.edge,
             dpi: *dpi,
             palette,
+            leak: (!leak.is_none()).then_some(&*leak),
             items,
+            buttons: separate.then_some(buttons.as_slice()),
             app_motion,
             app_exits,
             icons,
+            apps,
             shield,
             attention,
             animations_enabled: *animations_enabled,
             hover_levels,
             app_icon_size: *app_icon_size,
             layout_scale: logic::layout_scale(*app_icon_size),
-            capacity: *capacity,
             scroll: *scroll,
             status,
             radios,
@@ -2159,15 +2744,41 @@ impl State {
             tray_exits,
             inline,
             flyout_open: *flyout_open,
-            focus,
+            swipe,
+            lift,
+            leaving,
+            left_row: *left_row,
+            card_fades,
         };
-        match rt {
+        let on_launcher = rt.is_some();
+        let result = match rt {
             Some(rt) => renderer.draw_on(rt, frame),
             None => renderer.draw(hwnd, frame),
+        };
+        if crate::flicker_log::ON {
+            let mut client = RECT::default();
+            unsafe {
+                let _ = GetClientRect(hwnd, &mut client);
+            }
+            crate::flicker_log::note(
+                crate::flicker_log::Event::DockPaint,
+                [
+                    crate::flicker_log::micros_since(log_started),
+                    client.right,
+                    client.bottom,
+                    i32::from(on_launcher),
+                    i32::from(gliding),
+                ],
+            );
         }
+        result
     }
 
     fn apply_material(&mut self, dark: bool, backdrop: Backdrop, tint: Option<Tint>) {
+        if self.slide.is_some() {
+            self.deferred_material = Some((dark, backdrop, tint));
+            return;
+        }
         let key = crate::theme::MaterialKey::new(dark, backdrop, tint);
         if self.material == Some(key) {
             return;
@@ -2176,7 +2787,18 @@ impl State {
         self.backdrop = backdrop;
         self.tint = tint;
         self.dark = dark;
-        self.palette = crate::theme::apply_backdrop(self.hwnd, dark, backdrop, true, tint);
+        self.glass_fade = None;
+        self.glass_paused = false;
+        self.base_palette = crate::theme::apply_backdrop(self.hwnd, dark, backdrop, true, tint);
+        self.dusk = false;
+        self.palette = self.fitted_palette();
+        self.dusk = !dark && self.palette.text.r > 0.5;
+        self.leak = self.fitted_leak();
+        if !self.leak_enabled() {
+            self.set_leak_poll(false);
+        }
+        self.sync_glass_reads();
+        crate::theme::dock_glass_changed(Some((key, self.palette)));
         // Popups over the dock (flyouts, tooltips, window lists) wear the same color.
         for hwnd in [self.flyout, self.tip, self.windows] {
             crate::theme::apply_backdrop(hwnd, dark, backdrop, true, tint);
@@ -2192,34 +2814,57 @@ impl State {
     /// Rereads whether Windows animates. When that turned off, every
     /// animation under way ends where it was heading.
     fn sync_animations(&mut self) {
-        let enabled = crate::theme::animations_enabled();
-        if std::mem::replace(&mut self.animations_enabled, enabled) == enabled || enabled {
+        let enabled = !crate::motion::reduced();
+        let previous = std::mem::replace(&mut self.animations_enabled, enabled);
+        if previous == enabled {
             return;
         }
-        self.stop_hover_tick();
-        self.attention_pulse = false;
-        self.app_motion.clear();
-        self.app_exits.clear();
-        self.tray_motion.clear();
-        self.tray_exits.clear();
-        self.flyout_settle = None;
-        if self.flyout_open {
-            self.layout_flyout();
+        if !enabled {
+            self.stop_hover_tick();
+            self.finish_glass_fade();
+            self.finish_glide();
+            self.attention_pulse = false;
+            self.app_motion.clear();
+            self.app_exits.clear();
+            self.tray_motion.clear();
+            self.tray_exits.clear();
+            let now = Instant::now();
+            // Every reveal jumps to where it was heading.
+            let closing = self.flyout_reveal.hiding();
+            self.flyout_reveal.snap();
+            if closing {
+                self.finish_close_flyout();
+            } else if self.flyout_open {
+                self.flyout_reveal.apply(self.flyout, self.dpi, now);
+            }
+            let closing = self.windows_reveal.hiding();
+            self.windows_reveal.snap();
+            if closing {
+                self.hide_windows();
+            } else if !self.thumbnails.is_empty() {
+                self.windows_reveal.apply(self.windows, self.dpi, now);
+            }
+            let closing = self.tip_reveal.hiding();
+            self.tip_reveal.snap();
+            if closing {
+                unsafe {
+                    let _ = ShowWindow(self.tip, SW_HIDE);
+                }
+                self.tip_reveal.reset(self.tip);
+            } else {
+                self.tip_reveal.apply(self.tip, self.dpi, now);
+            }
+            self.animate_hover();
+            if self.visible && !self.suspended {
+                // With animations off, this moves the dock there at once.
+                self.start_slide(if self.revealed { 0.0 } else { 1.0 });
+            } else {
+                // The window is hidden, or the open launcher's: `show` and
+                // `resume` place it.
+                self.stop_slide();
+            }
         }
-        if self.thumbnails.animating_out() {
-            self.hide_windows();
-        } else if !self.thumbnails.is_empty() {
-            self.thumbnails.snap_shown(self.windows, self.dpi);
-        }
-        self.animate_hover();
-        if self.visible && !self.suspended {
-            // With animations off, this moves the dock there at once.
-            self.start_slide(if self.revealed { 0.0 } else { 1.0 });
-        } else {
-            // The window is hidden, or the open launcher's: `show` and
-            // `resume` place it.
-            self.stop_slide();
-        }
+        self.refresh_card_anim();
     }
 
     fn refresh(&mut self) {
@@ -2359,12 +3004,18 @@ impl State {
         }
         // A slot may now belong to another app, or contain different windows.
         let old_items = std::mem::take(&mut self.items);
+        let old_buttons = std::mem::take(&mut self.buttons);
         self.items = logic::stable_order(&old_items, items, |old, new| old.key == new.key);
-        // Preserve first-seen window order only for preview mode. The live
-        // z-order was collected separately, before rearranging the columns.
-        if self.window_list_mode == WindowListMode::Thumbnails {
+        // Preserve first-seen window order for labelled buttons and preview
+        // columns. The live z-order was collected separately for activation.
+        if self.presenter.is_some() || self.window_list_mode == WindowListMode::Thumbnails {
             for item in &mut self.items {
-                if let Some(old) = old_items.iter().find(|old| old.key == item.key) {
+                let old = old_items.iter().find(|old| old.key == item.key);
+                if self.presenter.is_some() {
+                    self.window_order
+                        .sort_new(old.map_or(&[], |old| old.windows.as_slice()), &mut item.windows);
+                }
+                if let Some(old) = old {
                     item.windows = logic::stable_order(&old.windows, std::mem::take(&mut item.windows), |old, new| {
                         old.hwnd == new.hwnd
                     });
@@ -2380,11 +3031,27 @@ impl State {
             }
             return;
         }
-        let previous = self
-            .windows_slot
-            .and_then(|slot| slot.checked_sub(1))
-            .and_then(|index| old_items.get(index + self.scroll));
-        self.update_app_motion(&old_items);
+        let scroll = self.scroll;
+        let separate = self.presenter.is_some();
+        let old_button = |slot: usize| {
+            presenter::ButtonView::at(
+                &old_items,
+                separate.then_some(old_buttons.as_slice()),
+                slot.checked_sub(1)? + scroll,
+            )
+        };
+        let previous = self.windows_slot.and_then(old_button);
+        if self.presenter.is_none() {
+            self.update_app_motion(&old_items);
+        } else if let Some(slot) = self.hover.filter(|&slot| slot != 0)
+            && !old_button(slot).zip(self.button_at(slot)).is_some_and(|(old, new)| {
+                old.item.key == new.item.key
+                    && old.window.map(|window| window.hwnd) == new.window.map(|window| window.hwnd)
+            })
+        {
+            self.hover = None;
+            self.hover_levels.clear();
+        }
         if attention_changed {
             unsafe {
                 if IsWindowVisible(self.windows).as_bool() {
@@ -2393,24 +3060,41 @@ impl State {
             }
         }
         if let Some(slot) = self.windows_slot
-            && self.item_at(slot).is_none_or(|item| {
-                !logic::show_window_list(self.window_list_mode, item.windows.len())
+            && self.button_at(slot).is_none_or(|button| {
+                !self.show_button_windows(button)
                     || previous.is_none_or(|old| {
-                        old.key != item.key
-                            || old.app.name != item.app.name
+                        old.item.key != button.item.key
+                            || old.item.app.name != button.item.app.name
+                            || old.window.map(|window| window.hwnd) != button.window.map(|window| window.hwnd)
                             || (self.window_list_mode != WindowListMode::Thumbnails
-                                && (old.windows.len() != item.windows.len()
+                                && (old.windows().len() != button.windows().len()
                                     || old
-                                        .windows
+                                        .windows()
                                         .iter()
-                                        .any(|old| !item.windows.iter().any(|new| old.hwnd == new.hwnd))))
+                                        .any(|old| !button.windows().iter().any(|new| old.hwnd == new.hwnd))))
                     })
             })
         {
             self.hide_windows();
         }
+        if separate && self.animations_enabled {
+            self.keep_closed_buttons(&old_items, &old_buttons);
+        }
         let status = status::read(self.status_placement);
         let unchanged = may_skip && same_apps_and_windows(&old_items, &self.items) && status == self.status;
+        let active_changed = self.presenter.is_some() && {
+            let foreground = open_windows::root_owner(unsafe { GetForegroundWindow() }.0 as isize);
+            std::mem::replace(&mut self.labelled_foreground, foreground) != foreground
+        };
+        let labels_changed = self.presenter.is_some()
+            && old_items.iter().zip(&self.items).any(|(old, new)| {
+                old.app.name != new.app.name
+                    || old
+                        .windows
+                        .iter()
+                        .zip(&new.windows)
+                        .any(|(old, new)| old.title != new.title)
+            });
         self.status = status;
         let old_scroll = self.scroll;
         if !unchanged || self.attention_scroll_ready() {
@@ -2438,8 +3122,7 @@ impl State {
                 && (self.revealed || self.slide.is_some())
                 && (!self.fullscreen || self.revealed_over_fullscreen());
             if shown && attention_changed {
-                self.attention_pulse =
-                    self.animations_enabled && self.attention.animating(now, crate::util::perf::slowdown());
+                self.attention_pulse = self.animations_enabled && self.attention.animating(now);
                 if self.attention_pulse {
                     self.request_frame();
                 }
@@ -2447,7 +3130,9 @@ impl State {
                 self.attention_pulse = false;
             }
             let _ = ShowWindow(self.hwnd, if shown { SW_SHOWNOACTIVATE } else { SW_HIDE });
-            if unchanged && !attention_changed && !scrolled && shown && was_shown {
+            self.sync_glass_reads();
+            if unchanged && !labels_changed && !active_changed && !attention_changed && !scrolled && shown && was_shown
+            {
                 // Nothing to draw: the same apps, windows and status.
             } else if shown && !was_shown {
                 // Layout no longer reorders the dock; come back above other
@@ -2485,7 +3170,9 @@ impl State {
         self.close_flyout();
         self.hide_tip();
         self.hide_windows();
+        self.hover_warmth.clear();
         self.stop_slide();
+        self.pause_glass();
         self.attention_pulse = false;
         self.radio_worker.hide();
         self.edge_previous = None;
@@ -2499,6 +3186,7 @@ impl State {
             self.apps = apps.to_vec();
             self.app_matches.clear();
             self.migrate_pins();
+            self.refresh_flyout_labels();
         }
         for (id, pixels) in icons {
             if !self.icons.contains_key(id) {
@@ -2523,13 +3211,12 @@ impl State {
                 .filter(|item| !item.windows.is_empty())
                 .collect();
             self.items = logic::pinned_first(
-                self.pinned
-                    .iter()
-                    .map(|pin| Item::new(bare_app(pin.id.clone(), pin.name.clone(), pin.path.clone()), false)),
+                self.pinned.iter().map(|pin| Item::new(pin.clone(), false)),
                 running,
                 |a, b| a.key == b.key,
             );
         }
+        self.project_buttons();
         if self.win_number_keys {
             crate::win_key::DOCK_SLOTS.store(self.items.len(), Ordering::Relaxed);
         }
@@ -2639,6 +3326,9 @@ impl State {
         let raw_hwnd = lp.0;
         match wp.0 {
             HSHELL_WINDOWDESTROYED => {
+                if self.presenter.is_some() {
+                    self.window_order.closed(raw_hwnd);
+                }
                 if raw_hwnd != 0 && self.attention.remove_window(raw_hwnd) {
                     self.attention_cleared();
                 }
@@ -2653,6 +3343,9 @@ impl State {
                 }
             }
             HSHELL_WINDOWCREATED => {
+                if self.presenter.is_some() {
+                    self.window_order.opened(raw_hwnd);
+                }
                 self.on_uac_shown(raw_hwnd);
             }
             HSHELL_FLASH => {
@@ -2677,18 +3370,45 @@ impl State {
         }
     }
 
-    fn row_layout(&self) -> logic::RowLayout {
+    fn row_layout(&self) -> logic::RowLayout<'_> {
+        logic::RowLayout {
+            order: &self.order,
+            plugins: self.plugins.sections(),
+            ..self.row_metrics()
+        }
+    }
+
+    /// The row as it shows now, on its way to a new layout or at rest.
+    fn shown_row(&self) -> logic::RowLayout<'_> {
+        logic::RowLayout {
+            shown: self.shown.as_ref(),
+            ..self.row_layout()
+        }
+    }
+
+    fn row_metrics(&self) -> logic::RowLayout<'static> {
         logic::RowLayout {
             launcher: self.search_button,
+            button_width: self.presenter.map(|presenter| {
+                if self.edge.vertical() {
+                    presenter.preferred_width()
+                } else {
+                    self.button_width
+                }
+            }),
+            icon_only: self.icon_only(self.scroll),
             apps: logic::AppLayout {
                 count: self.count(),
-                pinned: self.pinned.len().saturating_sub(self.scroll).min(self.count()),
+                pinned: self.pinned_buttons().saturating_sub(self.scroll).min(self.count()),
                 edge: self.edge,
             },
-            order: self.order,
+            order: &[],
+            plugins: &[],
+            plugin_budget: self.plugin_budget,
             status: self.status_placement,
             percent_width: self.percent_width,
             edge: self.edge,
+            shown: None,
             tray: self.has_tray().then_some(logic::TrayLayout {
                 inline: self.inline.len(),
                 overflow: !self.hidden.is_empty() || self.flyout_open,
@@ -2697,7 +3417,67 @@ impl State {
     }
 
     fn count(&self) -> usize {
-        self.items.len().saturating_sub(self.scroll).min(self.capacity)
+        self.button_count().saturating_sub(self.scroll).min(self.capacity)
+    }
+
+    fn project_buttons(&mut self) {
+        if self.presenter.is_some() {
+            presenter::Button::project(&self.items, &mut self.buttons);
+        } else {
+            self.buttons.clear();
+        }
+    }
+
+    fn button_count(&self) -> usize {
+        if self.presenter.is_some() {
+            self.buttons.len()
+        } else {
+            self.items.len()
+        }
+    }
+
+    /// Bits for visible buttons (from index 1) that show only an icon.
+    fn icon_only(&self, scroll: usize) -> u64 {
+        if self.presenter.is_none() {
+            return 0;
+        }
+        let pins = self.pinned_buttons();
+        self.buttons[..pins]
+            .iter()
+            .enumerate()
+            .skip(scroll)
+            .take(63)
+            .filter(|(_, button)| button.icon_only())
+            .fold(0, |mask, (index, _)| mask | 1 << (index - scroll + 1))
+    }
+
+    fn pinned_buttons(&self) -> usize {
+        if self.presenter.is_some() {
+            self.buttons.partition_point(|button| button.app < self.pinned.len())
+        } else {
+            self.pinned.len()
+        }
+    }
+
+    fn button(&self, index: usize) -> Option<presenter::ButtonView<'_>> {
+        presenter::ButtonView::at(&self.items, self.presenter.map(|_| self.buttons.as_slice()), index)
+    }
+
+    fn button_at(&self, slot: usize) -> Option<presenter::ButtonView<'_>> {
+        self.button(slot.checked_sub(1)? + self.scroll)
+    }
+
+    fn show_button_windows(&self, button: presenter::ButtonView<'_>) -> bool {
+        if button.window.is_some() && self.window_list_mode == WindowListMode::Multiple {
+            true
+        } else {
+            logic::show_window_list(self.window_list_mode, button.windows().len())
+        }
+    }
+
+    /// While a virtual desktop switch runs, its animation would hide a slide.
+    fn switching_desktops(&self) -> bool {
+        self.dodge_watch.as_ref().and_then(dodge::Watch::switching).is_some()
     }
 
     /// Slides the dock in once no window covers it. True when it revealed.
@@ -2800,18 +3580,7 @@ impl State {
 
     fn animate_hover(&mut self) {
         if !self.animations_enabled {
-            self.hover_levels.resize(self.items.len() + 1, 0.0);
-            self.hover_levels.fill(0.0);
-            if let Some(index) = self.hover
-                && let Some(level) = self.hover_levels.get_mut(index)
-            {
-                *level = 1.0;
-            }
-            self.hover_part_level = if self.hover_part.is_some() { 1.0 } else { 0.0 };
-            self.stop_hover_tick();
-            unsafe {
-                let _ = InvalidateRect(Some(self.hwnd), None, false);
-            }
+            self.snap_hover();
             return;
         }
         if self.hover_tick.is_none() {
@@ -2820,27 +3589,46 @@ impl State {
         }
     }
 
-    fn step_hover(&mut self) {
-        let now = Instant::now();
-        self.motion_sample = now;
-        let step = self.hover_tick.replace(now).map_or(1.0, |last| {
-            now.duration_since(last).as_secs_f32() * 1000.0 / crate::util::perf::slowdown() / HOVER_MS
-        });
-        self.hover_levels.resize(self.items.len() + 1, 0.0);
+    /// Ends every hover at its goal, for reduced motion.
+    fn snap_hover(&mut self) {
+        self.hover_levels
+            .resize_with(self.button_count() + 1, || crate::motion::Tween::rest(0.0));
+        for (index, level) in self.hover_levels.iter_mut().enumerate() {
+            level.jump(if self.hover == Some(index) { 1.0 } else { 0.0 });
+        }
+        self.hover_part_level
+            .jump(if self.hover_part.is_some() { 1.0 } else { 0.0 });
+        self.stop_hover_tick();
+        unsafe {
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
+        }
+    }
+
+    fn step_hover(&mut self, now: Instant) {
+        self.hover_tick = Some(now);
+        self.hover_levels
+            .resize_with(self.button_count() + 1, || crate::motion::Tween::rest(0.0));
         let mut moving = false;
         for (index, level) in self.hover_levels.iter_mut().enumerate() {
             let goal = if self.hover == Some(index) { 1.0 } else { 0.0 };
-            *level += (goal - *level).clamp(-step, step);
-            moving |= *level != goal;
+            retarget_hover(level, now, goal);
+            moving |= !level.done(now);
         }
         let part_goal = if self.hover_part.is_some() { 1.0 } else { 0.0 };
-        self.hover_part_level += (part_goal - self.hover_part_level).clamp(-step, step);
-        moving |= self.hover_part_level != part_goal;
+        retarget_hover(&mut self.hover_part_level, now, part_goal);
+        moving |= !self.hover_part_level.done(now);
+        let publish_list = self.flyout_open
+            && self.flyout_presenter.is_list()
+            && (self.flyout_reveal.active() || !self.tray_motion.is_empty());
+        // The last step takes the motion away, and still has to be drawn.
+        let flyout_moves = self.flyout_open && !(self.tray_motion.is_empty() && self.tray_exits.is_empty());
         moving |= self.step_collection_motion();
-        moving |= self.step_flyout_settle();
+        if publish_list {
+            self.publish_rects();
+        }
         unsafe {
             let _ = InvalidateRect(Some(self.hwnd), None, false);
-            if self.flyout_open {
+            if flyout_moves {
                 let _ = InvalidateRect(Some(self.flyout), None, false);
             }
         }
@@ -2864,14 +3652,14 @@ impl State {
     /// bottom, the column's width down a side.
     fn cross_px(&self) -> i32 {
         let scale = self.scale();
-        (logic::dock_cross(self.edge, self.layout_scale()) * scale).round() as i32
+        (self.row_layout().cross(self.layout_scale()) * scale).round() as i32
     }
 
     /// The same capacity and rounding for placement and a prospective edge hold.
-    fn dimensions(&self, available_px: i32, dpi: u32, scroll: usize) -> (usize, usize, i32, i32, usize) {
+    fn dimensions(&self, available_px: i32, dpi: u32, scroll: usize) -> (usize, usize, i32, i32, usize, f32) {
         let scale = dpi as f32 / 96.0;
         let layout_scale = self.layout_scale();
-        let cross = (logic::dock_cross(self.edge, layout_scale) * scale).round() as i32;
+        let cross = (self.row_layout().cross(layout_scale) * scale).round() as i32;
         let available = available_px as f32 / scale - 8.0 * layout_scale;
         if self.edge.vertical() {
             let row = self.fit_side(
@@ -2882,9 +3670,16 @@ impl State {
                 scroll,
             );
             let capacity = row.apps.count;
-            let scroll = scroll.min(self.items.len() - capacity);
+            let scroll = scroll.min(self.button_count() - capacity);
             let along = (row.width(layout_scale) * scale).ceil() as i32;
-            return (capacity, scroll, along, cross, row.tray.map_or(0, |tray| tray.inline));
+            return (
+                capacity,
+                scroll,
+                along,
+                cross,
+                row.tray.map_or(0, |tray| tray.inline),
+                self.button_width,
+            );
         }
 
         let mut fixed = self.row_layout();
@@ -2893,20 +3688,38 @@ impl State {
             pinned: 0,
             edge: self.edge,
         };
-        let slot_along = fixed.apps.step(layout_scale);
+        fixed = fixed.with_plugin_budget(available, layout_scale);
+        let slot_along = fixed.button_step(1, layout_scale);
+        let count = self.button_count();
+        let pins = self.pinned_buttons();
         let available = available - fixed.width(layout_scale) + slot_along
-            - if !self.pinned.is_empty() && self.items.len() > self.pinned.len() {
+            - if pins > 0 && count > pins {
                 logic::separator_width(layout_scale)
             } else {
                 0.0
             };
-        let capacity = ((available / slot_along) as usize).max(1);
-        let scroll = scroll.min(self.items.len().saturating_sub(capacity));
+        let (capacity, width) = self.presenter.map_or_else(
+            || (((available / slot_along) as usize).max(1), 0.0),
+            |presenter| {
+                // Scrolled-off pins take no room.
+                let icons = self
+                    .buttons
+                    .iter()
+                    .skip(scroll)
+                    .filter(|button| button.icon_only())
+                    .count();
+                presenter.fit(count, icons, slot_along / layout_scale, available / layout_scale)
+            },
+        );
+        let scroll = scroll.min(count.saturating_sub(capacity));
         let mut row = self.row_layout();
-        row.apps.count = self.items.len().saturating_sub(scroll).min(capacity);
-        row.apps.pinned = self.pinned.len().saturating_sub(scroll).min(row.apps.count);
+        row.plugin_budget = fixed.plugin_budget;
+        row.button_width = self.presenter.map(|_| width);
+        row.icon_only = self.icon_only(scroll);
+        row.apps.count = count.saturating_sub(scroll).min(capacity);
+        row.apps.pinned = pins.saturating_sub(scroll).min(row.apps.count);
         let along = (row.width(layout_scale) * scale).ceil() as i32;
-        (capacity, scroll, along, cross, self.inline.len())
+        (capacity, scroll, along, cross, self.inline.len(), width)
     }
 
     fn fit_side(
@@ -2916,15 +3729,16 @@ impl State {
         shown: &[tray::Shown],
         inline: usize,
         scroll: usize,
-    ) -> logic::RowLayout {
+    ) -> logic::RowLayout<'_> {
         let mut row = self.row_layout();
-        row.apps.count = self.items.len();
-        row.apps.pinned = self.pinned.len().min(row.apps.count);
+        row.apps.count = self.button_count();
+        row.apps.pinned = self.pinned_buttons().min(row.apps.count);
         row.tray = self.has_tray().then_some(logic::TrayLayout {
             inline,
             overflow: inline < shown.len() || self.flyout_open,
         });
-        row.fit_side(available, scale, scroll)
+        row.with_plugin_budget(available, scale)
+            .fit_side(available, scale, scroll)
     }
 
     fn dock_rect(&self, bounds: RECT, along: i32, cross: i32, margin: i32) -> RECT {
@@ -2977,16 +3791,23 @@ impl State {
             } else {
                 bounds.right - bounds.left
             };
-            let (capacity, scroll, along, cross, inline) = self.dimensions(available, dpi, self.scroll);
+            let (capacity, scroll, along, cross, inline, width) = self.dimensions(available, dpi, self.scroll);
             let mut row = self.row_layout();
-            row.apps.count = self.items.len().saturating_sub(scroll).min(capacity);
-            row.apps.pinned = self.pinned.len().saturating_sub(scroll).min(row.apps.count);
+            if !self.edge.vertical() {
+                row.button_width = self.presenter.map(|_| width);
+                row.icon_only = self.icon_only(scroll);
+            }
+            row.apps.count = self.button_count().saturating_sub(scroll).min(capacity);
+            row.apps.pinned = self.pinned_buttons().saturating_sub(scroll).min(row.apps.count);
             if self.edge.vertical()
                 && let Some(tray) = &mut row.tray
             {
                 tray.inline = inline;
                 tray.overflow = inline < self.tray.len() || self.flyout_open;
             }
+            let layout_scale = self.layout_scale();
+            let room = available as f32 * 96.0 / dpi as f32 - 8.0 * layout_scale;
+            row = row.with_plugin_budget(room, layout_scale);
             let margin = (logic::margin(self.margin, self.layout_scale()) * dpi as f32 / 96.0).round() as i32;
             self.publish_minimize_target(monitor, self.dock_rect(bounds, along, cross, margin), dpi, scroll, row);
         }
@@ -2994,25 +3815,21 @@ impl State {
 
     fn publish_minimize_target(&self, monitor: HMONITOR, dock: RECT, dpi: u32, scroll: usize, row: logic::RowLayout) {
         let scale = self.layout_scale();
-        let band = if self.edge.vertical() {
+        let band = if self.edge.vertical() && self.presenter.is_none() {
             logic::dock_cross(self.edge, scale)
         } else {
-            logic::slot(scale)
+            row.button_step(1, scale)
         };
         let Some(band) = crate::minimize::target_rect(self.edge, dock, logic::icon_pixels(dpi, band)) else {
             crate::minimize::clear();
             return;
         };
-        let icons = self
-            .items
-            .iter()
-            .skip(scroll)
-            .take(row.apps.count)
-            .enumerate()
-            .filter(|(_, item)| !item.windows.is_empty())
-            .flat_map(|(index, item)| {
-                let rect = crate::minimize::icon_rect(row, dock, dpi, index + 1, self.app_icon_size);
-                item.windows.iter().map(move |window| (window.hwnd, rect))
+        let icons = (0..row.apps.count)
+            .filter_map(|index| Some((index + 1, self.button(index + scroll)?)))
+            .filter(|(_, button)| !button.windows().is_empty())
+            .flat_map(|(slot, button)| {
+                let rect = crate::minimize::icon_rect(row, dock, dpi, slot, self.app_icon_size);
+                button.windows().iter().map(move |window| (window.hwnd, rect))
             })
             .collect();
         crate::minimize::set(monitor, band, icons);
@@ -3022,6 +3839,422 @@ impl State {
     fn publish_scrolled_minimize_target(&self) {
         let monitor = unsafe { MonitorFromRect(&self.monitor_bounds, MONITOR_DEFAULTTOPRIMARY) };
         self.publish_minimize_target(monitor, self.resting_rect(), self.dpi, self.scroll, self.row_layout());
+    }
+
+    /// The palette with its fill thick enough for what is behind the dock.
+    fn fitted_palette(&self) -> Palette {
+        self.material.map_or(self.base_palette, |material| {
+            crate::theme::fitted(&self.base_palette, &self.behind, material, self.dusk)
+        })
+    }
+
+    fn leak_enabled(&self) -> bool {
+        self.material.is_some_and(|key| key.adaptive_glass() && key.5 != 0) && crate::theme::contrast_mode() == "auto"
+    }
+
+    /// The light of a bright window just past the dock's edge. The renderer
+    /// softens it under pale text, along with the glass's own fade.
+    fn fitted_leak(&self) -> crate::theme::Leak {
+        if self.leak_enabled() {
+            self.leak_read
+        } else {
+            crate::theme::Leak::default()
+        }
+    }
+
+    /// Fits the palette again, fading to it while the dock shows.
+    fn refit(&mut self, backdrop_changed: bool) {
+        let shown = self.visible && !self.suspended && unsafe { IsWindowVisible(self.hwnd).as_bool() };
+        // Measured against where a running fade is headed, so a reading that
+        // changes nothing visible neither restarts it nor starts another.
+        let (palette, leak) = self
+            .glass_fade
+            .as_ref()
+            .map_or((self.palette, self.leak), |fade| *fade.to());
+        let fitted = if backdrop_changed {
+            self.fitted_palette()
+        } else {
+            palette
+        };
+        let fitted = if fitted.close_to(&palette) { palette } else { fitted };
+        let light = self.fitted_leak();
+        let target = (
+            fitted,
+            if light.differs(&leak) || light.is_none() != leak.is_none() {
+                light
+            } else {
+                leak
+            },
+        );
+        if target == (palette, leak) {
+            self.resume_glass();
+            return;
+        }
+        if target.0 != palette {
+            self.dusk = !self.dark && target.0.text.r > 0.5;
+            crate::theme::dock_glass_changed(self.material.map(|key| (key, target.0)));
+        }
+        self.glass_paused = false;
+        if shown && self.animations_enabled {
+            self.fade_glass(target);
+        } else {
+            self.glass_fade = None;
+            self.show_glass(target.0, target.1);
+        }
+    }
+
+    fn fade_glass(&mut self, target: (Palette, crate::theme::Leak)) {
+        self.glass_fade = Some(crate::theme::Fade::new((self.palette, self.leak), target));
+        self.request_frame();
+    }
+
+    /// Whether the glass's fade needs frames: it waits while the dock moves or is away.
+    fn glass_fading(&self) -> bool {
+        self.glass_fade.is_some()
+            && !self.glass_paused
+            && self.slide.is_none()
+            && self.glide.is_none()
+            && !self.suspended
+            && self.revealed
+    }
+
+    fn step_glass(&mut self, now: Instant) {
+        if !self.glass_fading() {
+            return;
+        }
+        let _span = crate::util::perf::Span::new("dock_step_glass");
+        let Some(fade) = &self.glass_fade else {
+            return;
+        };
+        let ((palette, leak), done) = fade.at(now);
+        self.show_glass(palette, leak);
+        if done {
+            self.glass_fade = None;
+        }
+    }
+
+    fn finish_glass_fade(&mut self) {
+        if let Some(fade) = self.glass_fade.take() {
+            let (palette, leak) = *fade.to();
+            self.show_glass(palette, leak);
+        }
+    }
+
+    fn show_glass(&mut self, palette: Palette, leak: crate::theme::Leak) {
+        let old = std::mem::replace(&mut self.palette, palette);
+        let old_leak = std::mem::replace(&mut self.leak, leak);
+        unsafe {
+            if (old != palette || old_leak != leak)
+                && self.visible
+                && !self.suspended
+                && IsWindowVisible(self.hwnd).as_bool()
+            {
+                let _ = InvalidateRect(Some(self.hwnd), None, false);
+            }
+            if old == palette {
+                return;
+            }
+            let glass = palette.glass_colors_changed(&old);
+            let changed = crate::theme::visible_color_changed;
+            for hwnd in [self.flyout, self.tip, self.windows] {
+                if !IsWindowVisible(hwnd).as_bool() {
+                    continue;
+                }
+                let selected = changed(old.row_selected, palette.row_selected);
+                let text = changed(old.text, palette.text);
+                let changed = if hwnd == self.flyout {
+                    self.flyout_hover.is_some() && selected || text && self.flyout_presenter.is_list()
+                } else if hwnd == self.windows {
+                    text || selected || changed(old.warning, palette.warning)
+                } else {
+                    text || self.card.is_some()
+                        && (selected
+                            || changed(old.subtext, palette.subtext)
+                            || changed(old.accent, palette.accent)
+                            || changed(old.divider, palette.divider)
+                            || changed(old.background_solid, palette.background_solid))
+                };
+                if glass || changed {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+            }
+        }
+    }
+
+    fn pause_glass(&mut self) {
+        crate::flicker_log::note(
+            crate::flicker_log::Event::GlassPause,
+            [i32::from(self.glass_fade.is_some()), 0, 0, 0, 0],
+        );
+        self.stop_glass_reads();
+        self.behind_reader.cancel();
+        if self.glass_fade.is_some() {
+            self.glass_paused = true;
+        }
+    }
+
+    fn resume_glass(&mut self) {
+        if !std::mem::take(&mut self.glass_paused) {
+            return;
+        }
+        crate::flicker_log::note(crate::flicker_log::Event::GlassResume, [0; 5]);
+        if let Some(fade) = self.glass_fade.take() {
+            let (palette, leak) = *fade.to();
+            if self.animations_enabled {
+                self.fade_glass((palette, leak));
+            } else {
+                self.show_glass(palette, leak);
+            }
+        }
+    }
+
+    fn sync_glass_reads(&mut self) {
+        if self.slide.is_none()
+            && !self.suspended
+            && let Some((dark, backdrop, tint)) = self.deferred_material.take()
+        {
+            self.apply_material(dark, backdrop, tint);
+        }
+        if crate::theme::contrast_mode() != "auto"
+            || !self.visible
+            || !self.revealed
+            || self.suspended
+            || self.slide.is_some()
+            || self.glide.is_some()
+            || !unsafe { IsWindowVisible(self.hwnd).as_bool() }
+        {
+            if GLASS_BOUNDS.get().is_some() {
+                self.stop_glass_reads();
+                self.behind_reader.cancel();
+            }
+            return;
+        }
+        let dock = self.resting_rect();
+        let screen = self.monitor_bounds;
+        let band = self
+            .leak_enabled()
+            .then(|| edge_band(dock, screen, self.edge, self.dpi))
+            .flatten();
+        let bounds = GlassBounds {
+            dock,
+            screen,
+            band,
+            dpi: self.dpi,
+        };
+        let previous = GLASS_BOUNDS.replace(Some(bounds));
+        if previous != Some(bounds) {
+            if previous.is_some() {
+                self.behind_reader.cancel();
+            }
+            self.set_leak_poll(false);
+            note_near_dock(bounds);
+            schedule_strip();
+        }
+    }
+
+    fn stop_glass_reads(&mut self) {
+        GLASS_BOUNDS.set(None);
+        GLASS_FOREGROUND_NEAR.set(false);
+        STRIP_SINCE.set(None);
+        STRIP_LAST.set(None);
+        STRIP_FULL.set(false);
+        STRIP_AGAIN.set(false);
+        STRIP_EDGE_AGAIN.set(false);
+        self.desktop_glass_pending = false;
+        BLUR_STALE.set(false);
+        self.set_leak_poll(false);
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), STRIP_TIMER);
+            let _ = KillTimer(Some(self.hwnd), DESKTOP_GLASS_TIMER);
+        }
+    }
+
+    fn set_leak_poll(&mut self, poll: bool) {
+        if self.leak_poll == poll {
+            return;
+        }
+        self.leak_poll_ms = LEAK_POLL_MS;
+        self.leak_poll = unsafe {
+            if poll {
+                SetTimer(Some(self.hwnd), LEAK_TIMER, LEAK_POLL_MS, None) != 0
+            } else {
+                let _ = KillTimer(Some(self.hwnd), LEAK_TIMER);
+                false
+            }
+        };
+    }
+
+    /// Polls again soon after the light changed, and ever more slowly,
+    /// down to `LEAK_POLL_MAX_MS`, while it holds: a window that sits still
+    /// near the dock costs a screen read every two seconds, not two a second.
+    fn pace_leak_poll(&mut self, changed: bool) {
+        if !self.leak_poll {
+            return;
+        }
+        let next = if changed {
+            LEAK_POLL_MS
+        } else {
+            (self.leak_poll_ms * 2).min(LEAK_POLL_MAX_MS)
+        };
+        if next != self.leak_poll_ms {
+            self.leak_poll_ms = next;
+            unsafe {
+                SetTimer(Some(self.hwnd), LEAK_TIMER, next, None);
+            }
+        }
+    }
+
+    fn desktop_glass_changed(&mut self) {
+        if GLASS_BOUNDS.get().is_none() {
+            return;
+        }
+        self.behind_reader.cancel();
+        self.set_leak_poll(false);
+        BLUR_STALE.set(true);
+        self.desktop_glass_pending =
+            unsafe { SetTimer(Some(self.hwnd), DESKTOP_GLASS_TIMER, STRIP_DESKTOP_MS, None) != 0 };
+    }
+
+    fn read_desktop_glass(&mut self) {
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), DESKTOP_GLASS_TIMER);
+        }
+        if std::mem::take(&mut self.desktop_glass_pending)
+            && let Some(bounds) = GLASS_BOUNDS.get()
+        {
+            note_near_dock(bounds);
+            self.read_strip(true, true, false, true);
+        }
+    }
+
+    fn strip_elapsed(&mut self) {
+        let _span = crate::util::perf::Span::new("dock_strip_elapsed");
+        let pending = STRIP_SINCE.replace(None).is_some();
+        let moving = STRIP_LAST
+            .replace(None)
+            .is_some_and(|last| last.elapsed() < Duration::from_millis(STRIP_MS as u64 / 2));
+        let settled = STRIP_AGAIN.replace(false);
+        let full = STRIP_FULL.replace(false);
+        let edge_again = STRIP_EDGE_AGAIN.replace(false);
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), STRIP_TIMER);
+        }
+        if !self.desktop_glass_pending && (pending || settled) && GLASS_BOUNDS.get().is_some() {
+            self.read_strip(
+                settled,
+                full,
+                moving,
+                !settled || edge_again || self.behind_reader.busy(),
+            );
+        }
+    }
+
+    /// Reads a thin ring around the dock, where the same backdrop is visible.
+    fn read_strip(&mut self, settled: bool, full: bool, moving: bool, read_edge: bool) {
+        let Some(bounds) = GLASS_BOUNDS.get() else { return };
+        if self.own_popup_out() {
+            self.set_leak_poll(false);
+            return;
+        }
+        if !settled && (moving || BLUR_STALE.get()) {
+            let again = unsafe { SetTimer(Some(self.hwnd), STRIP_TIMER, STRIP_AGAIN_MS, None) != 0 };
+            STRIP_AGAIN.set(again);
+            STRIP_FULL.set(again && full);
+            STRIP_EDGE_AGAIN.set(again && moving);
+        }
+        // Windows can keep an old window in the blur until it is refreshed.
+        if settled && BLUR_STALE.replace(false) {
+            crate::theme::refresh_blur(self.hwnd, self.backdrop, &self.palette);
+        }
+        // During a drag keep the light following the window. Fit the full
+        // ring after it settles, when the Windows blur can catch up too.
+        let read = GlassRead {
+            fill: full && !moving,
+            edge: read_edge,
+        };
+        self.read_glass(bounds, read);
+    }
+
+    fn read_glass(&mut self, bounds: GlassBounds, read: GlassRead) {
+        let (ring, edge) = read.plan(bounds);
+        if read.edge && edge.is_none() {
+            self.set_leak_poll(false);
+            if !self.leak_read.is_none() || self.glass_paused {
+                self.leak_read = crate::theme::Leak::default();
+                self.refit(false);
+            }
+        }
+        if ring.iter().any(Option::is_some) || edge.is_some() {
+            self.behind_reader.read_all(ring, edge, self.hwnd, WM_DOCK_BEHIND);
+        }
+    }
+
+    /// A stationary window can change its content without a window event.
+    fn poll_leak(&mut self) {
+        let _span = crate::util::perf::Span::new("dock_poll_leak");
+        if !self.leak_poll {
+            return;
+        }
+        let Some(bounds) = GLASS_BOUNDS.get().filter(|bounds| bounds.band.is_some()) else {
+            self.set_leak_poll(false);
+            return;
+        };
+        if self.own_popup_out() {
+            self.set_leak_poll(false);
+            return;
+        }
+        if !self.desktop_glass_pending
+            && STRIP_SINCE.get().is_none()
+            && !STRIP_AGAIN.get()
+            && !self.behind_reader.busy()
+        {
+            self.read_glass(
+                bounds,
+                GlassRead {
+                    fill: false,
+                    edge: true,
+                },
+            );
+        }
+    }
+
+    /// Whether one of the dock's own popups shows beside it.
+    fn own_popup_out(&self) -> bool {
+        self.flyout_open
+            || [self.tip, self.windows]
+                .iter()
+                .any(|&hwnd| unsafe { IsWindowVisible(hwnd).as_bool() })
+    }
+
+    /// Fits the fill to the latest reading of the screen behind the dock.
+    fn take_behind(&mut self) {
+        let _span = crate::util::perf::Span::new("dock_take_behind");
+        let Some((behind, edge)) = self.behind_reader.take_with_edge() else {
+            return;
+        };
+        if self.slide.is_some() || self.glide.is_some() || self.suspended || self.own_popup_out() {
+            self.set_leak_poll(false);
+            return;
+        }
+        let backdrop_changed = behind.is_some_and(|behind| {
+            if self.behind == behind {
+                self.behind_reader.recycle(behind);
+                return false;
+            }
+            crate::util::perf::event("sample_behind");
+            self.behind_reader.recycle(std::mem::replace(&mut self.behind, behind));
+            true
+        });
+        let leak_changed = edge.is_some_and(|light| {
+            self.set_leak_poll(light.covered && GLASS_BOUNDS.get().is_some_and(|bounds| bounds.band.is_some()));
+            let old = std::mem::replace(&mut self.leak_read, light.leak);
+            let changed = old != light.leak;
+            self.pace_leak_poll(changed);
+            changed
+        });
+        if backdrop_changed || leak_changed || self.glass_paused && edge.is_some() {
+            self.refit(backdrop_changed);
+        }
     }
 
     fn place(&mut self) {
@@ -3070,6 +4303,9 @@ impl State {
                 );
             }
             self.dpi = self.held_dpi.unwrap_or_else(|| GetDpiForWindow(self.hwnd)).max(96);
+            if self.dpi != previous.0 {
+                self.sync_plugin_environment();
+            }
             let scale = self.scale();
             // Notification icons are rendered for the DPI they are shown at.
             let size = tray::icon_size(self.dpi);
@@ -3094,8 +4330,9 @@ impl State {
                 } else {
                     artwork::Source::ShellPath(
                         item.app
-                            .path
-                            .clone()
+                            .shortcut_file()
+                            .map(str::to_owned)
+                            .or_else(|| item.app.path.clone())
                             .unwrap_or_else(|| format!("shell:AppsFolder\\{}", item.app.id)),
                     )
                 };
@@ -3115,15 +4352,20 @@ impl State {
             } else {
                 monitor_width
             };
+            let room = available as f32 / scale - 8.0 * layout_scale;
+            let mut row = self.row_layout();
+            row.apps.count = self.items.len().max(usize::from(!self.edge.vertical()));
+            row.apps.pinned = 0;
+            self.plugin_budget = row.with_plugin_budget(room, layout_scale).plugin_budget;
             let dimensions = |offset| self.dimensions(available, self.dpi, offset);
-            let (mut capacity, mut scroll, mut along, mut cross, mut inline) = dimensions(self.scroll);
+            let (mut capacity, mut scroll, mut along, mut cross, mut inline, mut width) = dimensions(self.scroll);
             if self.attention_scroll_ready() {
                 let foreground = GetForegroundWindow().0 as isize;
-                let windows = self
-                    .items
-                    .iter()
-                    .enumerate()
-                    .flat_map(|(slot, item)| item.windows.iter().map(move |window| (slot, window.hwnd)));
+                let windows = (0..self.button_count()).flat_map(|slot| {
+                    self.button(slot)
+                        .into_iter()
+                        .flat_map(move |button| button.windows().iter().map(move |window| (slot, window.hwnd)))
+                });
                 if let Some(target) = self
                     .attention
                     .newest_slot(windows, |hwnd| open_windows::is_attention_satisfied(foreground, hwnd))
@@ -3134,21 +4376,22 @@ impl State {
                             (start, count)
                         })
                     } else {
-                        logic::scroll_into_view(scroll, capacity, target, self.items.len())
+                        logic::scroll_into_view(scroll, capacity, target, self.button_count())
                     };
                     if next_scroll != scroll {
-                        (capacity, scroll, along, cross, inline) = dimensions(next_scroll);
+                        (capacity, scroll, along, cross, inline, width) = dimensions(next_scroll);
                     }
                 }
                 self.scroll_to_attention = false;
             }
             self.capacity = capacity;
             self.scroll = scroll;
+            self.button_width = width;
             if self.edge.vertical() && inline != self.inline.len() {
-                let old = tray_positions(&self.tray, &self.inline, self.flyout_icons(), self.flyout_columns);
+                let old = tray_positions(&self.tray, &self.inline, self.flyout_icons(), self.flyout_layout());
                 self.inline = tray::inline_indices(&self.tray).take(inline).collect();
                 self.hidden = tray::hidden_indices(self.tray.len(), &self.inline);
-                let next = tray_positions(&self.tray, &self.inline, self.flyout_icons(), self.flyout_columns);
+                let next = tray_positions(&self.tray, &self.inline, self.flyout_icons(), self.flyout_layout());
                 self.update_tray_motion(&[], old, &next);
                 self.flyout_hover = None;
                 if matches!(self.hover_part, Some(logic::Part::Tray(_))) {
@@ -3168,11 +4411,13 @@ impl State {
             // The thickness is what slides off the edge when it hides.
             let dock = self.dock_rect(info.rcMonitor, along, cross, margin_px);
             let window_width = dock.right - dock.left;
-            let window_height = dock.bottom - dock.top;
             self.left = dock.left;
             self.top = dock.top;
             self.width = window_width;
             self.publish_minimize_target(monitor, dock, self.dpi, self.scroll, self.row_layout());
+            self.lay_out(monitor, along);
+            let shown = self.shown_rect();
+            let (window_width, window_height) = (shown.right - shown.left, shown.bottom - shown.top);
             let (slide_x, slide_y) = self.slid_origin(self.slide_value());
             let mut old = RECT::default();
             let known = GetWindowRect(self.hwnd, &mut old).is_ok();
@@ -3180,6 +4425,10 @@ impl State {
             let flags = SWP_NOACTIVATE | SWP_NOZORDER | if resized { SWP_NOCOPYBITS } else { SWP_NOSIZE };
             if resized || old.left != slide_x || old.top != slide_y {
                 let _ = SetWindowPos(self.hwnd, None, slide_x, slide_y, window_width, window_height, flags);
+                crate::flicker_log::note(
+                    crate::flicker_log::Event::Place,
+                    [slide_x, slide_y, window_width, window_height, i32::from(resized)],
+                );
             }
             if resized {
                 self.paint_now();
@@ -3195,6 +4444,7 @@ impl State {
         if unsafe { IsWindowVisible(self.tip) }.as_bool() {
             self.show_tip();
         }
+        self.sync_glass_reads();
         self.publish_rects();
     }
 
@@ -3221,7 +4471,7 @@ impl State {
     /// A part's animated rectangle on screen, in physical pixels.
     fn part_rect(&self, part: logic::Part) -> Option<RECT> {
         let scale = self.layout_scale();
-        let row = self.row_layout();
+        let row = self.shown_row();
         let (left, _) = self.part_position(row, part, scale)?;
         let cross = row.part_cross(part, scale);
         Some(self.span_rect(left, row.part_along(part, scale), row.cross_left(cross, scale), cross))
@@ -3235,15 +4485,10 @@ impl State {
     /// An app's animated slot rectangle on screen, in physical pixels.
     fn item_rect(&self, slot: usize) -> RECT {
         let scale = self.layout_scale();
-        let row = self.row_layout();
+        let row = self.shown_row();
         let (left, _) = self.item_position(row, slot, scale);
-        let cross_extent = row.apps.cross(scale);
-        self.span_rect(
-            left,
-            row.apps.step(scale),
-            row.cross_left(cross_extent, scale),
-            cross_extent,
-        )
+        let [_, cross, _, _] = row.button_rect(slot, scale);
+        self.span_rect(left, row.button_step(slot, scale), cross, row.button_cross(slot, scale))
     }
 
     /// A span of the dock's row on screen: where it starts and how far it runs
@@ -3261,7 +4506,7 @@ impl State {
                     rect.left
                         + (px(dip) as f32 * (rect.right - rect.left) as f32 / self.width.max(1) as f32).round() as i32
                 }
-                None => self.left + px(dip),
+                None => self.corner().0 + px(dip),
             };
             let top = rect.map_or(self.top + self.slide_offset(thickness), |r| r.bottom - thickness);
             return RECT {
@@ -3276,7 +4521,7 @@ impl State {
                 rect.top
                     + (px(dip) as f32 * (rect.bottom - rect.top) as f32 / self.along_px().max(1) as f32).round() as i32
             }
-            None => self.top + px(dip),
+            None => self.corner().1 + px(dip),
         };
         let left = match (rect, self.edge) {
             (Some(r), logic::Edge::Left) => r.left,
@@ -3306,10 +4551,12 @@ impl State {
             }
         }
         if self.flyout_open {
+            let geometry = self.flyout_geometry();
+            let window = self.flyout_window_rect();
             for (position, &index) in self.flyout_icons().iter().enumerate() {
-                rects
-                    .icons
-                    .insert(self.tray[index].icon.key(), self.cell_rect(position));
+                if let Some(rect) = self.cell_rect(&geometry, window, position) {
+                    rects.icons.insert(self.tray[index].icon.key(), rect);
+                }
             }
         }
         host.set_rects(rects);
@@ -3329,7 +4576,7 @@ impl State {
         };
         let size = tray::icon_size(self.dpi);
         let old_tray = std::mem::take(&mut self.tray);
-        let old_positions = tray_positions(&old_tray, &self.inline, self.flyout_icons(), self.flyout_columns);
+        let old_positions = tray_positions(&old_tray, &self.inline, self.flyout_icons(), self.flyout_layout());
         let (next_tray, mut next_inline, mut next_hidden) = tray::update(&old_tray, icons, size);
         if self.edge.vertical() && self.monitor_bounds != RECT::default() {
             let scale = self.layout_scale();
@@ -3345,11 +4592,12 @@ impl State {
             }
         }
         let shown = &next_hidden[..next_hidden.len().min(self.flyout_limit)];
-        let next_positions = tray_positions(&next_tray, &next_inline, shown, self.flyout_columns);
+        let next_positions = tray_positions(&next_tray, &next_inline, shown, self.flyout_layout());
         self.update_tray_motion(&old_tray, old_positions, &next_positions);
         self.tray = next_tray;
         self.inline = next_inline;
         self.hidden = next_hidden;
+        self.refresh_flyout_labels();
         if self.flyout_hover.is_some_and(|i| i >= self.hidden.len()) {
             self.flyout_hover = None;
         }
@@ -3358,14 +4606,18 @@ impl State {
             Some(tray::Tip::Flyout(i)) => i >= self.hidden.len(),
             Some(tray::Tip::Chevron) => self.tray_host.is_none() || self.hidden.is_empty(),
             Some(tray::Tip::Clock) => false,
-            Some(tray::Tip::Status(_)) => false,
+            Some(tray::Tip::Status(_) | tray::Tip::Plugin(..)) => false,
             // The desktop pill has nothing to do with the tray.
             None => false,
         };
         if stale {
             self.hide_tip();
         }
-        if self.tray_host.is_none() || self.flyout_size() == (0.0, 0.0) {
+        let flyout_empty = match self.flyout_presenter {
+            TrayFlyoutPresenter::Grid => self.flyout_size() == (0.0, 0.0),
+            TrayFlyoutPresenter::List { .. } => self.hidden.is_empty(),
+        };
+        if self.tray_host.is_none() || flyout_empty {
             self.close_flyout();
         }
         self.place();
@@ -3382,7 +4634,7 @@ impl State {
         if self.tray_host.is_none()
             && !matches!(
                 self.hover_part,
-                Some(logic::Part::Status | logic::Part::Icon(_) | logic::Part::Clock)
+                Some(logic::Part::Status | logic::Part::Icon(_) | logic::Part::Clock | logic::Part::Plugin(..))
             )
         {
             return;
@@ -3398,6 +4650,7 @@ impl State {
                 Some(part @ (logic::Part::Status | logic::Part::Icon(_))) => Some(tray::Tip::Status(part)),
                 Some(logic::Part::Chevron) => Some(tray::Tip::Chevron),
                 Some(logic::Part::Clock) => Some(tray::Tip::Clock),
+                Some(logic::Part::Plugin(id, index)) => Some(tray::Tip::Plugin(id, index)),
                 Some(logic::Part::Tray(i)) if i < self.inline.len() => Some(tray::Tip::Inline(i)),
                 _ => None,
             };
@@ -3498,7 +4751,7 @@ impl State {
 
     /// The item in a visible slot.
     fn item_at(&self, slot: usize) -> Option<&Item> {
-        slot.checked_sub(1).and_then(|i| self.items.get(i + self.scroll))
+        self.button_at(slot).map(|button| button.item)
     }
 
     fn part_tip(part: Option<logic::Part>) -> Option<tray::Tip> {
@@ -3507,13 +4760,14 @@ impl State {
             Some(logic::Part::Chevron) => Some(tray::Tip::Chevron),
             Some(logic::Part::Clock) => Some(tray::Tip::Clock),
             Some(logic::Part::Tray(i)) => Some(tray::Tip::Inline(i)),
+            Some(logic::Part::Plugin(id, index)) => Some(tray::Tip::Plugin(id, index)),
             _ => None,
         }
     }
 
     fn sync_hover_popups(&mut self, now: Instant) {
         if self.card.is_some() {
-            if self.hover_part == Some(logic::Part::Clock) {
+            if self.hover_part.is_some() && self.hover_part == self.card_part() {
                 unsafe {
                     let _ = KillTimer(Some(self.hwnd), CARD_HIDE_TIMER);
                 }
@@ -3556,34 +4810,32 @@ impl State {
         if self.edge.vertical() { point.y } else { point.x }
     }
 
+    /// The pointer's screen coordinate along the row, in physical pixels.
+    fn along_screen(&self, lp: LPARAM) -> i32 {
+        let mut point = lparam_point(lp);
+        unsafe {
+            let _ = ClientToScreen(self.hwnd, &mut point);
+        }
+        if self.edge.vertical() { point.y } else { point.x }
+    }
+
     fn hit(&self, lp: LPARAM) -> Option<usize> {
         let (along, cross) = self.row_point(lp);
-        let row = self.row_layout();
+        let row = self.shown_row();
         let scale = self.layout_scale();
         if self.app_motion.is_empty() {
             return row.hit(along, cross, scale);
         }
         (usize::from(!row.launcher)..=row.apps.count).rev().find(|&index| {
             let (left, opacity) = self.item_position(row, index, scale);
-            let extent = row.apps.step(scale);
-            let cross_extent = row.apps.cross(scale);
-            opacity > 0.0
-                && motion::contains(
-                    [
-                        left,
-                        row.cross_left(cross_extent, scale),
-                        left + extent,
-                        row.cross_left(cross_extent, scale) + cross_extent,
-                    ],
-                    along,
-                    cross,
-                )
+            let [_, near, _, far] = row.button_rect(index, scale);
+            opacity > 0.0 && motion::contains([left, near, left + row.button_step(index, scale), far], along, cross)
         })
     }
 
     fn hit_part(&self, lp: LPARAM) -> Option<logic::Part> {
         let (along, cross) = self.row_point(lp);
-        let row = self.row_layout();
+        let row = self.shown_row();
         let scale = self.layout_scale();
         if self.tray_motion.is_empty() {
             return row.part_hit(along, cross, row.parts(), scale);
@@ -3611,11 +4863,206 @@ impl State {
                 }
                 return;
             }
+            logic::Part::Plugin(id, index) => {
+                self.acknowledge_plugin(id);
+                if let Some(view) = self.plugins.view(id)
+                    && let Some(action) = view.body.action_at(usize::from(index))
+                {
+                    self.activate_plugin(id, view.revision, action);
+                }
+                return;
+            }
+            logic::Part::Clock if self.plugins.clock_activate(wisp_plugin_api::ClockInput::Click) => return,
             // The clock opens Notifications on every edge, just like the taskbar.
             logic::Part::Clock => "ms-actioncenter:",
         };
         if let Err(error) = crate::launch::open(target) {
             eprintln!("Dock status: {error}");
+        }
+    }
+
+    fn activate_plugin(
+        &self,
+        id: crate::plugins::SectionKey,
+        revision: crate::plugins::Revision,
+        action: wisp_plugin_api::Action,
+    ) {
+        if let Some(host) = self.plugins.activate(id, revision, action) {
+            self.host_action(id, host);
+        }
+    }
+
+    /// Asks the launcher window for what a plugin action opens, or opens an
+    /// app the plugin's manifest declares.
+    fn host_action(&self, id: crate::plugins::SectionKey, host: crate::plugins::HostAction) {
+        let (message, wparam) = match host {
+            crate::plugins::HostAction::OpenNow => (WM_SHOW_NOW, 0),
+            crate::plugins::HostAction::OpenLauncher => {
+                crate::plugins::ask_for_launcher(id.plugin());
+                (WM_SHOW_LAUNCHER, 1)
+            }
+            crate::plugins::HostAction::OpenApp(target) => {
+                let _ = crate::launch::open(&target);
+                return;
+            }
+        };
+        unsafe {
+            let _ = PostMessageW(Some(self.owner), message, WPARAM(wparam), LPARAM(0));
+        }
+    }
+
+    fn acknowledge_plugin(&mut self, id: crate::plugins::SectionKey) {
+        if self.plugins.acknowledge(id) {
+            unsafe {
+                let _ = InvalidateRect(Some(self.hwnd), None, false);
+            }
+        }
+    }
+
+    fn wheel_clock(&mut self, delta: i16) -> bool {
+        let previous = self.clock_wheel.take();
+        let Some(target) = self.plugins.clock_target() else {
+            return false;
+        };
+        let rest = previous
+            .filter(|(owner, _)| *owner == target)
+            .map_or(0, |(_, rest)| rest);
+        let travel = rest + i32::from(delta);
+        let notch = WHEEL_DELTA as i32;
+        if let Some(steps) = std::num::NonZeroI16::new((travel / notch) as i16) {
+            self.plugins.clock_activate(wisp_plugin_api::ClockInput::Scroll(steps));
+        }
+        self.clock_wheel = Some((target, travel % notch));
+        true
+    }
+
+    fn wheel_plugin(&mut self, target: Option<logic::Part>, delta: i16) -> bool {
+        let previous = self.plugin_wheel.take();
+        let Some(part @ logic::Part::Plugin(id, index)) = target else {
+            return false;
+        };
+        let rest = previous.filter(|(last, _)| *last == part).map_or(0, |(_, rest)| rest);
+        let travel = rest + i32::from(delta);
+        let notch = WHEEL_DELTA as i32;
+        let steps = std::num::NonZeroI16::new((travel / notch) as i16);
+        let scrolling = self.plugins.scroll(id, index, steps);
+        if scrolling || self.plugins.attention(id) {
+            self.acknowledge_plugin(id);
+        }
+        if scrolling {
+            self.plugin_wheel = Some((part, travel % notch));
+        }
+        scrolling
+    }
+
+    fn set_plugin_environment(&mut self, edge: logic::Edge, dpi: u32) {
+        use windows::Win32::Globalization::{GetUserDefaultUILanguage, LCIDToLocaleName};
+        use wisp_plugin_api::{Edge, Environment, Text};
+
+        let mut language = [0; wisp_plugin_api::MAX_LANGUAGE + 1];
+        let len = unsafe { LCIDToLocaleName(u32::from(GetUserDefaultUILanguage()), Some(&mut language), 0) };
+        let language = if len > 1 {
+            String::from_utf16_lossy(&language[..len as usize - 1])
+        } else {
+            "und".to_owned()
+        };
+        let accent = self.palette.accent;
+        self.plugins.environment(Environment {
+            dark: self.dark,
+            accent: [accent.r, accent.g, accent.b].map(|channel| (channel * 255.0).round() as u8),
+            edge: match edge {
+                logic::Edge::Bottom => Edge::Bottom,
+                logic::Edge::Left => Edge::Left,
+                logic::Edge::Right => Edge::Right,
+            },
+            dpi: std::num::NonZeroU16::new(dpi.clamp(1, u16::MAX.into()) as u16).unwrap(),
+            language: Text::new(&language).unwrap_or_else(|_| Text::new("und").unwrap()),
+            reduced_motion: !self.animations_enabled,
+        });
+    }
+
+    fn plugin_monitor_dpi(&self, monitor: HMONITOR) -> u32 {
+        if let Some(dpi) = self.held_dpi {
+            return dpi;
+        }
+        let (mut x, mut y) = (self.dpi, self.dpi);
+        unsafe {
+            let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut x, &mut y);
+        }
+        x
+    }
+
+    fn sync_plugin_environment(&mut self) {
+        if self.plugins.has_workers() {
+            let dpi = self.plugin_monitor_dpi(self.reveal_target_monitor(None));
+            self.set_plugin_environment(self.edge, dpi);
+        }
+    }
+
+    fn sync_plugins(&mut self) {
+        let (changed, layout) = self.plugins.take_updates(self.hwnd);
+        if self.plugins.has_launcher_results() {
+            // The launcher owns the rows; this window only drains the mailbox.
+            unsafe {
+                let _ = PostMessageW(Some(self.owner), WM_PLUGIN_RESULTS, WPARAM(0), LPARAM(0));
+            }
+        }
+        self.keep_gone_views();
+        self.renderer.prune_plugin_assets(&self.plugins);
+        // The tray icon lives on the launcher's window, which may differ from
+        // this dock's own window.
+        for notice in self.plugins.take_notices() {
+            crate::tray::notify_plugin(
+                self.owner,
+                &notice.name,
+                notice.title.as_str(),
+                notice.body.as_str(),
+                notice.action.map(|action| (notice.plugin, notice.generation, action)),
+            );
+        }
+        if !changed && !layout {
+            return;
+        }
+        if layout {
+            append_plugin_sections(&mut self.order, self.plugins.sections());
+            self.plugin_wheel = None;
+            self.finish_press(false);
+            self.hide_tip();
+            self.hide_windows();
+            self.hover = None;
+            self.hover_part = None;
+            self.animate_hover();
+            if self.visible && self.revealed && !self.locked {
+                self.place();
+            } else {
+                self.layout_stale = true;
+                self.sync_minimize_target();
+            }
+        } else if matches!(self.tip_target, Some(tray::Tip::Plugin(..)))
+            && unsafe { IsWindowVisible(self.tip) }.as_bool()
+        {
+            self.show_tip();
+        }
+        if self.held
+            && let Some(part) = self.held_plugin
+        {
+            self.hover_part = Some(part);
+            self.apply_hold();
+        }
+        if self.plugins.has_attention() && self.visible && !self.suspended && !self.revealed && !self.locked {
+            let cursor = (self.autohide && self.fixed.is_none()).then(|| cursor_pos().unwrap_or_default());
+            if !self.attention_blocked_by_fullscreen(cursor) {
+                self.listen(false);
+                // The poll shows it once a desktop switch has settled.
+                if !self.switching_desktops() {
+                    self.reveal_at = cursor;
+                    self.reveal();
+                }
+                self.start_poll(POLL_MS);
+            }
+        }
+        unsafe {
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
         }
     }
 
@@ -3652,6 +5099,7 @@ impl State {
             self.hide_tip();
         }
         self.tip_target = None;
+        self.tip_pending = None;
         let name = &desktops.names[desktops.current];
         let Ok((width, height)) = self.tip_renderer.measure_desktops(desktops.names.len(), name) else {
             return;
@@ -3660,17 +5108,19 @@ impl State {
         let (width, height) = ((width * scale).ceil() as i32, (height * scale).ceil() as i32);
         let gap = (6.0 * scale).round() as i32;
         self.desktop_pill = Some(desktops);
+        let (x, y) = if self.edge.vertical() {
+            let info = self.window_monitor_info().unwrap_or_default();
+            self.popup_origin(self.resting_rect(), width, height, gap, info.rcWork)
+        } else {
+            let mut dock = RECT::default();
+            unsafe {
+                let _ = GetWindowRect(self.hwnd, &mut dock);
+            }
+            ((dock.left + dock.right - width) / 2, dock.top - gap - height)
+        };
+        self.show_tip_at(x, y, width, height, false);
         unsafe {
             let _ = KillTimer(Some(self.hwnd), TIP_TIMER);
-            let (x, y) = if self.edge.vertical() {
-                let info = self.window_monitor_info().unwrap_or_default();
-                self.popup_origin(self.resting_rect(), width, height, gap, info.rcWork)
-            } else {
-                let mut dock = RECT::default();
-                let _ = GetWindowRect(self.hwnd, &mut dock);
-                ((dock.left + dock.right - width) / 2, dock.top - gap - height)
-            };
-            show_popup(self.tip, x, y, width, height);
             if !self.held {
                 SetTimer(Some(self.hwnd), DESKTOP_TIMER, DESKTOP_PILL_MS, None);
             }
@@ -3753,19 +5203,28 @@ impl State {
             }
             return None;
         }
-        let item = app_slot(self.items.get(self.scroll..)?, index)?;
-        self.click_app(item, new_instance, false)
+        let button = self.button_at(index)?;
+        self.click_button(button, new_instance, false)
     }
 
     fn click_app(&self, item: &Item, new_instance: bool, cycle: bool) -> Option<Outside> {
-        if new_instance || item.windows.is_empty() {
+        self.click_button(presenter::ButtonView { item, window: None }, new_instance, cycle)
+    }
+
+    fn click_button(&self, button: presenter::ButtonView<'_>, new_instance: bool, cycle: bool) -> Option<Outside> {
+        let item = button.item;
+        let windows = button.windows();
+        let z_order = button
+            .window
+            .map_or(item.z_order.as_slice(), |window| std::slice::from_ref(&window.hwnd));
+        if new_instance || windows.is_empty() {
             return (!item.is_uac).then(|| Outside::Launch(self.launch(&item.app, false)));
         }
         let foreground = unsafe { GetForegroundWindow() }.0 as isize;
         let attention_target = (!self.attention.is_empty())
             .then(|| {
                 logic::first_attention_window(
-                    &item.z_order,
+                    z_order,
                     |hwnd| open_windows::is_attention_satisfied(foreground, hwnd),
                     |hwnd| self.attention.contains(hwnd),
                 )
@@ -3773,11 +5232,11 @@ impl State {
             .flatten();
         let target = if let Some(target) = attention_target {
             Some(target)
-        } else if let Some(focused) = item.windows.iter().find(|w| open_windows::is_foreground(w.hwnd)) {
+        } else if let Some(focused) = windows.iter().find(|w| open_windows::is_foreground(w.hwnd)) {
             // Use the least recently focused window so repeated shortcuts visit
             // every window even as Windows changes their z-order.
             let next = cycle
-                .then(|| logic::next_window(&item.z_order, focused.hwnd, window_focus_seq))
+                .then(|| logic::next_window(z_order, focused.hwnd, window_focus_seq))
                 .flatten();
             if next.is_none() {
                 record_window_focus(focused.hwnd);
@@ -3787,7 +5246,7 @@ impl State {
             }
             next
         } else {
-            logic::preferred_window(&item.z_order, window_focus_seq)
+            logic::preferred_window(z_order, window_focus_seq)
         };
         if let Some(target) = target {
             record_window_focus(target);
@@ -3810,15 +5269,20 @@ impl State {
 
     /// The app at a dock slot: its ID, its file and its windows.
     fn app_at(&self, index: usize) -> Option<(String, Option<String>, Vec<isize>)> {
-        let item = index.checked_sub(1).and_then(|i| self.items.get(i + self.scroll))?;
+        let item = self.item_at(index)?;
         let id = item.app.id.clone();
         // A pin made before the index knew the app may lack the file the index has.
-        let path = item.app.path.clone().or_else(|| {
-            self.apps
-                .iter()
-                .find(|known| known.id.eq_ignore_ascii_case(&id))
-                .and_then(|known| known.path.clone())
-        });
+        let path = item
+            .app
+            .shortcut_file()
+            .map(str::to_owned)
+            .or_else(|| item.app.path.clone())
+            .or_else(|| {
+                self.apps
+                    .iter()
+                    .find(|known| known.id.eq_ignore_ascii_case(&id))
+                    .and_then(|known| known.path.clone())
+            });
         Some((id, path, item.windows.iter().map(|window| window.hwnd).collect()))
     }
 
@@ -3837,11 +5301,14 @@ impl State {
     fn press(&mut self, lp: LPARAM) {
         self.finish_press(false);
         self.suppress_click = false;
+        self.swipe_settle = None;
+        self.lift = None;
         if self.locked {
             return;
         }
         let scale = self.layout_scale();
         let x = self.along_coord(lp) as f32 * 96.0 / self.dpi as f32;
+        let part = self.hit_part(lp);
         let target = if let Some(item) = self.hit(lp).and_then(|slot| self.item_at(slot)) {
             if item.is_uac {
                 return;
@@ -3849,21 +5316,97 @@ impl State {
             PressTarget::App(item.app.id.clone())
         } else {
             // Notification icons keep their app-owned click behavior.
-            if matches!(self.hit_part(lp), Some(logic::Part::Tray(_))) {
+            if matches!(part, Some(logic::Part::Tray(_))) {
                 return;
             }
             PressTarget::Section(self.row_layout().section_at(x, scale))
         };
+        // A card that offers a swipe follows the pointer instead of
+        // reordering, unless the press is held first. See `drag_to`.
+        let swipe = part.and_then(|part| match part {
+            logic::Part::Plugin(id, 0) => {
+                let view = self.plugins.view(id)?;
+                let card = view.body.card.as_ref()?;
+                let actions = card.swipe?;
+                (actions.previous.is_some() || actions.next.is_some()).then_some(SwipePress {
+                    id,
+                    revision: view.revision,
+                    actions,
+                    offset: 0.0,
+                    active: false,
+                })
+            }
+            _ => None,
+        });
+        // Every reorderable item can lift: an app by its ID, a dock part by
+        // itself, or a part-less section by its key.
+        let lift = match &target {
+            PressTarget::App(id) => Some(LiftId::App(id.clone())),
+            PressTarget::Section(section) => Some(match part {
+                Some(part) => LiftId::Part(part),
+                None => LiftId::Section(*section),
+            }),
+        };
+        let holds = lift.is_some();
         self.press = Some(Press {
             target,
-            sections: self.order,
-            x: self.along_coord(lp),
+            sections: self.order.clone(),
+            origin: self.along_screen(lp),
+            started: Instant::now(),
             dragging: false,
+            swipe,
+            lift,
+            group: false,
             order: self.items.iter().map(|item| item.key.clone()).collect(),
             pins: self.pinned.clone(),
         });
         unsafe {
             SetCapture(self.hwnd);
+            if holds {
+                SetTimer(
+                    Some(self.hwnd),
+                    LIFT_TIMER,
+                    motion::REORDER_HOLD.as_millis() as u32,
+                    None,
+                );
+            }
+        }
+    }
+
+    /// Starts carrying the apps section: the app order returns to where the
+    /// press found it, and the lift moves to the section.
+    fn group_apps(&mut self) {
+        let Some(press) = self.press.as_ref().filter(|press| !press.group) else {
+            return;
+        };
+        let pins = press.pins.clone();
+        let order = press.order.clone();
+        self.press.as_mut().unwrap().group = true;
+        self.pinned = pins;
+        self.items
+            .sort_by_key(|item| order.iter().position(|key| *key == item.key));
+        self.project_buttons();
+        // Every app lifts while the group is carried, held or not.
+        match &mut self.lift {
+            Some(lift) => lift.id = LiftId::Section(logic::Section::Apps),
+            None => self.begin_lift(),
+        }
+        self.place();
+        unsafe {
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
+        }
+    }
+
+    /// Moves the apps section toward `x`, as a section drag does.
+    fn move_apps_section(&mut self, x: f32, scale: f32) {
+        let section = logic::Section::Apps;
+        let target = self.row_layout().section_target(section, x, scale);
+        if target != section {
+            logic::move_section(&mut self.order, section, target);
+            self.place();
+            unsafe {
+                let _ = InvalidateRect(Some(self.hwnd), None, false);
+            }
         }
     }
 
@@ -3876,6 +5419,10 @@ impl State {
             return self.finish_press(true);
         }
         let x = self.along_coord(lp);
+        let along = self.along_screen(lp);
+        let dpi = self.dpi;
+        // A swipe that the hold overtakes is dropped, and the press reorders.
+        let mut cancelling = None;
         let press = self.press.as_mut().unwrap();
         if !press.dragging {
             // A locked dock is on its way out: a drag must not bring it back.
@@ -3883,11 +5430,24 @@ impl State {
                 return self.finish_press(false);
             }
             let metric = if self.edge.vertical() { SM_CYDRAG } else { SM_CXDRAG };
-            let threshold = unsafe { GetSystemMetricsForDpi(metric, self.dpi) }.max(1);
-            if (x - press.x).abs() < threshold {
+            let threshold = unsafe { GetSystemMetricsForDpi(metric, dpi) }.max(1);
+            let travel = along - press.origin;
+            // On a swipeable card a quick drag is a swipe. Holding still first
+            // lifts the card and keeps the dock's press-and-drag reordering.
+            let gesture = swipe::gesture(travel as f32, threshold as f32, press.started.elapsed());
+            let swiping = press.swipe.is_some() && gesture == swipe::Gesture::Swipe;
+            let lifting = press.lift.is_some()
+                && motion::lifts_on_drag(press.swipe.is_some(), gesture == swipe::Gesture::Reorder);
+            if travel.abs() < threshold {
                 return false;
             }
             press.dragging = true;
+            if let Some(drag) = &mut press.swipe
+                && swiping
+            {
+                drag.active = true;
+                drag.offset = travel as f32 * 96.0 / dpi as f32;
+            }
             self.hide_tip();
             self.hide_windows();
             self.close_flyout();
@@ -3896,6 +5456,34 @@ impl State {
             self.animate_hover();
             self.revealed = true;
             self.start_slide(0.0);
+            if swiping {
+                unsafe {
+                    let _ = KillTimer(Some(self.hwnd), LIFT_TIMER);
+                    let _ = InvalidateRect(Some(self.hwnd), None, false);
+                }
+                return true;
+            }
+            if lifting {
+                self.begin_lift();
+            }
+        } else if let Some(drag) = &mut press.swipe
+            && drag.active
+        {
+            let held = press.started.elapsed() >= motion::REORDER_HOLD;
+            if !swipe::yields_to_hold(held, swipe::crossed(drag.offset, self.app_icon_size)) {
+                drag.offset = (along - press.origin) as f32 * 96.0 / dpi as f32;
+                unsafe {
+                    let _ = InvalidateRect(Some(self.hwnd), None, false);
+                }
+                return true;
+            }
+            // The hold wins: settle the cover and let the drag reorder.
+            drag.active = false;
+            cancelling = Some((drag.id, drag.offset));
+        }
+        if let Some((id, offset)) = cancelling {
+            self.settle_swipe(id, offset, false);
+            self.begin_lift();
         }
         let scale = self.layout_scale();
         let x = x as f32 * 96.0 / self.dpi as f32;
@@ -3912,17 +5500,40 @@ impl State {
                 }
                 return true;
             }
-            PressTarget::App(id) => id,
+            PressTarget::App(id) => id.clone(),
         };
+        let grouped = self.press.as_ref().unwrap().group;
+        if self.row_layout().app_drag(x, scale, grouped) == logic::AppDrag::Group {
+            self.group_apps();
+            self.move_apps_section(x, scale);
+            return true;
+        }
         let Some(from) = self
             .items
             .iter()
-            .position(|item| !item.is_uac && item.app.id.eq_ignore_ascii_case(id))
+            .position(|item| !item.is_uac && item.app.id.eq_ignore_ascii_case(&id))
         else {
             self.finish_press(false);
             return true;
         };
-        if let Some(target) = self.row_layout().drop_target(x, scale, self.scroll, self.pinned.len()) {
+        let row = self.row_layout();
+        let target = if self.presenter.is_some() {
+            self.buttons
+                .get(self.scroll..self.scroll + row.apps.count)
+                .and_then(|visible| {
+                    presenter::drop_target(
+                        row,
+                        x,
+                        scale,
+                        visible,
+                        self.pinned.len(),
+                        self.scroll == self.pinned_buttons(),
+                    )
+                })
+        } else {
+            row.drop_target(x, scale, self.scroll, self.pinned.len())
+        };
+        if let Some(target) = target {
             let old_pins = self.pinned.len();
             if target.index == from && target.pinned == (from < old_pins) {
                 return true;
@@ -3931,6 +5542,7 @@ impl State {
             if from < old_pins || pins != old_pins {
                 self.pinned = self.items[..pins].iter().map(|item| item.app.clone()).collect();
             }
+            self.project_buttons();
             if pins != old_pins {
                 self.place();
             } else {
@@ -3950,13 +5562,26 @@ impl State {
             return false;
         };
         unsafe {
+            let _ = KillTimer(Some(self.hwnd), LIFT_TIMER);
             if GetCapture() == self.hwnd {
                 let _ = ReleaseCapture();
             }
         }
-        self.suppress_click |= press.dragging || !drop;
+        let lifted = self.lift.is_some();
+        self.lower_lift();
+        self.suppress_click |= press.dragging || !drop || lifted;
         if !press.dragging {
             return false;
+        }
+        if let Some(drag) = press.swipe.filter(|drag| drag.active) {
+            if drop {
+                self.run_swipe(drag);
+            } else {
+                self.settle_swipe(drag.id, drag.offset, false);
+            }
+            self.hover_part = None;
+            self.animate_hover();
+            return true;
         }
         if matches!(press.target, PressTarget::Section(_)) {
             if !drop {
@@ -3975,24 +5600,148 @@ impl State {
             }
             self.update_pins();
         } else if !drop {
+            self.order = press.sections;
             self.pinned = press.pins;
             self.items
                 .sort_by_key(|item| press.order.iter().position(|key| *key == item.key));
             self.update_pins();
-        } else if self
-            .pinned
-            .iter()
-            .map(|app| &app.id)
-            .ne(press.pins.iter().map(|app| &app.id))
-        {
-            self.save_pins();
         } else {
-            self.update_pins();
+            if self.order != press.sections {
+                let names: Vec<_> = self.order.iter().map(|section| section.name()).collect();
+                match crate::config::Config::save_order(&names) {
+                    Ok(()) => unsafe {
+                        let _ = PostMessageW(Some(self.owner), crate::messages::WM_APP_RELOAD, WPARAM(0), LPARAM(0));
+                    },
+                    Err(error) => {
+                        eprintln!("Dock order: {error}");
+                        self.order = press.sections;
+                    }
+                }
+            }
+            if self
+                .pinned
+                .iter()
+                .map(|app| &app.id)
+                .ne(press.pins.iter().map(|app| &app.id))
+            {
+                self.save_pins();
+            } else {
+                self.update_pins();
+            }
         }
         self.hover_part = None;
         self.animate_hover();
         self.refresh();
         true
+    }
+
+    /// Runs a released swipe's action and settles its cover.
+    fn run_swipe(&mut self, drag: SwipePress) {
+        let skip = swipe::skip(drag.offset, self.edge.vertical(), &drag.actions);
+        let crossed = swipe::crossed(drag.offset, self.app_icon_size);
+        if let Some(skip) = skip.filter(|_| crossed)
+            && let Some(action) = swipe::action(skip, &drag.actions)
+        {
+            self.activate_plugin(drag.id, drag.revision, wisp_plugin_api::Action::Plugin(action));
+        }
+        self.settle_swipe(drag.id, drag.offset, skip.is_some() && crossed);
+    }
+
+    /// Fades the cover from `offset` back to rest. Reduced motion just drops it.
+    fn settle_swipe(&mut self, id: crate::plugins::SectionKey, offset: f32, ran: bool) {
+        if !self.animations_enabled || offset == 0.0 {
+            self.swipe_settle = None;
+            return;
+        }
+        use crate::motion::{BASE, Curve, QUICK, Tween};
+        // A skipped track settles quickly out of the way; a cover that did not
+        // cross returns at the standard pace. Neither overshoots.
+        let (duration, curve) = if ran {
+            (QUICK, Curve::Exit)
+        } else {
+            (BASE, Curve::Enter)
+        };
+        self.swipe_settle = Some(SwipeSettle {
+            id,
+            offset: Tween::new(Instant::now(), offset, 0.0, duration, curve),
+        });
+        self.request_frame();
+    }
+
+    fn step_swipe(&mut self, now: Instant) {
+        if self.swipe_settle.as_ref().is_some_and(|settle| settle.offset.done(now)) {
+            self.swipe_settle = None;
+        }
+        unsafe {
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
+        }
+    }
+
+    /// Starts the lift that shows a held item can be reordered. Reduced motion
+    /// shows it at once.
+    fn begin_lift(&mut self) {
+        if self.lift.is_some() {
+            return;
+        }
+        let Some(id) = self.press.as_ref().and_then(|press| {
+            if press.group {
+                Some(LiftId::Section(logic::Section::Apps))
+            } else {
+                press.lift.clone()
+            }
+        }) else {
+            return;
+        };
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), LIFT_TIMER);
+        }
+        let now = Instant::now();
+        let level = if self.animations_enabled {
+            crate::motion::Tween::new(now, 0.0, 1.0, crate::motion::QUICK, crate::motion::Curve::Enter)
+        } else {
+            crate::motion::Tween::settled(now, 1.0)
+        };
+        self.lift = Some(Lift { id, level });
+        if self.animations_enabled {
+            self.request_frame();
+        }
+        unsafe {
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
+        }
+    }
+
+    /// Settles a lifted item back after release or cancel.
+    fn lower_lift(&mut self) {
+        let Some(lift) = &mut self.lift else {
+            return;
+        };
+        if !self.animations_enabled {
+            self.lift = None;
+            unsafe {
+                let _ = InvalidateRect(Some(self.hwnd), None, false);
+            }
+            return;
+        }
+        lift.level
+            .retarget(Instant::now(), 0.0, crate::motion::QUICK, crate::motion::Curve::Exit);
+        self.request_frame();
+    }
+
+    fn step_lift(&mut self, now: Instant) {
+        let Some(lift) = &mut self.lift else {
+            return;
+        };
+        if lift.level.done(now) {
+            if lift.level.target() == 0.0 {
+                self.lift = None;
+            } else {
+                // Keep the lifted look without asking for more frames.
+                lift.level.snap();
+            }
+        }
+        unsafe {
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
+        }
     }
 
     fn toggle_pin(&mut self, id: &str) {
@@ -4014,7 +5763,38 @@ impl State {
         self.save_pins();
     }
 
+    fn pin_files(&mut self, files: Vec<String>) {
+        if !self.visible || !self.revealed || self.suspended || self.locked {
+            return;
+        }
+        self.finish_press(false);
+        let before = self.pinned.len();
+        for file in files {
+            let Some(mut pin) = pins::Pin::from_file(file) else {
+                continue;
+            };
+            if crate::launch::shortcut_file(&pin.id, pin.path.as_deref()).is_none()
+                && let Some(app) = logic::match_app(&self.apps, &pin.id, None)
+            {
+                pin.id.clone_from(&app.id);
+                pin.name.clone_from(&app.name);
+                pin.path.clone_from(&app.path);
+            }
+            if !self.pinned.iter().any(|app| pin.matches(&app.id, app.path.as_deref())) {
+                self.pinned.push(bare_app(pin.id, pin.name, pin.path));
+            }
+        }
+        if self.pinned.len() != before {
+            logic::migrate_packaged_pins(&mut self.pinned, &self.apps);
+            self.save_pins();
+            self.refresh();
+        }
+    }
+
     fn save_pins(&mut self) {
+        for app in &mut self.pinned {
+            read_pin_shortcut(app);
+        }
         let pins: Vec<_> = self
             .pinned
             .iter()
@@ -4038,14 +5818,45 @@ fn load_pins() -> Vec<AppEntry> {
     }
     pins::load(&crate::util::data_dir().join("dock-pins.toml"))
         .into_iter()
-        .map(|pin| bare_app(pin.id, pin.name, pin.path))
+        .map(|pin| {
+            let mut app = bare_app(pin.id, pin.name, pin.path);
+            read_pin_shortcut(&mut app);
+            app
+        })
         .collect()
+}
+
+fn read_pin_shortcut(app: &mut AppEntry) {
+    if app.shortcut.is_none()
+        && let Some(file) = app.shortcut_file()
+    {
+        app.shortcut = Some(crate::launch::shortcut_identity(file));
+    }
+}
+
+/// Takes ownership of the shell's drop handle, including when the dock is hidden.
+fn dropped_files(wp: WPARAM) -> Vec<String> {
+    let drop = HDROP(wp.0 as _);
+    unsafe {
+        let count = DragQueryFileW(drop, u32::MAX, None);
+        let files = (0..count)
+            .filter_map(|i| {
+                let len = DragQueryFileW(drop, i, None);
+                let mut path = vec![0; len as usize + 1];
+                (len != 0 && DragQueryFileW(drop, i, Some(&mut path)) == len)
+                    .then(|| String::from_utf16_lossy(&path[..len as usize]))
+            })
+            .collect();
+        DragFinish(drop);
+        files
+    }
 }
 
 /// An app the dock knows only by its ID, name and file: a pin, or a running
 /// program the index doesn't list.
 fn bare_app(id: String, name: String, path: Option<String>) -> AppEntry {
     AppEntry {
+        shortcut: None,
         location: None,
         aliases: Vec::new(),
         id,
@@ -4083,7 +5894,7 @@ fn window_aumid(hwnd: HWND) -> Option<String> {
 }
 
 /// A monitor's bounds and work area.
-fn monitor_info(monitor: HMONITOR) -> Option<MONITORINFO> {
+pub(super) fn monitor_info(monitor: HMONITOR) -> Option<MONITORINFO> {
     let mut info = MONITORINFO {
         cbSize: size_of::<MONITORINFO>() as u32,
         ..Default::default()
@@ -4127,21 +5938,14 @@ fn track_leave(hwnd: HWND) {
     }
 }
 
-/// Places a popup above other topmost windows and shows it, without giving
-/// it the focus.
-fn show_popup(popup: HWND, x: i32, y: i32, width: i32, height: i32) {
-    unsafe {
-        let _ = SetWindowPos(
-            popup,
-            Some(HWND_TOPMOST),
-            x,
-            y,
-            width,
-            height,
-            SWP_NOACTIVATE | SWP_SHOWWINDOW,
-        );
-        let _ = InvalidateRect(Some(popup), None, false);
+/// Moves a hover level to `goal` on the standard clock, from where it shows.
+/// The duration never depends on the distance left to cover.
+fn retarget_hover(level: &mut crate::motion::Tween, now: Instant, goal: f32) {
+    if level.target() == goal {
+        return;
     }
+    let curve = crate::motion::Curve::towards(level.value(now), goal);
+    level.retarget(now, goal, crate::motion::QUICK, curve);
 }
 
 /// The screen under the pointer, if the pointer is within its width.
@@ -4179,15 +5983,36 @@ unsafe extern "system" fn window_event(
     _: u32,
 ) {
     forward_flyout_menu_event(event, hwnd, object, child);
+    if matches!(event, EVENT_SYSTEM_MINIMIZESTART | EVENT_SYSTEM_MINIMIZEEND) {
+        if blur_stale_if_near(hwnd, event == EVENT_SYSTEM_MINIMIZESTART) {
+            schedule_strip();
+        }
+        return;
+    }
     // IsWindow cannot distinguish a new window that reused a destroyed HWND.
     RECENT_FOREGROUND.with(|recent| {
         recent
             .borrow_mut()
             .forget_destroyed(hwnd.0 as isize, event, object, child)
     });
-    if event == EVENT_SYSTEM_FOREGROUND {
+    let sample = if event == EVENT_SYSTEM_FOREGROUND {
+        crate::flicker_log::note(
+            crate::flicker_log::Event::Foreground,
+            [crate::flicker_log::handle(hwnd), 0, 0, 0, 0],
+        );
         remember_foreground(hwnd);
         track_foreground();
+        let mut pid = 0;
+        unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+        // An empty desktop leaves no window in front, which changes what
+        // shows beside the dock all the same.
+        if pid == std::process::id() {
+            false
+        } else {
+            let near = blur_stale_if_near(hwnd, false);
+            let was_near = GLASS_FOREGROUND_NEAR.replace(near);
+            near || was_near
+        }
     } else {
         if !matches!(
             event,
@@ -4219,6 +6044,15 @@ unsafe extern "system" fn window_event(
                 }
             });
         }
+        event != EVENT_OBJECT_NAMECHANGE
+            && blur_stale_if_near(
+                hwnd,
+                matches!(event, EVENT_OBJECT_DESTROY | EVENT_OBJECT_HIDE | EVENT_OBJECT_CLOAKED),
+            )
+    };
+    if sample {
+        moves::follow();
+        schedule_strip();
     }
     EVENT_TARGET.with(|target| unsafe {
         let hwnd = target.get();
@@ -4226,6 +6060,293 @@ unsafe extern "system" fn window_event(
             let _ = PostMessageW(Some(hwnd), WM_REFRESH, WPARAM(REFRESH_WINDOWS), LPARAM(0));
         }
     });
+}
+
+/// The band whose light leaks onto a dock at `dock` on `edge`: a little way
+/// past its inner side, within `screen`.
+fn edge_band(dock: RECT, screen: RECT, edge: logic::Edge, dpi: u32) -> Option<crate::theme::EdgeBand> {
+    let gap = (2 * dpi / 96) as i32;
+    let reach = crate::theme::Leak::REACH * dpi as i32 / 96;
+    let (rect, vertical, near_first) = match edge {
+        logic::Edge::Bottom => (
+            RECT {
+                top: dock.top - gap - reach,
+                bottom: dock.top - gap,
+                ..dock
+            },
+            false,
+            false,
+        ),
+        logic::Edge::Left => (
+            RECT {
+                left: dock.right + gap,
+                right: dock.right + gap + reach,
+                ..dock
+            },
+            true,
+            true,
+        ),
+        logic::Edge::Right => (
+            RECT {
+                left: dock.left - gap - reach,
+                right: dock.left - gap,
+                ..dock
+            },
+            true,
+            false,
+        ),
+    };
+    let rect = RECT {
+        left: rect.left.max(screen.left),
+        top: rect.top.max(screen.top),
+        right: rect.right.min(screen.right),
+        bottom: rect.bottom.min(screen.bottom),
+    };
+    (rect.right > rect.left && rect.bottom > rect.top).then_some(crate::theme::EdgeBand {
+        rect,
+        vertical,
+        near_first,
+        reach,
+    })
+}
+
+/// The thin ring just around `dock`, within `screen`, as up to four strips.
+pub(super) fn strip_ring(dock: RECT, screen: RECT, dpi: u32) -> [Option<RECT>; 4] {
+    let gap = (3 * dpi / 96) as i32;
+    let thick = (6 * dpi / 96) as i32;
+    [
+        RECT {
+            top: dock.top - gap - thick,
+            bottom: dock.top - gap,
+            ..dock
+        },
+        RECT {
+            top: dock.bottom + gap,
+            bottom: dock.bottom + gap + thick,
+            ..dock
+        },
+        RECT {
+            left: dock.left - gap - thick,
+            right: dock.left - gap,
+            ..dock
+        },
+        RECT {
+            left: dock.right + gap,
+            right: dock.right + gap + thick,
+            ..dock
+        },
+    ]
+    .map(|strip| {
+        let rect = RECT {
+            left: strip.left.max(screen.left),
+            top: strip.top.max(screen.top),
+            right: strip.right.min(screen.right),
+            bottom: strip.bottom.min(screen.bottom),
+        };
+        (rect.right > rect.left && rect.bottom > rect.top).then_some(rect)
+    })
+}
+
+#[derive(Clone, Copy)]
+struct GlassRead {
+    fill: bool,
+    edge: bool,
+}
+
+impl GlassRead {
+    fn plan(self, bounds: GlassBounds) -> ([Option<RECT>; 4], Option<crate::theme::EdgeBand>) {
+        let ring = if self.fill {
+            strip_ring(bounds.dock, bounds.screen, bounds.dpi)
+        } else {
+            [None; 4]
+        };
+        (ring, bounds.band.filter(|_| self.edge))
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct GlassBounds {
+    dock: RECT,
+    screen: RECT,
+    band: Option<crate::theme::EdgeBand>,
+    dpi: u32,
+}
+
+impl GlassBounds {
+    fn touches_strip(self, window: RECT) -> bool {
+        let reach = (9 * self.dpi / 96) as i32;
+        window.left < self.dock.right + reach
+            && window.right > self.dock.left - reach
+            && window.top < self.dock.bottom + reach
+            && window.bottom > self.dock.top - reach
+    }
+
+    fn near(self, window: RECT) -> bool {
+        near_dock(window, self.dock)
+            || self.band.is_some_and(|band| {
+                let rect = band.rect;
+                window.left < rect.right
+                    && window.right > rect.left
+                    && window.top < rect.bottom
+                    && window.bottom > rect.top
+            })
+    }
+}
+
+thread_local! {
+    /// Where a visible, resting dock can read the glass around it.
+    static GLASS_BOUNDS: Cell<Option<GlassBounds>> = const { Cell::new(None) };
+    static GLASS_FOREGROUND_NEAR: Cell<bool> = const { Cell::new(false) };
+    /// Windows near the dock, so a move away from it counts too.
+    static NEAR_DOCK: RefCell<Vec<(isize, RECT)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Whether `window` comes close enough to `dock` to show in its blur.
+fn near_dock(window: RECT, dock: RECT) -> bool {
+    window.left < dock.right + BLUR_REACH
+        && window.right > dock.left - BLUR_REACH
+        && window.top < dock.bottom + BLUR_REACH
+        && window.bottom > dock.top - BLUR_REACH
+}
+
+/// Notes the other apps' windows near `dock`, whose moves `nearby_moved`
+/// follows even when the first one takes them away.
+fn note_near_dock(bounds: GlassBounds) {
+    unsafe extern "system" fn each(hwnd: HWND, lp: LPARAM) -> windows::core::BOOL {
+        let (bounds, near) = unsafe { &mut *(lp.0 as *mut (GlassBounds, &mut Vec<(isize, RECT)>)) };
+        let mut rect = RECT::default();
+        let mut pid = 0;
+        unsafe {
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if pid != std::process::id()
+                && IsWindowVisible(hwnd).as_bool()
+                && GetWindowRect(hwnd, &mut rect).is_ok()
+                && bounds.near(rect)
+            {
+                near.push((hwnd.0 as isize, rect));
+            }
+        }
+        windows::core::BOOL(1)
+    }
+    NEAR_DOCK.with(|near| {
+        let mut near = near.borrow_mut();
+        near.clear();
+        let mut found = (bounds, &mut *near);
+        unsafe {
+            let _ = EnumWindows(Some(each), LPARAM(&mut found as *mut _ as isize));
+        }
+    });
+    moves::follow();
+}
+
+/// How far around the dock a moving window can reach into its blur, in
+/// physical pixels.
+const BLUR_REACH: i32 = 48;
+
+/// A window moved. Only one near the dock, or one that just was, matters: it
+/// can leave a smear in the blur.
+fn nearby_moved(hwnd: HWND) {
+    let Some(bounds) = GLASS_BOUNDS.get() else { return };
+    let mut window = RECT::default();
+    if unsafe { GetWindowRect(hwnd, &mut window) }.is_err() {
+        return;
+    }
+    let id = hwnd.0 as isize;
+    let near = bounds.near(window);
+    // Known entries are top-level windows. Check ancestry only when a
+    // window first enters the band, and search the cache once per event.
+    let previous = NEAR_DOCK.with(|known| {
+        let mut known = known.borrow_mut();
+        if let Some(index) = known.iter().position(|(known, _)| *known == id) {
+            if near {
+                Some(std::mem::replace(&mut known[index].1, window))
+            } else {
+                Some(known.swap_remove(index).1)
+            }
+        } else {
+            if near && unsafe { GetAncestor(hwnd, GA_ROOT) } == hwnd {
+                known.push((id, window));
+            } else {
+                return Some(window);
+            }
+            None
+        }
+    });
+    if previous != Some(window) && (near || previous.is_some()) {
+        if near_dock(window, bounds.dock) || previous.is_some_and(|old| near_dock(old, bounds.dock)) {
+            BLUR_STALE.set(true);
+        }
+        schedule_glass(bounds.touches_strip(window) || previous.is_some_and(|old| bounds.touches_strip(old)));
+    }
+}
+
+/// Marks the blur when a window shows or disappears near the dock, and
+/// returns whether either the blur or the light past it needs a reading.
+fn blur_stale_if_near(hwnd: HWND, gone: bool) -> bool {
+    let Some(bounds) = GLASS_BOUNDS.get() else { return false };
+    let mut window = RECT::default();
+    let known_rect = unsafe { GetWindowRect(hwnd, &mut window).is_ok() };
+    let near = known_rect && bounds.near(window);
+    let previous = NEAR_DOCK.with(|known| {
+        let mut known = known.borrow_mut();
+        let id = hwnd.0 as isize;
+        let index = known.iter().position(|(old, _)| *old == id);
+        if gone {
+            return index.map(|index| known.swap_remove(index).1);
+        }
+        if let Some(index) = index {
+            let old = known[index].1;
+            if near {
+                known[index].1 = window;
+            } else if known_rect {
+                known.swap_remove(index);
+            }
+            return Some(old);
+        }
+        if near {
+            known.push((id, window));
+        }
+        None
+    });
+    if (known_rect && near_dock(window, bounds.dock)) || previous.is_some_and(|old| near_dock(old, bounds.dock)) {
+        BLUR_STALE.set(true);
+    }
+    near || previous.is_some()
+}
+
+thread_local! {
+    /// When the wait for the screen to settle began.
+    static STRIP_SINCE: Cell<Option<Instant>> = const { Cell::new(None) };
+    static STRIP_LAST: Cell<Option<Instant>> = const { Cell::new(None) };
+    /// Whether any pending change reached the fill sampling strips.
+    static STRIP_FULL: Cell<bool> = const { Cell::new(false) };
+    /// Whether the pending reading is the second after a change.
+    static STRIP_AGAIN: Cell<bool> = const { Cell::new(false) };
+    static STRIP_EDGE_AGAIN: Cell<bool> = const { Cell::new(false) };
+    /// Whether a window moved, appeared or went near the dock since its
+    /// blur was last redone.
+    static BLUR_STALE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Reads beside the dock once the screen settles: each change restarts the
+/// wait, up to `STRIP_MOST`. The reading itself skips a hidden dock.
+fn schedule_strip() {
+    schedule_glass(true);
+}
+
+fn schedule_glass(full: bool) {
+    let target = EVENT_TARGET.get();
+    if target.is_invalid() || GLASS_BOUNDS.get().is_none() {
+        return;
+    }
+    let now = Instant::now();
+    let since = STRIP_SINCE.get().unwrap_or(now);
+    if now.duration_since(since) < STRIP_MOST && unsafe { SetTimer(Some(target), STRIP_TIMER, STRIP_MS, None) } != 0 {
+        STRIP_SINCE.set(Some(since));
+        STRIP_AGAIN.set(false);
+    }
+    STRIP_LAST.set(Some(now));
+    STRIP_FULL.set(STRIP_FULL.get() || full);
 }
 
 /// Records the window that generated the event, even if focus moved again.
@@ -4241,7 +6362,11 @@ fn remember_foreground(hwnd: HWND) {
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let _trace_timer = (msg == WM_TIMER).then(|| crate::util::perf::Span::new("dock_wm_timer"));
     unsafe {
+        if msg == WM_WINDOWPOSCHANGED {
+            crate::flicker_log::moved(None, lp);
+        }
         let Some(filtered) = crate::theme::filter_broadcast(msg, wp, lp) else {
             return DefWindowProcW(hwnd, msg, wp, lp);
         };
@@ -4264,6 +6389,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             return LRESULT(1);
         }
         let pointer = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const StateCell;
+        if msg == WM_DROPFILES {
+            let files = dropped_files(wp);
+            if let Some(cell) = pointer.as_ref() {
+                cell.run(None, move |s| s.pin_files(files));
+                cell.drain();
+            }
+            return LRESULT(0);
+        }
         if let Some(cell) = pointer.as_ref() {
             if cell.try_borrow_mut().is_err() {
                 cell.defer_message(hwnd, msg, wp, lp);
@@ -4313,6 +6446,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
                     if msg == WM_SETTINGCHANGE {
                         s.sync_animations();
                     }
+                    s.sync_plugin_environment();
                 }
                 WM_DOCK_DODGE => {
                     if s.dodge_windows {
@@ -4333,19 +6467,13 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
                     s.update_status();
                     return LRESULT(0);
                 }
-                WM_TIMER if wp.0 == FOCUS_TIMER => {
-                    s.focus_tick();
-                    return LRESULT(0);
-                }
-                WM_TIMER if wp.0 == FOCUS_DONE_TIMER => {
-                    s.focus_done = false;
-                    let _ = KillTimer(Some(hwnd), FOCUS_DONE_TIMER);
-                    let _ = InvalidateRect(Some(hwnd), None, false);
-                    return LRESULT(0);
-                }
                 WM_TIMER if wp.0 == CLOCK_TIMER => {
                     s.update_status();
                     arm_clock(hwnd);
+                    return LRESULT(0);
+                }
+                WM_DOCK_BEHIND => {
+                    s.take_behind();
                     return LRESULT(0);
                 }
                 WM_ARTWORK => {
@@ -4372,8 +6500,20 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
                     s.poll((*pointer).modal.get() > 0);
                     return LRESULT(0);
                 }
-                WM_TIMER if wp.0 == HOVER_TIMER => {
-                    s.step_hover();
+                WM_DOCK_DESKTOP => {
+                    s.desktop_glass_changed();
+                    return LRESULT(0);
+                }
+                WM_TIMER if wp.0 == DESKTOP_GLASS_TIMER => {
+                    s.read_desktop_glass();
+                    return LRESULT(0);
+                }
+                WM_TIMER if wp.0 == STRIP_TIMER => {
+                    s.strip_elapsed();
+                    return LRESULT(0);
+                }
+                WM_TIMER if wp.0 == LEAK_TIMER => {
+                    s.poll_leak();
                     return LRESULT(0);
                 }
                 WM_DOCK_WAKE => {
@@ -4386,7 +6526,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
                     return DefWindowProcW(hwnd, msg, wp, lp);
                 }
                 WM_TIMER if wp.0 == TIP_TIMER => {
-                    s.show_tip();
+                    s.tip_timer();
                     return LRESULT(0);
                 }
                 WM_TIMER if wp.0 == CARD_HIDE_TIMER => {
@@ -4404,16 +6544,55 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
                     }
                     return LRESULT(0);
                 }
+                WM_TIMER if wp.0 == CARD_ANIM_TIMER => {
+                    s.step_card_anim();
+                    return LRESULT(0);
+                }
+                WM_TIMER if wp.0 == LIFT_TIMER => {
+                    // The timer can fire a tick early: wait out the rest
+                    // instead of dropping the hold.
+                    let (wait, lift) = match s.press.as_ref() {
+                        Some(press) if !press.dragging && press.lift.is_some() => {
+                            match motion::hold_left(press.started.elapsed()) {
+                                Some(left) => (Some(left), false),
+                                None => (None, true),
+                            }
+                        }
+                        _ => (None, false),
+                    };
+                    match wait {
+                        Some(left) => {
+                            SetTimer(Some(hwnd), LIFT_TIMER, left.as_millis().max(1) as u32, None);
+                        }
+                        None => {
+                            let _ = KillTimer(Some(hwnd), LIFT_TIMER);
+                            if lift {
+                                s.begin_lift();
+                            }
+                        }
+                    }
+                    return LRESULT(0);
+                }
                 WM_TIMER if wp.0 == DESKTOP_TIMER => {
                     let _ = KillTimer(Some(hwnd), DESKTOP_TIMER);
                     if s.desktop_pill.take().is_some() {
-                        let _ = ShowWindow(s.tip, SW_HIDE);
+                        let now = Instant::now();
+                        s.tip_reveal.hide(now);
+                        if !s.animations_enabled {
+                            s.tip_reveal.snap();
+                        }
+                        if s.tip_reveal.active() {
+                            s.request_frame();
+                        } else {
+                            let _ = ShowWindow(s.tip, SW_HIDE);
+                            let tip = s.tip;
+                            s.tip_reveal.reset(tip);
+                        }
                     }
                     return LRESULT(0);
                 }
                 WM_TIMER if wp.0 == WINDOWS_TIMER => {
-                    s.prefetch_jump_list();
-                    s.show_windows();
+                    s.windows_timer();
                     return LRESULT(0);
                 }
                 WM_TIMER if wp.0 == WINDOWS_HIDE_TIMER => {
@@ -4445,10 +6624,6 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
                     }
                     return LRESULT(0);
                 }
-                WM_TIMER if wp.0 == thumbnails::TIMER => {
-                    s.step_thumb_anim();
-                    return LRESULT(0);
-                }
                 WM_RADIOS => {
                     if let Some(radios) = s.radio_worker.take()
                         && s.visible
@@ -4473,6 +6648,10 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
                     }
                     return LRESULT(0);
                 }
+                WM_PLUGINS_CHANGED => {
+                    s.sync_plugins();
+                    return LRESULT(0);
+                }
                 WM_TRAY_CHANGED => {
                     s.sync_tray();
                     return LRESULT(0);
@@ -4487,6 +6666,10 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
                     return LRESULT(0);
                 }
                 WM_DPICHANGED | WM_DISPLAYCHANGE => {
+                    if msg == WM_DPICHANGED && s.plugins.has_workers() {
+                        let edge = s.edge;
+                        s.set_plugin_environment(edge, (wp.0 & 0xffff) as u32);
+                    }
                     if msg == WM_DISPLAYCHANGE {
                         crate::minimize::clear();
                         s.edge_previous = None;
@@ -4494,6 +6677,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
                         s.monitor_bounds = RECT::default();
                         // The chosen screen may have come back, or gone.
                         s.resolve_screen();
+                        s.sync_plugin_environment();
                     }
                     s.sync_minimize_target();
                     s.finish_press(false);
@@ -4533,7 +6717,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
                     let hover = s.hit(lp);
                     let hover_part = s.hit_part(lp).or_else(|| {
                         let (along, cross) = s.row_point(lp);
-                        s.row_layout().icon_gap_hover(along, cross, s.layout_scale())
+                        s.shown_row().icon_gap_hover(along, cross, s.layout_scale())
                     });
                     if s.hover != hover || s.hover_part != hover_part {
                         s.hover = hover;
@@ -4615,6 +6799,12 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
                             None
                         }
                         ContextHit::Part(logic::Part::Clock) => None,
+                        ContextHit::Part(logic::Part::Plugin(id, _)) => {
+                            s.acknowledge_plugin(id);
+                            s.plugins.view(id).map(|view| {
+                                Outside::PluginMenu(id, view.revision, menu::PluginMenu::new(&s, id, &view.body.menu))
+                            })
+                        }
                     };
                     s.finish_attention_scroll();
                     let target = s.hwnd;
@@ -4631,11 +6821,14 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
                     let mut point = lparam_point(lp);
                     let _ = ScreenToClient(hwnd, &mut point);
                     let client = point_lparam(point);
-                    if s.hit_part(client) == Some(logic::Part::Clock) {
-                        s.wheel_focus(delta.into());
+                    let part = s.hit_part(client);
+                    if part == Some(logic::Part::Clock) && s.wheel_clock(delta) {
                         return LRESULT(0);
                     }
-                    if logic::wheel_changes_volume(s.hit_part(client), s.status_placement) {
+                    if s.wheel_plugin(part, delta) {
+                        return LRESULT(0);
+                    }
+                    if logic::wheel_changes_volume(part, s.status_placement) {
                         s.wheel_volume(delta.into());
                         return LRESULT(0);
                     }
@@ -4647,7 +6840,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
                     if s.capacity == 0 {
                         return LRESULT(0);
                     }
-                    let max = s.items.len().saturating_sub(s.capacity);
+                    let max = s.button_count().saturating_sub(s.capacity);
                     let (scroll, rest) = logic::wheel_scroll(s.scroll, max, s.scroll_wheel + i32::from(delta));
                     s.scroll_wheel = rest;
                     if scroll == s.scroll {
@@ -4699,6 +6892,13 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
 /// The flyout and the tooltip, which share the dock's state.
 unsafe extern "system" fn popup_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
+        if crate::flicker_log::ON && msg == WM_WINDOWPOSCHANGED {
+            let which = GetWindowLongPtrW(hwnd, WINDOW_LONG_PTR_INDEX(0)) as i32;
+            crate::flicker_log::moved(Some(which), lp);
+        }
+        if msg == WM_WINDOWPOSCHANGED && (*(lp.0 as *const WINDOWPOS)).flags.contains(SWP_HIDEWINDOW) {
+            schedule_strip();
+        }
         let pointer = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const StateCell;
         if let Some(cell) = pointer.as_ref() {
             if cell.try_borrow_mut().is_err() {
@@ -4907,6 +7107,16 @@ unsafe fn popup_wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
                 let _ = BeginPaint(hwnd, &mut paint);
                 let geometry = s.flyout_geometry();
                 let now = s.motion_sample;
+                let paint_now = Instant::now();
+                let animations_enabled = s.animations_enabled;
+                let held = s.held;
+                let capture_card_ms = if held {
+                    crate::util::perf::hook("WISP_CAPTURE_CARD_MS")
+                        .and_then(|value| value.parse().ok())
+                        .unwrap_or(3200)
+                } else {
+                    0
+                };
                 let State {
                     tray,
                     hidden,
@@ -4916,12 +7126,15 @@ unsafe fn popup_wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
                     dpi,
                     flyout_hover,
                     flyout_limit,
+                    flyout_labels,
                     flyout_renderer,
                     tip_renderer,
                     tip_text,
                     desktop_pill,
                     card,
                     card_hover,
+                    plugins,
+                    icons,
                     ..
                 } = &mut *s;
                 let result = if let Some(pill) = desktop_pill.as_ref().filter(|_| tip) {
@@ -4933,7 +7146,26 @@ unsafe fn popup_wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
                         &pill.names[pill.current],
                     )
                 } else if let Some(card) = card.as_ref().filter(|_| tip) {
-                    tip_renderer.draw_card(hwnd, *dpi, palette, card, *card_hover)
+                    match card {
+                        Card::Clock(card) => tip_renderer.draw_card(hwnd, *dpi, palette, card, *card_hover),
+                        Card::Hover(card) => {
+                            let card_now = if held {
+                                card.shown() + Duration::from_millis(capture_card_ms)
+                            } else {
+                                paint_now
+                            };
+                            tip_renderer.draw_hover(
+                                hwnd,
+                                *dpi,
+                                palette,
+                                card,
+                                plugins,
+                                icons,
+                                card_now,
+                                animations_enabled,
+                            )
+                        }
+                    }
                 } else if tip {
                     tip_renderer.draw_tip(hwnd, *dpi, palette, tip_text)
                 } else {
@@ -4944,6 +7176,7 @@ unsafe fn popup_wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
                             palette,
                             tray,
                             hidden: &hidden[..hidden.len().min(*flyout_limit)],
+                            labels: flyout_labels,
                             tray_motion,
                             tray_exits,
                             hover: *flyout_hover,
@@ -4962,10 +7195,10 @@ unsafe fn popup_wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
                 let _ = KillTimer(Some(s.hwnd), CARD_HIDE_TIMER);
                 track_leave(hwnd);
                 let (x, y) = s.client_dips(lp);
-                let hover = s
-                    .card
-                    .as_ref()
-                    .and_then(|card| render::card_day_at(x, y, card.days.len()));
+                let hover = s.card.as_ref().and_then(|card| match card {
+                    Card::Clock(card) => render::card_day_at(x, y, card.days.len()),
+                    Card::Hover(_) => None,
+                });
                 if hover != s.card_hover {
                     s.card_hover = hover;
                     let _ = InvalidateRect(Some(hwnd), None, false);
@@ -4995,21 +7228,23 @@ unsafe fn popup_wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
                 let _ = InvalidateRect(Some(hwnd), None, false);
                 return LRESULT(0);
             }
+            WM_MOUSEWHEEL if s.flyout_presenter.is_list() => {
+                s.scroll_flyout((wp.0 >> 16) as i16, lp);
+                return LRESULT(0);
+            }
+            WM_MBUTTONUP if s.flyout_presenter == TrayFlyoutPresenter::Grid => {}
             // A click uses an icon and closes the flyout, as on the taskbar's
             // overflow. A right-click keeps it open beside the icon's menu.
-            WM_LBUTTONUP | WM_RBUTTONUP => {
+            WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP => {
                 if let Some(position) = s.flyout_hit(lp)
                     && let Some(&index) = s.hidden.get(position)
+                    && let Some(rect) = s.cell_rect(&s.flyout_geometry(), s.flyout_window_rect(), position)
                 {
-                    let rect = s.cell_rect(position);
                     let center = POINT {
                         x: (rect.left + rect.right) / 2,
                         y: (rect.top + rect.bottom) / 2,
                     };
-                    if msg == WM_LBUTTONUP {
-                        s.close_flyout();
-                        s.click_tray(index, Action::Click, center);
-                    } else {
+                    if msg == WM_RBUTTONUP {
                         let pid = s.tray[index].icon.pid;
                         if !s.start_flyout_menu(pid) {
                             // Without knowing whose menu it is, the flyout
@@ -5017,6 +7252,14 @@ unsafe fn popup_wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
                             s.close_flyout();
                         }
                         s.click_tray(index, Action::Menu, center);
+                    } else {
+                        s.close_flyout();
+                        let action = if msg == WM_MBUTTONUP {
+                            Action::MiddleClick
+                        } else {
+                            Action::Click
+                        };
+                        s.click_tray(index, action, center);
                     }
                 }
                 return LRESULT(0);
@@ -5067,6 +7310,86 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_lift_matches_only_its_item() {
+        let app = LiftId::App("app".into());
+        assert!(app.lifts_app("app"));
+        assert!(!app.lifts_app("other"));
+        assert!(!app.lifts_part(logic::Part::Clock));
+
+        let key = crate::plugins::SectionKey::parse("plugin:notes@wisp/main").unwrap();
+        let part = LiftId::Part(logic::Part::Plugin(key, 0));
+        assert!(part.lifts_part(logic::Part::Plugin(key, 0)));
+        assert!(!part.lifts_part(logic::Part::Plugin(key, 1)));
+
+        let section = LiftId::Section(logic::Section::Plugin(key));
+        assert!(section.lifts_part(logic::Part::Plugin(key, 1)));
+        assert!(section.lifts_section(logic::Section::Plugin(key)));
+        assert!(!section.lifts_section(logic::Section::Clock));
+
+        let group = LiftId::Section(logic::Section::Apps);
+        assert!(group.lifts_section(logic::Section::Apps));
+        assert!(!group.lifts_section(logic::Section::Clock));
+    }
+
+    #[test]
+    fn drag_poll_settle_and_return_sample_the_same_edge() {
+        for dpi in [120, 144] {
+            let dock = RECT {
+                left: -870,
+                top: 890,
+                right: -229,
+                bottom: 980,
+            };
+            let screen = RECT {
+                left: -1920,
+                top: 0,
+                right: 0,
+                bottom: 1000,
+            };
+            let restored = || edge_band(dock, screen, logic::Edge::Bottom, dpi);
+            let bounds = GlassBounds {
+                dock,
+                screen,
+                band: restored(),
+                dpi,
+            };
+            let drag_or_poll = GlassRead {
+                fill: false,
+                edge: true,
+            };
+            let settle_or_return = GlassRead { fill: true, edge: true };
+            let (drag_ring, drag_band) = drag_or_poll.plan(bounds);
+            let (settle_ring, settle_band) = settle_or_return.plan(bounds);
+            let (_, return_band) = settle_or_return.plan(GlassBounds {
+                band: restored(),
+                ..bounds
+            });
+            assert!(drag_ring.into_iter().flatten().next().is_none());
+            assert_eq!(settle_ring.into_iter().flatten().count(), 4);
+            let sample = |band: crate::theme::EdgeBand| {
+                let window = RECT {
+                    bottom: band.rect.bottom - 40,
+                    ..band.rect
+                };
+                crate::theme::solid_edge_scene(band, &[window], 0xFFFFFF)
+            };
+            let drag = sample(drag_band.unwrap());
+            assert_eq!(drag, sample(settle_band.unwrap()));
+            assert_eq!(drag, sample(return_band.unwrap()));
+            assert!(drag.0.iter().all(|cell| cell[3] > 0.0));
+            assert!(
+                GlassRead {
+                    fill: true,
+                    edge: false
+                }
+                .plan(bounds)
+                .1
+                .is_none()
+            );
+        }
+    }
+
+    #[test]
     fn number_shortcuts_count_full_app_order() {
         let apps = logic::pinned_first([1, 2], (2..=10).collect(), |a, b| a == b);
         let visible = &apps[2..5];
@@ -5084,6 +7407,7 @@ mod tests {
         let app = super::AppEntry {
             id: "system:uac".into(),
             name: String::new(),
+            shortcut: None,
             location: None,
             aliases: Vec::new(),
             path: None,
@@ -5183,6 +7507,61 @@ mod tests {
         assert_eq!(queue.pop(), Some(0x4040));
         assert_eq!(queue.pop(), Some(0x6060));
         assert_eq!(queue.pop(), None);
+    }
+
+    #[test]
+    fn the_strip_ring_hugs_the_dock_and_stays_on_screen() {
+        let screen = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        let dock = RECT {
+            left: 700,
+            top: 990,
+            right: 1220,
+            bottom: 1070,
+        };
+        let ring: Vec<_> = strip_ring(dock, screen, 96).into_iter().flatten().collect();
+        assert_eq!(ring.len(), 4);
+        assert_eq!((ring[0].top, ring[0].bottom), (981, 987));
+        // A dock flush with the screen's bottom has nothing below it to read.
+        let flush = RECT { bottom: 1080, ..dock };
+        assert_eq!(strip_ring(flush, screen, 96).into_iter().flatten().count(), 3);
+    }
+
+    #[test]
+    fn the_leak_band_lies_past_the_docks_inner_edge() {
+        let screen = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        let dock = RECT {
+            left: 600,
+            top: 1000,
+            right: 1300,
+            bottom: 1070,
+        };
+        let band = edge_band(dock, screen, logic::Edge::Bottom, 96).unwrap();
+        assert_eq!((band.rect.top, band.rect.bottom, band.near_first), (798, 998, false));
+        let side = RECT {
+            left: 0,
+            top: 300,
+            right: 70,
+            bottom: 800,
+        };
+        let band = edge_band(side, screen, logic::Edge::Left, 96).unwrap();
+        assert_eq!((band.rect.left, band.rect.right, band.near_first), (72, 272, true));
+        let off = RECT {
+            left: 0,
+            top: 0,
+            right: 70,
+            bottom: 800,
+        };
+        assert!(edge_band(off, RECT { right: 70, ..screen }, logic::Edge::Left, 96).is_none());
     }
 
     #[test]

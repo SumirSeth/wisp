@@ -26,9 +26,74 @@ pub struct AppEntry {
     pub id: String,
     /// File path for desktop apps, if Windows can resolve it.
     pub path: Option<String>,
+    /// A pinned shortcut's saved identity, read when it is pinned or loaded.
+    pub shortcut: Option<crate::launch::ShortcutIdentity>,
     /// Where the app lives, shown under its name when `path` is unknown: the
     /// program a desktop app's ID stands for, or a Store app's package folder.
     pub location: Option<String>,
+}
+
+impl AppEntry {
+    pub(crate) fn shortcut_file(&self) -> Option<&str> {
+        crate::launch::shortcut_file(&self.id, self.path.as_deref())
+    }
+}
+
+/// Finds the installed app for a media session's raw SourceAppUserModelId.
+/// Checks the AppsFolder ID first, then the friendly app name, then the
+/// executable or package name against the aliases the indexer computed.
+pub(crate) fn find_app<'a>(apps: &'a [AppEntry], source_id: &str, name: &str) -> Option<&'a AppEntry> {
+    let source_id = source_id.trim();
+    let name = name.trim();
+    if !source_id.is_empty()
+        && let Some(app) = apps.iter().find(|app| eq_fold(&app.id, source_id))
+    {
+        return Some(app);
+    }
+    let file = source_id.rsplit(['\\', '/']).next().unwrap_or(source_id);
+    let stem = strip_exe(file);
+    // A packaged ID ends in its app's entry point, such as "!App": keep the package.
+    let short = stem.split('!').next().unwrap_or(stem);
+    let dotted = short.rsplit('.').next().unwrap_or(short);
+    let stems = [stem, short, dotted];
+    if let Some(app) = apps.iter().find(|app| {
+        (!name.is_empty() && eq_fold(&app.name, name))
+            || stems.iter().any(|stem| !stem.is_empty() && eq_fold(&app.name, stem))
+    }) {
+        return Some(app);
+    }
+    apps.iter().find(|app| {
+        stems.iter().any(|stem| {
+            !stem.is_empty()
+                && (app.aliases.iter().any(|alias| eq_fold(alias, stem))
+                    || eq_fold(file_stem(&app.id), stem)
+                    || app.path.as_deref().is_some_and(|path| eq_fold(file_stem(path), stem)))
+        })
+    })
+}
+
+/// Case-insensitive comparison without allocating for Unicode app names.
+fn eq_fold(a: &str, b: &str) -> bool {
+    let mut left = a.chars().flat_map(char::to_lowercase);
+    let mut right = b.chars().flat_map(char::to_lowercase);
+    loop {
+        match (left.next(), right.next()) {
+            (None, None) => return true,
+            (Some(x), Some(y)) if x == y => {}
+            _ => return false,
+        }
+    }
+}
+
+fn strip_exe(name: &str) -> &str {
+    match name.get(name.len().saturating_sub(4)..) {
+        Some(suffix) if suffix.eq_ignore_ascii_case(".exe") => &name[..name.len() - 4],
+        _ => name,
+    }
+}
+
+fn file_stem(value: &str) -> &str {
+    strip_exe(value.rsplit(['\\', '/']).next().unwrap_or(value))
 }
 
 /// Premultiplied BGRA pixels.
@@ -183,6 +248,7 @@ unsafe fn enumerate_apps() -> Result<Vec<(AppEntry, IShellItem)>> {
             let aliases = app_aliases(&id, path.as_deref(), target.as_deref());
             apps.push((
                 AppEntry {
+                    shortcut: None,
                     location: if path.is_none() {
                         target.clone().or_else(|| package_folder(&item))
                     } else {
@@ -271,9 +337,7 @@ fn shortcut_target(path: &str) -> Option<String> {
         return None;
     }
     unsafe {
-        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
-        let persist: IPersistFile = link.cast().ok()?;
-        persist.Load(&HSTRING::from(path), STGM_READ).ok()?;
+        let link = crate::launch::load_shortcut(path).ok()?;
         let mut buffer = [0u16; 32768];
         link.GetPath(&mut buffer, std::ptr::null_mut(), SLGP_RAWPATH.0 as u32)
             .ok()?;
@@ -341,6 +405,7 @@ unsafe fn add_tool_shortcuts(
             if is_launchable(&name, &id) {
                 apps.push((
                     AppEntry {
+                        shortcut: None,
                         location: None,
                         name,
                         aliases,
@@ -515,5 +580,46 @@ mod alias_tests {
         }
         assert!(app_aliases("Microsoft.WindowsCalculator_fake!App", None, None).is_empty());
         assert!(app_aliases("Microsoft.WindowsCalculator_8wekyb3d8bbwe.extra!App", None, None).is_empty());
+    }
+
+    #[test]
+    fn matches_media_source_ids_to_installed_apps() {
+        use super::{AppEntry, find_app};
+        let app = |name: &str, id: &str, path: Option<&str>, aliases: &[&str]| AppEntry {
+            name: name.into(),
+            aliases: aliases.iter().map(|alias| (*alias).into()).collect(),
+            id: id.into(),
+            path: path.map(str::to_string),
+            shortcut: None,
+            location: None,
+        };
+        let store_rs = "SpolzerMod.YaMusicRS";
+        let desktop_path = r"C:\Users\me\AppData\Local\Programs\yamusic-rs\yamusic-rs.exe";
+        let store = "A025C540.Yandex.Music_vfvw9svesycw6!App";
+        let spotify = "SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify";
+        let apps = vec![
+            app("Яндекс Музыка RS", store_rs, None, &[]),
+            app("yamusic-rs", desktop_path, Some(desktop_path), &["yamusic-rs"]),
+            app("Яндекс.Музыка", store, None, &[]),
+            app("Spotify", spotify, None, &[]),
+        ];
+        assert_eq!(find_app(&apps, store_rs, "YaMusicRS").unwrap().id, store_rs);
+        assert_eq!(find_app(&apps, &store_rs.to_lowercase(), "").unwrap().id, store_rs);
+        assert_eq!(
+            find_app(&apps, r"C:\Program Files\Yandex Music\yamusic-rs.exe", "yamusic-rs")
+                .unwrap()
+                .name,
+            "yamusic-rs"
+        );
+        assert_eq!(find_app(&apps, "yamusic-rs.exe", "").unwrap().name, "yamusic-rs");
+        assert_eq!(find_app(&apps, store, "").unwrap().name, "Яндекс.Музыка");
+        assert_eq!(
+            find_app(&apps, &store.to_uppercase(), "").unwrap().name,
+            "Яндекс.Музыка"
+        );
+        assert_eq!(find_app(&apps, "Spotify.exe", "Spotify").unwrap().name, "Spotify");
+        assert_eq!(find_app(&apps, "Spotify.exe", "").unwrap().name, "Spotify");
+        assert!(find_app(&apps, "Other.exe", "Other").is_none());
+        assert!(find_app(&apps, "", "").is_none());
     }
 }

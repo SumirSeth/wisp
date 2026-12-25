@@ -1,11 +1,11 @@
 <p align="center">
-  <img src="assets/icon.svg" width="96" height="96" alt="Wisp logo">
+  <img src="assets/icon.png" width="96" height="96" alt="Wisp logo">
 </p>
 
 <h1 align="center">Wisp</h1>
 
 <p align="center">
-  <b>A fast, lean, opinionated dock and launcher for Windows, in one 3.5 MB program.</b>
+  <b>A fast, lean, opinionated dock and launcher for Windows, in one 5.2 MB program.</b>
 </p>
 
 <p align="center">
@@ -18,26 +18,37 @@
 </p>
 
 <p align="center">
-  <img src="assets/dock-to-launcher.webp" width="700" alt="The dock slides up, then grows into the launcher">
+  <img src="assets/dock-to-launcher.webp" width="880" alt="The dock grows into the launcher, finds an app and turns back into the dock">
 </p>
 
 Wisp replaces the Windows taskbar with a dock. Press <kbd>Alt</kbd>+<kbd>Space</kbd> and the dock grows into a launcher: type to open an app, a file, a window, a setting or a web search, with bangs such as `!yt cats`.
 
-Wisp is opinionated: the dock and the launcher are one window, the keyboard comes first, and a feature ships only if Wisp stays fast. The 3.5 MB holds a dock, a launcher, the Now panel, file search, a calculator, 10,875 bangs, a focus timer and file previews. Wisp is written in Rust and needs no .NET, Visual C++ runtime, web view or PowerToys.
+Wisp is opinionated: the dock and the launcher are one window, the keyboard comes first, and a feature ships only if Wisp stays fast. The 5.2 MB holds a dock, a launcher, the Now panel, file search, a calculator, 10,875 bangs and file previews. Wisp is written in Rust and needs no .NET, Visual C++ runtime, web view or PowerToys.
 
 ## Features
 
 ### Dock
 
+<p align="center">
+  <img src="assets/dock-dark.webp" width="880" alt="The dock with the clock, apps, a playing song, a CPU graph, notes and status icons, in the dark theme">
+  <img src="assets/dock-light.webp" width="880" alt="The dock with the clock, apps, a playing song, a CPU graph, notes and status icons, in the light theme">
+</p>
+
 - Grows into the launcher and the Now panel.
 - Hides until the pointer reaches its edge, hides only when a window overlaps it, or stays visible and keeps maximized windows clear of it. It sits on the bottom, left or right edge.
+- Stays readable over any wallpaper or window, at any transparency.
 - Drag apps and whole sections, such as the tray, the status icons and the clock, into any order.
 - Shows sound, battery, Wi-Fi and Bluetooth in one group, or as separate icons.
-- Scroll over the clock to set a focus timer, over sound to change the volume, or anywhere else to switch virtual desktops.
+- Scroll over sound to change the volume or elsewhere on the dock to switch virtual desktops.
 - Hover the clock to see this month's calendar and the time in other cities.
 - Highlights apps that need attention and background UAC prompts, and slides a hidden dock into view.
 
 ### Launcher
+
+<p align="center">
+  <img src="assets/launcher-dark.webp" width="49%" alt="The launcher finding Calculator, Calendar and Camera, in the dark theme">
+  <img src="assets/launcher-light.webp" width="49%" alt="The launcher finding Calculator, Calendar and Camera, in the light theme">
+</p>
 
 - Finds apps, files and open windows. With [Everything](https://www.voidtools.com/) running, it finds files on every drive.
 - Calculates, runs commands and shows the time in any city.
@@ -48,6 +59,11 @@ Wisp is opinionated: the dock and the launcher are one window, the keyboard come
 
 ### Now
 
+<p align="center">
+  <img src="assets/now-dark.webp" width="49%" alt="The Now panel with Wi-Fi, Bluetooth, the playing song, brightness and volume, in the dark theme">
+  <img src="assets/now-light.webp" width="49%" alt="The Now panel with Wi-Fi, Bluetooth, the playing song, brightness and volume, in the light theme">
+</p>
+
 **Now** shows Wi-Fi networks, Bluetooth devices, brightness, volume for each app, what's playing and power controls in one panel.
 
 ### Appearance and settings
@@ -55,6 +71,27 @@ Wisp is opinionated: the dock and the launcher are one window, the keyboard come
 - Light or dark theme, acrylic, mica or solid backdrop, your own colors, icon size and transparency.
 - Settings has search: press <kbd>/</kbd> to find a setting and change it in place.
 - Install Wisp for your account, or use it without installing.
+- Show the dock and the launcher, or only the launcher beside the Windows taskbar.
+
+### Plugins
+
+<p align="center">
+  <img src="assets/plugins-dark.webp" width="49%" alt="Plugins to add in Settings, in the dark theme">
+  <img src="assets/plugins-light.webp" width="49%" alt="Plugins to add in Settings, in the light theme">
+</p>
+
+Plugins live in their own repository, [**wisp-plugins**](https://github.com/SumirSeth/wisp-plugins). Add them from **Settings → Plugins**. Each one is off until you add it. Their programs run outside Wisp, so one that crashes doesn't take the dock with it.
+
+| Plugin | What it adds |
+| --- | --- |
+| Media | What's playing, with art and controls |
+| Quick Notes | Notes you type in the launcher and see in the dock |
+| System Monitor | CPU and memory, live in the dock |
+| Focus Timer | A countdown on the clock |
+| Tray List | Hidden tray icons as a list, with their names |
+| Labelled Icons | A button with its title for each window |
+
+To write your own, follow the [plugin guide](https://github.com/SumirSeth/wisp-plugins/blob/main/BUILDING.md), then [submit it](https://github.com/SumirSeth/wisp-plugins/blob/main/CONTRIBUTING.md).
 
 ## Install
 
@@ -72,10 +109,6 @@ To update, open Wisp Settings, select **Check for updates** under **General**, t
 ## Usage
 
 ### Launcher
-
-<p align="center">
-  <img src="assets/screenshot-launcher.png" width="700" alt="The launcher searching for apps">
-</p>
 
 Apps you opened recently rank higher. With the box empty, the launcher shows them.
 
@@ -147,6 +180,7 @@ With a new config, the dock stays visible until a window overlaps it. Move the p
 | <kbd>Win</kbd>+<kbd>1</kbd> to <kbd>Win</kbd>+<kbd>0</kbd> | Open or switch to the first ten apps. Add <kbd>Shift</kbd> for a new window. |
 | Drag an app sideways | Rearrange it; drop among pins to pin it, or among running apps to unpin it |
 | Drag the search button, a gap beside the apps, **⌄**, a status icon or the clock | Move that whole section |
+| Press and hold any item, then drag | Lift it and move it |
 | Click a tray icon | Use it as you would on the taskbar |
 | Click **⌄** | Show the hidden tray icons |
 | Right-click **⌄** | Show the taskbar, or open taskbar settings |
@@ -154,8 +188,7 @@ With a new config, the dock stays visible until a window overlaps it. Move the p
 | Scroll over sound | Change the volume by 2% a notch |
 | Right-click a status icon | Open its Windows settings page |
 | Click the clock | Open notifications and the calendar |
-| Scroll over the clock | Set a focus timer, 5 minutes a notch, up to 3 hours |
-| Hover the clock | See this month's calendar, the cities in `clock_zones`, and when the timer ends |
+| Hover the clock | See this month's calendar and the cities in `clock_zones` |
 | Scroll anywhere else | Switch virtual desktops |
 | <kbd>Shift</kbd>+scroll | Scroll through the apps |
 
@@ -184,7 +217,7 @@ The standalone installer turns on **Start with Windows** for new users.
 | `position` | `"bottom"` | `"bottom"` grows the launcher from the dock; `"center"` opens it in the middle |
 | `show_recent` | `true` | Shows recent apps when the box is empty |
 | `clear_search` | `false` | Starts with an empty box after you open a result |
-| `search_url` | Google | Web search URL. `{query}` is replaced by your search. |
+| `search_url` | Google | Web search URL. `{query}` is replaced by your search. Settings lists common search engines. |
 | `[[bangs]]` | none | Your own bangs, in the format of [Kagi's list](https://github.com/kagisearch/bangs): `t` is the trigger, `ts` more triggers, `s` the site's name and `u` the URL with `{{{s}}}` for your search. They take priority over the 10,875 built-in bangs from Kagi's open list. Its site searches, such as `!4chan`, use `search_url`. |
 | `file_search` | `true` | Searches file names |
 | `file_search_everything` | `true` | Uses [Everything](https://www.voidtools.com/) when it's running, on every drive. Otherwise the Windows Search index. |
@@ -202,7 +235,7 @@ The standalone installer turns on **Start with Windows** for new users.
 | `dock_search_button` | `true` | Shows the search button at the start of the dock |
 | `window_list` | `"thumbnails"` | What hovering an app shows: `"thumbnails"` for previews, `"multiple"` for titles when it has several windows, `"always"` for titles, or `"off"` |
 | `dock_icon_size` | `32` | App icon size in the dock, 24–40 DIP |
-| `dock_order` | `["launcher", "apps", "tray", "status", "sound", "battery", "wifi", "bluetooth", "clock"]` | Sections from left to right |
+| `dock_order` | `["clock", "launcher", "apps", "tray", "status", "sound", "battery", "wifi", "bluetooth"]` | Sections from left to right |
 | `dock_status_group` | `["sound", "battery", "wifi", "bluetooth"]` | Items in the status group |
 | `dock_status_icons` | `[]` | Items with their own icon. Items in neither list are hidden. |
 | `dock_color` | `""` | The color of the dock and the launcher, as `"#RRGGBB"` or `"#RRGGBBAA"`. Empty uses the theme's colors. |
@@ -215,10 +248,10 @@ Wisp against PowerToys Run 0.94 on the same PC, median of 30 runs:
 
 | | Wisp | PowerToys Run |
 | --- | --- | --- |
-| Typing → first results | **13 ms** | 200 ms |
-| Shortcut → launcher drawn | **23 ms** | 30 ms |
-| Memory | **24 MB** | 302 MB |
-| Size on disk | **3.5 MB** | 794 MB |
+| Typing → first results | **14 ms** | 200 ms |
+| Shortcut → launcher drawn | **18 ms** | 30 ms |
+| Memory | **25 MB** | 302 MB |
+| Size on disk | **5.2 MB** | 794 MB |
 
 The dock grows into the launcher in 155 ms. A hidden dock uses almost no CPU. [`bench/`](bench) has the method and full results.
 

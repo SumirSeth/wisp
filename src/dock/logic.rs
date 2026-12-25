@@ -1116,17 +1116,12 @@ impl AttentionTracker {
 
     /// Returns `Some(0.0..=1.0)` when any window in `hwnds` requests attention,
     /// smoothly pulsing twice on arrival and resting at `0.0` afterwards.
-    pub fn pulse_at(
-        &self,
-        hwnds: impl IntoIterator<Item = isize>,
-        now: std::time::Instant,
-        slowdown: f32,
-    ) -> Option<f32> {
+    pub fn pulse_at(&self, hwnds: impl IntoIterator<Item = isize>, now: std::time::Instant) -> Option<f32> {
         let started = hwnds
             .into_iter()
             .filter_map(|hwnd| self.entries.get(&hwnd)?.last().map(|request| request.started))
             .max()?;
-        let t = now.saturating_duration_since(started).as_secs_f32() * 1000.0 / slowdown.max(0.01) / ATTENTION_PULSE_MS;
+        let t = crate::motion::elapsed_ms(started, now) / ATTENTION_PULSE_MS;
         Some(if t >= 1.0 {
             0.0
         } else {
@@ -1134,12 +1129,11 @@ impl AttentionTracker {
         })
     }
 
-    pub fn animating(&self, now: std::time::Instant, slowdown: f32) -> bool {
-        let scale = 1000.0 / slowdown.max(0.01) / ATTENTION_PULSE_MS;
+    pub fn animating(&self, now: std::time::Instant) -> bool {
         self.entries
             .values()
             .filter_map(|requests| requests.last())
-            .any(|request| now.saturating_duration_since(request.started).as_secs_f32() * scale < 1.0)
+            .any(|request| crate::motion::elapsed_ms(request.started, now) < ATTENTION_PULSE_MS)
     }
 }
 
@@ -1160,8 +1154,8 @@ mod attention_tests {
 
         let later = base + Duration::from_secs(5);
         assert!(!tracker.flash(101, None, later));
-        assert!(!tracker.animating(later, 1.0));
-        assert_eq!(tracker.pulse_at([101], later, 1.0), Some(0.0));
+        assert!(!tracker.animating(later));
+        assert_eq!(tracker.pulse_at([101], later), Some(0.0));
         assert!(tracker.contains(101));
         assert!(tracker.clear(101));
         assert!(!tracker.clear(101));
@@ -1227,12 +1221,16 @@ mod attention_tests {
         use super::{AppLayout, DEFAULT_ORDER, Edge, RowLayout, scroll_side_into_view};
         let row = RowLayout {
             launcher: false,
+            button_width: None,
+            icon_only: 0,
             apps: AppLayout {
                 count: 10,
                 pinned: 5,
                 edge: Edge::Left,
             },
-            order: DEFAULT_ORDER,
+            order: &DEFAULT_ORDER,
+            plugins: &[],
+            plugin_budget: f32::INFINITY,
             tray: None,
             status: super::StatusPlacement {
                 group: [false; 4],
@@ -1240,6 +1238,7 @@ mod attention_tests {
             },
             percent_width: 0.0,
             edge: Edge::Left,
+            shown: None,
         };
         let available = row.width(1.0) - 6.0 * super::height(1.0) - row.apps.gap();
         let fit = |offset| {
@@ -1262,20 +1261,14 @@ mod attention_tests {
         tracker.flash(404, None, base);
         let at_ms = |ms: f32| base + Duration::from_micros((ms * 1000.0) as u64);
 
-        assert!(tracker.animating(base, 1.0));
-        assert!(tracker.pulse_at([404], base, 1.0).unwrap().abs() < 1e-4);
-        assert!((tracker.pulse_at([404], at_ms(ATTENTION_PULSE_MS * 0.25), 1.0).unwrap() - 1.0).abs() < 1e-3);
-        assert!(
-            tracker
-                .pulse_at([404], at_ms(ATTENTION_PULSE_MS * 0.50), 1.0)
-                .unwrap()
-                .abs()
-                < 1e-3
-        );
-        assert!((tracker.pulse_at([404], at_ms(ATTENTION_PULSE_MS * 0.75), 1.0).unwrap() - 1.0).abs() < 1e-3);
-        assert!(!tracker.animating(at_ms(ATTENTION_PULSE_MS), 1.0));
-        assert_eq!(tracker.pulse_at([404], at_ms(ATTENTION_PULSE_MS), 1.0), Some(0.0));
-        assert_eq!(tracker.pulse_at([999], base, 1.0), None);
+        assert!(tracker.animating(base));
+        assert!(tracker.pulse_at([404], base).unwrap().abs() < 1e-4);
+        assert!((tracker.pulse_at([404], at_ms(ATTENTION_PULSE_MS * 0.25)).unwrap() - 1.0).abs() < 1e-3);
+        assert!(tracker.pulse_at([404], at_ms(ATTENTION_PULSE_MS * 0.50)).unwrap().abs() < 1e-3);
+        assert!((tracker.pulse_at([404], at_ms(ATTENTION_PULSE_MS * 0.75)).unwrap() - 1.0).abs() < 1e-3);
+        assert!(!tracker.animating(at_ms(ATTENTION_PULSE_MS)));
+        assert_eq!(tracker.pulse_at([404], at_ms(ATTENTION_PULSE_MS)), Some(0.0));
+        assert_eq!(tracker.pulse_at([999], base), None);
     }
 
     #[test]
@@ -1305,7 +1298,9 @@ pub const TILE_RADIUS: f32 = 6.0;
 pub const ICON_CENTER_Y: f32 = 26.0;
 pub const INDICATOR_TOP: f32 = 46.0;
 
-pub fn slide_value(from: f32, to: f32, progress: f32) -> f32 {
+/// A slide from `from` to `to` that already moved at `speed`, per whole slide,
+/// as it began.
+pub fn slide_value(from: f32, to: f32, progress: f32, speed: f32) -> f32 {
     let t = progress.clamp(0.0, 1.0);
     if t == 0.0 {
         return from;
@@ -1313,14 +1308,13 @@ pub fn slide_value(from: f32, to: f32, progress: f32) -> f32 {
     if t == 1.0 {
         return to;
     }
-    let ease = if to < from {
-        // Showing starts as fast as the old overshooting curve did, then
-        // slows into place without passing it. Hiding stays a smoothstep.
-        crate::ease::out_quart(t)
+    // Showing (towards rest, at 0) settles in; hiding gets out of the way.
+    let (curve, slope) = if to < from {
+        (crate::motion::Curve::Enter, 5.0)
     } else {
-        crate::ease::smoothstep(t)
+        (crate::motion::Curve::Exit, 0.0)
     };
-    from + (to - from) * ease
+    crate::motion::carried(from, to, (t, curve.ease(t), slope), speed).clamp(0.0, 1.0)
 }
 
 pub fn icon_pixels(dpi: u32, size: f32) -> i32 {
@@ -1334,6 +1328,8 @@ pub const MAX_MARGIN: f32 = 24.0;
 pub const SLOT: f32 = 44.0;
 pub const SIDE_SLOT: f32 = 48.0;
 pub const OWN_ICON_W: f32 = 28.0;
+/// A plugin's card along the bottom dock: its image, then two lines of text.
+pub const CARD_W: f32 = 156.0;
 
 /// Reserve the widest percentage at every value, including missing hardware.
 pub fn own_icon_width(item: StatusItem, percent_width: f32, edge: Edge) -> f32 {
@@ -1507,6 +1503,7 @@ pub enum Section {
     Status,
     Icon(StatusItem),
     Clock,
+    Plugin(crate::plugins::SectionKey),
 }
 
 pub const DEFAULT_ORDER: [Section; 9] = [
@@ -1522,7 +1519,7 @@ pub const DEFAULT_ORDER: [Section; 9] = [
 ];
 
 impl Section {
-    pub fn name(self) -> &'static str {
+    pub fn name(&self) -> &str {
         match self {
             Self::Launcher => "launcher",
             Self::Apps => "apps",
@@ -1530,18 +1527,21 @@ impl Section {
             Self::Status => "status",
             Self::Icon(item) => item.name(),
             Self::Clock => "clock",
+            Self::Plugin(id) => id.as_str(),
         }
     }
 }
 
-/// Unknown and duplicate names disappear. An omitted block goes after the block
+/// Duplicate and unrecognized built-in names disappear. Plugin IDs survive. An omitted block goes after the block
 /// it follows by default, so a section added in a later version starts in its usual place.
-pub fn section_order<'a>(names: impl IntoIterator<Item = &'a str>) -> [Section; 9] {
+pub fn section_order<'a>(names: impl IntoIterator<Item = &'a str>) -> Vec<Section> {
     let mut order = Vec::with_capacity(9);
-    for section in names
-        .into_iter()
-        .filter_map(|name| DEFAULT_ORDER.into_iter().find(|section| section.name() == name))
-    {
+    for section in names.into_iter().filter_map(|name| {
+        DEFAULT_ORDER
+            .into_iter()
+            .find(|section| section.name() == name)
+            .or_else(|| crate::plugins::SectionKey::parse(name).map(Section::Plugin))
+    }) {
         if !order.contains(&section) {
             order.push(section);
         }
@@ -1555,10 +1555,10 @@ pub fn section_order<'a>(names: impl IntoIterator<Item = &'a str>) -> [Section; 
             order.insert(at, section);
         }
     }
-    order.try_into().unwrap()
+    order
 }
 
-pub fn move_section(order: &mut [Section; 9], section: Section, target: Section) {
+pub fn move_section(order: &mut [Section], section: Section, target: Section) {
     let from = order.iter().position(|&item| item == section).unwrap();
     let to = order.iter().position(|&item| item == target).unwrap();
     if from < to {
@@ -1568,21 +1568,54 @@ pub fn move_section(order: &mut [Section; 9], section: Section, target: Section)
     }
 }
 
+/// What an app drag at one place does: reorder inside the apps, or carry the
+/// whole apps section once it crosses into a neighbour.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AppDrag {
+    Reorder,
+    Group,
+}
+
 /// One padded row, with section gaps only outside adjacent own-icon clusters.
 #[derive(Clone, Copy)]
-pub struct RowLayout {
+pub struct RowLayout<'a> {
     /// The search button in slot 0. Without it the apps start at slot 1 and nothing is hit at 0.
     pub launcher: bool,
+    pub button_width: Option<f32>,
+    /// Visible app buttons (bit = index) that show only an icon among labelled
+    /// buttons, like pins with no window on the Windows 11 taskbar.
+    pub icon_only: u64,
     pub apps: AppLayout,
-    pub order: [Section; 9],
+    pub order: &'a [Section],
+    pub plugins: &'a [crate::plugins::Slots],
+    pub plugin_budget: f32,
     pub tray: Option<TrayLayout>,
     pub status: StatusPlacement,
     pub percent_width: f32,
     /// Which screen edge it sits on: a side edge turns the row into a column.
     pub edge: Edge,
+    /// Where the blocks show while the dock changes layout, from the window's start.
+    pub shown: Option<&'a super::glide::Layout>,
 }
 
-impl RowLayout {
+impl RowLayout<'_> {
+    /// This row, still able to lay out the built-in sections that `older`
+    /// had and this one lacks: they may not have closed yet.
+    pub fn keeping(self, older: Self) -> Self {
+        let mut status = self.status;
+        if !status.group.contains(&true) {
+            status.group = older.status.group;
+        }
+        for (icon, was) in status.icons.iter_mut().zip(older.status.icons) {
+            *icon |= was;
+        }
+        Self {
+            tray: self.tray.or(older.tray),
+            status,
+            ..self
+        }
+    }
+
     pub fn own_inner_gap(self, scale: f32) -> f32 {
         if self.edge.vertical() { 4.0 * scale } else { 2.0 * scale }
     }
@@ -1592,18 +1625,28 @@ impl RowLayout {
     pub fn sections(self, scale: f32) -> impl Iterator<Item = (Section, f32, f32)> {
         let mut x = pad(scale);
         let mut previous = None;
-        self.order.into_iter().filter_map(move |section| {
+        let mut budget = self.plugin_budget * scale;
+        self.order.iter().copied().filter_map(move |section| {
             let width = match section {
                 Section::Launcher if self.launcher => self.apps.step(1.0),
-                Section::Apps => self.apps.count as f32 * self.apps.step(1.0) + self.apps.gap(),
+                // Icon-only and labelled buttons can differ in width.
+                Section::Apps => (1..=self.apps.count).map(|i| self.button_step(i, 1.0)).sum::<f32>() + self.apps.gap(),
                 Section::Tray => self.tray.map_or(0.0, |tray| {
                     tray.chevron_width(self.edge) + tray.inline.min(MAX_INLINE) as f32 * Part::Tray(0).width(self.edge)
                 }),
                 Section::Status if self.status.group.contains(&true) => self.part_along(Part::Status, 1.0),
                 Section::Icon(item) if self.status.icons[item as usize] => self.part_along(Part::Icon(item), 1.0),
                 Section::Clock => self.part_along(Part::Clock, 1.0),
+                Section::Plugin(id) => self.plugin_offset(id, u8::MAX),
                 _ => 0.0,
             } * scale;
+            if width > 0.0 && matches!(section, Section::Plugin(_)) {
+                let cost = width + separator_width(scale);
+                if cost > budget {
+                    return None;
+                }
+                budget -= cost;
+            }
             if width == 0.0 {
                 return None;
             }
@@ -1617,7 +1660,8 @@ impl RowLayout {
             previous = Some(section);
             let left = x;
             x += width;
-            Some((section, left, width))
+            let shown = self.shown.and_then(|shown| shown.block(section));
+            Some(shown.map_or((section, left, width), |block| (section, block.left, block.width)))
         })
     }
 
@@ -1633,6 +1677,25 @@ impl RowLayout {
         self.sections(scale)
             .last()
             .map_or(2.0 * pad(scale), |(_, left, width)| left + width + pad(scale))
+    }
+
+    /// Leave room for the built-in controls and one app before allocating
+    /// room to optional sections. Side tray icons can move into overflow.
+    pub fn with_plugin_budget(mut self, available: f32, scale: f32) -> Self {
+        if !self.plugins.is_empty() {
+            let mut base = self;
+            base.plugins = &[];
+            base.apps.count = base.apps.count.min(1);
+            base.apps.pinned = base.apps.pinned.min(base.apps.count);
+            if self.edge.vertical()
+                && let Some(tray) = &mut base.tray
+            {
+                tray.overflow |= tray.inline != 0;
+                tray.inline = 0;
+            }
+            self.plugin_budget = (available - base.width(scale)).max(0.0) / scale;
+        }
+        self
     }
 
     /// Keep side controls visible by moving tray icons into overflow before
@@ -1660,7 +1723,46 @@ impl RowLayout {
 
     /// The bar's height across the bottom or its thickness down a side.
     pub fn cross(self, scale: f32) -> f32 {
-        dock_cross(self.edge, scale)
+        if self.edge.vertical() {
+            self.button_cross(1, scale)
+        } else {
+            dock_cross(self.edge, scale)
+        }
+    }
+
+    pub fn icon_only(self, index: usize) -> bool {
+        self.button_width.is_some() && !self.edge.vertical() && index < 64 && self.icon_only >> index & 1 != 0
+    }
+
+    /// Where a labelled button shows while the dock changes layout.
+    fn shown_button(self, index: usize) -> Option<super::glide::Block<super::glide::ButtonKey>> {
+        let at = index.checked_sub(1).filter(|&at| at < self.apps.count)?;
+        self.shown?.buttons.get(at).copied()
+    }
+
+    pub fn button_step(self, index: usize, scale: f32) -> f32 {
+        if let Some(button) = self.shown_button(index) {
+            return button.width;
+        }
+        match self.button_width {
+            Some(width) if index != 0 && !self.edge.vertical() && !self.icon_only(index) => width * scale,
+            _ => self.apps.step(scale),
+        }
+    }
+
+    pub fn button_cross(self, index: usize, scale: f32) -> f32 {
+        match self.button_width {
+            Some(width) if index != 0 && self.edge.vertical() => width * scale,
+            _ => self.apps.cross(scale),
+        }
+    }
+
+    /// The button's rectangle in the dock's along/cross axes.
+    pub fn button_rect(self, index: usize, scale: f32) -> [f32; 4] {
+        let along = self.left(index, scale);
+        let cross = self.button_cross(index, scale);
+        let left = self.cross_left(cross, scale);
+        [along, left, along + self.button_step(index, scale), left + cross]
     }
 
     /// Where a block `width` DIPs wide starts across the dock.
@@ -1681,30 +1783,63 @@ impl RowLayout {
         if index == 0 {
             return self.section_left(Section::Launcher, scale).unwrap_or(pad(scale));
         }
-        self.section_left(Section::Apps, scale).unwrap_or(pad(scale)) + self.apps.left(index, scale)
-            - self.first_app(scale)
+        let start = self.section_left(Section::Apps, scale).unwrap_or(pad(scale));
+        if let Some(button) = self.shown_button(index) {
+            return start + button.left;
+        }
+        if self.button_width.is_some() && !self.edge.vertical() {
+            let gap = if index > self.apps.pinned {
+                self.apps.gap() * scale
+            } else {
+                0.0
+            };
+            let width = self.button_width.unwrap_or_default() * scale;
+            let below = if index < 64 { (1u64 << index) - 1 } else { u64::MAX };
+            let icons = (self.icon_only & below & !1).count_ones() as f32;
+            start + (index - 1) as f32 * width - icons * (width - self.apps.step(scale)) + gap
+        } else {
+            start + self.apps.left(index, scale) - self.first_app(scale)
+        }
     }
 
     /// Icon bounds in the drawing band, before DPI snapping and translation.
-    pub fn app_icon_bounds(self, along: f32, scale: f32, size: f32, lift: f32) -> [f32; 4] {
+    pub fn app_icon_bounds(self, index: usize, along: f32, scale: f32, size: f32, lift: f32) -> [f32; 4] {
         let slot = if self.edge.vertical() {
             self.apps.cross(scale)
         } else {
             self.apps.step(scale)
         };
+        let labelled = index != 0 && self.button_width.is_some() && !self.icon_only(index);
+        let size = if labelled {
+            let width = if self.edge.vertical() {
+                self.button_cross(index, scale)
+            } else if self.shown_button(index).is_some_and(|button| button.resizing) {
+                // The icon keeps the size it ends with while its title opens.
+                self.button_width.unwrap_or_default() * scale
+            } else {
+                self.button_step(index, scale)
+            };
+            // Let a narrow button give the title some room beside its icon.
+            size.min((width - (3.0 * super::presenter::PADDING + 12.0) * scale).max(20.0 * scale))
+        } else {
+            size
+        };
+        let (left, right) = if labelled {
+            let left = along + super::presenter::PADDING * scale;
+            (left, left + size)
+        } else {
+            (along + (slot - size) / 2.0, along + (slot + size) / 2.0)
+        };
         let top = ICON_CENTER_Y * scale - size / 2.0 - lift * scale;
-        [
-            along + (slot - size) / 2.0,
-            top,
-            along + (slot + size) / 2.0,
-            top + size,
-        ]
+        [left, top, right, top + size]
     }
 
     pub fn app_exit_left(self, position: f32, scroll: usize, scale: f32) -> f32 {
         let index = position - scroll as f32;
-        let gap = if index >= self.apps.pinned as f32 {
-            self.apps.gap() * scale
+        // An app that left with the last divider keeps its distance from the pins.
+        let divided = self.apps.divider() || self.shown.is_some_and(|shown| shown.divider > 0.0);
+        let gap = if index >= self.apps.pinned as f32 && divided {
+            separator_width(scale)
         } else {
             0.0
         };
@@ -1713,14 +1848,8 @@ impl RowLayout {
 
     /// `x` runs along the dock; `y` crosses it, from its own near edge.
     pub fn hit(self, x: f32, y: f32, scale: f32) -> Option<usize> {
-        let within = y - self.cross_left(self.apps.cross(scale), scale);
-        if !(0.0..self.apps.cross(scale)).contains(&within) {
-            return None;
-        }
-        (usize::from(!self.launcher)..=self.apps.count).find(|&index| {
-            let left = self.left(index, scale);
-            (left..left + self.apps.step(scale)).contains(&x)
-        })
+        (usize::from(!self.launcher)..=self.apps.count)
+            .find(|&index| super::motion::contains(self.button_rect(index, scale), x, y))
     }
 
     pub fn part_left(self, part: Part, scale: f32) -> Option<f32> {
@@ -1738,6 +1867,10 @@ impl RowLayout {
             Part::Status => (Section::Status, 0.0),
             Part::Icon(item) => (Section::Icon(item), 0.0),
             Part::Clock => (Section::Clock, 0.0),
+            Part::Plugin(id, index) if self.plugins.iter().any(|slots| slots.id == id && index < slots.parts) => {
+                (Section::Plugin(id), self.plugin_offset(id, index))
+            }
+            Part::Plugin(..) => return None,
         };
         self.section_left(section, scale).map(|left| left + offset * scale)
     }
@@ -1747,6 +1880,24 @@ impl RowLayout {
     pub fn part_width(self, part: Part, scale: f32) -> f32 {
         match part {
             Part::Icon(item) => own_icon_width(item, self.percent_width, self.edge) * scale,
+            Part::Plugin(id, index) => {
+                let compact = index == 0 && self.compact_card(id);
+                let width = if compact {
+                    if self.edge.vertical() { SIDE_SLOT } else { SLOT }
+                } else if !self.edge.vertical() && index == 0 && self.has_card(id) {
+                    CARD_W
+                } else {
+                    Part::Plugin(id, index).width(self.edge)
+                };
+                // A graph chip is twice a normal button across the bottom dock,
+                // so its sparkline has room. Down a side it keeps the square.
+                let graphed = !self.edge.vertical()
+                    && self
+                        .plugins
+                        .iter()
+                        .any(|slots| slots.id == id && slots.graph == Some(index));
+                (if graphed { 2.0 * width } else { width }) * scale
+            }
             _ => part.width(self.edge) * scale,
         }
     }
@@ -1763,6 +1914,29 @@ impl RowLayout {
 
     /// How far a part runs along the dock: its own width across the bottom
     /// and for the tray down a side, one band for the other side parts.
+    /// Whether the plugin section starts with a card.
+    pub fn has_card(self, id: crate::plugins::SectionKey) -> bool {
+        self.plugins.iter().any(|slots| slots.id == id && slots.card)
+    }
+
+    /// Whether the plugin section's card is an app-icon-sized slot.
+    pub fn compact_card(self, id: crate::plugins::SectionKey) -> bool {
+        self.plugins.iter().any(|slots| slots.id == id && slots.compact)
+    }
+
+    /// DIPs from a plugin section's start to its part `index`; past the last
+    /// part, the section's width.
+    fn plugin_offset(self, id: crate::plugins::SectionKey, index: u8) -> f32 {
+        let parts = self
+            .plugins
+            .iter()
+            .find(|slots| slots.id == id)
+            .map_or(0, |slots| slots.parts);
+        (0..index.min(parts))
+            .map(|index| self.part_along(Part::Plugin(id, index), 1.0))
+            .sum()
+    }
+
     pub fn part_along(self, part: Part, scale: f32) -> f32 {
         if self.edge.vertical() && !matches!(part, Part::Chevron | Part::Tray(_)) {
             height(scale)
@@ -1783,6 +1957,11 @@ impl RowLayout {
                     .into_iter()
                     .filter(move |&item| icons[item as usize])
                     .map(Part::Icon),
+            )
+            .chain(
+                self.plugins
+                    .iter()
+                    .flat_map(|slots| (0..slots.parts).map(move |index| Part::Plugin(slots.id, index))),
             )
     }
 
@@ -1879,6 +2058,17 @@ impl RowLayout {
             }
         }
         target
+    }
+
+    /// What an app drag at `x` does. Once it carries the apps section it
+    /// keeps carrying it until release: the moved section lands under the
+    /// pointer, which must not turn the drag back into a reorder.
+    pub fn app_drag(self, x: f32, scale: f32, grouped: bool) -> AppDrag {
+        if grouped || self.section_target(Section::Apps, x, scale) != Section::Apps {
+            AppDrag::Group
+        } else {
+            AppDrag::Reorder
+        }
     }
 
     pub fn drop_target(self, x: f32, scale: f32, scroll: usize, pins: usize) -> Option<DropTarget> {
@@ -2171,14 +2361,26 @@ pub enum Part {
     Status,
     Icon(StatusItem),
     Clock,
+    Plugin(crate::plugins::SectionKey, u8),
 }
 
 impl Part {
+    /// The section this part belongs to.
+    pub fn section(self) -> Section {
+        match self {
+            Self::Chevron | Self::Tray(_) => Section::Tray,
+            Self::Status => Section::Status,
+            Self::Icon(item) => Section::Icon(item),
+            Self::Clock => Section::Clock,
+            Self::Plugin(id, _) => Section::Plugin(id),
+        }
+    }
+
     pub fn width(self, edge: Edge) -> f32 {
         if edge.vertical() {
             return match self {
                 Part::Chevron => 28.0,
-                Part::Tray(_) | Part::Icon(_) => 32.0,
+                Part::Tray(_) | Part::Icon(_) | Part::Plugin(..) => 32.0,
                 Part::Status | Part::Clock => SIDE_SLOT,
             };
         }
@@ -2186,7 +2388,8 @@ impl Part {
             Part::Chevron => CHEVRON_W,
             Part::Tray(_) => TRAY_W,
             Part::Status => STATUS_W,
-            Part::Icon(_) => OWN_ICON_W,
+            // Plugin buttons sit with the status icons, so they match their width.
+            Part::Icon(_) | Part::Plugin(..) => OWN_ICON_W,
             Part::Clock => CLOCK_W,
         }
     }
@@ -2339,7 +2542,14 @@ fn normalize(path: &str) -> String {
 /// Paths must match completely: unrelated programs often share a filename.
 pub fn match_app<'a>(apps: &'a [AppEntry], exe: &str, aumid: Option<&str>) -> Option<&'a AppEntry> {
     if let Some(id) = aumid.filter(|s| !s.is_empty())
-        && let Some(app) = apps.iter().find(|app| app.id.eq_ignore_ascii_case(id))
+        && let Some(app) = apps.iter().find(|app| {
+            app.id.eq_ignore_ascii_case(id)
+                || app
+                    .shortcut
+                    .as_ref()
+                    .and_then(|link| link.app_id.as_deref())
+                    .is_some_and(|app_id| app_id.eq_ignore_ascii_case(id))
+        })
     {
         return Some(app);
     }
@@ -2355,7 +2565,17 @@ pub fn match_app<'a>(apps: &'a [AppEntry], exe: &str, aumid: Option<&str>) -> Op
     let family = package_family(exe).filter(|_| aumid.is_none_or(str::is_empty));
     let exe = normalize(exe);
     apps.iter()
-        .find(|app| app.path.as_deref().is_some_and(|path| normalize(path) == exe) || normalize(&app.id) == exe)
+        .find(|app| {
+            app.path.as_deref().is_some_and(|path| normalize(path) == exe)
+                || normalize(&app.id) == exe
+                // Without a distinct AppID, shortcuts to the same exe share the first slot.
+                || app.shortcut.as_ref().is_some_and(|link| {
+                    (aumid.is_none_or(str::is_empty) || link.app_id.is_none())
+                        && link.target.as_deref().is_some_and(|target| {
+                            package_family(target).is_none() && normalize(target) == exe
+                        })
+                })
+        })
         // A Store app's exe cannot be started by path, so without an ID fall
         // back to its package's app.
         .or_else(|| package_app(apps, &family?))
@@ -2379,7 +2599,7 @@ pub fn package_app<'a>(apps: &'a [AppEntry], family: &str) -> Option<&'a AppEntr
 pub fn migrate_packaged_pins(pins: &mut Vec<AppEntry>, apps: &[AppEntry]) -> bool {
     let mut changed = false;
     for pin in pins.iter_mut() {
-        if pin.id.contains('!') {
+        if pin.id.contains('!') || pin.shortcut_file().is_some() {
             continue;
         }
         let folder = pin.path.as_deref().unwrap_or(&pin.id);
@@ -2504,15 +2724,78 @@ mod tests {
     }
 
     #[test]
+    fn a_row_keeps_the_sections_an_older_row_was_closing() {
+        let row = |tray: bool, group: bool, icon: bool| RowLayout {
+            launcher: true,
+            button_width: None,
+            icon_only: 0,
+            apps: AppLayout {
+                count: 1,
+                pinned: 0,
+                edge: Edge::Bottom,
+            },
+            order: &[],
+            plugins: &[],
+            plugin_budget: f32::INFINITY,
+            tray: tray.then_some(TrayLayout {
+                inline: 2,
+                overflow: true,
+            }),
+            status: StatusPlacement {
+                group: [group, false, false, false],
+                icons: [false, icon, false, false],
+            },
+            percent_width: 34.0,
+            edge: Edge::Bottom,
+            shown: None,
+        };
+        // Drawn alone, as a section that left is while its place closes.
+        let lays_out = |row: RowLayout, section: Section| {
+            let order = [section];
+            let alone = RowLayout { order: &order, ..row };
+            alone
+                .sections(1.0)
+                .any(|(item, _, width)| item == section && width > 0.0)
+                && alone.parts().any(|part| part.section() == section)
+        };
+        let icon = Section::Icon(STATUS_ITEMS[1]);
+        let (first, second, third) = (row(true, true, true), row(false, true, true), row(false, false, false));
+        // The row before a second change no longer has what the first one closed.
+        assert!(!lays_out(second, Section::Tray));
+        let kept = second.keeping(first);
+        for section in [Section::Tray, Section::Status, icon] {
+            assert!(lays_out(kept, section), "{section:?}");
+        }
+        // A third change keeps what both changes before it closed.
+        let kept = third.keeping(kept);
+        for section in [Section::Tray, Section::Status, icon] {
+            assert!(lays_out(kept, section), "{section:?}");
+        }
+        // The newer row's own group wins while it has one.
+        let wider = RowLayout {
+            status: StatusPlacement {
+                group: [true; 4],
+                icons: [false; 4],
+            },
+            ..first
+        };
+        assert_eq!(second.keeping(wider).status.group, second.status.group);
+    }
+
+    #[test]
     fn short_side_rows_overflow_tray_icons_before_reducing_app_slots() {
         let row = RowLayout {
             launcher: true,
+            button_width: None,
+            icon_only: 0,
             apps: AppLayout {
                 count: 1,
                 pinned: 0,
                 edge: Edge::Left,
             },
-            order: DEFAULT_ORDER,
+            order: &DEFAULT_ORDER,
+            plugins: &[],
+            plugin_budget: f32::INFINITY,
             tray: Some(TrayLayout {
                 inline: 5,
                 overflow: false,
@@ -2523,6 +2806,7 @@ mod tests {
             },
             percent_width: 34.0,
             edge: Edge::Left,
+            shown: None,
         };
         // The side tray keeps a shorter run than the full-height bands.
         let (_, _, run) = row
@@ -2549,12 +2833,16 @@ mod tests {
     fn side_rows_run_down_in_bands_and_hit_by_cross_coordinate() {
         let row = RowLayout {
             launcher: true,
+            button_width: None,
+            icon_only: 0,
             apps: AppLayout {
                 count: 2,
                 pinned: 0,
                 edge: Edge::Left,
             },
-            order: DEFAULT_ORDER,
+            order: &DEFAULT_ORDER,
+            plugins: &[],
+            plugin_budget: f32::INFINITY,
             tray: None,
             status: StatusPlacement {
                 group: [false; 4],
@@ -2562,6 +2850,7 @@ mod tests {
             },
             percent_width: 34.0,
             edge: Edge::Left,
+            shown: None,
         };
         let scale = 1.0;
         assert_eq!(row.apps.step(scale), HEIGHT);
@@ -2575,7 +2864,7 @@ mod tests {
         assert_eq!(row.hit(row.left(1, scale) + 1.0, SIDE_SLOT, scale), None);
         let without_search = RowLayout {
             launcher: false,
-            order: section_order(["clock", "apps"]),
+            order: &section_order(["clock", "apps"]),
             ..row
         };
         assert_eq!(
@@ -2691,12 +2980,16 @@ mod tests {
     fn own_fixed_widths_drive_all_pointer_geometry() {
         let row = RowLayout {
             launcher: true,
+            button_width: None,
+            icon_only: 0,
             apps: AppLayout {
                 count: 1,
                 pinned: 0,
                 edge: Edge::Bottom,
             },
-            order: DEFAULT_ORDER,
+            order: &DEFAULT_ORDER,
+            plugins: &[],
+            plugin_budget: f32::INFINITY,
             tray: None,
             status: StatusPlacement {
                 group: [false; 4],
@@ -2704,6 +2997,7 @@ mod tests {
             },
             percent_width: 34.0,
             edge: Edge::Bottom,
+            shown: None,
         };
         for scale in [0.75, 1.0, 1.25, 2.0] {
             let mut end = None;
@@ -2771,6 +3065,8 @@ mod tests {
     fn own_icons_cluster_in_visible_order_and_keep_individual_targets() {
         let row = RowLayout {
             launcher: true,
+            button_width: None,
+            icon_only: 0,
             percent_width: 28.0,
             edge: Edge::Bottom,
             apps: AppLayout {
@@ -2778,12 +3074,15 @@ mod tests {
                 pinned: 0,
                 edge: Edge::Bottom,
             },
-            order: DEFAULT_ORDER,
+            order: &DEFAULT_ORDER,
+            plugins: &[],
+            plugin_budget: f32::INFINITY,
             tray: None,
             status: StatusPlacement {
                 group: [true, false, false, false],
                 icons: [false, false, true, true],
             },
+            shown: None,
         };
         for size in [24.0, 32.0, 40.0] {
             let scale = layout_scale(size);
@@ -2854,6 +3153,8 @@ mod tests {
         ] {
             let row = RowLayout {
                 launcher: true,
+                button_width: None,
+                icon_only: 0,
                 percent_width: 28.0,
                 edge: Edge::Bottom,
                 apps: AppLayout {
@@ -2861,9 +3162,12 @@ mod tests {
                     pinned: 0,
                     edge: Edge::Bottom,
                 },
-                order: DEFAULT_ORDER,
+                order: &DEFAULT_ORDER,
+                plugins: &[],
+                plugin_budget: f32::INFINITY,
                 tray: None,
                 status: StatusPlacement { group, icons },
+                shown: None,
             };
             assert_eq!(row.width(scale), width);
         }
@@ -2884,6 +3188,8 @@ mod tests {
                 let icons = std::array::from_fn(|i| !group[i] && icons_mask & (1 << i) != 0);
                 let row = RowLayout {
                     launcher: true,
+                    button_width: None,
+                    icon_only: 0,
                     percent_width: 28.0,
                     edge: Edge::Bottom,
                     apps: AppLayout {
@@ -2891,9 +3197,12 @@ mod tests {
                         pinned: 0,
                         edge: Edge::Bottom,
                     },
-                    order: DEFAULT_ORDER,
+                    order: &DEFAULT_ORDER,
+                    plugins: &[],
+                    plugin_budget: f32::INFINITY,
                     tray: None,
                     status: StatusPlacement { group, icons },
+                    shown: None,
                 };
                 for scale in [0.75, 1.0, 1.25, 2.0] {
                     assert_eq!(row.part_left(Part::Status, scale).is_some(), mask != 0);
@@ -2911,7 +3220,10 @@ mod tests {
             }
         }
         assert_eq!(
-            section_order(["wifi", "wifi", "bad", "sound"]).map(Section::name),
+            section_order(["wifi", "wifi", "bad", "sound"])
+                .iter()
+                .map(Section::name)
+                .collect::<Vec<_>>(),
             [
                 "launcher",
                 "apps",
@@ -2952,7 +3264,7 @@ mod tests {
                     order.iter().position(|&item| item == source),
                     DEFAULT_ORDER.iter().position(|&item| item == target)
                 );
-                assert_eq!(section_order(order.map(Section::name)), order);
+                assert_eq!(section_order(order.iter().map(Section::name)), order);
             }
         }
     }
@@ -2996,6 +3308,8 @@ mod tests {
                     for (count, pinned) in [(0, 0), (4, 0), (4, 2), (4, 4)] {
                         let row = RowLayout {
                             launcher: true,
+                            button_width: None,
+                            icon_only: 0,
                             percent_width: 28.0,
                             edge: Edge::Bottom,
                             status: StatusPlacement::default(),
@@ -3004,8 +3318,11 @@ mod tests {
                                 pinned,
                                 edge: Edge::Bottom,
                             },
-                            order,
+                            order: &order,
+                            plugins: &[],
+                            plugin_budget: f32::INFINITY,
                             tray,
+                            shown: None,
                         };
                         let parts: Vec<_> = parts(tray).collect();
                         let mut end = pad(scale);
@@ -3041,11 +3358,242 @@ mod tests {
     }
 
     #[test]
+    fn plugin_sections_share_layout_hits_and_reorder_on_every_edge() {
+        let media = crate::plugins::SectionKey::parse("plugin:media@wisp/main").unwrap();
+        let missing = crate::plugins::SectionKey::parse("plugin:missing@wisp/main").unwrap();
+        let mut order = section_order([
+            "apps",
+            "plugin:missing@wisp/main",
+            "plugin:media@wisp/main",
+            "plugin:media@wisp/main",
+            "clock",
+        ]);
+        let section = Section::Plugin(media);
+        assert_eq!(order.iter().filter(|&&item| item == section).count(), 1);
+        assert!(order.contains(&Section::Plugin(missing)));
+        for edge in [Edge::Bottom, Edge::Left, Edge::Right] {
+            for scale in [0.75, 1.0, 1.25, 2.0] {
+                let mut row = RowLayout {
+                    launcher: true,
+                    button_width: None,
+                    icon_only: 0,
+                    apps: AppLayout {
+                        count: 2,
+                        pinned: 1,
+                        edge,
+                    },
+                    order: &order,
+                    plugins: &[crate::plugins::Slots {
+                        id: media,
+                        parts: 2,
+                        card: false,
+                        compact: false,
+                        graph: None,
+                    }],
+                    plugin_budget: f32::INFINITY,
+                    tray: None,
+                    status: StatusPlacement::default(),
+                    percent_width: 28.0,
+                    edge,
+                    shown: None,
+                };
+                let (_, start, width) = row.sections(scale).find(|&(item, _, _)| item == section).unwrap();
+                let part = Part::Plugin(media, 1);
+                let step = row.part_along(part, scale);
+                assert_eq!(width, 2.0 * step);
+                assert_eq!(row.part_left(part, scale), Some(start + step));
+                assert_eq!(
+                    row.part_hit(start + step * 1.5, row.cross(scale) / 2.0, row.parts(), scale),
+                    Some(part)
+                );
+                assert_eq!(row.section_at(start + step * 1.5, scale), section);
+                assert!(row.section_left(Section::Plugin(missing), scale).is_none());
+                let narrow = row.with_plugin_budget(2.0 * pad(scale), scale);
+                assert!(narrow.section_left(section, scale).is_none());
+                assert!(narrow.section_left(Section::Apps, scale).is_some());
+                row.plugins = &[];
+                assert!(row.section_left(section, scale).is_none());
+            }
+        }
+        move_section(&mut order, section, Section::Launcher);
+        assert_eq!(order[0].name(), "plugin:media@wisp/main");
+        assert_eq!(section_order(order.iter().map(Section::name)), order);
+    }
+
+    #[test]
+    fn a_graph_button_takes_two_slots_across_the_bottom_only() {
+        let media = crate::plugins::SectionKey::parse("plugin:media@wisp/main").unwrap();
+        let order = section_order(["apps", "plugin:media@wisp/main"]);
+        for edge in [Edge::Bottom, Edge::Left, Edge::Right] {
+            let row = RowLayout {
+                launcher: true,
+                button_width: None,
+                icon_only: 0,
+                apps: AppLayout {
+                    count: 2,
+                    pinned: 1,
+                    edge,
+                },
+                order: &order,
+                plugins: &[crate::plugins::Slots {
+                    id: media,
+                    parts: 2,
+                    card: false,
+                    compact: false,
+                    graph: Some(1),
+                }],
+                plugin_budget: f32::INFINITY,
+                tray: None,
+                status: StatusPlacement::default(),
+                percent_width: 28.0,
+                edge,
+                shown: None,
+            };
+            let part = Part::Plugin(media, 1);
+            let plain = Part::Plugin(media, 1).width(edge);
+            let expected = if edge.vertical() { plain } else { 2.0 * plain };
+            assert_eq!(row.part_width(part, 1.0), expected, "{edge:?}");
+            let (_, start, width) = row
+                .sections(1.0)
+                .find(|&(item, _, _)| item == Section::Plugin(media))
+                .unwrap();
+            let first = row.part_along(Part::Plugin(media, 0), 1.0);
+            let second = row.part_along(part, 1.0);
+            assert_eq!(width, first + second);
+            assert_eq!(row.part_left(part, 1.0), Some(start + first));
+            let middle = start + first + second / 2.0;
+            assert_eq!(row.part_hit(middle, row.cross(1.0) / 2.0, row.parts(), 1.0), Some(part));
+        }
+    }
+
+    #[test]
+    fn plugin_card_without_buttons_occupies_one_hit_target() {
+        use wisp_plugin_api::{Action, Card, DockView, Menu, Text};
+
+        let key = crate::plugins::SectionKey::parse("plugin:chrono@wisp/main").unwrap();
+        let view = DockView::card_only(
+            Text::new("Chrono").unwrap(),
+            Card {
+                title: Text::new("London").unwrap(),
+                subtitle: None,
+                app: None,
+                art: None,
+                icon: None,
+                action: Some(Action::Plugin(1)),
+                scroll: Some(2),
+                swipe: None,
+                graph: None,
+                layout: wisp_plugin_api::CardLayout::Full,
+                indicator: false,
+            },
+            Menu::default(),
+        );
+        let order = [Section::Clock, Section::Plugin(key)];
+        let plugins = [crate::plugins::Slots::of(key, &view)];
+        let part = Part::Plugin(key, 0);
+        for edge in [Edge::Bottom, Edge::Left, Edge::Right] {
+            let row = RowLayout {
+                launcher: false,
+                button_width: None,
+                icon_only: 0,
+                apps: AppLayout {
+                    count: 0,
+                    pinned: 0,
+                    edge,
+                },
+                order: &order,
+                plugins: &plugins,
+                plugin_budget: f32::INFINITY,
+                tray: None,
+                status: StatusPlacement::default(),
+                percent_width: 28.0,
+                edge,
+                shown: None,
+            };
+            assert_eq!(
+                row.parts()
+                    .filter(|p| matches!(p, Part::Plugin(..)))
+                    .collect::<Vec<_>>(),
+                [part]
+            );
+            let center = row.part_left(part, 1.0).unwrap() + row.part_along(part, 1.0) / 2.0;
+            assert_eq!(row.part_hit(center, row.cross(1.0) / 2.0, row.parts(), 1.0), Some(part));
+        }
+    }
+
+    #[test]
+    fn compact_cards_take_an_app_slot_on_every_edge() {
+        use wisp_plugin_api::{Action, Card, CardLayout, DockView, Menu, Text};
+
+        let key = crate::plugins::SectionKey::parse("plugin:media@wisp/main").unwrap();
+        let view = DockView::card_only(
+            Text::new("Song").unwrap(),
+            Card {
+                title: Text::new("Song").unwrap(),
+                subtitle: None,
+                app: None,
+                art: None,
+                icon: None,
+                action: Some(Action::Plugin(1)),
+                scroll: Some(2),
+                swipe: None,
+                graph: None,
+                layout: CardLayout::Compact,
+                indicator: true,
+            },
+            Menu::default(),
+        );
+        let slots = crate::plugins::Slots::of(key, &view);
+        assert!(slots.card && slots.compact);
+        assert_eq!(slots.parts, 1);
+        let order = [Section::Clock, Section::Plugin(key)];
+        let plugins = [slots];
+        let part = Part::Plugin(key, 0);
+        for edge in [Edge::Bottom, Edge::Left, Edge::Right] {
+            let row = RowLayout {
+                launcher: false,
+                button_width: None,
+                icon_only: 0,
+                apps: AppLayout {
+                    count: 0,
+                    pinned: 0,
+                    edge,
+                },
+                order: &order,
+                plugins: &plugins,
+                plugin_budget: f32::INFINITY,
+                tray: None,
+                status: StatusPlacement::default(),
+                percent_width: 28.0,
+                edge,
+                shown: None,
+            };
+            let expected = if edge.vertical() { SIDE_SLOT } else { SLOT };
+            assert_eq!(row.part_width(part, 1.0), expected, "{edge:?}");
+            assert_eq!(
+                row.part_along(part, 1.0),
+                if edge.vertical() { height(1.0) } else { SLOT }
+            );
+            let (_, start, width) = row
+                .sections(1.0)
+                .find(|&(item, _, _)| item == Section::Plugin(key))
+                .unwrap();
+            assert_eq!(width, if edge.vertical() { height(1.0) } else { SLOT });
+            assert_eq!(row.part_left(part, 1.0), Some(start));
+            let center = start + row.part_along(part, 1.0) / 2.0;
+            assert_eq!(row.part_hit(center, row.cross(1.0) / 2.0, row.parts(), 1.0), Some(part));
+        }
+    }
+
+    #[test]
     fn section_drag_crosses_centers_without_bouncing_back() {
         for source in DEFAULT_ORDER {
             for target in DEFAULT_ORDER {
-                let mut row = RowLayout {
+                let mut order = DEFAULT_ORDER;
+                let row = RowLayout {
                     launcher: true,
+                    button_width: None,
+                    icon_only: 0,
                     percent_width: 28.0,
                     edge: Edge::Bottom,
                     status: StatusPlacement {
@@ -3057,11 +3605,14 @@ mod tests {
                         pinned: 2,
                         edge: Edge::Bottom,
                     },
-                    order: DEFAULT_ORDER,
+                    order: &DEFAULT_ORDER,
+                    plugins: &[],
+                    plugin_budget: f32::INFINITY,
                     tray: Some(TrayLayout {
                         inline: 2,
                         overflow: true,
                     }),
+                    shown: None,
                 };
                 let (_, left, width) = row.sections(1.0).find(|&(item, _, _)| item == target).unwrap();
                 let from = row.order.iter().position(|&item| item == source).unwrap();
@@ -3069,7 +3620,8 @@ mod tests {
                 let x = left + width / 2.0 + if from > to { -0.1 } else { 0.1 };
                 let selected = row.section_target(source, x, 1.0);
                 assert_eq!(selected, target);
-                move_section(&mut row.order, source, selected);
+                move_section(&mut order, source, selected);
+                let row = RowLayout { order: &order, ..row };
                 assert_eq!(row.section_target(source, x, 1.0), source);
             }
         }
@@ -3081,6 +3633,8 @@ mod tests {
         for scale in [0.75, 1.0, 1.25, 2.0] {
             let row = RowLayout {
                 launcher: true,
+                button_width: None,
+                icon_only: 0,
                 percent_width: 28.0,
                 edge: Edge::Bottom,
                 status: StatusPlacement::default(),
@@ -3089,8 +3643,11 @@ mod tests {
                     pinned: 0,
                     edge: Edge::Bottom,
                 },
-                order: DEFAULT_ORDER,
+                order: &DEFAULT_ORDER,
+                plugins: &[],
+                plugin_budget: f32::INFINITY,
                 tray: None,
+                shown: None,
             };
             let left = row.part_left(Part::Status, scale).unwrap();
             for (i, expected) in [(3.0, 10.0), (21.0, 10.0), (3.0, 28.0), (21.0, 28.0)]
@@ -3508,6 +4065,8 @@ mod tests {
     fn hidden_search_button_takes_no_space_and_no_hit() {
         let row = |launcher| RowLayout {
             launcher,
+            button_width: None,
+            icon_only: 0,
             percent_width: 28.0,
             edge: Edge::Bottom,
             status: StatusPlacement::default(),
@@ -3516,8 +4075,11 @@ mod tests {
                 pinned: 0,
                 edge: Edge::Bottom,
             },
-            order: DEFAULT_ORDER,
+            order: &DEFAULT_ORDER,
+            plugins: &[],
+            plugin_budget: f32::INFINITY,
             tray: None,
+            shown: None,
         };
         let (shown, hidden) = (row(true), row(false));
         assert_eq!(shown.section_left(Section::Launcher, 1.0), Some(pad(1.0)));
@@ -3549,6 +4111,8 @@ mod tests {
             for scale in [small, normal, large] {
                 let row = RowLayout {
                     launcher: true,
+                    button_width: None,
+                    icon_only: 0,
                     percent_width: 28.0,
                     edge,
                     status: StatusPlacement::default(),
@@ -3557,8 +4121,11 @@ mod tests {
                         pinned: 1,
                         edge,
                     },
-                    order: DEFAULT_ORDER,
+                    order: &DEFAULT_ORDER,
+                    plugins: &[],
+                    plugin_budget: f32::INFINITY,
                     tray: None,
+                    shown: None,
                 };
                 assert_eq!(row.width(scale), row.width(1.0) * scale);
                 let first = row.left(1, scale);
@@ -3602,19 +4169,34 @@ mod tests {
     }
 
     #[test]
+    fn a_slide_turned_around_keeps_its_speed() {
+        for (from, to) in [(1.0, 0.0), (0.0, 1.0)] {
+            for turned in [0.1, 0.3, 0.6] {
+                let at = |t| slide_value(from, to, t, 0.0);
+                let speed = (at(turned + 0.01) - at(turned)) / 0.01;
+                let back = |t| slide_value(at(turned), from, t, speed);
+                assert_eq!(back(0.0), at(turned));
+                assert_eq!(back(1.0), from);
+                // It goes on a little the way it was going.
+                assert_eq!((back(0.01) - back(0.0)).signum(), speed.signum(), "{from} {turned}");
+            }
+        }
+    }
+
+    #[test]
     fn slide_endpoints_and_reversal_are_continuous() {
-        assert_eq!(slide_value(1.0, 0.0, 0.0), 1.0);
-        assert_eq!(slide_value(1.0, 0.0, 1.0), 0.0);
-        let midway = slide_value(0.0, 1.0, 0.4);
-        assert_eq!(slide_value(midway, 0.0, 0.0), midway);
-        assert!(slide_value(midway, 0.0, 0.1) < midway);
-        assert_eq!(slide_value(0.0, 1.0, 2.0), 1.0);
+        assert_eq!(slide_value(1.0, 0.0, 0.0, 0.0), 1.0);
+        assert_eq!(slide_value(1.0, 0.0, 1.0, 0.0), 0.0);
+        let midway = slide_value(0.0, 1.0, 0.4, 0.0);
+        assert_eq!(slide_value(midway, 0.0, 0.0, 0.0), midway);
+        assert!(slide_value(midway, 0.0, 0.1, 0.0) < midway);
+        assert_eq!(slide_value(0.0, 1.0, 2.0, 0.0), 1.0);
         // A reversed slide starts anywhere, and still ends exactly at rest.
         for i in 0..=1000 {
             let from = i as f32 / 1000.0;
             for to in [0.0, 1.0] {
-                assert_eq!(slide_value(from, to, 1.0), to);
-                assert_eq!(slide_value(from, to, 1.3), to);
+                assert_eq!(slide_value(from, to, 1.0, 0.0), to);
+                assert_eq!(slide_value(from, to, 1.3, 0.0), to);
             }
         }
     }
@@ -3623,13 +4205,13 @@ mod tests {
     fn slide_in_and_out_never_pass_their_ends() {
         let mut last = 1.0;
         for i in 0..=100 {
-            let value = slide_value(1.0, 0.0, i as f32 / 100.0);
+            let value = slide_value(1.0, 0.0, i as f32 / 100.0, 0.0);
             assert!((0.0..=last).contains(&value), "{value}");
             last = value;
         }
         // Showing still covers most of the way in the first half.
-        assert!(slide_value(1.0, 0.0, 0.5) < 0.07);
-        let out_midpoint = slide_value(0.0, 1.0, 0.65);
+        assert!(slide_value(1.0, 0.0, 0.5, 0.0) < 0.07);
+        let out_midpoint = slide_value(0.0, 1.0, 0.65, 0.0);
         assert!((0.0..=1.0).contains(&out_midpoint));
     }
     #[test]
@@ -3645,6 +4227,7 @@ mod tests {
     fn matches_full_paths_and_store_ids() {
         let apps = vec![
             AppEntry {
+                shortcut: None,
                 location: None,
                 aliases: Vec::new(),
                 id: "{folder}\\a.exe".into(),
@@ -3652,6 +4235,7 @@ mod tests {
                 name: "A".into(),
             },
             AppEntry {
+                shortcut: None,
                 location: None,
                 aliases: Vec::new(),
                 id: "Package!App".into(),
@@ -3670,6 +4254,40 @@ mod tests {
         assert!(match_app(&apps, "", None).is_none());
     }
     #[test]
+    fn shortcut_pins_group_windows_by_app_id_or_first_matching_target() {
+        let exe = r"C:\Apps\XYplorer.exe";
+        let work = r"C:\Pins\Work.lnk";
+        let home = r"C:\Pins\Home.lnk";
+        let store = "Package_123!App";
+        let link = |id: &str, target: Option<&str>, app_id: Option<&str>| AppEntry {
+            id: id.into(),
+            name: id.into(),
+            path: Some(id.into()),
+            aliases: Vec::new(),
+            location: None,
+            shortcut: Some(crate::launch::ShortcutIdentity {
+                target: target.map(str::to_owned),
+                app_id: app_id.map(str::to_owned),
+            }),
+        };
+        let mut pins = [
+            link(work, Some(exe), None),
+            link(home, Some(exe), None),
+            link(r"C:\Pins\Store.lnk", None, Some(store)),
+        ];
+        assert_eq!(match_app(&pins, exe, None).unwrap().id, work);
+        pins.swap(0, 1);
+        assert_eq!(match_app(&pins, exe, None).unwrap().id, home);
+        pins[1].shortcut.as_mut().unwrap().app_id = Some("XYplorer.Work".into());
+        assert_eq!(match_app(&pins, exe, Some("XYplorer.Work")).unwrap().id, work);
+        assert_eq!(match_app(&pins, exe, Some("XYplorer.Other")).unwrap().id, home);
+        assert!(match_app(&pins, r"D:\Other\XYplorer.exe", None).is_none());
+        let frame = r"C:\Windows\ApplicationFrameHost.exe";
+        assert_eq!(match_app(&pins, frame, Some(store)).unwrap().id, r"C:\Pins\Store.lnk");
+        assert!(match_app(&pins, frame, Some("Package_123!Other")).is_none());
+    }
+
+    #[test]
     fn matches_store_apps_by_package_folder() {
         let terminal = r"C:\Program Files\WindowsApps\Microsoft.WindowsTerminal_1.24.12741.0_x64__8wekyb3d8bbwe\WindowsTerminal.exe";
         assert_eq!(
@@ -3680,6 +4298,7 @@ mod tests {
         assert_eq!(package_family(r"C:\Program Files\WindowsApps\NoPublisher\a.exe"), None);
         let apps = vec![
             AppEntry {
+                shortcut: None,
                 location: None,
                 aliases: Vec::new(),
                 id: r"{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\cmd.exe".into(),
@@ -3687,6 +4306,7 @@ mod tests {
                 name: "Command Prompt".into(),
             },
             AppEntry {
+                shortcut: None,
                 location: None,
                 aliases: Vec::new(),
                 id: "Microsoft.WindowsTerminal_8wekyb3d8bbwe!App".into(),
@@ -3702,6 +4322,7 @@ mod tests {
     #[test]
     fn a_package_with_several_apps_matches_only_by_id() {
         let python = |app: &str| AppEntry {
+            shortcut: None,
             location: None,
             aliases: Vec::new(),
             id: format!("PythonSoftwareFoundation.Python.3.13_qbz5n2kfra8p0!{app}"),
@@ -3721,6 +4342,7 @@ mod tests {
     fn an_aumid_pin_keeps_its_hidden_app_identity() {
         let path = r"C:\Program Files\WindowsApps\Package_1.0_x64__publisher\app.exe";
         let mut pins = vec![AppEntry {
+            shortcut: None,
             location: None,
             aliases: Vec::new(),
             id: "Package_publisher!Hidden".into(),
@@ -3728,6 +4350,7 @@ mod tests {
             name: "Hidden app".into(),
         }];
         let apps = vec![AppEntry {
+            shortcut: None,
             location: None,
             aliases: Vec::new(),
             id: "Package_publisher!Visible".into(),
@@ -3743,6 +4366,7 @@ mod tests {
     fn old_pins_into_a_package_folder_move_to_the_app_id() {
         let terminal = r"C:\Program Files\WindowsApps\Microsoft.WindowsTerminal_1.24.12741.0_x64__8wekyb3d8bbwe\WindowsTerminal.exe";
         let notepad = AppEntry {
+            shortcut: None,
             location: None,
             aliases: Vec::new(),
             id: r"C:\Windows\notepad.exe".into(),
@@ -3750,6 +4374,7 @@ mod tests {
             name: "Notepad".into(),
         };
         let apps = vec![AppEntry {
+            shortcut: None,
             location: None,
             aliases: Vec::new(),
             id: "Microsoft.WindowsTerminal_8wekyb3d8bbwe!App".into(),
@@ -3757,6 +4382,7 @@ mod tests {
             name: "Terminal".into(),
         }];
         let old = AppEntry {
+            shortcut: None,
             location: None,
             aliases: Vec::new(),
             id: terminal.into(),
@@ -3813,6 +4439,64 @@ mod tests {
         assert_eq!(wheel_desktop(-100, 30), (None, 30));
     }
     #[test]
+    fn a_part_names_the_section_it_sits_in() {
+        assert_eq!(Part::Chevron.section(), Section::Tray);
+        assert_eq!(Part::Tray(2).section(), Section::Tray);
+        assert_eq!(Part::Status.section(), Section::Status);
+        assert_eq!(Part::Icon(StatusItem::Wifi).section(), Section::Icon(StatusItem::Wifi));
+        assert_eq!(Part::Clock.section(), Section::Clock);
+        let id = crate::plugins::SectionKey::parse("plugin:notes@wisp/main").unwrap();
+        assert_eq!(Part::Plugin(id, 1).section(), Section::Plugin(id));
+    }
+
+    #[test]
+    fn an_app_drag_groups_only_after_crossing_a_neighbour() {
+        let order = [Section::Apps, Section::Clock];
+        let row = RowLayout {
+            launcher: false,
+            button_width: None,
+            icon_only: 0,
+            percent_width: 28.0,
+            edge: Edge::Bottom,
+            status: StatusPlacement::default(),
+            apps: AppLayout {
+                count: 6,
+                pinned: 0,
+                edge: Edge::Bottom,
+            },
+            order: &order,
+            plugins: &[],
+            plugin_budget: f32::INFINITY,
+            tray: None,
+            shown: None,
+        };
+        let span = |section| {
+            let (_, left, width) = row.sections(1.0).find(|&(item, _, _)| item == section).unwrap();
+            (left, width)
+        };
+        let (apps_left, apps_width) = span(Section::Apps);
+        let (clock_left, clock_width) = span(Section::Clock);
+        let middle = apps_left + apps_width / 2.0;
+        assert_eq!(row.app_drag(middle, 1.0, false), AppDrag::Reorder);
+        // A carried section lands under the pointer and stays carried.
+        assert_eq!(row.app_drag(middle, 1.0, true), AppDrag::Group);
+
+        // Past the apps edge but short of the clock's centre: no move yet.
+        let edge = apps_left + apps_width + 0.1;
+        assert_eq!(row.app_drag(edge, 1.0, false), AppDrag::Reorder);
+        // A grouped drag keeps its group.
+        assert_eq!(row.app_drag(edge, 1.0, true), AppDrag::Group);
+
+        let past = clock_left + clock_width / 2.0 + 0.1;
+        assert_eq!(row.app_drag(past, 1.0, false), AppDrag::Group);
+
+        // With nothing to move past, an app drag always reorders.
+        let alone = [Section::Apps];
+        let row = RowLayout { order: &alone, ..row };
+        assert_eq!(row.app_drag(past, 1.0, false), AppDrag::Reorder);
+    }
+
+    #[test]
     fn tray_sits_between_apps_and_status() {
         let tray: Vec<_> = parts(Some(TrayLayout {
             inline: 2,
@@ -3825,6 +4509,8 @@ mod tests {
         );
         let row = RowLayout {
             launcher: true,
+            button_width: None,
+            icon_only: 0,
             percent_width: 28.0,
             edge: Edge::Bottom,
             status: StatusPlacement::default(),
@@ -3833,11 +4519,14 @@ mod tests {
                 pinned: 0,
                 edge: Edge::Bottom,
             },
-            order: DEFAULT_ORDER,
+            order: &DEFAULT_ORDER,
+            plugins: &[],
+            plugin_budget: f32::INFINITY,
             tray: Some(TrayLayout {
                 inline: 2,
                 overflow: true,
             }),
+            shown: None,
         };
         let chevron = row.part_left(Part::Chevron, 1.0).unwrap();
         assert_eq!(chevron, 147.0);
@@ -3882,16 +4571,21 @@ mod tests {
     fn tray_without_overflow_has_no_chevron_or_extra_gap() {
         let row = |inline, overflow| RowLayout {
             launcher: false,
+            button_width: None,
+            icon_only: 0,
             apps: AppLayout {
                 count: 0,
                 pinned: 0,
                 edge: Edge::Bottom,
             },
-            order: DEFAULT_ORDER,
+            order: &DEFAULT_ORDER,
+            plugins: &[],
+            plugin_budget: f32::INFINITY,
             tray: Some(TrayLayout { inline, overflow }),
             status: StatusPlacement::default(),
             percent_width: 28.0,
             edge: Edge::Bottom,
+            shown: None,
         };
         for (inline, overflow, width, status_left) in [
             (0, false, 135.0, 5.0),

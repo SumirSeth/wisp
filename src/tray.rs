@@ -16,6 +16,7 @@ pub const CMD_SETTINGS: u32 = 3;
 pub const CMD_AUTOSTART: u32 = 4;
 pub const CMD_QUIT: u32 = 5;
 pub const CMD_CONFIG: u32 = 6;
+pub const CMD_FLICKER_LOG: u32 = 7;
 
 fn data(hwnd: HWND) -> NOTIFYICONDATAW {
     NOTIFYICONDATAW {
@@ -54,6 +55,19 @@ pub fn remove(hwnd: HWND) {
 
 thread_local! {
     static UPDATE_BALLOON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static PLUGIN_BALLOON: std::cell::Cell<Option<(crate::plugins::Id, u64, u16)>> = const { std::cell::Cell::new(None) };
+}
+
+/// What a balloon click asked for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Click {
+    None,
+    Update,
+    Plugin {
+        plugin: crate::plugins::Id,
+        generation: u64,
+        action: u16,
+    },
 }
 
 pub fn notify_update(hwnd: HWND, version: &str) -> bool {
@@ -67,14 +81,38 @@ pub fn notify_update(hwnd: HWND, version: &str) -> bool {
     accepted
 }
 
-pub fn notification_click(event: u32) -> bool {
+/// Shows a plugin's notification under its own name. A click on one with an
+/// action sends that action back to the plugin.
+pub fn notify_plugin(hwnd: HWND, name: &str, title: &str, body: &str, action: Option<(crate::plugins::Id, u64, u16)>) {
+    UPDATE_BALLOON.set(false);
+    PLUGIN_BALLOON.set(action);
+    let message = if title.is_empty() {
+        body.to_owned()
+    } else {
+        format!("{title}: {body}")
+    };
+    show_balloon(hwnd, name, &message, false);
+}
+
+pub fn notification_click(event: u32) -> Click {
     if event == NIN_BALLOONUSERCLICK {
-        return UPDATE_BALLOON.replace(false);
+        if UPDATE_BALLOON.replace(false) {
+            return Click::Update;
+        }
+        return match PLUGIN_BALLOON.take() {
+            Some((plugin, generation, action)) => Click::Plugin {
+                plugin,
+                generation,
+                action,
+            },
+            None => Click::None,
+        };
     }
     if event == NIN_BALLOONHIDE || event == NIN_BALLOONTIMEOUT {
         UPDATE_BALLOON.set(false);
+        PLUGIN_BALLOON.set(None);
     }
-    false
+    Click::None
 }
 
 pub fn notify(hwnd: HWND, title: &str, message: &str, warning: bool) {
@@ -103,6 +141,9 @@ pub fn show_menu(hwnd: HWND, hotkey: &str, autostart: bool) -> u32 {
         item(MF_STRING, CMD_RESCAN, "Rescan apps");
         item(MF_STRING, CMD_SETTINGS, "Settings");
         item(MF_STRING, CMD_CONFIG, "Edit config file");
+        if crate::flicker_log::ON {
+            item(MF_STRING, CMD_FLICKER_LOG, "Save flicker log");
+        }
         item(
             if autostart { MF_STRING | MF_CHECKED } else { MF_STRING },
             CMD_AUTOSTART,
@@ -128,5 +169,30 @@ pub fn show_menu(hwnd: HWND, hotkey: &str, autostart: bool) -> u32 {
         let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
         let _ = DestroyMenu(menu);
         cmd.0 as u32
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::Foundation::HWND;
+
+    #[test]
+    fn a_plugin_balloon_click_names_its_action() {
+        let plugin = crate::plugins::Id::parse("test@wisp").unwrap();
+        notify_plugin(HWND::default(), "Test plugin", "Title", "Body", Some((plugin, 3, 7)));
+        assert_eq!(
+            notification_click(NIN_BALLOONUSERCLICK),
+            Click::Plugin {
+                plugin,
+                generation: 3,
+                action: 7
+            }
+        );
+        // A click is delivered once.
+        assert_eq!(notification_click(NIN_BALLOONUSERCLICK), Click::None);
+        notify_plugin(HWND::default(), "Test plugin", "Title", "Body", Some((plugin, 3, 7)));
+        assert_eq!(notification_click(NIN_BALLOONTIMEOUT), Click::None);
+        assert_eq!(notification_click(NIN_BALLOONUSERCLICK), Click::None);
     }
 }

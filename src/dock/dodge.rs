@@ -17,7 +17,6 @@ use windows::{
 };
 thread_local! {
     static TARGET: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
-    static FOREGROUND_HOOK: Cell<(HWINEVENTHOOK, u32)> = const { Cell::new((HWINEVENTHOOK(std::ptr::null_mut()), 0)) };
     static PENDING: Cell<bool> = const { Cell::new(false) };
     /// Windows hidden by the shell within the last `SWITCH`.
     static CLOAKED: RefCell<Vec<(HWND, Instant)>> = const { RefCell::new(Vec::new()) };
@@ -59,7 +58,6 @@ impl Watch {
                 hooks.push(hook);
             }
         }
-        track_foreground();
         let desktop = unsafe { CoCreateInstance(&VirtualDesktopManager, None, CLSCTX_INPROC_SERVER) }.ok();
         Self { hooks, desktop }
     }
@@ -92,12 +90,6 @@ impl Drop for Watch {
     fn drop(&mut self) {
         TARGET.set(HWND::default());
         ready();
-        let (hook, _) = FOREGROUND_HOOK.replace((HWINEVENTHOOK::default(), 0));
-        if !hook.is_invalid() {
-            unsafe {
-                let _ = UnhookWinEvent(hook);
-            }
-        }
         for hook in self.hooks.drain(..) {
             unsafe {
                 let _ = UnhookWinEvent(hook);
@@ -105,42 +97,10 @@ impl Drop for Watch {
         }
     }
 }
-/// Follow moves in the active process without subscribing to every process's
-/// cursor and caret events. Background moves catch up on the next global event.
-fn track_foreground() {
-    unsafe {
-        let mut pid = 0;
-        GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut pid));
-        let pid = if pid == std::process::id() { 0 } else { pid };
-        let (hook, hooked) = FOREGROUND_HOOK.get();
-        if pid != hooked || hook.is_invalid() != (pid == 0) {
-            if !hook.is_invalid() {
-                let _ = UnhookWinEvent(hook);
-            }
-            let hook = if pid == 0 {
-                HWINEVENTHOOK::default()
-            } else {
-                SetWinEventHook(
-                    EVENT_OBJECT_LOCATIONCHANGE,
-                    EVENT_OBJECT_LOCATIONCHANGE,
-                    None,
-                    Some(changed),
-                    pid,
-                    0,
-                    WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
-                )
-            };
-            FOREGROUND_HOOK.set((hook, pid));
-        }
-    }
-}
 unsafe extern "system" fn changed(_: HWINEVENTHOOK, event: u32, hwnd: HWND, object: i32, child: i32, _: u32, _: u32) {
     let target = TARGET.get();
     if target.is_invalid() {
         return;
-    }
-    if event == EVENT_SYSTEM_FOREGROUND {
-        track_foreground();
     }
     if event >= EVENT_OBJECT_CREATE
         && (object != OBJID_WINDOW.0
@@ -155,6 +115,16 @@ unsafe extern "system" fn changed(_: HWINEVENTHOOK, event: u32, hwnd: HWND, obje
             cloaked.push((hwnd, Instant::now()));
         });
     }
+    check_soon(target);
+}
+/// A window of a followed program moved.
+pub(super) fn moved(hwnd: HWND) {
+    let target = TARGET.get();
+    if !target.is_invalid() && unsafe { GetAncestor(hwnd, GA_ROOT) } == hwnd {
+        check_soon(target);
+    }
+}
+fn check_soon(target: HWND) {
     if !PENDING.replace(true) {
         unsafe {
             let _ = PostMessageW(Some(target), WM_DOCK_DODGE, WPARAM(0), LPARAM(0));

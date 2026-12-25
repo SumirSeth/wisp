@@ -86,9 +86,9 @@ pub fn icon_rect(row: RowLayout, dock: RECT, dpi: u32, slot: usize, size: f32) -
     let scale = logic::layout_scale(size);
     let px = |dip: f32| logic::icon_pixels(dpi, dip);
     let along = row.left(slot, scale);
-    let [left, top, right, bottom] = row.app_icon_bounds(along, scale, size, 0.0);
+    let [left, top, right, bottom] = row.app_icon_bounds(slot, along, scale, size, 0.0);
     let (x, y) = if row.edge.vertical() {
-        let cross = row.cross_left(row.apps.cross(scale), scale);
+        let cross = row.cross_left(row.button_cross(slot, scale), scale);
         (dock.left + px(cross - along), dock.top + px(along))
     } else {
         (dock.left, dock.top)
@@ -351,15 +351,19 @@ mod tests {
         assert_eq!(target_rect(Edge::Bottom, dock(0, 900, 0, 960), 48), None);
     }
 
-    fn row(edge: Edge) -> RowLayout {
+    fn row(edge: Edge) -> RowLayout<'static> {
         RowLayout {
             launcher: true,
+            button_width: None,
+            icon_only: 0,
             apps: logic::AppLayout {
                 count: 2,
                 pinned: 1,
                 edge,
             },
-            order: logic::DEFAULT_ORDER,
+            order: &logic::DEFAULT_ORDER,
+            plugins: &[],
+            plugin_budget: f32::INFINITY,
             tray: None,
             status: logic::StatusPlacement {
                 group: [false; 4],
@@ -367,6 +371,7 @@ mod tests {
             },
             percent_width: 0.0,
             edge,
+            shown: None,
         }
     }
 

@@ -1,12 +1,114 @@
 //! Opens apps and URLs and runs commands through the Windows shell.
 
-use windows::Win32::Foundation::{ERROR_CANCELLED, LPARAM, WPARAM};
-use windows::Win32::System::Com::CoTaskMemFree;
+use windows::Win32::Foundation::{ERROR_CANCELLED, ERROR_NOT_SUPPORTED, LPARAM, PROPERTYKEY, WPARAM};
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree, IPersistFile, STGM_READ};
 use windows::Win32::System::SystemInformation::GetWindowsDirectoryW;
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
+use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW, SW_SHOWNORMAL};
-use windows::core::{HSTRING, PCWSTR, Result, w};
+use windows::core::{GUID, HSTRING, Interface, PCWSTR, Result, w};
+
+pub(crate) fn has_extension(path: &str, extension: &str) -> bool {
+    std::path::Path::new(path)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case(extension))
+}
+
+pub(crate) fn shortcut_file<'a>(id: &'a str, path: Option<&'a str>) -> Option<&'a str> {
+    let file = path.unwrap_or(id);
+    has_extension(file, "lnk").then_some(file)
+}
+
+pub(crate) fn load_shortcut(file: &str) -> Result<IShellLinkW> {
+    unsafe {
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
+        link.cast::<IPersistFile>()?.Load(&HSTRING::from(file), STGM_READ)?;
+        Ok(link)
+    }
+}
+
+#[derive(Clone, Debug, Default, Hash, PartialEq)]
+pub(crate) struct ShortcutIdentity {
+    pub target: Option<String>,
+    pub app_id: Option<String>,
+}
+
+pub(crate) fn shortcut_identity(file: &str) -> ShortcutIdentity {
+    let Ok(link) = load_shortcut(file) else {
+        return ShortcutIdentity::default();
+    };
+    const APP_ID: PROPERTYKEY = PROPERTYKEY {
+        fmtid: GUID::from_u128(0x9f4c2855_9f79_4b39_a8d0_e1d42de1d5f3),
+        pid: 5,
+    };
+    let app_id = link.cast::<IPropertyStore>().ok().and_then(|store| unsafe {
+        let mut value = store.GetValue(&APP_ID).ok()?;
+        use windows::Win32::System::Com::StructuredStorage::{PropVariantClear, PropVariantToStringAlloc};
+        let text = PropVariantToStringAlloc(&value);
+        let _ = PropVariantClear(&mut value);
+        crate::util::take_co_string(text.ok()?).filter(|id| !id.is_empty())
+    });
+    ShortcutIdentity {
+        target: link_target(&link).ok().flatten(),
+        app_id,
+    }
+}
+
+fn link_target(link: &IShellLinkW) -> Result<Option<String>> {
+    link_text(|buffer| unsafe { link.GetPath(buffer, std::ptr::null_mut(), 0) })
+}
+
+fn link_text(read: impl FnOnce(&mut [u16]) -> Result<()>) -> Result<Option<String>> {
+    let mut buffer = vec![0u16; 32768];
+    read(&mut buffer)?;
+    let end = buffer.iter().position(|&c| c == 0).unwrap_or(buffer.len());
+    Ok((end != 0).then(|| String::from_utf16_lossy(&buffer[..end])))
+}
+
+#[derive(Debug, PartialEq)]
+struct ShortcutCommand {
+    target: String,
+    arguments: Option<String>,
+    directory: Option<String>,
+    show: i32,
+}
+
+fn shortcut_command(file: &str, admin: bool) -> Result<ShortcutCommand> {
+    if !admin {
+        // Let Windows apply the live shortcut's settings, including its arguments and Start in folder.
+        return Ok(ShortcutCommand {
+            target: file.into(),
+            arguments: None,
+            directory: None,
+            show: SW_SHOWNORMAL.0,
+        });
+    }
+    let link = load_shortcut(file)?;
+    let target = link_target(&link)?
+        .filter(|path| has_extension(path, "exe"))
+        .ok_or_else(|| windows::core::Error::from_hresult(ERROR_NOT_SUPPORTED.to_hresult()))?;
+    unsafe {
+        Ok(ShortcutCommand {
+            target,
+            arguments: link_text(|buffer| link.GetArguments(buffer))?,
+            directory: link_text(|buffer| link.GetWorkingDirectory(buffer))?,
+            show: link.GetShowCmd()?.0,
+        })
+    }
+}
+
+pub(crate) fn shortcut(file: &str, admin: bool) -> Result<()> {
+    let command = shortcut_command(file, admin)?;
+    execute_in(
+        &command.target,
+        command.arguments.as_deref(),
+        command.directory.as_deref(),
+        if admin { w!("runas") } else { PCWSTR::null() },
+        command.show,
+    )
+}
 
 /// Uses `AppsFolder` to open both desktop and Microsoft Store apps.
 pub fn app(id: &str, path: Option<&str>, admin: bool) -> Result<()> {
@@ -105,6 +207,11 @@ pub fn update_settings() -> Result<()> {
     post_settings(crate::native_settings::GENERAL)
 }
 
+/// Opens Settings on `page`, a number from `native_settings`.
+pub fn settings_page(page: usize) -> Result<()> {
+    post_settings(page)
+}
+
 /// Asks the launcher's window to open Settings, through its deferred window
 /// message. `page` is the number `native_settings::open` reads. Does nothing
 /// if the launcher's window is gone.
@@ -189,15 +296,21 @@ pub(crate) fn execute(file: &str, params: Option<&str>, admin: bool) -> Result<(
 }
 
 fn execute_with_verb(file: &str, params: Option<&str>, verb: PCWSTR) -> Result<()> {
+    execute_in(file, params, None, verb, SW_SHOWNORMAL.0)
+}
+
+fn execute_in(file: &str, params: Option<&str>, directory: Option<&str>, verb: PCWSTR, show: i32) -> Result<()> {
     let file = HSTRING::from(file);
     let params = params.map(HSTRING::from);
+    let directory = directory.map(HSTRING::from);
     let mut info = SHELLEXECUTEINFOW {
         cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
         fMask: SEE_MASK_FLAG_NO_UI,
         lpVerb: verb,
         lpFile: PCWSTR(file.as_ptr()),
         lpParameters: params.as_ref().map_or(PCWSTR::null(), |p| PCWSTR(p.as_ptr())),
-        nShow: SW_SHOWNORMAL.0,
+        lpDirectory: directory.as_ref().map_or(PCWSTR::null(), |p| PCWSTR(p.as_ptr())),
+        nShow: show,
         ..Default::default()
     };
     unsafe { ShellExecuteExW(&mut info) }
@@ -206,6 +319,59 @@ fn execute_with_verb(file: &str, params: Option<&str>, verb: PCWSTR) -> Result<(
 /// Identifies user cancellation, including a dismissed UAC prompt.
 pub fn is_cancelled(error: &windows::core::Error) -> bool {
     error.code() == ERROR_CANCELLED.to_hresult()
+}
+
+#[cfg(test)]
+mod shortcut_tests {
+    use super::*;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWMAXIMIZED;
+
+    #[test]
+    fn normal_launch_uses_the_link_and_elevation_reads_its_current_command() {
+        let _ole = crate::drag::Ole::new().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let link_path = dir.path().join("Work profile.lnk");
+        let file = link_path.to_str().unwrap();
+        let executable = std::env::current_exe().unwrap();
+        let target = executable.to_str().unwrap();
+        let directory = dir.path().to_str().unwrap();
+        let link: IShellLinkW = unsafe { CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).unwrap() };
+        let persist: IPersistFile = link.cast().unwrap();
+        unsafe {
+            link.SetPath(&HSTRING::from(target)).unwrap();
+            link.SetWorkingDirectory(&HSTRING::from(directory)).unwrap();
+            link.SetShowCmd(SW_SHOWMAXIMIZED).unwrap();
+        }
+        for arguments in [r#"/ini="D:\Work Profile\XYplorer.ini""#, "/ini=D:\\Other.ini"] {
+            unsafe {
+                link.SetArguments(&HSTRING::from(arguments)).unwrap();
+                persist.Save(&HSTRING::from(file), true).unwrap();
+            }
+            assert_eq!(shortcut_identity(file).target.as_deref(), Some(target));
+            assert_eq!(
+                shortcut_command(file, false).unwrap(),
+                ShortcutCommand {
+                    target: file.into(),
+                    arguments: None,
+                    directory: None,
+                    show: SW_SHOWNORMAL.0
+                },
+            );
+            assert_eq!(
+                shortcut_command(file, true).unwrap(),
+                ShortcutCommand {
+                    target: target.into(),
+                    arguments: Some(arguments.into()),
+                    directory: Some(directory.into()),
+                    show: SW_SHOWMAXIMIZED.0,
+                },
+            );
+        }
+        std::fs::rename(&link_path, dir.path().join("Moved.lnk")).unwrap();
+        assert!(shortcut_command(file, true).is_err());
+        assert_eq!(shortcut_identity(file), ShortcutIdentity::default());
+        assert_eq!(shortcut_command(file, false).unwrap().target, file);
+    }
 }
 
 #[cfg(test)]

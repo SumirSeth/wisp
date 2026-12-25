@@ -96,3 +96,206 @@ pub fn tray() -> Vec<Icon> {
         })
         .collect()
 }
+
+/// The Focus Timer's clock in the running and finished capture states.
+pub fn clock_face(state: Option<&str>) -> Option<wisp_plugin_api::ClockFace> {
+    use wisp_plugin_api::{ClockFace, Text};
+
+    match state? {
+        "clock-running" => Some(ClockFace {
+            text: Text::new("4:58").ok(),
+            progress: Some(640),
+            ..ClockFace::default()
+        }),
+        "clock-done" => Some(ClockFace {
+            caption: Text::new("Time's up").ok(),
+            attention: true,
+            ..ClockFace::default()
+        }),
+        _ => None,
+    }
+}
+
+/// Launcher rows as keyword plugins would send them, for captures only.
+pub fn launcher() -> Vec<crate::search::ResultItem> {
+    use crate::search::{Action, Kind, ResultItem};
+    let Some(plugin) = crate::plugins::Id::parse("focus-timer@wisp") else {
+        return Vec::new();
+    };
+    let query = wisp_plugin_api::Number::MIN;
+    [
+        (
+            "Focus Timer",
+            "Focus Timer \u{00B7} Start a 25 minute timer",
+            "\u{E823}",
+            1,
+        ),
+        ("Quarterly report", "Clipboard \u{00B7} Copied text", "\u{E8C8}", 3),
+        ("wisp.example", "Clipboard \u{00B7} Copied link", "\u{E71B}", 4),
+    ]
+    .into_iter()
+    .map(|(title, subtitle, glyph, action)| {
+        let mut item = ResultItem::new(
+            Kind::Plugin,
+            title,
+            subtitle,
+            Action::Plugin {
+                plugin,
+                query,
+                action,
+                after: crate::search::PluginAfter::Close,
+            },
+        );
+        item.glyph = Some(glyph);
+        item
+    })
+    .collect()
+}
+
+/// A playing track in the media plugin's section, as `media@wisp` draws it.
+pub fn media() -> Option<(crate::plugins::SectionKey, wisp_plugin_api::DockView)> {
+    use wisp_plugin_api::{
+        Action, Art, Badge, Button, Buttons, Card, DockView, HoverCard, HoverRow, Icon, Menu, MenuItem, Text,
+    };
+    let mut buttons = Buttons::default();
+    for (icon, action) in [(Icon::Previous, 3), (Icon::Pause, 2), (Icon::Next, 4)] {
+        buttons
+            .push(Button {
+                icon,
+                action: Some(Action::Plugin(action)),
+                scroll: None,
+                badge: None,
+                graph: None,
+            })
+            .ok()?;
+    }
+    let mut menu = Menu::default();
+    menu.push(MenuItem::default()).ok()?;
+    let mut view = DockView::new(Text::new("Midnight City \u{2014} M83").ok()?, buttons, menu).ok()?;
+    // A dusk gradient stands in for album art.
+    const SIDE: usize = 48;
+    let rgb: Vec<u8> = (0..SIDE * SIDE)
+        .flat_map(|i| {
+            let (x, y) = ((i % SIDE) as f32 / SIDE as f32, (i / SIDE) as f32 / SIDE as f32);
+            let t = (x + y) / 2.0;
+            let mix = |a: f32, b: f32| (a + (b - a) * t) as u8;
+            [mix(255.0, 70.0), mix(94.0, 40.0), mix(120.0, 160.0)]
+        })
+        .collect();
+    view.card = Some(Card {
+        title: Text::new("Midnight City").ok()?,
+        subtitle: Some(Text::new("M83").ok()?),
+        app: Some(Text::new(PINNED[1].0).ok()?),
+        art: Some(Art::new(SIDE, &rgb).ok()?),
+        icon: None,
+        action: Some(Action::OpenNow),
+        scroll: None,
+        swipe: None,
+        graph: None,
+        layout: wisp_plugin_api::CardLayout::Full,
+        indicator: false,
+    });
+    let mut hover = HoverCard::new(Text::new("Midnight City (Extended Club Mix) \u{2014} M83").ok()?);
+    hover
+        .push(HoverRow::Line {
+            text: Text::new("M83").ok()?,
+        })
+        .ok()?;
+    hover
+        .push(HoverRow::Line {
+            text: Text::new("Hurry Up, We're Dreaming").ok()?,
+        })
+        .ok()?;
+    hover
+        .push(HoverRow::Timeline {
+            position_ms: 83_400,
+            duration_ms: 225_000,
+            playing: true,
+        })
+        .ok()?;
+    view.hover = Some(hover);
+    view.badge = Some(Badge::Count(3));
+    Some((crate::plugins::SectionKey::parse("plugin:media@wisp/main")?, view))
+}
+
+/// A second section of the same companion, with a registered icon and menu states.
+pub fn media_status() -> Option<(
+    crate::plugins::SectionKey,
+    wisp_plugin_api::DockView,
+    [wisp_plugin_api::IconImage; 2],
+)> {
+    use wisp_plugin_api::{
+        Action, Badge, Button, Buttons, Card, DockView, Icon, IconFormat, IconImage, Menu, MenuItem, Text,
+    };
+    let mut buttons = Buttons::default();
+    buttons
+        .push(Button {
+            icon: Icon::CustomAccent(1),
+            action: Some(Action::Plugin(1)),
+            scroll: None,
+            badge: Some(Badge::Dot),
+            graph: None,
+        })
+        .ok()?;
+    let mut menu = Menu::default();
+    menu.push(MenuItem::Item {
+        label: Text::new("Repeat").ok()?,
+        icon: Some(Icon::Custom(1)),
+        action: Action::Plugin(1),
+        checked: true,
+        disabled: false,
+    })
+    .ok()?;
+    menu.push(MenuItem::Separator).ok()?;
+    menu.push(MenuItem::Item {
+        label: Text::new("Shuffle").ok()?,
+        icon: None,
+        action: Action::Plugin(2),
+        checked: false,
+        disabled: true,
+    })
+    .ok()?;
+    let mut mask = [0; 24 * 24];
+    for y in 4..20 {
+        for x in 3..21 {
+            let height = [5, 11, 8, 15, 9, 5][(x - 3) / 3];
+            if x % 3 != 2 && (y as i32 - 12).abs() * 2 < height {
+                mask[y * 24 + x] = 255;
+            }
+        }
+    }
+    let mut color = [0; 24 * 24 * 4];
+    for (index, pixel) in color.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        let (x, y) = ((index % 24) as i32 - 12, (index / 24) as i32 - 12);
+        if x * x + y * y < 110 {
+            *pixel = if (x.abs() + y.abs()) < 7 {
+                [249, 236, 178, 255]
+            } else {
+                [153, 79, 238, 255]
+            };
+        }
+    }
+    let mut view = DockView::new(Text::new("Playback controls").ok()?, buttons, menu).ok()?;
+    view.card = Some(Card {
+        title: Text::new("Playback").ok()?,
+        subtitle: Some(Text::new("Repeat on").ok()?),
+        app: None,
+        art: None,
+        icon: Some(Icon::Custom(2)),
+        action: None,
+        scroll: None,
+        swipe: None,
+        graph: None,
+        layout: wisp_plugin_api::CardLayout::Full,
+        indicator: false,
+    });
+    view.badge = Some(Badge::Count(150));
+    Some((
+        crate::plugins::SectionKey::parse("plugin:media@wisp/status")?,
+        view,
+        [
+            IconImage::new(24, IconFormat::Mask, &mask).ok()?,
+            IconImage::new(24, IconFormat::Rgba, &color).ok()?,
+        ],
+    ))
+}

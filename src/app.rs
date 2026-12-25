@@ -19,7 +19,7 @@ use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
-use windows::Win32::UI::Shell::SHDoDragDrop;
+use windows::Win32::UI::Shell::{DragFinish, HDROP, SHDoDragDrop};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HSTRING, PCWSTR, Result, w};
 
@@ -32,7 +32,7 @@ use crate::drag::{self, Payload};
 use crate::files::{self, FileResults, FileSearch};
 use crate::history::History;
 use crate::indexer::{AppEntry, IconPixels, IndexEvent, Indexer};
-use crate::render::{Cover, Frame, Renderer, SurfaceFrame, layout};
+use crate::render::{Cover, DockPart, Frame, Renderer, SurfaceFrame, layout};
 use crate::search::{self, Action, Drill, FileScope, Kind, ResultItem, Searcher};
 use crate::surface::nav::{self, Direction, Rect};
 use crate::surface::quick::Slot;
@@ -44,17 +44,27 @@ use crate::{hotkey, launch, system, tray, util};
 
 use crate::messages::{
     WM_APP_COMMANDS, WM_APP_FILES, WM_APP_FRAME, WM_APP_INDEX, WM_APP_NOW_LEVEL, WM_APP_PREVIEW, WM_APP_QUIT,
-    WM_APP_RELOAD, WM_APP_SHOW, WM_DOCK_NUMBER, WM_DOCK_SPACE_PLACED,
+    WM_APP_RELOAD, WM_APP_SHOW, WM_DOCK_NUMBER, WM_DOCK_SPACE_PLACED, WM_LAUNCHER_BEHIND, WM_PLUGIN_RESULTS,
 };
 
 /// Drives the scripted capture of the dock and the launcher.
 #[path = "app/capture.rs"]
 mod capture;
+#[path = "app/keyword.rs"]
+mod keyword;
 #[path = "app/preview.rs"]
 mod preview;
 const CLASS_NAME: PCWSTR = crate::channel::LAUNCHER_CLASS;
 const HOTKEY_ID: i32 = 1;
 const DOCK_HOTKEY_ID: i32 = 2;
+/// Plugin shortcuts take IDs from here, in registration order.
+const PLUGIN_HOTKEY_ID: i32 = 1000;
+
+struct PluginHotkey {
+    id: i32,
+    plugin: crate::plugins::Id,
+    shortcut: u8,
+}
 /// How far left of a slider's track, in DIPs, a press still grabs it.
 const SLIDER_GRAB: f32 = 8.0;
 /// How far a notch of the wheel scrolls a surface, in DIPs.
@@ -81,8 +91,10 @@ const PREVIEW_UNSAID: u8 = 10;
 const PREVIEW_TUCK: f32 = 12.0;
 /// Watches where the focus is while the preview has it.
 const FOCUS_TIMER: usize = 7;
+const PLUGIN_QUERY_TIMER: usize = 9;
+const PLUGIN_OPEN_TIMER: usize = 10;
 /// Tries again to reinstall the Win key hook once a held Win is released.
-const WIN_KEY_TIMER: usize = 8;
+const WIN_KEY_TIMER: usize = 11;
 const WIN_KEY_MS: u32 = 1000;
 const WIN_KEY_ATTEMPTS: u32 = 10;
 const FOCUS_MS: u32 = 60;
@@ -156,6 +168,10 @@ fn request_frames() {
 fn sync_frames() {
     let animating = with_launcher(|l| {
         l.morph.is_some()
+            || l.glass_fade.is_some()
+            || l.highlight.is_some()
+            || l.rows_shift.is_some()
+            || l.arrival.is_some()
             || l.surface.as_ref().is_some_and(|s| s.slides.iter().any(Option::is_some))
             || l.dock.as_ref().is_some_and(Dock::animating)
             || l.preview_shape.as_ref().is_some_and(preview::host::Shape::animating)
@@ -192,6 +208,15 @@ pub fn update_state() -> update_notice::State {
     })
 }
 
+pub(crate) fn plugin_failures() -> std::collections::BTreeMap<crate::plugins::Id, crate::plugins::Status> {
+    LAUNCHER.with(|cell| {
+        cell.try_borrow()
+            .ok()
+            .and_then(|l| l.as_ref()?.dock.as_ref().map(Dock::plugin_failures))
+            .unwrap_or_default()
+    })
+}
+
 /// Runs `f`, or posts the message again once the launcher is free.
 fn with_launcher_or_requeue(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM, f: impl FnOnce(&mut Launcher)) {
     if with_launcher(f).is_none() {
@@ -208,7 +233,7 @@ pub fn run() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let flag = |name: &str| args.iter().any(|a| a == name);
     // Each of these opens Settings, on the page the arguments name.
-    let opens_settings = flag("--settings") || flag("--welcome") || flag("--page");
+    let opens_settings = flag("--settings") || flag("--welcome") || flag("--whats-new") || flag("--page");
 
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -351,12 +376,17 @@ pub fn run() -> Result<()> {
             config_mtime: Config::modified(),
             registered_hotkey: None,
             registered_dock_hotkey: None,
+            plugin_hotkeys: Vec::new(),
             dock_locked: false,
             win_key_hook: None,
             win_key_attempts: 0,
             explorer_tray: crate::tray_host::explorer_tray(),
             tray_icon: small_icon,
             palette: Palette::new(true, true),
+            base_palette: Palette::new(true, true),
+            glass_fade: None,
+            behind: crate::theme::Behind::any(),
+            behind_reader: Default::default(),
             dark: true,
             material: None,
             renderer,
@@ -393,6 +423,11 @@ pub fn run() -> Result<()> {
             file_search: FileSearch::spawn(hwnd, WM_APP_FILES, files_tx, icon_size),
             file_events: files_rx,
             last_scan: Instant::now(),
+            launcher_plugins: Vec::new(),
+            plugin_query: None,
+            plugin_rows: Vec::new(),
+            plugin_global: None,
+            plugin_next_id: 0,
             commands,
             command_events,
             command_state: commands::State::default(),
@@ -412,8 +447,11 @@ pub fn run() -> Result<()> {
             minimize_hook: None,
             dock: None,
             morph: None,
+            highlight: None,
+            rows_shift: None,
+            arrival: None,
             morphed: false,
-            animations_enabled: crate::theme::animations_enabled(),
+            animations_enabled: !crate::motion::reduced(),
             outline: None,
             previous_foreground: HWND::default(),
             previous_target: None,
@@ -430,6 +468,11 @@ pub fn run() -> Result<()> {
                 tray::notify(l.hwnd, "Wisp config", &error, true);
             }
             l.updates.notify(l.hwnd);
+            crate::install::standalone::repair_startup();
+            // A scripted run keeps to its scenario: no What's New window.
+            if !capture::active() {
+                crate::whats_new_seen::startup(l.hwnd, first_run);
+            }
             if opens_settings {
                 let _ = PostMessageW(
                     Some(l.hwnd),
@@ -479,8 +522,17 @@ pub fn run() -> Result<()> {
         let mut msg = MSG::default();
         loop {
             sync_frames();
-            if GetMessageW(&mut msg, None, 0, 0).0 <= 0 {
+            let next = {
+                let _span = util::perf::Span::new("ui_get_message");
+                GetMessageW(&mut msg, None, 0, 0).0
+            };
+            if next <= 0 {
                 break;
+            }
+            match msg.message {
+                WM_TIMER => util::perf::event("ui_timer"),
+                WM_PAINT => util::perf::event("ui_paint"),
+                _ => {}
             }
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
@@ -508,6 +560,8 @@ struct Launcher {
     registered_hotkey: Option<String>,
     /// Registered dock lock shortcut; may differ from `config.dock_hotkey` if registration fails.
     registered_dock_hotkey: Option<String>,
+    /// Registered plugin shortcuts, in `RegisterHotKey` ID order.
+    plugin_hotkeys: Vec<PluginHotkey>,
     /// The dock is locked hidden by its shortcut. Kept here so a rebuilt dock
     /// stays locked, and only while a dock shortcut can unlock it.
     dock_locked: bool,
@@ -519,6 +573,11 @@ struct Launcher {
     explorer_tray: Option<(HWND, u32)>,
     tray_icon: HICON,
     palette: Palette,
+    /// The palette before what is behind the launcher fitted it.
+    base_palette: Palette,
+    glass_fade: Option<crate::theme::GlassFade>,
+    behind: crate::theme::Behind,
+    behind_reader: crate::theme::BehindReader,
     dark: bool,
     material: Option<crate::theme::MaterialKey>,
     renderer: Renderer,
@@ -572,6 +631,16 @@ struct Launcher {
     file_events: Receiver<FileResults>,
     last_scan: Instant,
 
+    /// Plugins that can answer launcher queries, from enabled manifests.
+    launcher_plugins: Vec<crate::plugins::LauncherPlugin>,
+    /// The launcher query sent to plugins, if any.
+    plugin_query: Option<PluginQuery>,
+    /// Plugin rows for that query, in arrival order.
+    plugin_rows: Vec<PluginRow>,
+    /// The query ID waiting for the global-plugin stability timer.
+    plugin_global: Option<wisp_plugin_api::Number>,
+    plugin_next_id: u64,
+
     commands: Commands,
     command_events: Receiver<commands::Event>,
     command_state: commands::State,
@@ -602,6 +671,12 @@ struct Launcher {
     minimize_hook: Option<crate::minimize::Hook>,
     dock: Option<Dock>,
     morph: Option<Morph>,
+    /// How far the highlight still is from the selected row, in DIPs.
+    highlight: Option<crate::motion::Tween>,
+    /// Brings in a panel, or the results after one, over 0 to 1.
+    arrival: Option<crate::motion::Tween>,
+    /// How far the rows still are from their places after a scroll, in DIPs.
+    rows_shift: Option<crate::motion::Tween>,
     morphed: bool,
     /// Read again each time the launcher opens: Windows' broadcast of the
     /// change doesn't get past `theme::filter_broadcast`.
@@ -622,56 +697,102 @@ enum HideReason {
 }
 
 struct Morph {
-    from: RECT,
-    to: RECT,
+    path: crate::morph::Path,
+    /// When the cross-fade began.
     start: Instant,
+    /// When the window set out from `from`: later than `start` once a new
+    /// height came in along the way.
+    left: Instant,
     opening: bool,
     from_opacity: f32,
     /// The cross-fade as of the last frame, so its bounds and its fades come
-    /// from one reading of the clock.
-    progress: f32,
+    /// from one reading of the clock: 0 is the dock, 1 the launcher.
+    opacity: f32,
+    /// The speed the cross-fade began with.
+    momentum: crate::morph::Momentum,
 }
 
 impl Morph {
-    fn new(from: RECT, to: RECT, opening: bool, from_opacity: f32) -> Self {
+    fn new(from: RECT, to: RECT, opening: bool, from_opacity: f32, momentum: crate::morph::Momentum) -> Self {
+        let now = Instant::now();
         Self {
-            from,
-            to,
-            start: Instant::now(),
+            path: crate::morph::Path { from, to, momentum },
+            start: now,
+            left: now,
             opening,
             from_opacity,
-            progress: 0.0,
+            opacity: from_opacity,
+            momentum,
         }
     }
 
-    // A new result count can arrive late in the ease-out. Reusing that
-    // progress would skip straight to nearly the new height.
+    /// Heads for `target` from where the window is, `outline`. Only the size
+    /// sets out anew: swapping the target late in the ease-out would jump
+    /// most of the way to it, and the cross-fade keeps its own time.
     fn retarget(&mut self, outline: Option<RECT>, target: RECT) {
-        if !self.opening || self.to == target {
+        if !self.opening || self.path.to == target {
             return;
         }
-        // While opening from the dock, keep the original fade deadline.
-        if self.opacity() < 1.0 {
-            self.to = target;
-        } else {
-            *self = Self::new(outline.unwrap_or(self.from), target, true, self.opacity());
-        }
+        self.path = crate::morph::Path {
+            from: outline.unwrap_or(self.path.from),
+            to: target,
+            momentum: self.momentum(),
+        };
+        self.left = Instant::now();
+    }
+
+    fn momentum(&self) -> crate::morph::Momentum {
+        let now = Instant::now();
+        let faded = crate::motion::elapsed_ms(self.start, now);
+        let mut momentum = self
+            .path
+            .momentum_at(crate::motion::elapsed_ms(self.left, now), self.opening);
+        momentum.fade = self.opacity_at(faded + 1.0) - self.opacity_at(faded);
+        momentum
+    }
+
+    /// Where the window is in the frame shown `at`.
+    fn place(&self, at: Instant, animated: bool) -> RECT {
+        let ms = match capture::fixed_morph() {
+            Some(value) => value * crate::morph::duration(self.opening),
+            None if animated => crate::motion::elapsed_ms(self.left, at),
+            None => return self.path.to,
+        };
+        self.path.at(ms, self.opening)
     }
 
     /// 0 is the dock, 1 the launcher.
     fn opacity(&self) -> f32 {
-        let target = if self.opening { 1.0 } else { 0.0 };
-        self.from_opacity + (target - self.from_opacity) * self.progress
+        self.opacity
     }
 
-    /// Where the morph is now. Not `animated`, it is over as it begins.
-    fn clock(&self, animated: bool) -> crate::morph::Clock {
-        let elapsed = match capture::fixed_morph() {
-            Some(value) => value * crate::morph::duration(self.opening),
-            None if animated => self.start.elapsed().as_secs_f32() * 1000.0 / crate::util::perf::slowdown(),
-            None => return crate::morph::Clock::END,
-        };
-        crate::morph::clock(elapsed, self.opening)
+    fn opacity_at(&self, ms: f32) -> f32 {
+        let target = if self.opening { 1.0 } else { 0.0 };
+        crate::morph::faded(self.from_opacity, target, ms, self.opening, self.momentum)
+    }
+
+    /// The cross-fade in the frame shown `at`.
+    fn fade(&self, at: Instant, animated: bool) -> f32 {
+        let length = crate::morph::duration(self.opening);
+        self.opacity_at(match capture::fixed_morph() {
+            Some(value) => value * length,
+            None if animated => crate::motion::elapsed_ms(self.start, at),
+            None => length,
+        })
+    }
+
+    /// Where the morph is in the frame shown `at`. Not `animated`, it is over
+    /// as it begins.
+    fn clock(&self, at: Instant, animated: bool) -> crate::morph::Clock {
+        if let Some(value) = capture::fixed_morph() {
+            let elapsed = value * crate::morph::duration(self.opening);
+            return crate::morph::clock(elapsed, elapsed, self.opening);
+        }
+        if !animated {
+            return crate::morph::Clock::END;
+        }
+        let since = |start| crate::motion::elapsed_ms(start, at);
+        crate::morph::clock(since(self.start), since(self.left), self.opening)
     }
 }
 
@@ -697,7 +818,6 @@ struct OpenSurface {
 }
 
 const NOW_SLIDERS: [Slot; 2] = [Slot::Volume, Slot::Brightness];
-const SLIDE_TIME: Duration = Duration::from_millis(90);
 const BRIGHTNESS_GUID: windows::core::GUID = windows::core::GUID::from_u128(0x8ffee2c6_2d01_46be_adb9_398addc5b4ff);
 
 struct NowNotifications(Option<HPOWERNOTIFY>);
@@ -712,21 +832,26 @@ impl Drop for NowNotifications {
 }
 
 #[derive(Clone, Copy)]
-struct Slide {
-    from: f32,
-    to: u32,
-    started: Instant,
-}
+struct Slide(crate::motion::Tween);
 
 impl Slide {
     fn position(self, now: Instant) -> f32 {
-        let t = now.duration_since(self.started).as_secs_f32() / SLIDE_TIME.as_secs_f32();
-        self.from + (self.to as f32 - self.from) * crate::ease::out_cubic(t)
+        self.0.value(now)
+    }
+
+    fn done(self, now: Instant) -> bool {
+        self.0.done(now)
     }
 
     fn retarget(active: Option<Self>, from: u32, to: u32, now: Instant) -> Self {
         let from = active.map_or(from as f32, |slide| slide.position(now));
-        Self { from, to, started: now }
+        Self(crate::motion::Tween::new(
+            now,
+            from,
+            to as f32,
+            crate::motion::QUICK,
+            crate::motion::Curve::Enter,
+        ))
     }
 }
 
@@ -777,9 +902,47 @@ impl FileQuery {
     }
 }
 
+/// Results join the list within this long after the keystroke; later ones go
+/// to the bottom so they never move the selected row.
+const PLUGIN_EARLY: Duration = Duration::from_millis(100);
+/// Global plugins are asked once typing pauses for this long.
+const PLUGIN_STABLE_MS: u32 = 30;
+
+/// The launcher query plugins are answering.
+struct PluginQuery {
+    id: wisp_plugin_api::Number,
+    /// The full query text, before any keyword.
+    text: String,
+    started: Instant,
+    keyword: Option<KeywordMode>,
+    /// Plugins already asked for this query.
+    asked: std::collections::BTreeSet<crate::plugins::Id>,
+    /// Plugins that said they have no more results.
+    done: std::collections::BTreeSet<crate::plugins::Id>,
+    /// The companion connection whose rows each plugin's rows came from.
+    epochs: std::collections::BTreeMap<crate::plugins::Id, u64>,
+}
+
+struct KeywordMode {
+    plugin: crate::plugins::Id,
+    first_batch: keyword::FirstBatch,
+}
+
+/// One plugin row and whether it made the early deadline.
+struct PluginRow {
+    item: ResultItem,
+    early: bool,
+}
+
+/// Whether a row that arrived at `now` joins the list above the late rows.
+fn plugin_early(started: Instant, now: Instant) -> bool {
+    now.duration_since(started) <= PLUGIN_EARLY
+}
+
 struct ResultPress {
     point: (i32, i32),
     item: ResultItem,
+    waiting_query: Option<wisp_plugin_api::Number>,
     drag: Option<Payload>,
 }
 
@@ -898,6 +1061,78 @@ impl Launcher {
         tray::set_tip(hwnd, &self.tooltip());
     }
 
+    /// Registers the shortcuts of enabled plugins that have a usable key.
+    /// Rebuilt whole: a disabled plugin, changed key, or new conflict lets go.
+    fn register_plugin_shortcuts(&mut self, report_errors: bool) {
+        for entry in std::mem::take(&mut self.plugin_hotkeys) {
+            unsafe {
+                let _ = UnregisterHotKey(Some(self.hwnd), entry.id);
+            }
+        }
+        if capture::active() || !self.config.dock || crate::plugins::disabled() {
+            return;
+        }
+        let data = crate::util::data_path();
+        let packages: Vec<(crate::plugins::Id, Vec<crate::plugins::shortcuts::Shortcut>)> =
+            crate::plugins::enabled_ids(&self.config.plugins)
+                .filter_map(|id| {
+                    crate::plugins::shortcuts(&data, id)
+                        .ok()
+                        .map(|shortcuts| (id, shortcuts))
+                })
+                .collect();
+        if packages.is_empty() {
+            return;
+        }
+        let declared: Vec<_> = packages
+            .iter()
+            .map(|(id, shortcuts)| (*id, shortcuts.as_slice()))
+            .collect();
+        let assigned = crate::plugins::shortcuts::assign(
+            declared,
+            &self.config.plugins,
+            &self.config.plugin_shortcuts,
+            &[self.config.hotkey.as_str(), self.config.dock_hotkey.as_str()],
+            self.config.win_number_keys,
+        );
+        let mut id = PLUGIN_HOTKEY_ID;
+        for shortcut in assigned
+            .iter()
+            .filter(|shortcut| shortcut.enabled && shortcut.problem.is_none() && !shortcut.spec.is_empty())
+        {
+            let Ok(hotkey) = hotkey::parse(&shortcut.spec) else {
+                continue;
+            };
+            if unsafe { RegisterHotKey(Some(self.hwnd), id, hotkey.modifiers, hotkey.vk).is_ok() } {
+                self.plugin_hotkeys.push(PluginHotkey {
+                    id,
+                    plugin: shortcut.plugin,
+                    shortcut: shortcut.index,
+                });
+                id += 1;
+            } else if report_errors {
+                tray::notify(
+                    self.hwnd,
+                    "Could not register shortcut",
+                    &format!("{} is used by another app.", shortcut.spec),
+                    true,
+                );
+            }
+        }
+    }
+
+    /// Delivers a plugin shortcut press. True even when its plugin is not running,
+    /// so the press never opens the launcher instead.
+    fn activate_plugin_shortcut(&mut self, id: i32) -> bool {
+        let Some(entry) = self.plugin_hotkeys.iter().find(|entry| entry.id == id) else {
+            return false;
+        };
+        if let Some(dock) = &self.dock {
+            dock.plugin_shortcut(entry.plugin, entry.shortcut);
+        }
+        true
+    }
+
     /// Registers the dock lock shortcut. Runs before `register_hotkey`, so a
     /// dock shortcut that now clashes lets go of the launcher's. With no dock
     /// shortcut registered, the dock unlocks, since nothing else could.
@@ -1010,12 +1245,12 @@ impl Launcher {
     /// removes a low-level hook that misses its timeout, and nothing tells the
     /// app, so a fresh hook is the only way back. A held Win keeps its chord,
     /// and a timer tries again for a few seconds.
-    fn restart_win_key(&mut self) -> bool {
+    fn restart_win_key(&mut self) {
         self.win_key_attempts = WIN_KEY_ATTEMPTS;
-        self.try_win_key()
+        self.try_win_key();
     }
 
-    fn try_win_key(&mut self) -> bool {
+    fn try_win_key(&mut self) {
         unsafe {
             let _ = KillTimer(Some(self.hwnd), WIN_KEY_TIMER);
         }
@@ -1026,13 +1261,15 @@ impl Launcher {
             self.sync_win_key(false);
         }
         let done = !wanted || !held && self.win_key_hook.is_some();
+        if done && let Some(explorer) = crate::tray_host::explorer_tray() {
+            self.explorer_tray = Some(explorer);
+        }
         if !done && self.win_key_attempts > 0 {
             self.win_key_attempts -= 1;
             unsafe {
                 SetTimer(Some(self.hwnd), WIN_KEY_TIMER, WIN_KEY_MS, None);
             }
         }
-        done
     }
 
     fn reload_config_if_changed(&mut self) {
@@ -1076,6 +1313,8 @@ impl Launcher {
         self.sync_win_key(true);
         self.register_dock_hotkey(true);
         self.register_hotkey(true);
+        // A plugin may take over a shortcut the launcher or dock just let go.
+        self.register_plugin_shortcuts(false);
         // Search files again with the new settings.
         if file_search_changed {
             self.clear_file_query();
@@ -1088,6 +1327,7 @@ impl Launcher {
     /// Hides or restores the Windows taskbar and creates or removes the dock
     /// to match the config.
     fn sync_shell(&mut self) {
+        self.register_plugin_shortcuts(false);
         let side = Edge::parse(&self.config.dock_edge).vertical();
         let needs_minimize_hook = self.config.dock;
         if !needs_minimize_hook && let Some(hook) = self.minimize_hook.take() {
@@ -1098,11 +1338,19 @@ impl Launcher {
         // A bottom launcher draws the dock inside itself. Down a side it does
         // too, wherever `position` puts the results, so it can grow from there.
         let shared = self.config.position == Position::Bottom || side;
-        if self.dock.as_ref().is_some_and(|d| d.shared() != shared) {
+        let mut plugins = None;
+        if let Some(dock) = &mut self.dock
+            && dock.shared() != shared
+        {
+            if self.config.dock {
+                plugins = Some(dock.take_plugins());
+            }
             self.drop_dock();
         }
         if !self.config.dock {
             self.drop_dock();
+            self.launcher_plugins.clear();
+            self.clear_plugin_query();
             self.sync_reserve();
             return;
         }
@@ -1112,7 +1360,13 @@ impl Launcher {
             } else {
                 Dock::new(self.hwnd)
             } {
-                Ok(dock) => self.dock = Some(dock),
+                Ok(mut dock) => {
+                    if let Some(plugins) = plugins {
+                        dock.restore_plugins(plugins);
+                    }
+                    self.dock = Some(dock);
+                    crate::theme::follow_dock_glass(self.hwnd, WM_LAUNCHER_BEHIND);
+                }
                 Err(e) => {
                     tray::notify(self.hwnd, "Could not show the dock", &e.message(), true);
                     return;
@@ -1123,11 +1377,13 @@ impl Launcher {
             // Before `configure`, which would otherwise show a dock that stays visible.
             dock.set_locked(self.dock_locked);
             dock.set_apps(&self.apps, &self.icons);
+            dock.apply_theme(self.dark, self.config.backdrop, self.config.dock_tint());
             dock.configure(&dock::DockConfig::from(&self.config));
             // Notification icons need a home while the taskbar is hidden.
             dock.set_tray(self.taskbar.as_ref().is_some_and(TaskbarWorker::is_active));
             if self.visible { dock.hide() } else { dock.show() }
         }
+        self.sync_launcher_plugins();
         self.sync_reserve();
         if needs_minimize_hook && self.minimize_hook.is_none() {
             match crate::minimize::Hook::start() {
@@ -1341,7 +1597,29 @@ impl Launcher {
         }
     }
 
+    /// Follows Windows' animation setting while something runs: when it turns
+    /// off, everything lands at once and asks for no more frames.
+    fn sync_motion(&mut self) {
+        let enabled = !crate::motion::reduced();
+        if enabled == self.animations_enabled {
+            return;
+        }
+        self.animations_enabled = enabled;
+        if enabled {
+            return;
+        }
+        if let Some(open) = &mut self.surface {
+            open.slides = [None; 2];
+        }
+        if self.morph.is_some() {
+            self.step_morph();
+        }
+    }
+
     fn apply_theme(&mut self) {
+        if self.morph.is_some() {
+            return;
+        }
         let dark = match self.config.theme {
             Theme::Dark => true,
             Theme::Light => false,
@@ -1351,17 +1629,98 @@ impl Launcher {
         crate::theme::set_highlight(self.config.highlight());
         crate::theme::set_transparency(self.config.transparency);
         let tint = self.config.dock_tint();
-        let key = crate::theme::MaterialKey::new(dark, self.config.backdrop, tint);
         if let Some(dock) = &mut self.dock {
             dock.apply_theme(dark, self.config.backdrop, tint);
         }
+        self.apply_material();
+    }
+
+    fn apply_material(&mut self) {
+        let tint = self.config.dock_tint();
+        let key = crate::theme::MaterialKey::new(self.dark, self.config.backdrop, tint);
         if self.material == Some(key) {
             return;
         }
         self.material = Some(key);
         // Use the dock's persistent material and color in either launcher placement.
-        self.palette = crate::theme::apply_backdrop(self.hwnd, dark, self.config.backdrop, true, tint);
+        self.base_palette = crate::theme::apply_backdrop(self.hwnd, self.dark, self.config.backdrop, true, tint);
+        self.glass_fade = None;
+        self.palette = self.fitted_palette();
         self.invalidate();
+    }
+
+    /// The dock's settled glass, or the glass fitted here with no dock, as
+    /// solid as a list of small text needs over what is behind it.
+    fn fitted_palette(&self) -> Palette {
+        let Some(material) = self.material else {
+            return self.base_palette;
+        };
+        let glass = crate::theme::dock_palette(material).unwrap_or_else(|| {
+            crate::theme::fitted(
+                &self.base_palette,
+                &self.behind,
+                material,
+                !self.dark && self.palette.text.r > 0.5,
+            )
+        });
+        crate::theme::launcher_palette(&glass, material, &self.behind)
+    }
+
+    /// Steps the glass's fade, and returns whether there is one to draw. A
+    /// morph's own frames step it instead.
+    fn step_glass(&mut self) -> bool {
+        if self.morph.is_some() {
+            return false;
+        }
+        let Some(fade) = &self.glass_fade else {
+            return false;
+        };
+        let (palette, done) = fade.at(crate::frame::shown_at());
+        self.palette = palette;
+        if done {
+            self.glass_fade = None;
+        }
+        true
+    }
+
+    /// Fits the launcher to the latest reading of the screen behind it, or
+    /// to the dock's glass once that changed.
+    fn take_behind(&mut self) {
+        let _span = util::perf::Span::new("launcher_fit");
+        // On the way back to the dock the glass follows the dock's.
+        if self.morph.as_ref().is_some_and(|morph| !morph.opening) {
+            return;
+        }
+        if let Some(behind) = self.behind_reader.take() {
+            self.behind_reader.recycle(std::mem::replace(&mut self.behind, behind));
+        }
+        let target = self.fitted_palette();
+        if target == self.glass_fade.as_ref().map_or(self.palette, |fade| *fade.to()) {
+            return;
+        }
+        // One that has barely left the dock eases from the dock's glass anyway.
+        const BARELY: f32 = 0.35;
+        let leaving = self.morph.as_ref().is_some_and(|morph| morph.opacity() < BARELY);
+        if self.visible && !leaving && crate::theme::animations_enabled() {
+            self.glass_fade = Some(crate::theme::GlassFade::new(self.palette, target));
+            request_frames();
+        } else {
+            self.glass_fade = None;
+            self.palette = target;
+            if self.visible {
+                self.invalidate();
+            }
+        }
+    }
+
+    /// Reads what the launcher may cover before it does, at its full height:
+    /// one glass then suits it however far the results make it grow.
+    fn read_behind(&mut self) {
+        if crate::theme::contrast_mode() == "auto" && self.material.is_some_and(|material| material.adaptive_glass()) {
+            let full = layout::LIST_TOP + self.list_rows() as f32 * layout::ROW_H + layout::LIST_PAD;
+            let rect = self.rect_of_height(full.max(self.window_h()));
+            self.behind_reader.read(rect, self.hwnd, WM_LAUNCHER_BEHIND);
+        }
     }
 
     fn toggle(&mut self) {
@@ -1437,7 +1796,7 @@ impl Launcher {
             self.register_hotkey(false);
         }
         self.commands.refresh();
-        self.animations_enabled = crate::theme::animations_enabled() && !util::perf::hook_on("WISP_REDUCED_MOTION");
+        self.animations_enabled = !crate::motion::reduced();
         self.armed = None;
         self.leave_scope();
         self.radios.close();
@@ -1454,6 +1813,13 @@ impl Launcher {
         }
         let should_morph =
             self.unified() && (self.morph.is_some() || self.dock.as_ref().is_some_and(Dock::mostly_visible));
+        if should_morph
+            && self.morph.is_none()
+            && !self.visible
+            && let Some(palette) = self.dock.as_ref().and_then(Dock::painted_palette)
+        {
+            self.palette = palette;
+        }
         self.morphed = should_morph;
         let from = if self.unified() {
             let rect = self.outline.unwrap_or_else(|| self.current_rect());
@@ -1470,8 +1836,10 @@ impl Launcher {
         if self.morph.is_none() {
             self.outline = None;
         }
+        let reopened = self.morph.is_some();
         // Holds the target while the results settle; `begin_morph` starts it.
-        self.morph = from.map(|rect| Morph::new(rect, rect, true, opacity));
+        let momentum = self.morph.as_ref().map(Morph::momentum).unwrap_or_default();
+        self.morph = from.map(|rect| Morph::new(rect, rect, true, opacity, momentum));
         if !self.visible {
             self.previous_foreground = unsafe { GetForegroundWindow() };
             self.previous_target = commands::open_windows::Target::capture(self.previous_foreground);
@@ -1485,6 +1853,15 @@ impl Launcher {
         }
         self.last_mouse = cursor_pos();
         self.wheel = Wheel::default();
+        if !self.visible {
+            if !should_morph || reopened {
+                self.take_behind();
+            }
+            // One that is still closing covers what there is to read.
+            if !reopened {
+                self.read_behind();
+            }
+        }
         self.visible = true;
         // The launcher takes the dock's place while it is open.
         if let Some(dock) = &mut self.dock
@@ -1527,7 +1904,9 @@ impl Launcher {
         }
         let opacity = self.morph_opacity();
         self.trim_file_icons();
+        self.clear_plugin_query();
         self.visible = false;
+        self.glass_fade = None;
         // Ready by the next open.
         preview::look_for_previewer();
         if let Some(open) = &mut self.surface {
@@ -1544,7 +1923,7 @@ impl Launcher {
             let from = self.outline.unwrap_or_else(|| self.current_rect());
             self.set_collapsed_style(true);
             unsafe {
-                if GetForegroundWindow() == self.hwnd && !self.previous_foreground.is_invalid() {
+                if !capture::active() && GetForegroundWindow() == self.hwnd && !self.previous_foreground.is_invalid() {
                     let _ = SetForegroundWindow(self.previous_foreground);
                 }
                 let _ = KillTimer(Some(self.hwnd), CARET_TIMER);
@@ -1714,7 +2093,7 @@ impl Launcher {
     /// The section of each of `rows` results from `from`, for their headers.
     /// A scoped list, such as Wi-Fi networks, is one list without sections.
     fn sections(&self, from: usize, rows: usize) -> impl Iterator<Item = u8> {
-        let scoped = self.scope.is_some();
+        let scoped = self.scope.is_some() || self.keyword_mode().is_some();
         self.results
             .iter()
             .skip(from)
@@ -1783,8 +2162,12 @@ impl Launcher {
     }
 
     fn launcher_rect(&self) -> RECT {
+        self.rect_of_height(self.window_h())
+    }
+
+    fn rect_of_height(&self, height: f32) -> RECT {
         let width = self.px(self.launcher_width);
-        let height = self.px(self.window_h());
+        let height = self.px(height);
         let top = if self.bottom() {
             self.position.1 - height
         } else {
@@ -1876,10 +2259,21 @@ impl Launcher {
 
     fn begin_morph(&mut self, from: RECT, to: RECT, opening: bool, from_opacity: f32) {
         util::perf::event("morph_begin");
+        crate::flicker_log::note(
+            crate::flicker_log::Event::Morph,
+            [
+                i32::from(opening),
+                from.right - from.left,
+                from.bottom - from.top,
+                to.right - to.left,
+                to.bottom - to.top,
+            ],
+        );
         // The live blur stays on while the window grows or shrinks: plain
         // composition blur keeps up with the resize, so the surface looks the
         // same in motion as at rest.
-        self.morph = Some(Morph::new(from, to, opening, from_opacity));
+        let momentum = self.morph.as_ref().map(Morph::momentum).unwrap_or_default();
+        self.morph = Some(Morph::new(from, to, opening, from_opacity, momentum));
         self.outline = Some(from);
         self.set_bounds(from);
         if self.animations_enabled {
@@ -1896,6 +2290,10 @@ impl Launcher {
         let Some(morph) = self.morph.take() else {
             return;
         };
+        crate::flicker_log::note(
+            crate::flicker_log::Event::MorphEnd,
+            [i32::from(morph.opening), 0, 0, 0, 0],
+        );
         self.apply_theme();
         if morph.opening {
             if let Some(rect) = self.outline
@@ -1914,10 +2312,11 @@ impl Launcher {
         }
     }
 
-    fn step_morph(&mut self) {
+    /// Steps the morph, and says whether it drew this frame.
+    fn step_morph(&mut self) -> bool {
         let _span = util::perf::Span::new("morph");
         let Some(morph) = &self.morph else {
-            return;
+            return false;
         };
         util::perf::event("morph_frame");
         let timing = util::perf::hook_on("WISP_FRAME_TIMING").then(|| (Instant::now(), morph.start.elapsed()));
@@ -1926,14 +2325,18 @@ impl Launcher {
         }
         // Typing can change the target.
         let Some(morph) = &mut self.morph else {
-            return;
+            return false;
         };
-        let clock = morph.clock(self.animations_enabled);
+        let (start, at) = (morph.start, crate::frame::shown_at());
+        let clock = morph.clock(at, self.animations_enabled);
         let opacity = morph.opacity();
-        morph.progress = clock.fade;
-        // The open launcher changing size has nothing to fade.
-        let faded = morph.opacity() != opacity;
-        let rect = crate::morph::bounds(morph.from, morph.to, clock.travel);
+        morph.opacity = morph.fade(at, self.animations_enabled);
+        // The open launcher changing size has nothing to fade but its glass.
+        let faded = morph.opacity() != opacity || self.glass_fade.is_some();
+        if let Some(fade) = &self.glass_fade {
+            self.palette = fade.at(at).0;
+        }
+        let rect = morph.place(at, self.animations_enabled);
         // Near the end the size moves less than a pixel a frame: such a frame
         // needs no resize, and once the fade is done no drawing either.
         let moved = self.outline != Some(rect);
@@ -1941,23 +2344,24 @@ impl Launcher {
             self.outline = Some(rect);
             self.place_bounds(rect, false);
         }
-        if moved || faded {
-            self.paint();
-            // The frame is drawn: a WM_PAINT for the resize would draw it again.
-            unsafe {
-                let _ = ValidateRect(Some(self.hwnd), None);
-            }
+        let painted = moved || faded;
+        if painted {
+            self.paint_now();
         }
         if clock.done {
             self.finish_morph();
         }
         if let Some((tick, elapsed)) = timing {
             eprintln!(
-                "morph frame timestamp_ms={:.3} work_ms={:.3}",
+                "morph frame timestamp_ms={:.3} work_ms={:.3} width={} height={} elapsed_ms={:.3}",
                 elapsed.as_secs_f64() * 1000.0,
-                tick.elapsed().as_secs_f64() * 1000.0
+                tick.elapsed().as_secs_f64() * 1000.0,
+                rect.right - rect.left,
+                rect.bottom - rect.top,
+                at.saturating_duration_since(start).as_secs_f64() * 1000.0
             );
         }
+        painted
     }
 
     fn read_update_notice(&mut self) {
@@ -1971,6 +2375,7 @@ impl Launcher {
         let height_before = self.window_h();
         self.selection_moved = false;
         self.scroll = 0;
+        self.rows_shift = None;
         self.rebuild_results(height_before);
     }
 
@@ -1981,6 +2386,7 @@ impl Launcher {
     fn rebuild_results(&mut self, height_before: f32) {
         let _span = util::perf::Span::new("search");
         if self.surface.is_some() {
+            self.clear_plugin_query();
             self.update_surface();
             if self.window_h() != height_before {
                 self.apply_size();
@@ -2005,6 +2411,15 @@ impl Launcher {
                 .cloned()
                 .collect();
             self.clear_file_query();
+            self.clear_plugin_query();
+            self.finish_results_update(anchor.as_ref(), height_before);
+            return;
+        }
+        keyword::normalize(&mut self.editor, &self.launcher_plugins);
+        self.update_plugin_query();
+        if self.keyword_mode().is_some() {
+            self.base_results.clear();
+            self.clear_file_query();
             self.finish_results_update(anchor.as_ref(), height_before);
             return;
         }
@@ -2016,6 +2431,19 @@ impl Launcher {
             let _span = util::perf::Span::new("command_results");
             commands::search(self.editor.text(), &self.command_state)
         };
+        self.base_results.extend(
+            keyword::suggestions(self.editor.text(), &self.launcher_plugins).map(|plugin| {
+                let keyword = plugin.keyword.as_deref().unwrap_or_default();
+                ResultItem::new(
+                    Kind::Command,
+                    plugin.name.as_str(),
+                    format!("Type \"{keyword}\" and a space"),
+                    Action::PluginMode(plugin.id),
+                )
+                .glyph(commands::glyph::PLUGIN)
+                .verb("Open")
+            }),
+        );
         self.base_results.extend(commands::open_windows::target_items(
             self.editor.text(),
             self.previous_target.as_ref(),
@@ -2107,6 +2535,13 @@ impl Launcher {
             Some(_) => {}
         }
 
+        if crate::dock::mock::on() && !self.editor.text().trim().is_empty() {
+            self.plugin_rows = crate::dock::mock::launcher()
+                .into_iter()
+                .map(|item| PluginRow { item, early: true })
+                .collect();
+        }
+
         self.finish_results_update(anchor.as_ref(), height_before);
     }
 
@@ -2136,19 +2571,49 @@ impl Launcher {
         self.invalidate();
     }
 
-    /// Rebuilds `results` from `base_results` and `file_results`.
+    /// Rebuilds `results` from `base_results`, `file_results` and plugin rows.
     fn merge_results(&mut self) {
         let _span = util::perf::Span::new("merge_results");
-        let base = &self.base_results;
-        let web = base.iter().position(|r| r.kind == Kind::Web).unwrap_or(base.len());
-        let (before, after) = base.split_at(web);
-        self.results.clear();
-        let files = self.file_results.iter().filter(|file| !duplicates_app(file, base));
-        self.results.extend(before.iter().cloned());
-        self.results.extend(files.cloned());
-        self.results.extend(after.iter().cloned());
-        if self.scope.is_none() {
-            group_by_section(&mut self.results);
+        if let Some(mode) = self.keyword_mode() {
+            let waiting = mode.first_batch.waiting();
+            self.results.clear();
+            self.results.extend(self.plugin_rows.iter().map(|row| row.item.clone()));
+            if waiting {
+                self.results
+                    .push(ResultItem::new(Kind::Plugin, "Waiting for results…", "", Action::None));
+            }
+            capture::limit_rows(&mut self.results);
+            return;
+        }
+        {
+            let base = &self.base_results;
+            let web = base.iter().position(|r| r.kind == Kind::Web).unwrap_or(base.len());
+            let (before, after) = base.split_at(web);
+            self.results.clear();
+            let files = self.file_results.iter().filter(|file| !duplicates_app(file, base));
+            self.results.extend(before.iter().cloned());
+            self.results.extend(files.cloned());
+            self.results.extend(after.iter().cloned());
+            if self.scope.is_none() {
+                group_by_section(&mut self.results);
+            }
+        }
+        if !self.plugin_rows.is_empty() {
+            // Plugin rows stay out of the grouping: an early row joins the
+            // built-in matches and a late one stays at the bottom.
+            let early: Vec<_> = self
+                .plugin_rows
+                .iter()
+                .filter(|row| row.early)
+                .map(|row| row.item.clone())
+                .collect();
+            let late: Vec<_> = self
+                .plugin_rows
+                .iter()
+                .filter(|row| !row.early)
+                .map(|row| row.item.clone())
+                .collect();
+            merge_plugin_rows(&mut self.results, early, late);
         }
         capture::limit_rows(&mut self.results);
     }
@@ -2193,6 +2658,357 @@ impl Launcher {
         self.finish_results_update(anchor.as_ref(), height_before);
     }
 
+    /// The bytes of `keyword ` shown as the chip while a plugin is addressed.
+    /// The editor keeps them, but the caret never enters them, so Backspace
+    /// at the start of the shown text removes the chip.
+    /// Starts a plugin's keyword mode, as if its keyword
+    /// and a space had been typed.
+    fn type_keyword(&mut self, id: crate::plugins::Id) {
+        self.sync_launcher_plugins();
+        let Some(keyword) = self
+            .launcher_plugins
+            .iter()
+            .find(|plugin| plugin.id == id)
+            .and_then(|plugin| plugin.keyword.clone())
+        else {
+            return;
+        };
+        self.editor.set_text(&format!("{keyword} "));
+        self.editor.keep_after(self.keyword_prefix());
+        self.armed = None;
+        self.leave_preview(true);
+        self.update_results();
+        self.restart_caret();
+    }
+
+    fn keyword_prefix(&self) -> usize {
+        if self.scope.is_some() || self.surface.is_some() {
+            return 0;
+        }
+        let text = self.editor.text();
+        match keyword::find(text, &self.launcher_plugins) {
+            Some((_, keyword::Query::Scoped(suffix))) => text.len() - suffix.len(),
+            _ => 0,
+        }
+    }
+
+    fn keyword_mode(&self) -> Option<&KeywordMode> {
+        self.plugin_query.as_ref()?.keyword.as_ref()
+    }
+
+    fn waiting_keyword_query(&self) -> Option<wisp_plugin_api::Number> {
+        let query = self.plugin_query.as_ref()?;
+        query.keyword.as_ref()?.first_batch.waiting().then_some(query.id)
+    }
+
+    /// Starts or supersedes the plugin launcher query when the text or providers change.
+    fn update_plugin_query(&mut self) {
+        if self.launcher_plugins.is_empty() {
+            if self.plugin_query.is_some() {
+                self.clear_plugin_query();
+            }
+            return;
+        }
+        let text = self.editor.text();
+        if self.plugin_query.as_ref().is_some_and(|current| current.text == text) {
+            return;
+        }
+        let text = text.to_owned();
+        let matched = keyword::find(&text, &self.launcher_plugins);
+        let mode = matched.and_then(|(provider, matched)| match matched {
+            keyword::Query::Bare => None,
+            keyword::Query::Scoped(_) => Some(KeywordMode {
+                plugin: provider.id,
+                first_batch: keyword::FirstBatch::default(),
+            }),
+        });
+        let asks_global = mode.is_none() && !text.trim().is_empty() && self.launcher_plugins.iter().any(|p| p.global);
+        let keyword_ask = matched.map(|(provider, matched)| {
+            (
+                provider.id,
+                wisp_plugin_api::QueryText::new(matched.text()).expect("bounded editor text"),
+            )
+        });
+        self.clear_plugin_query();
+        self.plugin_next_id = self.plugin_next_id.wrapping_add(1).max(1);
+        let Some(id) = wisp_plugin_api::Number::new(self.plugin_next_id) else {
+            return;
+        };
+        self.plugin_query = Some(PluginQuery {
+            id,
+            text,
+            started: Instant::now(),
+            keyword: mode,
+            asked: std::collections::BTreeSet::new(),
+            done: std::collections::BTreeSet::new(),
+            epochs: std::collections::BTreeMap::new(),
+        });
+        if let Some((plugin, text)) = keyword_ask {
+            self.ask_plugin(plugin, id, text);
+        }
+        if asks_global {
+            self.plugin_global = Some(id);
+            unsafe {
+                SetTimer(Some(self.hwnd), PLUGIN_QUERY_TIMER, PLUGIN_STABLE_MS, None);
+            }
+        }
+    }
+
+    /// Takes the dock's launcher providers, which change with the config and
+    /// with installed packages (an update can change a keyword).
+    fn sync_launcher_plugins(&mut self) {
+        let launcher_plugins = self
+            .dock
+            .as_ref()
+            .map(|dock| dock.launcher_plugins().to_vec())
+            .unwrap_or_default();
+        if self.launcher_plugins != launcher_plugins {
+            self.launcher_plugins = launcher_plugins;
+            // A new provider list needs a fresh query, even for the same text.
+            self.clear_plugin_query();
+            if self.visible {
+                self.refresh_results();
+            }
+        }
+    }
+
+    /// The query stopped changing: ask the global plugins.
+    fn plugin_query_stable(&mut self) {
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), PLUGIN_QUERY_TIMER);
+        }
+        let Some(id) = self.plugin_global.take() else {
+            return;
+        };
+        let Some(query) = self.plugin_query.as_ref().filter(|query| query.id == id) else {
+            return;
+        };
+        let Some(text) = plugin_text(&query.text) else {
+            return;
+        };
+        let globals: Vec<_> = self
+            .launcher_plugins
+            .iter()
+            .filter(|provider| provider.global)
+            .map(|provider| provider.id)
+            .collect();
+        for plugin in globals {
+            self.ask_plugin(plugin, id, text.clone());
+        }
+    }
+
+    fn ask_plugin(
+        &mut self,
+        plugin: crate::plugins::Id,
+        id: wisp_plugin_api::Number,
+        text: wisp_plugin_api::QueryText,
+    ) {
+        let newly_asked = self
+            .plugin_query
+            .as_mut()
+            .is_some_and(|query| query.asked.insert(plugin));
+        if newly_asked && let Some(dock) = &mut self.dock {
+            dock.query_launcher(plugin, id, text);
+        }
+    }
+
+    fn clear_plugin_query(&mut self) {
+        self.plugin_query = None;
+        self.plugin_rows.clear();
+        self.plugin_global = None;
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), PLUGIN_QUERY_TIMER);
+            let _ = KillTimer(Some(self.hwnd), PLUGIN_OPEN_TIMER);
+        }
+    }
+
+    fn expire_plugin_open(&mut self) {
+        if let Some(mode) = self.plugin_query.as_mut().and_then(|query| query.keyword.as_mut())
+            && !mode.first_batch.expire(Instant::now())
+        {
+            return;
+        }
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), PLUGIN_OPEN_TIMER);
+        }
+    }
+
+    /// Takes rows the plugin host has for the current query. Older IDs drop.
+    fn drain_plugin_launcher(&mut self) {
+        let updates = self.dock.as_mut().map(Dock::take_launcher_results).unwrap_or_default();
+        // A surface replaced the results; its search is not the plugin's.
+        if updates.is_empty() || self.surface.is_some() {
+            return;
+        }
+        let Some(query) = &self.plugin_query else {
+            return;
+        };
+        let id = query.id;
+        let now = Instant::now();
+        let early = plugin_early(query.started, now);
+        let mut changed = false;
+        let mut open_first = false;
+        for (plugin, update) in updates {
+            // Rows from an older keystroke are stale.
+            let query = self.plugin_query.as_mut().expect("current query");
+            if update.id != id || !query.asked.contains(&plugin) {
+                continue;
+            }
+            // A restarted companion answers the replayed query from scratch,
+            // so its rows replace the ones its predecessor sent.
+            if query
+                .epochs
+                .insert(plugin, update.epoch)
+                .is_some_and(|old| old != update.epoch)
+            {
+                query.done.remove(&plugin);
+                self.plugin_rows
+                    .retain(|row| !matches!(row.item.action, Action::Plugin { plugin: from, .. } if from == plugin));
+                changed = true;
+            }
+            if query.done.contains(&plugin) {
+                continue;
+            }
+            if let Some(mode) = &mut query.keyword
+                && mode.plugin == plugin
+                && mode.first_batch.waiting()
+            {
+                open_first = mode.first_batch.receive(update.first_has_items, now);
+                unsafe {
+                    let _ = KillTimer(Some(self.hwnd), PLUGIN_OPEN_TIMER);
+                }
+            }
+            if update.done {
+                query.done.insert(plugin);
+            }
+            for item in update.items {
+                let item = self.plugin_result(plugin, id, item);
+                self.plugin_rows.push(PluginRow { item, early });
+            }
+            changed = true;
+        }
+        if changed {
+            let height_before = self.window_h();
+            let anchor = self.selection_anchor();
+            self.finish_results_update(anchor.as_ref(), height_before);
+        }
+        if open_first && let Some(result) = self.results.first().cloned() {
+            self.perform(&result.action, &result.title, result.kind, false);
+        }
+    }
+
+    fn plugin_result(
+        &mut self,
+        plugin: crate::plugins::Id,
+        query: wisp_plugin_api::Number,
+        item: wisp_plugin_api::LauncherItem,
+    ) -> ResultItem {
+        let subtitle = if self.keyword_mode().is_some() {
+            item.subtitle.as_ref().map_or("", |text| text.as_str()).to_owned()
+        } else {
+            let name = self
+                .launcher_plugins
+                .iter()
+                .find(|provider| provider.id == plugin)
+                .map_or(plugin.as_str(), |provider| provider.name.as_str());
+            match &item.subtitle {
+                Some(subtitle) => format!("{name} \u{00B7} {}", subtitle.as_str()),
+                None => name.to_owned(),
+            }
+        };
+        let action = Action::Plugin {
+            plugin,
+            query,
+            action: item.action,
+            after: crate::search::PluginAfter::Close,
+        };
+        let mut result = ResultItem::new(Kind::Plugin, item.title.as_str(), subtitle, action);
+        if let Some(icon) = &item.icon {
+            (result.icon, result.glyph) = self.plugin_icon(plugin, icon);
+        }
+        let icons: Vec<_> = item
+            .more
+            .iter()
+            .map(|more| {
+                use crate::commands::glyph;
+                use wisp_plugin_api::ActionIcon;
+                match more.icon {
+                    ActionIcon::Row => (result.icon.clone(), result.glyph),
+                    ActionIcon::Copy => (None, Some(glyph::COPY)),
+                    ActionIcon::Edit => (None, Some(glyph::EDIT)),
+                    ActionIcon::Delete => (None, Some(glyph::DELETE)),
+                    ActionIcon::Custom(id) => (self.registered_plugin_icon(plugin, id, false), None),
+                }
+            })
+            .collect();
+        result.more = item
+            .more
+            .iter()
+            .zip(icons)
+            .map(|(more, icon)| {
+                use wisp_plugin_api::Then;
+                let after = match more.then {
+                    Then::Close => crate::search::PluginAfter::Close,
+                    Then::Stay => crate::search::PluginAfter::Stay,
+                    Then::Fill => {
+                        crate::search::PluginAfter::Fill(item.fill.as_ref().map_or("", |fill| fill.as_str()).to_owned())
+                    }
+                };
+                let action = Action::Plugin {
+                    plugin,
+                    query,
+                    action: more.action,
+                    after,
+                };
+                let mut row = ResultItem::new(Kind::Plugin, more.label.as_str(), item.title.as_str(), action);
+                (row.icon, row.glyph) = icon;
+                row
+            })
+            .collect();
+        result
+    }
+
+    /// A row's icon key and fallback glyph. Registered icons are decoded once.
+    fn plugin_icon(
+        &mut self,
+        plugin: crate::plugins::Id,
+        icon: &wisp_plugin_api::Icon,
+    ) -> (Option<String>, Option<&'static str>) {
+        use wisp_plugin_api::Icon;
+        match icon {
+            Icon::App(app) => (Some(app.as_str().to_owned()), None),
+            Icon::Custom(id) | Icon::CustomAccent(id) => (
+                self.registered_plugin_icon(plugin, *id, matches!(icon, Icon::CustomAccent(_))),
+                None,
+            ),
+            Icon::Music => (None, Some("\u{E8D6}")),
+            Icon::Play => (None, Some(crate::commands::glyph::PLAY)),
+            Icon::Pause => (None, Some(crate::commands::glyph::PAUSE)),
+            Icon::Previous => (None, Some(crate::commands::glyph::PREVIOUS)),
+            Icon::Next => (None, Some(crate::commands::glyph::NEXT)),
+            Icon::Timer => (None, Some(crate::commands::glyph::CLOCK)),
+            Icon::Label(_) => (None, Some("\u{E8BD}")),
+            Icon::Game | Icon::Note => (None, Some(crate::plugins::icon_glyph(icon))),
+        }
+    }
+
+    fn registered_plugin_icon(&mut self, plugin: crate::plugins::Id, id: u16, accent: bool) -> Option<String> {
+        let key = format!("plugin:{}:{id}", plugin.as_str());
+        if self.icons.contains_key(&key) {
+            return Some(key);
+        }
+        let bitmap = self.dock.as_ref()?.plugin_icon(plugin, id)?;
+        let color = if accent { self.palette.accent } else { self.palette.icon };
+        let tint = [color.r, color.g, color.b].map(|channel| (channel * 255.0).round() as u8);
+        let pixels = crate::indexer::IconPixels {
+            width: bitmap.side,
+            height: bitmap.side,
+            bgra: bitmap.bgra(tint).into_owned(),
+        };
+        self.icons.insert(key.clone(), Arc::new(pixels));
+        Some(key)
+    }
+
     fn move_selection(&mut self, delta: isize, wrap: bool) {
         let len = self.results.len() as isize;
         if len == 0 {
@@ -2200,6 +3016,8 @@ impl Launcher {
             return;
         }
         let old = (self.selected, self.scroll);
+        let glides = (self.highlight, self.rows_shift);
+        let sections = self.visible_sections();
         let old_height = self.window_h();
         let target = self.selected as isize + delta;
         let selected = if wrap {
@@ -2215,8 +3033,54 @@ impl Launcher {
         }
         // At either end of the list the wheel has nothing left to move.
         if (self.selected, self.scroll) != old {
+            self.glide_to_selection(old, &sections, glides);
             self.invalidate();
         }
+    }
+
+    /// Moves the highlight to the selected row from the one next to it, and
+    /// the rows to their places where that scrolled the list by one. Both
+    /// jump across a longer way. The rest is as it was before the move.
+    fn glide_to_selection(
+        &mut self,
+        (selected, scroll): (usize, usize),
+        sections: &[u8],
+        (highlight, rows_shift): (Option<crate::motion::Tween>, Option<crate::motion::Tween>),
+    ) {
+        if !self.animations_enabled
+            || selected.abs_diff(self.selected) != 1
+            || scroll.abs_diff(self.scroll) > 1
+            || !(scroll..scroll + sections.len()).contains(&selected)
+        {
+            return;
+        }
+        let bottom = self.bottom();
+        let now_sections = self.visible_sections();
+        let before = |index: usize| layout::row_top(index - scroll, sections, 0.0, bottom);
+        let after = |index: usize| layout::row_top(index - self.scroll, &now_sections, 0.0, bottom);
+        let now = Instant::now();
+        let glide = |rest: Option<crate::motion::Tween>, by: f32| {
+            // No further than one step, which is all there is to show for it.
+            let most = by.abs().max(layout::ROW_H);
+            let from = (rest.map_or(0.0, |glide| glide.value(now)) + by).clamp(-most, most);
+            (from != 0.0).then(|| {
+                let (length, curve) = (crate::motion::QUICK, crate::motion::Curve::Enter);
+                crate::motion::Tween::new(now, from, 0.0, length, curve)
+            })
+        };
+        // The highlight is where it was on screen, whichever row was there.
+        let highlight = glide(highlight, before(selected) - after(self.selected));
+        // A list scrolled by one goes on by the row that both views show.
+        let shift = if scroll == self.scroll {
+            0.0
+        } else if (self.scroll..self.scroll + now_sections.len()).contains(&selected) {
+            before(selected) - after(selected)
+        } else {
+            return;
+        };
+        self.highlight = highlight;
+        self.rows_shift = glide(rows_shift, shift);
+        request_frames();
     }
 
     fn fit_selection(&mut self) {
@@ -2228,6 +3092,10 @@ impl Launcher {
     }
 
     fn set_selection(&mut self, selected: usize) {
+        if selected != self.selected {
+            self.highlight = None;
+            self.rows_shift = None;
+        }
         self.selected = selected;
         let Some(session) = &self.preview else {
             return;
@@ -2247,6 +3115,16 @@ impl Launcher {
     }
 
     fn activate(&mut self, admin: bool) {
+        if let Some(mode) = self.plugin_query.as_mut().and_then(|query| query.keyword.as_mut())
+            && mode.first_batch.waiting()
+        {
+            if mode.first_batch.request_open(Instant::now()) {
+                unsafe {
+                    SetTimer(Some(self.hwnd), PLUGIN_OPEN_TIMER, keyword::OPEN_WAIT_MS, None);
+                }
+            }
+            return;
+        }
         let Some(result) = self.results.get(self.selected).cloned() else {
             return;
         };
@@ -2317,6 +3195,40 @@ impl Launcher {
                 self.open_surface(*index);
                 return;
             }
+            Action::PluginMode(plugin) => {
+                self.type_keyword(*plugin);
+                return;
+            }
+            Action::Plugin {
+                plugin,
+                query,
+                action,
+                after,
+            } => {
+                if let Some(dock) = &mut self.dock {
+                    dock.open_launcher_result(*plugin, *query, *action);
+                }
+                match after.clone() {
+                    crate::search::PluginAfter::Close => self.hide_after_launch(),
+                    crate::search::PluginAfter::Stay => {
+                        // The open goes out before the fresh query, so the
+                        // new rows show what it changed.
+                        self.leave_scope();
+                        self.clear_plugin_query();
+                        self.refresh_results();
+                    }
+                    crate::search::PluginAfter::Fill(text) => {
+                        self.leave_scope();
+                        let head = self.editor.text()[..self.keyword_prefix()].to_owned();
+                        self.editor.set_text(&format!("{head}{text}"));
+                        self.editor.keep_after(self.keyword_prefix());
+                        self.armed = None;
+                        self.update_results();
+                        self.restart_caret();
+                    }
+                }
+                return;
+            }
         };
         match outcome {
             Ok(()) => self.hide_after_launch(),
@@ -2351,6 +3263,14 @@ impl Launcher {
     /// commands close the launcher. Commands that lose work need a second Enter.
     fn run_command(&mut self, command: Command) {
         match &command {
+            Command::PluginTile { plugin, tile, action } => {
+                let tile = wisp_plugin_api::TileIndex::new(*tile);
+                if let (Some(dock), Some(tile)) = (&self.dock, tile) {
+                    dock.plugin_tile_activate(*plugin, tile, *action);
+                }
+                self.update_surface();
+                return;
+            }
             Command::RadioView(wifi) => {
                 if let Some(index) = self.surface_named(if *wifi { "Wi-Fi" } else { "Bluetooth" }) {
                     self.open_surface(index);
@@ -2473,7 +3393,7 @@ impl Launcher {
     }
 
     /// Opens the selected result's list: a command's items or the result's actions.
-    fn enter_scope(&mut self) {
+    pub(super) fn enter_scope(&mut self) {
         if self.scope.is_some() {
             return;
         }
@@ -2496,7 +3416,9 @@ impl Launcher {
             None => {
                 let mut actions = item.actions();
                 let pins = crate::dock::pins::load(&util::data_dir().join("dock-pins.toml"));
-                let pinned = matches!(&item.action, Action::Launch { id, .. } if pins.iter().any(|pin| pin.id.eq_ignore_ascii_case(id)));
+                let pinned = item
+                    .dock_pin_target()
+                    .is_some_and(|(id, path)| pins.iter().any(|pin| pin.matches(id, path)));
                 if let Some(action) = item.dock_action(pinned) {
                     actions.push(action);
                 }
@@ -2807,10 +3729,7 @@ impl Launcher {
             }
             shape.stage = Stage::Landing;
         }
-        self.paint();
-        unsafe {
-            let _ = ValidateRect(Some(self.hwnd), None);
-        }
+        self.paint_now();
         if leaving && done {
             self.end_preview();
         } else if arrived && !animated {
@@ -2838,10 +3757,7 @@ impl Launcher {
             },
             false,
         );
-        self.paint();
-        unsafe {
-            let _ = ValidateRect(Some(self.hwnd), None);
-        }
+        self.paint_now();
     }
 
     /// Shrinks the frame back into the launcher. `ours` is whether Wisp
@@ -2895,10 +3811,7 @@ impl Launcher {
             }
             _ => shape.leave(from),
         }
-        self.paint();
-        unsafe {
-            let _ = ValidateRect(Some(self.hwnd), None);
-        }
+        self.paint_now();
         if animated {
             request_frames();
         } else {
@@ -3007,6 +3920,7 @@ impl Launcher {
                 }
                 return true;
             }
+            VK_RETURN if repeated && self.keyword_mode().is_some() => return true,
             VK_RETURN => {
                 self.activate(ctrl && shift);
                 return true;
@@ -3038,8 +3952,7 @@ impl Launcher {
             }
             VK_V if ctrl => {
                 if let Some(text) = system::get_clipboard(self.hwnd) {
-                    self.editor.insert(&text.replace(['\r', '\n'], " "));
-                    edited = true;
+                    edited = self.insert_query_text(&text.replace(['\r', '\n'], " "));
                 }
             }
             VK_E if ctrl && shift => {
@@ -3054,6 +3967,7 @@ impl Launcher {
             }
             _ => return false,
         }
+        self.editor.keep_after(self.keyword_prefix());
         if edited {
             self.armed = None;
             self.leave_preview(true);
@@ -3082,6 +3996,15 @@ impl Launcher {
         }
     }
 
+    fn insert_query_text(&mut self, text: &str) -> bool {
+        if self.scope.is_some() || self.surface.is_some() {
+            self.editor.insert(text);
+            true
+        } else {
+            keyword::insert(&mut self.editor, text, &self.launcher_plugins)
+        }
+    }
+
     fn on_char(&mut self, unit: u16) {
         if matches!(self.radios.phase, surface::radios::Phase::Password(_)) {
             if unit >= 32 && unit != 127 && self.radios.password.len() < 128 {
@@ -3095,7 +4018,10 @@ impl Launcher {
             self.activate_surface();
             return;
         }
-        if self.editor.push_utf16(unit) {
+        if let Some(ch) = self.editor.decode_utf16(unit)
+            && self.insert_query_text(ch.encode_utf8(&mut [0; 4]))
+        {
+            self.editor.keep_after(self.keyword_prefix());
             self.armed = None;
             self.leave_preview(true);
             self.update_results();
@@ -3160,7 +4086,7 @@ impl Launcher {
         }
     }
 
-    fn on_click(&mut self, x: i32, y: i32, pressed: Option<&ResultItem>) {
+    fn on_click(&mut self, x: i32, y: i32, pressed: Option<&ResultPress>) {
         // The second click of a double-click lands on a launcher that the
         // first one closed, while it still shrinks back into the dock.
         if !self.visible {
@@ -3170,10 +4096,16 @@ impl Launcher {
             self.on_surface_click(x, y);
             return;
         }
-        if let Some(row) = self.row_at(y)
-            && let (Some(item), Some(pressed)) = (self.results.get(row), pressed)
-            && same_result(item, pressed)
-        {
+        let Some((row, item)) = self.row_at(y).and_then(|row| Some((row, self.results.get(row)?))) else {
+            return;
+        };
+        let Some(pressed) = pressed else { return };
+        // A reply may replace the loading row between mouse down and mouse up.
+        let same_target = match pressed.waiting_query {
+            Some(id) => row == 0 && self.plugin_query.as_ref().is_some_and(|query| query.id == id),
+            None => same_result(item, &pressed.item),
+        };
+        if same_target {
             self.selection_moved = true;
             self.set_selection(row);
             self.activate(false);
@@ -3194,9 +4126,39 @@ impl Launcher {
         }
     }
 
-    fn paint(&mut self) {
+    /// Draws this frame now. Once it is drawn, a WM_PAINT for the resize
+    /// before it would only draw it again; a frame that is not stays due.
+    fn paint_now(&mut self) {
+        if self.paint() {
+            unsafe {
+                let _ = ValidateRect(Some(self.hwnd), None);
+            }
+        }
+    }
+
+    /// Returns whether the frame was drawn. If not, another is asked for.
+    fn paint(&mut self) -> bool {
         let _span = util::perf::Span::new("paint");
-        let (dock_opacity, opacity) = crate::morph::fades(self.morph_opacity());
+        let log_started = crate::flicker_log::ticks();
+        let expanded = self.morph_opacity();
+        let (dock_opacity, opacity) = crate::morph::fades(expanded);
+        if crate::morph::waits_for_dock(dock_opacity, self.dock.as_ref().is_some_and(Dock::busy)) {
+            // The last frame stays up until the dock can draw its row again.
+            crate::flicker_log::note(
+                crate::flicker_log::Event::FrameHeld,
+                [(dock_opacity * 1000.0) as i32, 0, 0, 0, 0],
+            );
+            self.invalidate();
+            return false;
+        }
+        let dock_light = 1.0 - expanded;
+        // While the dock shows, even at rest, the glass is the dock's. The open
+        // launcher may have fitted its glass to what it covers, so it eases
+        // into the dock's on the way back.
+        let palette = (expanded < 1.0)
+            .then(|| self.dock.as_ref()?.painted_palette())
+            .flatten()
+            .map_or(self.palette, |dock| Palette::between(&dock, &self.palette, expanded));
         let sections = self.visible_sections();
         let cover = self.preview_shape.as_ref().map(|shape| {
             // The content stays where the launcher is, as the window grows around it.
@@ -3219,47 +4181,58 @@ impl Launcher {
         } else {
             opacity
         };
-        let content_size = self
-            .morph
-            .as_ref()
-            .map(|_| ())
-            .or(cover.as_ref().map(|_| ()))
-            .map(|()| {
-                let height = if self.surface.is_some() {
-                    self.window_h()
-                } else {
-                    self.search_height(&sections)
-                };
-                (self.launcher_width, height)
-            });
+        let content_size = (self.morph.is_some() || cover.is_some()).then(|| {
+            let height = if self.surface.is_some() {
+                self.window_h()
+            } else {
+                self.search_height(&sections)
+            };
+            (self.launcher_width, height)
+        });
         let edge = self.dock_edge();
-        let text = self.editor.text();
+        // In keyword mode the chip stands for `keyword `, so only the rest shows.
+        let prefix = self.keyword_prefix();
+        let full = self.editor.text();
+        let text = &full[prefix..];
+        let now = Instant::now();
         let frame = Frame {
-            palette: &self.palette,
+            palette: &palette,
             width: self.launcher_width,
             text,
-            caret: util::utf16_offset(text, self.editor.caret()),
-            anchor: util::utf16_offset(text, self.editor.anchor()),
+            caret: util::utf16_offset(text, self.editor.caret().saturating_sub(prefix)),
+            anchor: util::utf16_offset(text, self.editor.anchor().saturating_sub(prefix)),
             caret_visible: self.caret_visible,
             placeholder: if self.scope.is_some() || self.surface.is_some() {
                 "Filter"
+            } else if prefix > 0 {
+                ""
             } else {
                 PLACEHOLDER
             },
             chip: match (&self.scope, &self.surface) {
                 (_, Some(open)) => self.surfaces.specs.get(open.index).map(|spec| spec.title.as_str()),
                 (Some(scope), None) => Some(scope.title.as_str()),
+                (None, None) if prefix > 0 => {
+                    keyword::find(full, &self.launcher_plugins).map(|(provider, _)| provider.name.as_str())
+                }
                 (None, None) => None,
             },
+            scoped: self.scope.is_some() || self.surface.is_some(),
             results: &self.results,
             selected: self.selected,
+            highlight: self.highlight.map_or(0.0, |glide| glide.value(now)),
+            rows_shift: self.rows_shift.map_or(0.0, |glide| glide.value(now)),
+            arrival: self.arrival.map_or(1.0, |fade| fade.value(now)),
             scroll: self.scroll,
             rows: sections.len(),
             sections,
             icons: &self.icons,
             surface: self.surface.as_ref().map(|open| SurfaceFrame {
                 widgets: &open.widgets,
-                slider_positions: open.slides.map(|s| s.map(|s| s.position(Instant::now()))),
+                slider_positions: {
+                    let now = Instant::now();
+                    open.slides.map(|s| s.map(|s| s.position(now)))
+                },
                 rects: &open.rects,
                 focus: open.focus,
                 stop: open.stop,
@@ -3270,28 +4243,46 @@ impl Launcher {
             edge,
             opacity,
             dock_opacity,
+            dock_light,
             content_size,
             cover,
             preview_hint: preview::available()
                 && self.preview_shape.is_none()
                 && self.selected_preview_path().is_some(),
         };
+        let outline = self.outline;
         // Only called while the dock still shows through.
-        if let Err(e) = self.renderer.draw(self.hwnd, &frame, |rt| {
+        let drawn = self.renderer.draw(self.hwnd, &frame, |rt, part| {
             if let Some(dock) = &mut self.dock {
+                if let DockPart::Light = part {
+                    return dock.light_on(rt, dock_light);
+                }
                 let size = unsafe { rt.GetSize() };
                 let rect = dock.resting_rect();
                 let scale = self.dpi as f32 / 96.0;
-                let dock_height = (rect.bottom - rect.top) as f32 / scale;
-                let (x, y) = crate::morph::content_offset_on(
-                    edge,
-                    size.width,
-                    size.height,
+                let (width, height) = (
                     (rect.right - rect.left) as f32 / scale,
-                    dock_height,
+                    (rect.bottom - rect.top) as f32 / scale,
                 );
+                let (mut x, mut y) = crate::morph::content_offset_on(edge, size.width, size.height, width, height);
+                // Along the dock the row stays about its resting place: the
+                // window's own middle moves by half a pixel as it is resized.
+                let zoom = if edge.vertical() {
+                    y = outline.map_or(y, |at| (rect.top - at.top) as f32 / scale);
+                    crate::morph::row_scale(size.height, height)
+                } else {
+                    x = outline.map_or(x, |at| (rect.left - at.left) as f32 / scale);
+                    crate::morph::row_scale(size.width, width)
+                };
+                let centre = windows_numerics::Vector2 {
+                    X: x + width / 2.0,
+                    Y: y + height / 2.0,
+                };
                 unsafe {
-                    rt.SetTransform(&windows_numerics::Matrix3x2::translation(x, y));
+                    rt.SetTransform(
+                        &(windows_numerics::Matrix3x2::translation(x, y)
+                            * windows_numerics::Matrix3x2::scale_around(zoom, zoom, centre)),
+                    );
                 }
                 let result = dock.draw_on(rt);
                 unsafe {
@@ -3301,9 +4292,30 @@ impl Launcher {
             } else {
                 Ok(())
             }
-        }) {
+        });
+        if let Err(e) = &drawn {
             eprintln!("could not draw launcher: {e}");
+            if crate::draw_guard::retry() {
+                self.invalidate();
+            }
         }
+        if crate::flicker_log::ON {
+            let mut client = RECT::default();
+            unsafe {
+                let _ = GetClientRect(self.hwnd, &mut client);
+            }
+            crate::flicker_log::note(
+                crate::flicker_log::Event::LauncherPaint,
+                [
+                    crate::flicker_log::micros_since(log_started),
+                    client.right,
+                    client.bottom,
+                    (dock_opacity * 1000.0) as i32,
+                    (opacity * 1000.0) as i32,
+                ],
+            );
+        }
+        drawn.is_ok()
     }
 
     fn on_tray_command(&mut self, cmd: u32) {
@@ -3326,6 +4338,15 @@ impl Launcher {
                     let _ = launch::notepad(&path);
                 }
             }
+            tray::CMD_FLICKER_LOG => match crate::flicker_log::save(&util::data_dir()) {
+                Ok(_) => tray::notify(
+                    self.hwnd,
+                    "Flicker log saved",
+                    &format!("{} is next to the config file.", crate::flicker_log::FILE),
+                    false,
+                ),
+                Err(error) => tray::notify(self.hwnd, "Could not save the flicker log", &error.to_string(), true),
+            },
             tray::CMD_AUTOSTART => {
                 if let Err(e) = system::set_autostart(!system::autostart_enabled()) {
                     tray::notify(self.hwnd, "Could not change Start with Windows", &e.message(), true);
@@ -3381,6 +4402,8 @@ impl Launcher {
             _ => None,
         });
         self.leave_scope();
+        // A pending keyword open must not fire into the surface.
+        self.clear_plugin_query();
         let parent = surface::parent_index(&self.surfaces.specs, self.surface.as_ref().map(|s| s.index), index);
         let parent_focus = self
             .surface
@@ -3432,7 +4455,20 @@ impl Launcher {
         unsafe {
             SetTimer(Some(self.hwnd), SURFACE_TIMER, SURFACE_REFRESH_MS, None);
         }
+        self.bring_in();
         self.invalidate();
+    }
+
+    /// Fades in what now stands below the query box. A launcher that is
+    /// opening brings in all of its contents already.
+    fn bring_in(&mut self) {
+        let opening = self.morph.as_ref().is_some_and(|morph| morph.opacity() < 1.0);
+        if !self.visible || !self.animations_enabled || opening {
+            return;
+        }
+        let (length, curve) = (crate::motion::QUICK, crate::motion::Curve::Enter);
+        self.arrival = Some(crate::motion::Tween::new(Instant::now(), 0.0, 1.0, length, curve));
+        request_frames();
     }
 
     /// Returns to the results the surface was opened from. Returns false if no surface is open.
@@ -3460,6 +4496,7 @@ impl Launcher {
         }
         self.editor.set_text(&open.query);
         self.update_results();
+        self.bring_in();
         true
     }
 
@@ -3469,21 +4506,33 @@ impl Launcher {
         let height = self.window_h();
         let accepts = NOW_SLIDERS.map(|slot| self.accepts_slider(slot));
         let now_height = self.now_height(self.surface.as_ref().and_then(|open| open.parent));
-        let Some(open) = &mut self.surface else {
+        let Some(index) = self.surface.as_ref().map(|open| open.index) else {
             return;
         };
-        let Some(spec) = self.surfaces.specs.get(open.index) else {
+        let has_quick = self
+            .surfaces
+            .specs
+            .get(index)
+            .is_some_and(|spec| spec.parts.iter().any(|part| matches!(part, surface::Part::Quick)));
+        let sound = self.surfaces.specs.get(index).is_some_and(|spec| spec.title == "Sound");
+        let query = self.editor.text().to_string();
+        let mut widgets = if self.radios.wifi.is_some() {
+            self.radios.widgets(&query)
+        } else if let Some(spec) = self.surfaces.specs.get(index) {
+            surface::resolve(spec, &self.command_state, &query)
+        } else {
+            return;
+        };
+        if has_quick && self.radios.wifi.is_none() {
+            self.append_plugin_tiles(&mut widgets, &query);
+        }
+        let Some(open) = &mut self.surface else {
             return;
         };
         let focused = open
             .widgets
             .get(open.focus)
             .map(|w| (w.id.clone(), w.command_at(open.stop).cloned()));
-        let widgets = if self.radios.wifi.is_some() {
-            self.radios.widgets(self.editor.text())
-        } else {
-            surface::resolve(spec, &self.command_state, self.editor.text())
-        };
         if open.live.is_some() {
             for (i, slot) in NOW_SLIDERS.into_iter().enumerate() {
                 let value = |widgets: &[Widget]| {
@@ -3501,7 +4550,7 @@ impl Launcher {
             }
         }
         open.widgets = widgets;
-        if spec.title == "Sound"
+        if sound
             && open
                 .parent
                 .and_then(|index| self.surfaces.specs.get(index))
@@ -3514,7 +4563,7 @@ impl Launcher {
         if let Some(Some(media)) = &self.command_state.media
             && media.art.is_none()
             && !media.logo
-            && let Some(app) = self.apps.iter().find(|app| app.name.eq_ignore_ascii_case(&media.app))
+            && let Some(app) = crate::indexer::find_app(&self.apps, &media.source_id, &media.app)
             && let Some(widget) = open
                 .widgets
                 .iter_mut()
@@ -3600,17 +4649,125 @@ impl Launcher {
     /// The Now panel's height if `parent`, the surface a submenu opened from,
     /// is Now. Its submenus (Wi-Fi, Bluetooth, Sound) keep that height rather
     /// than the search's row count.
-    fn now_height(&self, parent: Option<usize>) -> Option<f32> {
+    fn now_height(&mut self, parent: Option<usize>) -> Option<f32> {
         parent
             .and_then(|index| self.surfaces.specs.get(index))
             .is_some_and(|spec| spec.parts.iter().any(|part| matches!(part, surface::Part::Quick)))
             .then(|| {
-                let now = surface::quick::widgets(&self.command_state);
+                let now = self.now_widgets("");
                 nav::content_height(&nav::layout(
                     &now,
                     crate::render::surface_width_for(self.launcher_width),
                 ))
             })
+    }
+
+    /// The Now panel's widgets: the built-in grid, then one tile per tile a
+    /// running plugin shows.
+    fn now_widgets(&mut self, filter: &str) -> Vec<Widget> {
+        let mut widgets = surface::quick::widgets(&self.command_state);
+        self.append_plugin_tiles(&mut widgets, filter);
+        widgets
+    }
+
+    /// Adds a widget per Now tile a running plugin shows, keeping those that
+    /// match the surface filter.
+    fn append_plugin_tiles(&mut self, widgets: &mut Vec<Widget>, filter: &str) {
+        let tiles = self.dock.as_ref().map(Dock::plugin_tiles).unwrap_or_default();
+        let filter = filter.trim().to_lowercase();
+        for (slot, entry) in tiles.iter().enumerate() {
+            let Ok(slot) = u8::try_from(slot) else { break };
+            let widget = self.plugin_tile_widget(entry, slot);
+            if widget.matches(&filter) {
+                widgets.push(widget);
+            }
+        }
+    }
+
+    fn plugin_tile_widget(&mut self, entry: &crate::plugins::TileEntry, slot: u8) -> Widget {
+        let tile = &entry.view;
+        let detail = match &tile.state {
+            wisp_plugin_api::TileState::Off => "Off".to_string(),
+            wisp_plugin_api::TileState::On => "On".to_string(),
+            wisp_plugin_api::TileState::Value(value) => value.as_str().to_string(),
+        };
+        let input = match tile.action {
+            Some(action) if tile.enabled => Input::Toggle {
+                on: matches!(tile.state, wisp_plugin_api::TileState::On),
+                command: Command::PluginTile {
+                    plugin: entry.plugin,
+                    tile: entry.index.index() as u8,
+                    action,
+                },
+            },
+            _ => Input::Disabled,
+        };
+        let (icon, glyph) = self.plugin_tile_icon(entry.plugin, tile.icon.as_ref());
+        let mut widget = Widget::new(tile.label.as_str(), detail, glyph, input);
+        widget.id = format!("plugin-tile:{}/{}", entry.plugin.as_str(), entry.index.index());
+        widget.quick = Some(Slot::Plugin(slot));
+        widget.icon = icon;
+        widget
+    }
+
+    fn plugin_tile_icon(
+        &mut self,
+        plugin: crate::plugins::Id,
+        icon: Option<&wisp_plugin_api::Icon>,
+    ) -> (Option<String>, &'static str) {
+        use wisp_plugin_api::Icon;
+        const GENERIC: &str = "\u{ECAA}";
+        match icon {
+            Some(Icon::App(id)) => {
+                let key = self
+                    .icons
+                    .get_key_value(id.as_str())
+                    .map(|(key, _)| key.clone())
+                    .or_else(|| {
+                        self.icons
+                            .keys()
+                            .find(|key| key.eq_ignore_ascii_case(id.as_str()))
+                            .cloned()
+                    });
+                (key, GENERIC)
+            }
+            Some(icon @ (Icon::Custom(id) | Icon::CustomAccent(id))) => {
+                let Some(bitmap) = self.dock.as_ref().and_then(|dock| dock.plugin_icon(plugin, *id)) else {
+                    return (None, GENERIC);
+                };
+                let color = if matches!(icon, Icon::CustomAccent(_)) {
+                    self.palette.accent
+                } else {
+                    self.palette.icon
+                };
+                let tint = [color.r, color.g, color.b].map(|channel| (channel * 255.0).round() as u8);
+                let key = format!(
+                    "plugin:{}:{}:{:x}:{:02x}{:02x}{:02x}",
+                    plugin.as_str(),
+                    id,
+                    bitmap.digest(),
+                    tint[0],
+                    tint[1],
+                    tint[2]
+                );
+                if !self.icons.contains_key(&key) {
+                    self.icons
+                        .insert(key.clone(), std::sync::Arc::new(bitmap.icon_pixels(tint)));
+                }
+                (Some(key), GENERIC)
+            }
+            Some(icon) => (None, crate::plugins::icon_glyph(icon)),
+            None => (None, GENERIC),
+        }
+    }
+
+    fn plugin_notification_activate(&mut self, plugin: crate::plugins::Id, generation: u64, action: u16) {
+        if let Some(dock) = &self.dock {
+            dock.plugin_notification_activate(plugin, generation, action);
+        }
+        if self.surface.is_some() {
+            self.update_surface();
+        }
     }
 
     fn scroll_surface_to_focus(&mut self) {
@@ -3920,8 +5077,9 @@ impl Launcher {
             self.scroll_surface(-pixels as f32 * 96.0 / self.dpi as f32);
         } else {
             let results = self.wheel.steps(delta, 1);
-            if results != 0 {
-                self.move_on_screen(-results as isize, false);
+            // One at a time, so a fast flick slides the list along too.
+            for _ in 0..results.unsigned_abs() {
+                self.move_on_screen(-results.signum() as isize, false);
             }
         }
     }
@@ -3997,6 +5155,9 @@ impl Launcher {
             let _ = WTSUnRegisterSessionNotification(self.hwnd);
             let _ = UnregisterHotKey(Some(self.hwnd), HOTKEY_ID);
             let _ = UnregisterHotKey(Some(self.hwnd), DOCK_HOTKEY_ID);
+            for entry in self.plugin_hotkeys.drain(..) {
+                let _ = UnregisterHotKey(Some(self.hwnd), entry.id);
+            }
         }
         let _span = util::perf::Span::new("quit_tray_icon");
         tray::remove(self.hwnd);
@@ -4070,6 +5231,25 @@ fn replay_pending_messages() {
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if msg == WM_WINDOWPOSCHANGED {
+        // The message's own lparam.
+        unsafe { crate::flicker_log::moved(None, lparam) };
+    }
+    if msg == WM_DROPFILES {
+        let handled = with_launcher(|l| {
+            if let Some(dock) = l.dock.as_ref().filter(|dock| dock.shared()) {
+                dock.dispatch(msg, wparam, lparam);
+                true
+            } else {
+                false
+            }
+        });
+        if handled != Some(true) {
+            unsafe { DragFinish(HDROP(wparam.0 as _)) };
+        }
+        return LRESULT(0);
+    }
+    let _trace_timer = (msg == WM_TIMER).then(|| util::perf::Span::new("launcher_wm_timer"));
     if msg == WM_WTSSESSION_CHANGE && wparam.0 == WTS_SESSION_UNLOCK as usize {
         with_launcher_or_requeue(hwnd, msg, wparam, lparam, |l| {
             l.restart_win_key();
@@ -4150,9 +5330,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     | WM_APP_RELOAD
                     | WM_APP_INDEX
                     | WM_APP_FILES
+                    | WM_PLUGIN_RESULTS
                     | WM_APP_COMMANDS
                     | WM_APP_NOW_LEVEL
                     | WM_APP_PREVIEW
+                    | WM_LAUNCHER_BEHIND
                     | WM_APP_FRAME
                     | update_notice::MESSAGE
                     | crate::channel::NATIVE_SETTINGS_MESSAGE
@@ -4163,6 +5345,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     | dock::WM_DOCK_RESCAN
                     | WM_DOCK_SPACE_PLACED
                     | taskbar::WM_TASKBAR_SHOW
+                    | taskbar::WM_TASKBAR_RESULT
                     | taskbar::WM_RECOVERY_DONE
             )
             || msg == TASKBAR_CREATED.load(Ordering::Relaxed))
@@ -4273,11 +5456,14 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
         WM_NCHITTEST => return LRESULT(HTCLIENT as isize),
         WM_HOTKEY => {
             if !crate::native_settings::record_hotkey(lparam) {
-                if wparam.0 as i32 == DOCK_HOTKEY_ID {
-                    with_launcher(Launcher::toggle_dock_lock);
-                } else {
-                    util::perf::input("hotkey_to_content");
-                    with_launcher(Launcher::toggle);
+                let plugin = with_launcher(|l| l.activate_plugin_shortcut(wparam.0 as i32)).unwrap_or(false);
+                if !plugin {
+                    if wparam.0 as i32 == DOCK_HOTKEY_ID {
+                        with_launcher(Launcher::toggle_dock_lock);
+                    } else {
+                        util::perf::input("hotkey_to_content");
+                        with_launcher(Launcher::toggle);
+                    }
                 }
             }
         }
@@ -4299,6 +5485,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             with_launcher(Launcher::show);
         }
         WM_TIMER if capture::owns_timer(wparam.0) => capture::on_timer(hwnd, wparam.0),
+        WM_TIMER if wparam.0 == crate::whats_new_seen::TIMER => crate::whats_new_seen::tick(hwnd),
         WM_APP_QUIT => unsafe {
             crate::native_settings::close();
             let _ = DestroyWindow(hwnd);
@@ -4306,10 +5493,15 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
         WM_APP_RELOAD => {
             with_launcher(|l| {
                 l.reload_config_if_changed();
-                l.read_update_notice();
+                // Providers first, so a refresh below asks the current ones.
                 if let Some(dock) = &mut l.dock {
+                    if wparam.0 == crate::settings_system::PLUGIN_PACKAGES_CHANGED {
+                        dock.configure(&dock::DockConfig::from(&l.config));
+                    }
                     dock.reload_pins();
                 }
+                l.sync_launcher_plugins();
+                l.read_update_notice();
             });
         }
         update_notice::MESSAGE => {
@@ -4332,18 +5524,28 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             with_launcher(|l| l.updates.start(hwnd, false));
         }
         WM_APP_FRAME => {
+            crate::flicker_log::frame();
             PACER.with(|pacer| {
                 if let Some(pacer) = pacer.borrow().as_ref() {
                     pacer.pending.store(false, Ordering::Release);
                 }
             });
             with_launcher(|l| {
-                l.step_morph();
+                // Ended moves go first, so the frame that follows draws them at rest.
+                let now = Instant::now();
+                let mut moving = l.highlight.is_some() || l.rows_shift.is_some() || l.arrival.is_some();
+                l.highlight = l.highlight.filter(|glide| !glide.done(now));
+                l.rows_shift = l.rows_shift.filter(|glide| !glide.done(now));
+                l.arrival = l.arrival.filter(|fade| !fade.done(now));
                 if let Some(open) = &mut l.surface
                     && open.slides.iter().any(Option::is_some)
                 {
-                    let ongoing = |slide: &Slide| slide.started.elapsed() < SLIDE_TIME;
-                    open.slides = open.slides.map(|slide| slide.filter(ongoing));
+                    open.slides = open.slides.map(|slide| slide.filter(|slide| !slide.done(now)));
+                    moving = true;
+                }
+                moving |= l.step_glass();
+                // A morph's frame draws them too: one paint a frame.
+                if !l.step_morph() && moving {
                     l.invalidate();
                 }
                 if let Some(dock) = &mut l.dock {
@@ -4355,11 +5557,19 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             sync_frames();
         }
         WM_APP_PREVIEW => with_launcher_or_requeue(hwnd, msg, wparam, lparam, |l| l.on_preview(wparam.0)),
+        WM_LAUNCHER_BEHIND => with_launcher_or_requeue(hwnd, msg, wparam, lparam, Launcher::take_behind),
         WM_TIMER if wparam.0 == PREVIEW_TIMER => {
             with_launcher(|l| l.on_preview(preview::host::WAITED));
         }
         WM_APP_INDEX => with_launcher_or_requeue(hwnd, msg, wparam, lparam, Launcher::drain_index_events),
         WM_APP_FILES => with_launcher_or_requeue(hwnd, msg, wparam, lparam, Launcher::drain_file_results),
+        WM_PLUGIN_RESULTS => with_launcher_or_requeue(hwnd, msg, wparam, lparam, Launcher::drain_plugin_launcher),
+        WM_TIMER if wparam.0 == PLUGIN_QUERY_TIMER => {
+            with_launcher(Launcher::plugin_query_stable);
+        }
+        WM_TIMER if wparam.0 == PLUGIN_OPEN_TIMER => {
+            with_launcher(Launcher::expire_plugin_open);
+        }
         WM_APP_COMMANDS => with_launcher_or_requeue(hwnd, msg, wparam, lparam, Launcher::drain_command_events),
         WM_APP_NOW_LEVEL => {
             with_launcher(|l| match wparam.0 {
@@ -4456,6 +5666,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                     l.row_at(y).and_then(|row| l.results.get(row)).map(|item| ResultPress {
                         point,
                         item: item.clone(),
+                        waiting_query: l.waiting_keyword_query(),
                         drag: if l.morph.is_none() {
                             Payload::from_result(item)
                         } else {
@@ -4547,7 +5758,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                     || unsafe { GetClientRect(hwnd, &mut rect).is_ok() && PtInRect(&rect, POINT { x, y }).as_bool() };
                 if !consumed && inside {
                     let (x, y) = l.content_point(x, y);
-                    l.on_click(x, y, pressed.as_ref().map(|press| &press.item));
+                    l.on_click(x, y, pressed.as_ref());
                 }
             });
         }
@@ -4576,8 +5787,9 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
         WM_THEMECHANGED | WM_POWERBROADCAST => {
             with_launcher(|l| {
                 l.apply_theme();
+                l.sync_motion();
                 if let Some(dock) = &l.dock {
-                    dock.on_broadcast(msg, wparam);
+                    dock.on_broadcast(msg, wparam, l.morph.is_some());
                 }
                 if msg == WM_POWERBROADCAST {
                     l.commands.refresh();
@@ -4591,8 +5803,9 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                 let _ = ReplyMessage(LRESULT(0));
             }
             with_launcher(|l| {
+                l.sync_motion();
                 if let Some(dock) = &l.dock {
-                    dock.on_broadcast(msg, wparam);
+                    dock.on_broadcast(msg, wparam, l.morph.is_some());
                 }
                 // Other settings that get this far are the dock's alone.
                 if wparam.0 == SPI_SETWORKAREA.0 as usize {
@@ -4637,7 +5850,14 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             });
         }
         dock::WM_SHOW_LAUNCHER => {
-            with_launcher(Launcher::show);
+            with_launcher(|l| {
+                l.show();
+                if wparam.0 == 1
+                    && let Some(id) = crate::plugins::take_launcher_request()
+                {
+                    l.type_keyword(id);
+                }
+            });
         }
         dock::WM_DOCK_SHOW_TASKBAR => {
             with_launcher(Launcher::peek_taskbar);
@@ -4664,23 +5884,35 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             with_launcher(Launcher::sync_taskbar);
         }
         WM_ENDSESSION if wparam.0 != 0 => taskbar::emergency_restore(),
-        tray::WM_TRAY => match loword(lparam.0 as usize) {
-            event if tray::notification_click(event) => {
-                let _ = launch::update_settings();
+        tray::WM_TRAY => {
+            let event = loword(lparam.0 as usize);
+            match tray::notification_click(event) {
+                tray::Click::Update => {
+                    let _ = launch::update_settings();
+                }
+                tray::Click::Plugin {
+                    plugin,
+                    generation,
+                    action,
+                } => {
+                    with_launcher(|l| l.plugin_notification_activate(plugin, generation, action));
+                }
+                tray::Click::None => match event {
+                    WM_LBUTTONUP => {
+                        with_launcher(Launcher::show);
+                    }
+                    WM_RBUTTONUP | WM_CONTEXTMENU => {
+                        // Release the launcher borrow before the menu's modal loop handles messages.
+                        let Some(hotkey) = with_launcher(|l| l.registered_hotkey.clone().unwrap_or_default()) else {
+                            return LRESULT(0);
+                        };
+                        let cmd = tray::show_menu(hwnd, &hotkey, system::autostart_enabled());
+                        with_launcher(|l| l.on_tray_command(cmd));
+                    }
+                    _ => {}
+                },
             }
-            WM_LBUTTONUP => {
-                with_launcher(Launcher::show);
-            }
-            WM_RBUTTONUP | WM_CONTEXTMENU => {
-                // Release the launcher borrow before the menu's modal loop handles messages.
-                let Some(hotkey) = with_launcher(|l| l.registered_hotkey.clone().unwrap_or_default()) else {
-                    return LRESULT(0);
-                };
-                let cmd = tray::show_menu(hwnd, &hotkey, system::autostart_enabled());
-                with_launcher(|l| l.on_tray_command(cmd));
-            }
-            _ => {}
-        },
+        }
         // Keep Wisp running after Alt+F4 so the shortcut can reopen the launcher.
         WM_CLOSE => {
             with_launcher(Launcher::hide);
@@ -4699,17 +5931,38 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                 l.on_taskbar_message(m);
                 // Our tray host broadcasts the same message on refreshes, so
                 // restart the hook only for a new Explorer tray.
-                if let Some(explorer) = crate::tray_host::explorer_tray()
-                    && Some(explorer) != l.explorer_tray
-                    && l.restart_win_key()
-                {
-                    l.explorer_tray = Some(explorer);
+                let explorer = crate::tray_host::explorer_tray();
+                if explorer.is_some() && explorer != l.explorer_tray {
+                    l.restart_win_key();
                 }
             });
         }
         _ => {}
     }
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+/// Puts early plugin rows after the built-in matches, before the web search,
+/// and late ones at the bottom.
+fn merge_plugin_rows(results: &mut Vec<ResultItem>, early: Vec<ResultItem>, late: Vec<ResultItem>) {
+    let web = results
+        .iter()
+        .position(|result| result.kind == Kind::Web)
+        .unwrap_or(results.len());
+    results.splice(web..web, early);
+    results.extend(late);
+}
+
+/// A bounded query for the wire, cut on a character boundary.
+fn plugin_text(text: &str) -> Option<wisp_plugin_api::QueryText> {
+    if text.is_empty() {
+        return None;
+    }
+    let mut end = text.len().min(wisp_plugin_api::MAX_QUERY);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    wisp_plugin_api::QueryText::new(&text[..end]).ok()
 }
 
 fn duplicates_app(file: &ResultItem, base: &[ResultItem]) -> bool {
@@ -4739,7 +5992,7 @@ fn result_selection(results: &[ResultItem], anchor: Option<&ResultItem>, old: us
 /// Groups results by section, keeping their order within each section. The
 /// sections follow their best matches, so the best result stays first.
 fn group_by_section(results: &mut [ResultItem]) {
-    let mut first = [usize::MAX; 8];
+    let mut first = [usize::MAX; 9];
     for (index, result) in results.iter().enumerate() {
         let section = &mut first[result.kind.section() as usize];
         *section = (*section).min(index);
@@ -4750,13 +6003,37 @@ fn group_by_section(results: &mut [ResultItem]) {
 #[cfg(test)]
 mod tests {
     use super::{
-        FileQuery, Instant, SLIDE_TIME, Slide, Wheel, bang_beats_window_prefix, duplicates_app, fit_rows,
-        group_by_section, mouse_moved, outside_updates, result_selection, same_result, side_launcher_rect,
+        Duration, FileQuery, Instant, Slide, Wheel, bang_beats_window_prefix, duplicates_app, fit_rows,
+        group_by_section, merge_plugin_rows, mouse_moved, outside_updates, plugin_early, plugin_text, result_selection,
+        same_result, side_launcher_rect,
     };
     use crate::dock::logic::Edge;
     use crate::render::layout;
     use crate::search::{Action, Kind, ResultItem};
     use windows::Win32::Foundation::RECT;
+
+    #[test]
+    fn no_two_features_share_a_timer() {
+        use super::*;
+        // They run on one window: the first to claim an id takes every tick.
+        let mut ids = [
+            CARET_TIMER,
+            SURFACE_TIMER,
+            PEEK_TIMER,
+            TASKBAR_TIMER,
+            update_notice::TIMER,
+            PREVIEW_TIMER,
+            FOCUS_TIMER,
+            PLUGIN_QUERY_TIMER,
+            PLUGIN_OPEN_TIMER,
+            crate::whats_new_seen::TIMER,
+        ];
+        ids.sort_unstable();
+        assert!(ids.windows(2).all(|pair| pair[0] != pair[1]), "{ids:?}");
+        for id in ids {
+            assert!(!Dock::owns_message(WM_TIMER, WPARAM(id)), "{id}");
+        }
+    }
 
     #[test]
     fn a_bang_beats_the_window_prefix() {
@@ -4830,16 +6107,17 @@ mod tests {
         let dock = RECT::default();
         let short = RECT { top: -80, ..dock };
         let tall = RECT { top: -300, ..dock };
-        let mut morph = super::Morph::new(dock, short, true, 0.25);
-        morph.progress = 0.5;
+        let mut morph = super::Morph::new(dock, short, true, 0.25, Default::default());
+        morph.opacity = 0.625;
         let start = morph.start;
         morph.retarget(Some(short), tall);
+        // The fade goes on as it was, and the size from where it had got to.
         assert_eq!(morph.start, start);
-        assert_eq!(morph.from, dock);
-        assert_eq!(morph.to, tall);
+        assert_eq!(morph.path.from, short);
+        assert!(morph.left >= start);
+        assert_eq!(morph.path.to, tall);
         assert_eq!(morph.opacity(), 0.625);
-        morph.progress = crate::morph::clock(crate::morph::OPEN_MS, true).fade;
-        assert_eq!(morph.opacity(), 1.0);
+        assert_eq!(morph.opacity_at(crate::morph::duration(true)), 1.0);
     }
 
     #[test]
@@ -4851,17 +6129,17 @@ mod tests {
             bottom: 800,
         };
         let tall = RECT { top: 300, ..short };
-        let mut morph = super::Morph::new(short, tall, true, 1.0);
+        let mut morph = super::Morph::new(short, tall, true, 1.0, Default::default());
         for target in [short, tall] {
-            let frame = crate::morph::bounds(morph.from, morph.to, 0.9);
+            let frame = morph.path.at(60.0, true);
             morph.retarget(Some(frame), target);
-            assert_eq!(crate::morph::bounds(morph.from, morph.to, 0.0), frame);
-            assert_eq!(crate::morph::bounds(morph.from, morph.to, 0.5).bottom, 800);
-            assert_eq!(morph.to, target);
+            assert_eq!(morph.path.at(0.0, true), frame);
+            assert_eq!(morph.path.at(20.0, true).bottom, 800);
+            assert_eq!(morph.path.to, target);
             assert_eq!(morph.opacity(), 1.0);
-            let start = morph.start;
+            let left = morph.left;
             morph.retarget(Some(frame), target);
-            assert_eq!(morph.start, start);
+            assert_eq!(morph.left, left);
         }
     }
 
@@ -4869,11 +6147,14 @@ mod tests {
     fn slide_eases_and_retargets_from_its_current_position() {
         let start = Instant::now();
         let slide = Slide::retarget(None, 20, 100, start);
-        let halfway = start + SLIDE_TIME / 2;
-        assert_eq!(slide.position(halfway), 90.0);
+        assert_eq!(slide.position(start), 20.0);
+        assert_eq!(slide.position(start + crate::motion::QUICK), 100.0);
+        let halfway = start + crate::motion::QUICK / 2;
+        let shown = slide.position(halfway);
+        assert!(shown > 20.0 && shown < 100.0);
         let next = Slide::retarget(Some(slide), 100, 40, halfway);
-        assert_eq!(next.position(halfway), 90.0);
-        assert_eq!(next.position(halfway + SLIDE_TIME * 2), 40.0);
+        assert_eq!(next.position(halfway), shown);
+        assert_eq!(next.position(halfway + crate::motion::QUICK), 40.0);
     }
 
     #[test]
@@ -5024,5 +6305,48 @@ mod tests {
     fn fit_rows_always_keeps_one_row() {
         assert_eq!(fit_rows(0.0), 1);
         assert!(fit_rows(1000.0) > fit_rows(500.0));
+    }
+
+    fn row(kind: Kind, title: &str) -> ResultItem {
+        ResultItem::new(kind, title, "", Action::None)
+    }
+
+    #[test]
+    fn plugin_rows_join_early_and_stay_late() {
+        let app = row(Kind::App, "Notepad");
+        let web = row(Kind::Web, "Search");
+        let early = row(Kind::Plugin, "Early");
+        let late = row(Kind::Plugin, "Late");
+        let mut results = vec![app, web];
+        merge_plugin_rows(&mut results, vec![early], vec![late]);
+        let titles: Vec<_> = results.iter().map(|result| result.title.as_str()).collect();
+        assert_eq!(titles, ["Notepad", "Early", "Search", "Late"]);
+    }
+
+    #[test]
+    fn plugin_rows_past_the_deadline_are_late() {
+        let started = Instant::now();
+        assert!(plugin_early(started, started + Duration::from_millis(100)));
+        assert!(!plugin_early(started, started + Duration::from_millis(101)));
+    }
+
+    #[test]
+    fn late_plugin_results_keep_the_selected_row() {
+        let first = row(Kind::App, "Notepad");
+        let selected = row(Kind::Web, "Search");
+        let mut results = vec![first, selected.clone()];
+        let anchor = results.get(1).cloned();
+        merge_plugin_rows(&mut results, Vec::new(), vec![row(Kind::Plugin, "Late")]);
+        assert_eq!(result_selection(&results, anchor.as_ref(), 1), 1);
+        assert_eq!(results[1].title, selected.title);
+    }
+
+    #[test]
+    fn normal_plugin_queries_stay_bounded() {
+        let long = "\u{e9}".repeat(200);
+        let text = plugin_text(&long).unwrap();
+        assert!(text.as_str().len() <= 256);
+        assert!(text.as_str().chars().all(|c| c == '\u{e9}'));
+        assert!(plugin_text("").is_none());
     }
 }

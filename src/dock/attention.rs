@@ -65,18 +65,17 @@ impl State {
     }
 
     pub(super) fn attention_cleared(&mut self) {
-        self.attention_pulse = self.animations_enabled
-            && self.can_paint_dock()
-            && self.attention.animating(Instant::now(), crate::util::perf::slowdown());
+        self.attention_pulse =
+            self.animations_enabled && self.can_paint_dock() && self.attention.animating(Instant::now());
         self.invalidate_attention();
     }
 
-    pub(super) fn step_attention(&mut self) {
+    pub(super) fn step_attention(&mut self, now: Instant) {
         if !self.animations_enabled || !self.can_paint_dock() {
             self.attention_pulse = false;
             return;
         }
-        self.attention_pulse = self.attention.animating(Instant::now(), crate::util::perf::slowdown());
+        self.attention_pulse = self.attention.animating(now);
         unsafe {
             let _ = InvalidateRect(Some(self.hwnd), None, false);
         }
@@ -111,7 +110,7 @@ impl State {
         if !known {
             self.refresh();
         } else if self.attention_scroll_ready() {
-            if self.items.len() > self.capacity {
+            if self.button_count() > self.capacity {
                 self.place();
             } else {
                 self.scroll_to_attention = false;

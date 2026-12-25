@@ -117,6 +117,20 @@ pub struct Config {
     pub dock_search_button: bool,
     pub dock_icon_size: usize,
     pub dock_order: Vec<String>,
+    #[serde(default)]
+    pub plugins: std::collections::BTreeMap<String, bool>,
+    #[serde(
+        default,
+        rename = "plugin-settings",
+        deserialize_with = "crate::plugins::settings::read_config"
+    )]
+    pub plugin_settings: crate::plugins::settings::ConfigValues,
+    #[serde(
+        default,
+        rename = "plugin-shortcuts",
+        deserialize_with = "crate::plugins::shortcuts::read_config"
+    )]
+    pub plugin_shortcuts: crate::plugins::shortcuts::ConfigValues,
     pub dock_status_group: Vec<String>,
     pub dock_status_icons: Vec<String>,
     /// `#RRGGBB` or `#RRGGBBAA`, or empty for the theme's colors.
@@ -199,6 +213,7 @@ impl Config {
         Self {
             dock_dodge_windows: false,
             transparency: 70,
+            dock_order: Self::parse("").expect("valid default config").dock_order,
             ..Self::default()
         }
     }
@@ -336,7 +351,7 @@ impl Config {
                 let mut doc: toml_edit::DocumentMut =
                     text.parse().map_err(|error: toml_edit::TomlError| error.to_string())?;
                 if doc.get("window_list").and_then(toml_edit::Item::as_str) == Some("multiple") {
-                    write::replace(&mut doc, "window_list", "thumbnails".into());
+                    write::replace(doc.as_table_mut(), "window_list", "thumbnails".into());
                     write::save(path, &doc)?;
                 }
             }
@@ -361,7 +376,7 @@ impl Config {
         let mut doc: toml_edit::DocumentMut = text.parse().map_err(|error: toml_edit::TomlError| error.to_string())?;
         let order = crate::dock::logic::section_order(names.iter().copied());
         let array: toml_edit::Array = order.iter().map(|section| section.name()).collect();
-        write::replace(&mut doc, "dock_order", array.into());
+        write::replace(doc.as_table_mut(), "dock_order", array.into());
         write::save(path, &doc)
     }
 }
@@ -550,6 +565,7 @@ mod tests {
         assert_eq!(config, Config::default());
         assert!(config.dock && config.dock_autohide && config.dock_dodge_windows);
         assert_eq!(config.transparency, 75);
+        assert_eq!(config.dock_order[..2], ["clock", "launcher"]);
         assert!(config.check_for_updates);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), DEFAULT_CONFIG);
     }
@@ -578,6 +594,7 @@ mod tests {
             let (config, warning) = Config::read_at(&path).unwrap();
             assert!(warning.is_none());
             assert!(config.dock_autohide);
+            assert_eq!(config.dock_order.last().unwrap(), "clock");
             assert_eq!(
                 (config.dock_dodge_windows, config.transparency, config.check_for_updates),
                 (dodge, transparency, updates)

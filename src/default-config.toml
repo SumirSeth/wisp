@@ -105,7 +105,7 @@ window_list = "thumbnails"
 dock_icon_size = 32
 
 # Sections from left to right. Drag a section in the dock to change this order.
-dock_order = ["launcher", "apps", "tray", "status", "sound", "battery", "wifi", "bluetooth", "clock"]
+dock_order = ["clock", "launcher", "apps", "tray", "status", "sound", "battery", "wifi", "bluetooth"]
 
 # Status items in the group or in their own draggable slots; omitted items are hidden.
 dock_status_group = ["sound", "battery", "wifi", "bluetooth"]

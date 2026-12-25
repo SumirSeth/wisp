@@ -1,0 +1,125 @@
+name: Plugin protocol
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  model-and-properties:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo +stable test -p wisp-plugin-api --locked
+
+  kani:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        proof:
+          - header_accepts_only_the_declared_range
+          - initialized_round_trip
+          - activate_round_trip
+          - activated_round_trip
+          - scroll_round_trip
+          - attention_round_trip
+          - shortcut_round_trip
+          - setting_toggle_round_trip
+          - setting_number_round_trip
+          - setting_text_round_trip
+          - setting_color_round_trip
+          - setting_path_round_trip
+          - setting_secret_round_trip
+          - environment_round_trip
+          - register_icon_round_trip
+          - view_header_round_trip
+          - hover_row_round_trip
+          - hover_icon_encode
+          - hover_icon_decode
+          - hover_progress_round_trip
+          - hover_line_round_trip
+          - hover_timeline_round_trip
+          - graph_round_trip
+          - hover_graph_round_trip
+          - card_graph_round_trip
+          - card_layout_encode
+          - card_layout_decode
+          - card_swipe_encode
+          - card_swipe_decode
+          - button_graph_round_trip
+          - badge_round_trip
+          - section_revisions_are_independent
+          - companion_rejects_duplicate_and_expired_requests
+          - checked_text_validates_every_two_byte_input
+          - shortcut_replies_match_only_shortcuts
+          - lifecycle_replied_once
+          - lifecycle_canceled_once
+          - lifecycle_timed_out_once
+          - lifecycle_rejects_a_stale_generation
+          - clock_face_round_trip
+          - clock_input_round_trip
+          - tile_state_round_trip
+          - notify_fields_round_trip
+          - unknown_route_requires_a_valid_frame
+          - notification_activate_round_trip
+          - notification_activated_round_trip
+          - launcher_query_encode
+          - launcher_query_decode
+          - launcher_empty_query_round_trip
+          - launcher_item_encode
+          - launcher_item_decode
+          - launcher_item_action_encode
+          - item_action_decode
+          - action_icon_decode
+          - launcher_item_fill_decode
+          - launcher_item_subtitle_encode
+          - launcher_item_subtitle_decode
+          - launcher_results_round_trip
+          - launcher_open_result_round_trip
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.kani
+            ~/.cargo/bin/kani
+            ~/.cargo/bin/cargo-kani
+          key: kani-0.68.0-${{ runner.os }}
+      - run: command -v cargo-kani || cargo install --locked kani-verifier --version 0.68.0
+      - run: cargo kani setup
+      # A proof that runs out of memory or time fails here instead of stalling the runner.
+      - name: Prove
+        timeout-minutes: 8
+        run: |
+          ulimit -v 12000000
+          /usr/bin/time -v timeout 420 cargo kani -p wisp-plugin-api --output-format=terse --harness ${{ matrix.proof }}
+
+  fuzz:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install nightly --profile minimal
+      - run: cargo +stable install cargo-fuzz --locked
+      - run: cargo +nightly fuzz run decode -- -max_total_time=60 -max_len=26000
+        working-directory: crates/wisp-plugin-api
+
+  windows-supervisor:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --locked --example plugin_test_companion
+      - shell: pwsh
+        run: |
+          $env:APPDATA = Join-Path $env:RUNNER_TEMP 'wisp-plugin-test/appdata'
+          $env:LOCALAPPDATA = Join-Path $env:RUNNER_TEMP 'wisp-plugin-test/localappdata'
+          [IO.Directory]::CreateDirectory($env:APPDATA) | Out-Null
+          [IO.Directory]::CreateDirectory($env:LOCALAPPDATA) | Out-Null
+          $env:WISP_PLUGIN_TEST_FIXTURE = (Resolve-Path 'target/debug/examples/plugin_test_companion.exe').Path
+          cargo test --locked --bin wisp windows_tests::windows_ -- --ignored --nocapture --test-threads=1 --skip media
