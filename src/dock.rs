@@ -1571,6 +1571,11 @@ impl Dock {
         true
     }
 
+    /// Whether the dock is in the middle of a change and cannot draw now.
+    pub fn busy(&self) -> bool {
+        self.state.try_borrow_mut().is_err()
+    }
+
     pub fn draw_on(&mut self, rt: &windows::Win32::Graphics::Direct2D::ID2D1HwndRenderTarget) -> Result<()> {
         // A render target belongs to this frame: skip it while busy and invalidate for a later paint.
         let result = if let Ok(mut s) = self.state.try_borrow_mut() {

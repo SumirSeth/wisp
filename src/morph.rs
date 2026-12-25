@@ -66,6 +66,13 @@ pub fn fades(expanded: f32) -> (f32, f32) {
     (soft(1.0 - expanded / 0.54), soft((expanded - 0.36) / 0.64))
 }
 
+/// Whether a frame has to wait: the dock still shows through at
+/// `dock_opacity` but is busy and cannot draw its row. A frame drawn
+/// without the row blinks it off for one refresh.
+pub fn waits_for_dock(dock_opacity: f32, dock_busy: bool) -> bool {
+    dock_busy && dock_opacity > 0.0
+}
+
 /// The size of the dock's row in glass `glass` long, for a dock `rest` long.
 /// The row is part of the glass: it spreads out and gathers in with it, and
 /// comes to rest when it does.
@@ -177,6 +184,15 @@ pub fn content_offset_on(edge: Edge, width: f32, height: f32, content_width: f32
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_frame_waits_while_a_dock_that_shows_is_busy() {
+        assert!(waits_for_dock(0.4, true));
+        assert!(waits_for_dock(1.0, true));
+        // Nothing of the dock shows: the frame needs nothing from it.
+        assert!(!waits_for_dock(0.0, true));
+        assert!(!waits_for_dock(0.4, false));
+    }
     #[test]
     fn endpoints_and_reversal() {
         for scale in [1.0, 1.25] {

@@ -4129,6 +4129,11 @@ impl Launcher {
         let _span = util::perf::Span::new("paint");
         let expanded = self.morph_opacity();
         let (dock_opacity, opacity) = crate::morph::fades(expanded);
+        if crate::morph::waits_for_dock(dock_opacity, self.dock.as_ref().is_some_and(Dock::busy)) {
+            // The last frame stays up until the dock can draw its row again.
+            self.invalidate();
+            return;
+        }
         let dock_light = if self.morph.is_some() { 1.0 - expanded } else { 0.0 };
         // The open launcher may have fitted its glass to what it covers, so
         // it eases into the dock's glass on the way back.
