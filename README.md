@@ -80,7 +80,7 @@ Wisp is opinionated: the dock and the launcher are one window, the keyboard come
   <img src="assets/plugins-light.webp" width="49%" alt="Plugins to add in Settings, in the light theme">
 </p>
 
-Add them from **Settings → Plugins**. Each one is off until you add it. Their programs run outside Wisp, so one that crashes doesn't take the dock with it.
+Plugins live in their own repository, [**wisp-plugins**](https://github.com/SumirSeth/wisp-plugins). Add them from **Settings → Plugins**. Each one is off until you add it. Their programs run outside Wisp, so one that crashes doesn't take the dock with it.
 
 | Plugin | What it adds |
 | --- | --- |
