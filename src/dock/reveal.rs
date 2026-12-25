@@ -340,10 +340,21 @@ impl State {
 fn set_alpha(hwnd: HWND, amount: f32) {
     unsafe {
         let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        if style & WS_EX_LAYERED.0 as isize == 0 {
+        let plain = style & WS_EX_LAYERED.0 as isize == 0;
+        if plain {
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style | WS_EX_LAYERED.0 as isize);
         }
         let alpha = (255.0 * amount.clamp(0.0, 1.0)).round() as u8;
+        crate::flicker_log::note(
+            crate::flicker_log::Event::PopupAlpha,
+            [
+                crate::flicker_log::handle(hwnd),
+                i32::from(alpha),
+                i32::from(plain),
+                0,
+                0,
+            ],
+        );
         let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA);
     }
 }
@@ -355,6 +366,10 @@ fn clear_alpha(hwnd: HWND) {
         if style & WS_EX_LAYERED.0 as isize != 0 {
             let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style & !(WS_EX_LAYERED.0 as isize));
+            crate::flicker_log::note(
+                crate::flicker_log::Event::PopupPlain,
+                [crate::flicker_log::handle(hwnd), 0, 0, 0, 0],
+            );
         }
     }
 }

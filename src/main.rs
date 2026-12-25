@@ -18,6 +18,7 @@ mod drag;
 mod draw_guard;
 mod editor;
 mod files;
+mod flicker_log;
 mod frame;
 mod history;
 mod hotkey;

@@ -1581,6 +1581,7 @@ impl Dock {
         let result = if let Ok(mut s) = self.state.try_borrow_mut() {
             s.paint(Some(rt))
         } else {
+            crate::flicker_log::note(crate::flicker_log::Event::RowSkipped, [0; 5]);
             unsafe {
                 let _ = InvalidateRect(Some(self.hwnd), None, false);
             }
@@ -1716,6 +1717,10 @@ impl Dock {
     pub fn frame(&mut self) {
         self.update(Some("frame"), move |s| {
             let now = crate::frame::shown_at();
+            if crate::flicker_log::ON && now < s.motion_sample {
+                let back = (s.motion_sample - now).as_micros() as i32;
+                crate::flicker_log::note(crate::flicker_log::Event::ClockBack, [back, 0, 0, 0, 0]);
+            }
             s.motion_sample = now;
             if s.slide.is_some() {
                 s.step_slide();
@@ -1743,6 +1748,7 @@ impl Dock {
 
     /// Pauses placement without hiding the shared surface.
     pub fn suspend(&mut self) -> RECT {
+        crate::flicker_log::note(crate::flicker_log::Event::Suspend, [0; 5]);
         self.update(Some("suspend"), move |s| {
             s.retract();
             s.finish_glide();
@@ -1780,6 +1786,7 @@ impl Dock {
     }
 
     pub fn resume(&mut self) {
+        crate::flicker_log::note(crate::flicker_log::Event::Resume, [0; 5]);
         self.update(Some("resume"), move |s| {
             s.suspended = false;
             s.surface_rect = None;
@@ -2645,6 +2652,7 @@ impl State {
 
     fn paint(&mut self, rt: Option<&windows::Win32::Graphics::Direct2D::ID2D1HwndRenderTarget>) -> Result<()> {
         let _span = crate::util::perf::Span::new("dock_paint");
+        let (log_started, gliding) = (crate::flicker_log::ticks(), self.glide.is_some());
         let hwnd = self.hwnd;
         let now = self.motion_sample;
         let metrics = self.row_metrics();
@@ -2742,10 +2750,28 @@ impl State {
             left_row: *left_row,
             card_fades,
         };
-        match rt {
+        let on_launcher = rt.is_some();
+        let result = match rt {
             Some(rt) => renderer.draw_on(rt, frame),
             None => renderer.draw(hwnd, frame),
+        };
+        if crate::flicker_log::ON {
+            let mut client = RECT::default();
+            unsafe {
+                let _ = GetClientRect(hwnd, &mut client);
+            }
+            crate::flicker_log::note(
+                crate::flicker_log::Event::DockPaint,
+                [
+                    crate::flicker_log::micros_since(log_started),
+                    client.right,
+                    client.bottom,
+                    i32::from(on_launcher),
+                    i32::from(gliding),
+                ],
+            );
         }
+        result
     }
 
     fn apply_material(&mut self, dark: bool, backdrop: Backdrop, tint: Option<Tint>) {
@@ -3956,6 +3982,10 @@ impl State {
     }
 
     fn pause_glass(&mut self) {
+        crate::flicker_log::note(
+            crate::flicker_log::Event::GlassPause,
+            [i32::from(self.glass_fade.is_some()), 0, 0, 0, 0],
+        );
         self.stop_glass_reads();
         self.behind_reader.cancel();
         if self.glass_fade.is_some() {
@@ -3967,6 +3997,7 @@ impl State {
         if !std::mem::take(&mut self.glass_paused) {
             return;
         }
+        crate::flicker_log::note(crate::flicker_log::Event::GlassResume, [0; 5]);
         if let Some(fade) = self.glass_fade.take() {
             let (palette, leak) = *fade.to();
             if self.animations_enabled {
@@ -4394,6 +4425,10 @@ impl State {
             let flags = SWP_NOACTIVATE | SWP_NOZORDER | if resized { SWP_NOCOPYBITS } else { SWP_NOSIZE };
             if resized || old.left != slide_x || old.top != slide_y {
                 let _ = SetWindowPos(self.hwnd, None, slide_x, slide_y, window_width, window_height, flags);
+                crate::flicker_log::note(
+                    crate::flicker_log::Event::Place,
+                    [slide_x, slide_y, window_width, window_height, i32::from(resized)],
+                );
             }
             if resized {
                 self.paint_now();
@@ -5961,6 +5996,10 @@ unsafe extern "system" fn window_event(
             .forget_destroyed(hwnd.0 as isize, event, object, child)
     });
     let sample = if event == EVENT_SYSTEM_FOREGROUND {
+        crate::flicker_log::note(
+            crate::flicker_log::Event::Foreground,
+            [crate::flicker_log::handle(hwnd), 0, 0, 0, 0],
+        );
         remember_foreground(hwnd);
         track_foreground();
         let mut pid = 0;
@@ -6325,6 +6364,9 @@ fn remember_foreground(hwnd: HWND) {
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let _trace_timer = (msg == WM_TIMER).then(|| crate::util::perf::Span::new("dock_wm_timer"));
     unsafe {
+        if msg == WM_WINDOWPOSCHANGED {
+            crate::flicker_log::moved(None, lp);
+        }
         let Some(filtered) = crate::theme::filter_broadcast(msg, wp, lp) else {
             return DefWindowProcW(hwnd, msg, wp, lp);
         };
@@ -6850,6 +6892,10 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
 /// The flyout and the tooltip, which share the dock's state.
 unsafe extern "system" fn popup_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
+        if crate::flicker_log::ON && msg == WM_WINDOWPOSCHANGED {
+            let which = GetWindowLongPtrW(hwnd, WINDOW_LONG_PTR_INDEX(0)) as i32;
+            crate::flicker_log::moved(Some(which), lp);
+        }
         if msg == WM_WINDOWPOSCHANGED && (*(lp.0 as *const WINDOWPOS)).flags.contains(SWP_HIDEWINDOW) {
             schedule_strip();
         }

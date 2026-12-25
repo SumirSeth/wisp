@@ -612,6 +612,10 @@ impl Renderer {
         let result = draw(&rt, &self.dwrite);
         let end = unsafe { rt.EndDraw(None, None) };
         if end.as_ref().is_err_and(|e| e.code() == D2DERR_RECREATE_TARGET) {
+            crate::flicker_log::note(
+                crate::flicker_log::Event::TargetLost,
+                [crate::flicker_log::LAUNCHER, 0, 0, 0, 0],
+            );
             self.target = None;
         }
         result.and(end)
@@ -764,6 +768,10 @@ impl Renderer {
         if let Err(e) = &result
             && e.code() == D2DERR_RECREATE_TARGET
         {
+            crate::flicker_log::note(
+                crate::flicker_log::Event::TargetLost,
+                [crate::flicker_log::LAUNCHER, 0, 0, 0, 0],
+            );
             self.target = None;
             return Ok(());
         }
@@ -804,6 +812,10 @@ impl Renderer {
                 presentOptions: D2D1_PRESENT_OPTIONS_IMMEDIATELY,
             };
             crate::util::perf::event("launcher_target_create");
+            crate::flicker_log::note(
+                crate::flicker_log::Event::TargetMade,
+                [crate::flicker_log::LAUNCHER, rc.right, rc.bottom, 0, 0],
+            );
             let rt = self.d2d.CreateHwndRenderTarget(&props, &hwnd_props)?;
             rt.SetDpi(self.dpi, self.dpi);
             // Use grayscale text antialiasing because ClearType needs an opaque background.

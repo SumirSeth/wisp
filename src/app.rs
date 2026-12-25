@@ -2259,6 +2259,16 @@ impl Launcher {
 
     fn begin_morph(&mut self, from: RECT, to: RECT, opening: bool, from_opacity: f32) {
         util::perf::event("morph_begin");
+        crate::flicker_log::note(
+            crate::flicker_log::Event::Morph,
+            [
+                i32::from(opening),
+                from.right - from.left,
+                from.bottom - from.top,
+                to.right - to.left,
+                to.bottom - to.top,
+            ],
+        );
         // The live blur stays on while the window grows or shrinks: plain
         // composition blur keeps up with the resize, so the surface looks the
         // same in motion as at rest.
@@ -2280,6 +2290,10 @@ impl Launcher {
         let Some(morph) = self.morph.take() else {
             return;
         };
+        crate::flicker_log::note(
+            crate::flicker_log::Event::MorphEnd,
+            [i32::from(morph.opening), 0, 0, 0, 0],
+        );
         self.apply_theme();
         if morph.opening {
             if let Some(rect) = self.outline
@@ -4127,10 +4141,15 @@ impl Launcher {
 
     fn paint(&mut self) {
         let _span = util::perf::Span::new("paint");
+        let log_started = crate::flicker_log::ticks();
         let expanded = self.morph_opacity();
         let (dock_opacity, opacity) = crate::morph::fades(expanded);
         if crate::morph::waits_for_dock(dock_opacity, self.dock.as_ref().is_some_and(Dock::busy)) {
             // The last frame stays up until the dock can draw its row again.
+            crate::flicker_log::note(
+                crate::flicker_log::Event::FrameHeld,
+                [(dock_opacity * 1000.0) as i32, 0, 0, 0, 0],
+            );
             self.invalidate();
             return;
         }
@@ -4281,6 +4300,22 @@ impl Launcher {
                 self.invalidate();
             }
         }
+        if crate::flicker_log::ON {
+            let mut client = RECT::default();
+            unsafe {
+                let _ = GetClientRect(self.hwnd, &mut client);
+            }
+            crate::flicker_log::note(
+                crate::flicker_log::Event::LauncherPaint,
+                [
+                    crate::flicker_log::micros_since(log_started),
+                    client.right,
+                    client.bottom,
+                    (dock_opacity * 1000.0) as i32,
+                    (opacity * 1000.0) as i32,
+                ],
+            );
+        }
     }
 
     fn on_tray_command(&mut self, cmd: u32) {
@@ -4303,6 +4338,15 @@ impl Launcher {
                     let _ = launch::notepad(&path);
                 }
             }
+            tray::CMD_FLICKER_LOG => match crate::flicker_log::save(&util::data_dir()) {
+                Ok(_) => tray::notify(
+                    self.hwnd,
+                    "Flicker log saved",
+                    &format!("{} is next to the config file.", crate::flicker_log::FILE),
+                    false,
+                ),
+                Err(error) => tray::notify(self.hwnd, "Could not save the flicker log", &error.to_string(), true),
+            },
             tray::CMD_AUTOSTART => {
                 if let Err(e) = system::set_autostart(!system::autostart_enabled()) {
                     tray::notify(self.hwnd, "Could not change Start with Windows", &e.message(), true);
@@ -5187,6 +5231,10 @@ fn replay_pending_messages() {
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if msg == WM_WINDOWPOSCHANGED {
+        // The message's own lparam.
+        unsafe { crate::flicker_log::moved(None, lparam) };
+    }
     if msg == WM_DROPFILES {
         let handled = with_launcher(|l| {
             if let Some(dock) = l.dock.as_ref().filter(|dock| dock.shared()) {
@@ -5476,6 +5524,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             with_launcher(|l| l.updates.start(hwnd, false));
         }
         WM_APP_FRAME => {
+            crate::flicker_log::frame();
             PACER.with(|pacer| {
                 if let Some(pacer) = pacer.borrow().as_ref() {
                     pacer.pending.store(false, Ordering::Release);

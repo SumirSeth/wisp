@@ -36,6 +36,8 @@ mod draw_guard;
 mod editor;
 #[path = "../src/files.rs"]
 mod files;
+#[path = "../src/flicker_log.rs"]
+mod flicker_log;
 #[path = "../src/frame.rs"]
 mod frame;
 #[path = "../src/history.rs"]

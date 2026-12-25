@@ -329,11 +329,16 @@ impl State {
         let resting = self.glide.is_none();
         // A section still closing from the change before this one keeps its row.
         self.left_row = Some(self.left_row.map_or(row, |older| row.keeping(older)));
+        let ends = [from.along, layout.along].map(|along| (along * self.scale()).round() as i32);
         self.glide = Glide::new(&from, layout, now);
         if self.glide.is_none() {
             self.drop_glide();
             return;
         }
+        crate::flicker_log::note(
+            crate::flicker_log::Event::Glide,
+            [ends[0], ends[1], i32::from(!resting), 0, 0],
+        );
         self.show_glide(now);
         if resting {
             self.pause_glass();
@@ -415,6 +420,11 @@ impl State {
             self.layout_flyout();
         }
         if ended {
+            let rect = self.shown_rect();
+            crate::flicker_log::note(
+                crate::flicker_log::Event::GlideEnd,
+                [rect.right - rect.left, rect.bottom - rect.top, 0, 0, 0],
+            );
             // Popups, other apps and the glass follow where it came to rest.
             if unsafe { IsWindowVisible(self.tip) }.as_bool() {
                 self.show_tip();

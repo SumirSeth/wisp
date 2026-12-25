@@ -1441,6 +1441,10 @@ impl Renderer {
             };
             if self.target.is_none() {
                 crate::util::perf::event("dock_target_create");
+                crate::flicker_log::note(
+                    crate::flicker_log::Event::TargetMade,
+                    [crate::flicker_log::DOCK, size.width as i32, size.height as i32, 0, 0],
+                );
                 let rt = self.shared.factory.CreateHwndRenderTarget(
                     &D2D1_RENDER_TARGET_PROPERTIES {
                         r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
@@ -1490,6 +1494,10 @@ impl Renderer {
             });
             let result = drawn.and(ended);
             if result.as_ref().is_err_and(|e| e.code() == D2DERR_RECREATE_TARGET) {
+                crate::flicker_log::note(
+                    crate::flicker_log::Event::TargetLost,
+                    [crate::flicker_log::DOCK, 0, 0, 0, 0],
+                );
                 self.target = None;
                 return Ok(());
             }

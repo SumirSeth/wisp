@@ -35,6 +35,16 @@ impl State {
         }
         self.pause_glass();
         crate::util::perf::event("slide_begin");
+        crate::flicker_log::note(
+            crate::flicker_log::Event::Slide,
+            [
+                (self.slide_value() * 1000.0) as i32,
+                (to * 1000.0) as i32,
+                i32::from(self.animations_enabled),
+                0,
+                0,
+            ],
+        );
         if !self.animations_enabled {
             self.slide = None;
             self.slide_from = to;
@@ -117,6 +127,10 @@ impl State {
         self.move_to_slide(self.slide_value_at(progress));
         if progress.is_some_and(|t| t >= 1.0) {
             self.slide = None;
+            crate::flicker_log::note(
+                crate::flicker_log::Event::SlideEnd,
+                [(self.slide_to * 1000.0) as i32, i32::from(self.revealed), 0, 0, 0],
+            );
             if !self.revealed {
                 self.fullscreen_reveal = None;
                 unsafe {

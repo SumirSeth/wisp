@@ -1679,8 +1679,19 @@ pub fn refresh_blur(hwnd: windows::Win32::Foundation::HWND, backdrop: crate::con
         };
         // With the flag the surface is dark, whatever the tint: both calls
         // have to reach Windows for the same frame.
+        let started = crate::flicker_log::ticks();
         crate::frame::past_refresh();
         set_accent(hwnd, Accent::Blur, &clear, &[2, 0]);
+        crate::flicker_log::note(
+            crate::flicker_log::Event::Blur,
+            [
+                crate::flicker_log::handle(hwnd),
+                crate::flicker_log::micros_since(started),
+                0,
+                0,
+                0,
+            ],
+        );
     }
 }
 
@@ -1816,6 +1827,16 @@ pub fn apply_backdrop(
         if !backdrop_call_succeeded(accent, system, composition) {
             palette = Palette::with_tint(dark, false, tint);
         }
+        crate::flicker_log::note(
+            crate::flicker_log::Event::Backdrop,
+            [
+                crate::flicker_log::handle(hwnd),
+                i32::from(persistent),
+                i32::from(translucent),
+                i32::from(accent),
+                material.0,
+            ],
+        );
     }
     palette
 }

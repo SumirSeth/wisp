@@ -35,6 +35,12 @@ fn clock() -> Option<(i64, i64, i64, i64)> {
     Some((ticks, info.qpcVBlank as i64, info.qpcRefreshPeriod as i64, frequency))
 }
 
+/// The time from one refresh to the next, in performance counter ticks.
+#[cfg(feature = "nightly")]
+pub fn refresh_ticks() -> Option<i64> {
+    clock().map(|(_, _, period, _)| period)
+}
+
 /// Waits for a refresh and a little past it. Windows takes up each window's
 /// look as a frame begins, within a millisecond of a refresh: of two calls
 /// either side of that, the screen shows the first without the second for a
