@@ -2346,11 +2346,7 @@ impl Launcher {
         }
         let painted = moved || faded;
         if painted {
-            self.paint();
-            // The frame is drawn: a WM_PAINT for the resize would draw it again.
-            unsafe {
-                let _ = ValidateRect(Some(self.hwnd), None);
-            }
+            self.paint_now();
         }
         if clock.done {
             self.finish_morph();
@@ -3733,10 +3729,7 @@ impl Launcher {
             }
             shape.stage = Stage::Landing;
         }
-        self.paint();
-        unsafe {
-            let _ = ValidateRect(Some(self.hwnd), None);
-        }
+        self.paint_now();
         if leaving && done {
             self.end_preview();
         } else if arrived && !animated {
@@ -3764,10 +3757,7 @@ impl Launcher {
             },
             false,
         );
-        self.paint();
-        unsafe {
-            let _ = ValidateRect(Some(self.hwnd), None);
-        }
+        self.paint_now();
     }
 
     /// Shrinks the frame back into the launcher. `ours` is whether Wisp
@@ -3821,10 +3811,7 @@ impl Launcher {
             }
             _ => shape.leave(from),
         }
-        self.paint();
-        unsafe {
-            let _ = ValidateRect(Some(self.hwnd), None);
-        }
+        self.paint_now();
         if animated {
             request_frames();
         } else {
@@ -4139,7 +4126,18 @@ impl Launcher {
         }
     }
 
-    fn paint(&mut self) {
+    /// Draws this frame now. Once it is drawn, a WM_PAINT for the resize
+    /// before it would only draw it again; a frame that is not stays due.
+    fn paint_now(&mut self) {
+        if self.paint() {
+            unsafe {
+                let _ = ValidateRect(Some(self.hwnd), None);
+            }
+        }
+    }
+
+    /// Returns whether the frame was drawn. If not, another is asked for.
+    fn paint(&mut self) -> bool {
         let _span = util::perf::Span::new("paint");
         let log_started = crate::flicker_log::ticks();
         let expanded = self.morph_opacity();
@@ -4151,7 +4149,7 @@ impl Launcher {
                 [(dock_opacity * 1000.0) as i32, 0, 0, 0, 0],
             );
             self.invalidate();
-            return;
+            return false;
         }
         let dock_light = if self.morph.is_some() { 1.0 - expanded } else { 0.0 };
         // The open launcher may have fitted its glass to what it covers, so
@@ -4254,7 +4252,7 @@ impl Launcher {
         };
         let outline = self.outline;
         // Only called while the dock still shows through.
-        if let Err(e) = self.renderer.draw(self.hwnd, &frame, |rt, part| {
+        let drawn = self.renderer.draw(self.hwnd, &frame, |rt, part| {
             if let Some(dock) = &mut self.dock {
                 if let DockPart::Light = part {
                     return dock.light_on(rt, dock_light);
@@ -4294,7 +4292,8 @@ impl Launcher {
             } else {
                 Ok(())
             }
-        }) {
+        });
+        if let Err(e) = &drawn {
             eprintln!("could not draw launcher: {e}");
             if crate::draw_guard::retry() {
                 self.invalidate();
@@ -4316,6 +4315,7 @@ impl Launcher {
                 ],
             );
         }
+        drawn.is_ok()
     }
 
     fn on_tray_command(&mut self, cmd: u32) {
