@@ -4,6 +4,8 @@ User-facing changes in each release. Each release on GitHub lists these notes an
 
 ## Unreleased
 
+## 1.0.0 - 2026-12-29
+
 ### New
 
 - Plugins add to the dock, the launcher and Now. **Settings → Plugins** lists them with pictures, installs them and keeps them up to date. All of them are off until you add them. (#226)
