@@ -1,0 +1,2149 @@
+{
+  "locale": "zh-CN",
+  "sourceLanguage": "en",
+  "description": "Simplified Chinese translation reference, grouped by original source file. Format placeholders are retained; strings are provided for integration into a future multilingual resource system, not loaded at runtime.",
+  "sources": {
+    "src/app.rs": [
+      {
+        "en": "Search apps and files, or try wifi, vol, time",
+        "zh-CN": "搜索应用和文件，或输入 wifi、vol、time"
+      },
+      {
+        "en": "Wisp config",
+        "zh-CN": "Wisp 配置"
+      },
+      {
+        "en": "Could not open Settings",
+        "zh-CN": "无法打开设置"
+      },
+      {
+        "en": "Could not register shortcut",
+        "zh-CN": "无法注册快捷键"
+      },
+      {
+        "en": "Dock lock shortcut is off",
+        "zh-CN": "程序坞锁定快捷键已关闭"
+      },
+      {
+        "en": "Could not enable Win key",
+        "zh-CN": "无法启用 Win 键"
+      },
+      {
+        "en": "Could not show the dock",
+        "zh-CN": "无法显示程序坞"
+      },
+      {
+        "en": "Could not change the taskbar",
+        "zh-CN": "无法更改任务栏"
+      },
+      {
+        "en": "Update Wisp to {version}",
+        "zh-CN": "将 Wisp 更新至 {version}"
+      },
+      {
+        "en": "Update",
+        "zh-CN": "更新"
+      },
+      {
+        "en": "What's new in Wisp {version}",
+        "zh-CN": "Wisp {version} 更新内容"
+      },
+      {
+        "en": "Open the release notes",
+        "zh-CN": "查看发行说明"
+      },
+      {
+        "en": "Open",
+        "zh-CN": "打开"
+      },
+      {
+        "en": "Press Enter again to {}",
+        "zh-CN": "再次按 Enter 确认：{}"
+      },
+      {
+        "en": "Type anything to cancel",
+        "zh-CN": "输入任意内容取消"
+      },
+      {
+        "en": "Could not save dock pins",
+        "zh-CN": "无法保存程序坞固定项"
+      },
+      {
+        "en": "Could not {} {}",
+        "zh-CN": "无法{} {}"
+      },
+      {
+        "en": "The original window was closed or replaced.",
+        "zh-CN": "原窗口已关闭或已被替换。"
+      },
+      {
+        "en": "Could not change Start with Windows",
+        "zh-CN": "无法修改开机自启"
+      },
+      {
+        "en": "Wisp surfaces",
+        "zh-CN": "Wisp 面板"
+      },
+      {
+        "en": "confirm",
+        "zh-CN": "确认"
+      },
+      {
+        "en": "Could not open native Settings",
+        "zh-CN": "无法打开本机设置"
+      }
+    ],
+    "src/commands/mod.rs": [
+      {
+        "en": "Windows Settings",
+        "zh-CN": "Windows 设置"
+      },
+      {
+        "en": "Open",
+        "zh-CN": "打开"
+      },
+      {
+        "en": "Checking…",
+        "zh-CN": "检查中…"
+      },
+      {
+        "en": "This PC has no {name} adapter",
+        "zh-CN": "此电脑没有 {name} 适配器"
+      },
+      {
+        "en": "Turn {name} {}",
+        "zh-CN": "将 {name} {}"
+      },
+      {
+        "en": "on",
+        "zh-CN": "开启"
+      },
+      {
+        "en": "off",
+        "zh-CN": "关闭"
+      },
+      {
+        "en": "{name} is already {}",
+        "zh-CN": "{name} 已经{}"
+      },
+      {
+        "en": "{name} is off",
+        "zh-CN": "{name} 已关闭"
+      },
+      {
+        "en": "Turn on",
+        "zh-CN": "开启"
+      },
+      {
+        "en": "Turn off",
+        "zh-CN": "关闭"
+      },
+      {
+        "en": "On",
+        "zh-CN": "开启"
+      },
+      {
+        "en": "Off",
+        "zh-CN": "关闭"
+      },
+      {
+        "en": "Tab for {}",
+        "zh-CN": "Tab 查看{}"
+      },
+      {
+        "en": "{detail} · Tab for {}",
+        "zh-CN": "{detail} · Tab 查看{}"
+      },
+      {
+        "en": "Connected to {network}",
+        "zh-CN": "已连接至 {network}"
+      },
+      {
+        "en": "Not connected",
+        "zh-CN": "未连接"
+      },
+      {
+        "en": "Wi-Fi settings",
+        "zh-CN": "Wi-Fi 设置"
+      },
+      {
+        "en": "No devices connected",
+        "zh-CN": "无已连接设备"
+      },
+      {
+        "en": "Connected to {one}",
+        "zh-CN": "已连接至 {one}"
+      },
+      {
+        "en": "Connected to {first} and {} more",
+        "zh-CN": "已连接至 {first} 等 {} 台其他设备"
+      },
+      {
+        "en": "Bluetooth settings",
+        "zh-CN": "蓝牙设置"
+      },
+      {
+        "en": "Muted · {}",
+        "zh-CN": "已静音 · {}"
+      },
+      {
+        "en": "Now {}% · {}",
+        "zh-CN": "当前 {}% · {}"
+      },
+      {
+        "en": "Set volume to {percent}%",
+        "zh-CN": "将音量设为 {percent}%"
+      },
+      {
+        "en": "Set",
+        "zh-CN": "设置"
+      },
+      {
+        "en": "Mute",
+        "zh-CN": "静音"
+      },
+      {
+        "en": "Unmute",
+        "zh-CN": "取消静音"
+      },
+      {
+        "en": "Volume · Muted",
+        "zh-CN": "音量 · 已静音"
+      },
+      {
+        "en": "Volume · {}%",
+        "zh-CN": "音量 · {}%"
+      },
+      {
+        "en": "{} · Tab for output devices",
+        "zh-CN": "{} · Tab 查看输出设备"
+      },
+      {
+        "en": "Sound settings",
+        "zh-CN": "声音设置"
+      },
+      {
+        "en": "Nothing is playing",
+        "zh-CN": "未播放媒体"
+      },
+      {
+        "en": "Playing",
+        "zh-CN": "播放中"
+      },
+      {
+        "en": "Paused",
+        "zh-CN": "已暂停"
+      },
+      {
+        "en": "Pause",
+        "zh-CN": "暂停"
+      },
+      {
+        "en": "Play",
+        "zh-CN": "播放"
+      },
+      {
+        "en": "Next track",
+        "zh-CN": "下一曲"
+      },
+      {
+        "en": "Next",
+        "zh-CN": "下一曲"
+      },
+      {
+        "en": "Previous track",
+        "zh-CN": "上一曲"
+      },
+      {
+        "en": "Previous",
+        "zh-CN": "上一曲"
+      },
+      {
+        "en": "{} · Press Enter twice",
+        "zh-CN": "{} · 连按两次 Enter 确认"
+      },
+      {
+        "en": "{} Settings",
+        "zh-CN": "{} 设置"
+      },
+      {
+        "en": "Theme, shortcut, dock and more",
+        "zh-CN": "主题、快捷键、程序坞等"
+      },
+      {
+        "en": "Quit {}",
+        "zh-CN": "退出 {}"
+      },
+      {
+        "en": "Closes the launcher and restores the taskbar",
+        "zh-CN": "关闭启动器并恢复任务栏"
+      },
+      {
+        "en": "Quit",
+        "zh-CN": "退出"
+      },
+      {
+        "en": "Local time · Enter to copy",
+        "zh-CN": "本地时间 · Enter 复制"
+      },
+      {
+        "en": "Copy",
+        "zh-CN": "复制"
+      },
+      {
+        "en": "Today · Enter to copy",
+        "zh-CN": "今天 · Enter 复制"
+      },
+      {
+        "en": "Switch",
+        "zh-CN": "切换"
+      },
+      {
+        "en": "Looking for networks…",
+        "zh-CN": "正在查找网络…"
+      },
+      {
+        "en": "Looking for devices…",
+        "zh-CN": "正在查找设备…"
+      },
+      {
+        "en": "Looking for output devices…",
+        "zh-CN": "正在查找输出设备…"
+      },
+      {
+        "en": "Wi-Fi is off",
+        "zh-CN": "Wi-Fi 已关闭"
+      },
+      {
+        "en": "Turn it on to see networks",
+        "zh-CN": "开启后查看网络"
+      },
+      {
+        "en": "Cannot list networks",
+        "zh-CN": "无法列出网络"
+      },
+      {
+        "en": "Connected",
+        "zh-CN": "已连接"
+      },
+      {
+        "en": "Saved",
+        "zh-CN": "已保存"
+      },
+      {
+        "en": "New",
+        "zh-CN": "新网络"
+      },
+      {
+        "en": "secured",
+        "zh-CN": "已加密"
+      },
+      {
+        "en": "open",
+        "zh-CN": "开放"
+      },
+      {
+        "en": " · {signal}% signal",
+        "zh-CN": " · 信号 {signal}%"
+      },
+      {
+        "en": "Settings",
+        "zh-CN": "设置"
+      },
+      {
+        "en": "Connect",
+        "zh-CN": "连接"
+      },
+      {
+        "en": "Show networks nearby",
+        "zh-CN": "显示附近的网络"
+      },
+      {
+        "en": "Windows needs location access to list nearby Wi-Fi networks",
+        "zh-CN": "Windows 需要定位权限才能列出附近的 Wi-Fi 网络"
+      },
+      {
+        "en": "This PC has no Bluetooth adapter",
+        "zh-CN": "此电脑没有蓝牙适配器"
+      },
+      {
+        "en": "Bluetooth is off",
+        "zh-CN": "蓝牙已关闭"
+      },
+      {
+        "en": "Turn it on to see devices",
+        "zh-CN": "开启后查看设备"
+      },
+      {
+        "en": "No paired devices",
+        "zh-CN": "无已配对设备"
+      },
+      {
+        "en": "Connected · Enter for Bluetooth settings",
+        "zh-CN": "已连接 · Enter 打开蓝牙设置"
+      },
+      {
+        "en": "Paired · Enter for Bluetooth settings",
+        "zh-CN": "已配对 · Enter 打开蓝牙设置"
+      },
+      {
+        "en": "Cannot list output devices: {error}",
+        "zh-CN": "无法列出输出设备：{error}"
+      },
+      {
+        "en": "No output devices",
+        "zh-CN": "无输出设备"
+      },
+      {
+        "en": "In use",
+        "zh-CN": "使用中"
+      },
+      {
+        "en": "Output device",
+        "zh-CN": "输出设备"
+      },
+      {
+        "en": "Use",
+        "zh-CN": "使用"
+      },
+      {
+        "en": "Turn Night Light on",
+        "zh-CN": "开启夜间模式"
+      },
+      {
+        "en": "Turn Night Light off",
+        "zh-CN": "关闭夜间模式"
+      },
+      {
+        "en": "Night Light is on",
+        "zh-CN": "已开启夜间模式"
+      },
+      {
+        "en": "Night Light is off",
+        "zh-CN": "已关闭夜间模式"
+      },
+      {
+        "en": "Light mode is on",
+        "zh-CN": "已启用浅色模式"
+      },
+      {
+        "en": "Dark mode is on",
+        "zh-CN": "已启用深色模式"
+      },
+      {
+        "en": "Mixed app and system modes",
+        "zh-CN": "应用和系统使用不同模式"
+      },
+      {
+        "en": "Switch to light mode",
+        "zh-CN": "切换为浅色模式"
+      },
+      {
+        "en": "Switch to dark mode",
+        "zh-CN": "切换为深色模式"
+      },
+      {
+        "en": "Wi-Fi · On",
+        "zh-CN": "Wi-Fi · 开启"
+      },
+      {
+        "en": "Turn Wi-Fi off",
+        "zh-CN": "将 Wi-Fi 关闭"
+      },
+      {
+        "en": "Connected to Home · Tab for networks",
+        "zh-CN": "已连接至 Home · Tab 查看网络"
+      },
+      {
+        "en": "Bluetooth · Off",
+        "zh-CN": "Bluetooth · 关闭"
+      },
+      {
+        "en": "Volume · 43%",
+        "zh-CN": "音量 · 43%"
+      },
+      {
+        "en": "Set volume to 40%",
+        "zh-CN": "将音量设为 40%"
+      },
+      {
+        "en": "Set volume to 100%",
+        "zh-CN": "将音量设为 100%"
+      },
+      {
+        "en": "Set volume to 53%",
+        "zh-CN": "将音量设为 53%"
+      },
+      {
+        "en": "Set volume to 0%",
+        "zh-CN": "将音量设为 0%"
+      },
+      {
+        "en": "Restart",
+        "zh-CN": "重启"
+      },
+      {
+        "en": "Shut down",
+        "zh-CN": "关机"
+      },
+      {
+        "en": "Quit Wisp",
+        "zh-CN": "退出 Wisp"
+      },
+      {
+        "en": "Locks the PC",
+        "zh-CN": "锁定计算机"
+      },
+      {
+        "en": "Restarts the PC · Press Enter twice",
+        "zh-CN": "重新启动计算机 · 连按两次 Enter 确认"
+      },
+      {
+        "en": "Hibernate",
+        "zh-CN": "休眠"
+      },
+      {
+        "en": "Saves your session and turns off the PC",
+        "zh-CN": "保存会话并关闭计算机"
+      },
+      {
+        "en": "Sleep",
+        "zh-CN": "睡眠"
+      },
+      {
+        "en": "Connected · 80% signal",
+        "zh-CN": "已连接 · 信号 80%"
+      }
+    ],
+    "src/commands/open_windows.rs": [
+      {
+        "en": "The UAC prompt is no longer active.",
+        "zh-CN": "UAC 提示已关闭。"
+      },
+      {
+        "en": "The window was closed.",
+        "zh-CN": "窗口已关闭。"
+      },
+      {
+        "en": "Could not schedule window activation.",
+        "zh-CN": "无法安排窗口激活。"
+      },
+      {
+        "en": "The original window was closed or replaced.",
+        "zh-CN": "原窗口已关闭或已被替换。"
+      },
+      {
+        "en": "Minimize window",
+        "zh-CN": "最小化窗口"
+      },
+      {
+        "en": "Restore window",
+        "zh-CN": "还原窗口"
+      },
+      {
+        "en": "Maximize window",
+        "zh-CN": "最大化窗口"
+      },
+      {
+        "en": "Close window",
+        "zh-CN": "关闭窗口"
+      },
+      {
+        "en": "Stop keeping window on top",
+        "zh-CN": "取消窗口置顶"
+      },
+      {
+        "en": "Keep window always on top",
+        "zh-CN": "保持窗口置顶"
+      }
+    ],
+    "src/commands/power.rs": [
+      {
+        "en": "Lock",
+        "zh-CN": "锁定"
+      },
+      {
+        "en": "Sleep",
+        "zh-CN": "睡眠"
+      },
+      {
+        "en": "Hibernate",
+        "zh-CN": "休眠"
+      },
+      {
+        "en": "Restart",
+        "zh-CN": "重启"
+      },
+      {
+        "en": "Shut down",
+        "zh-CN": "关机"
+      },
+      {
+        "en": "Sign out",
+        "zh-CN": "注销"
+      },
+      {
+        "en": "Empty Recycle Bin",
+        "zh-CN": "清空回收站"
+      },
+      {
+        "en": "Locks the PC",
+        "zh-CN": "锁定计算机"
+      },
+      {
+        "en": "Puts the PC to sleep",
+        "zh-CN": "让计算机进入睡眠"
+      },
+      {
+        "en": "Saves your session and turns off the PC",
+        "zh-CN": "保存会话并关闭计算机"
+      },
+      {
+        "en": "Restarts the PC",
+        "zh-CN": "重新启动计算机"
+      },
+      {
+        "en": "Turns off the PC",
+        "zh-CN": "关闭计算机"
+      },
+      {
+        "en": "Signs you out of Windows",
+        "zh-CN": "注销 Windows 登录"
+      },
+      {
+        "en": "Deletes the files in the Recycle Bin",
+        "zh-CN": "删除回收站中的文件"
+      }
+    ],
+    "src/dock/calendar.rs": [
+      {
+        "en": "Week {}",
+        "zh-CN": "第 {} 周"
+      },
+      {
+        "en": "Focus timer",
+        "zh-CN": "专注计时"
+      },
+      {
+        "en": "ends {}",
+        "zh-CN": "结束于 {}"
+      },
+      {
+        "en": "same time",
+        "zh-CN": "同一时间"
+      }
+    ],
+    "src/dock/menu.rs": [
+      {
+        "en": " It may be running as another user or protected by Windows. Task Manager can end it.",
+        "zh-CN": " 该进程可能由其他用户运行或受 Windows 保护，可尝试使用任务管理器。"
+      },
+      {
+        "en": "Could not end {}",
+        "zh-CN": "无法结束 {}"
+      },
+      {
+        "en": "Show taskbar",
+        "zh-CN": "显示任务栏"
+      },
+      {
+        "en": "Taskbar settings",
+        "zh-CN": "任务栏设置"
+      },
+      {
+        "en": "Unpin from dock",
+        "zh-CN": "取消固定到程序坞"
+      },
+      {
+        "en": "Pin to dock",
+        "zh-CN": "固定到程序坞"
+      },
+      {
+        "en": "Minimize all windows",
+        "zh-CN": "最小化所有窗口"
+      },
+      {
+        "en": "Minimize window",
+        "zh-CN": "最小化窗口"
+      },
+      {
+        "en": "Close all windows",
+        "zh-CN": "关闭所有窗口"
+      },
+      {
+        "en": "Close window",
+        "zh-CN": "关闭窗口"
+      },
+      {
+        "en": "End task",
+        "zh-CN": "结束任务"
+      },
+      {
+        "en": "New window",
+        "zh-CN": "新建窗口"
+      },
+      {
+        "en": "Run as administrator",
+        "zh-CN": "以管理员身份运行"
+      },
+      {
+        "en": "Open file location",
+        "zh-CN": "打开文件位置"
+      },
+      {
+        "en": "Properties",
+        "zh-CN": "属性"
+      }
+    ],
+    "src/dock/quick_link.rs": [
+      {
+        "en": "Installed apps",
+        "zh-CN": "已安装的应用"
+      },
+      {
+        "en": "Mobility Center",
+        "zh-CN": "移动中心"
+      },
+      {
+        "en": "Power Options",
+        "zh-CN": "电源选项"
+      },
+      {
+        "en": "Event Viewer",
+        "zh-CN": "事件查看器"
+      },
+      {
+        "en": "System",
+        "zh-CN": "系统"
+      },
+      {
+        "en": "Device Manager",
+        "zh-CN": "设备管理器"
+      },
+      {
+        "en": "Network Connections",
+        "zh-CN": "网络连接"
+      },
+      {
+        "en": "Disk Management",
+        "zh-CN": "磁盘管理"
+      },
+      {
+        "en": "Computer Management",
+        "zh-CN": "计算机管理"
+      },
+      {
+        "en": "Terminal",
+        "zh-CN": "终端"
+      },
+      {
+        "en": "Terminal (Admin)",
+        "zh-CN": "终端（管理员）"
+      },
+      {
+        "en": "Task Manager",
+        "zh-CN": "任务管理器"
+      },
+      {
+        "en": "Settings",
+        "zh-CN": "设置"
+      },
+      {
+        "en": "File Explorer",
+        "zh-CN": "文件资源管理器"
+      },
+      {
+        "en": "Search",
+        "zh-CN": "搜索"
+      },
+      {
+        "en": "Run",
+        "zh-CN": "运行"
+      },
+      {
+        "en": "Shut down or sign out",
+        "zh-CN": "关机或注销"
+      },
+      {
+        "en": "Desktop",
+        "zh-CN": "桌面"
+      }
+    ],
+    "src/dock/render.rs": [
+      {
+        "en": "Muted",
+        "zh-CN": "已静音"
+      },
+      {
+        "en": "Time's up",
+        "zh-CN": "时间到"
+      }
+    ],
+    "src/dock/status.rs": [
+      {
+        "en": "Muted",
+        "zh-CN": "已静音"
+      },
+      {
+        "en": "Volume {}%",
+        "zh-CN": "音量 {}%"
+      },
+      {
+        "en": "No audio device",
+        "zh-CN": "无音频设备"
+      },
+      {
+        "en": "Battery {}%{}",
+        "zh-CN": "电量 {}%{}"
+      },
+      {
+        "en": ", charging",
+        "zh-CN": "，充电中"
+      },
+      {
+        "en": "No battery",
+        "zh-CN": "无电池"
+      },
+      {
+        "en": "Ethernet",
+        "zh-CN": "以太网"
+      },
+      {
+        "en": "Wi-Fi off",
+        "zh-CN": "Wi-Fi 已关闭"
+      },
+      {
+        "en": "Wi-Fi on, not connected",
+        "zh-CN": "Wi-Fi 已开启，未连接"
+      },
+      {
+        "en": "Wi-Fi: checking",
+        "zh-CN": "Wi-Fi：检查中"
+      },
+      {
+        "en": "No Wi-Fi",
+        "zh-CN": "无 Wi-Fi"
+      },
+      {
+        "en": "Bluetooth off",
+        "zh-CN": "蓝牙已关闭"
+      },
+      {
+        "en": "Bluetooth: {name} (+{})",
+        "zh-CN": "蓝牙：{name} (+{})"
+      },
+      {
+        "en": "Bluetooth: {name}",
+        "zh-CN": "蓝牙：{name}"
+      },
+      {
+        "en": "Bluetooth on",
+        "zh-CN": "蓝牙已开启"
+      },
+      {
+        "en": "Bluetooth: checking",
+        "zh-CN": "蓝牙：检查中"
+      },
+      {
+        "en": "No Bluetooth",
+        "zh-CN": "无蓝牙"
+      },
+      {
+        "en": "Wi-Fi: checking\nBluetooth: checking",
+        "zh-CN": "Wi-Fi：检查中\n蓝牙：检查中"
+      },
+      {
+        "en": "No audio device\nNo battery\nNo Wi-Fi\nNo Bluetooth",
+        "zh-CN": "无音频设备\n无电池\n无 Wi-Fi\n无蓝牙"
+      },
+      {
+        "en": "Volume 42%\nBattery 80%, charging\nWi-Fi: Office\nBluetooth: Headphones (+1)",
+        "zh-CN": "音量 42%\n电量 80%，充电中\nWi-Fi: Office\n蓝牙：Headphones (+1)"
+      },
+      {
+        "en": "Muted\nBattery 80%, charging\nWi-Fi on, not connected\nBluetooth on",
+        "zh-CN": "已静音\n电量 80%，充电中\nWi-Fi 已开启，未连接\n蓝牙已开启"
+      },
+      {
+        "en": "Wi-Fi off\nBluetooth off",
+        "zh-CN": "Wi-Fi 已关闭\n蓝牙已关闭"
+      },
+      {
+        "en": "Battery 80%, charging\nWi-Fi off",
+        "zh-CN": "电量 80%，充电中\nWi-Fi 已关闭"
+      }
+    ],
+    "src/dock/tips.rs": [
+      {
+        "en": "Show hidden icons",
+        "zh-CN": "显示隐藏图标"
+      }
+    ],
+    "src/install.rs": [
+      {
+        "en": "Installed with winget. Update with winget upgrade SumirSeth.Wisp.",
+        "zh-CN": "通过 winget 安装。请使用 winget upgrade SumirSeth.Wisp 更新。"
+      },
+      {
+        "en": "Installed with Scoop. Update with scoop update wisp.",
+        "zh-CN": "通过 Scoop 安装。请使用 scoop update wisp 更新。"
+      }
+    ],
+    "src/install/standalone.rs": [
+      {
+        "en": "Run uninstall from the installed copy of Wisp.",
+        "zh-CN": "请从已安装的 Wisp 中启动卸载。"
+      },
+      {
+        "en": "Another install or update is running. Try again when it is done.",
+        "zh-CN": "另一个安装或更新正在运行，请等待完成后重试。"
+      },
+      {
+        "en": "Wisp is still running. Quit Wisp and try again.",
+        "zh-CN": "Wisp 仍在运行，请退出后重试。"
+      },
+      {
+        "en": "Wisp is running from another folder. Quit that copy and try again.",
+        "zh-CN": "另一个文件夹中的 Wisp 正在运行，请退出后重试。"
+      },
+      {
+        "en": "Install Wisp",
+        "zh-CN": "安装 Wisp"
+      },
+      {
+        "en": "Wisp installs for your account. No admin rights needed.",
+        "zh-CN": "Wisp 仅为当前账户安装，无需管理员权限。"
+      },
+      {
+        "en": "Install",
+        "zh-CN": "安装"
+      },
+      {
+        "en": "Use without installing",
+        "zh-CN": "免安装运行"
+      },
+      {
+        "en": "Uninstall Wisp",
+        "zh-CN": "卸载 Wisp"
+      },
+      {
+        "en": "Uninstall",
+        "zh-CN": "卸载"
+      },
+      {
+        "en": "Also remove my Wisp settings",
+        "zh-CN": "同时删除 Wisp 设置"
+      }
+    ],
+    "src/native_settings.rs": [
+      {
+        "en": "dock",
+        "zh-CN": "程序坞"
+      },
+      {
+        "en": "launcher",
+        "zh-CN": "启动器"
+      },
+      {
+        "en": "appearance",
+        "zh-CN": "外观"
+      },
+      {
+        "en": "about",
+        "zh-CN": "关于"
+      },
+      {
+        "en": "general",
+        "zh-CN": "常规"
+      },
+      {
+        "en": "Welcome to {}",
+        "zh-CN": "欢迎使用 {}"
+      },
+      {
+        "en": "{} Settings",
+        "zh-CN": "{} 设置"
+      },
+      {
+        "en": "Couldn't check: launcher unavailable",
+        "zh-CN": "无法检查：启动器不可用"
+      },
+      {
+        "en": "Config recovery",
+        "zh-CN": "恢复配置"
+      },
+      {
+        "en": "Use a letter, number, Space, Enter or F1-F24, or type the shortcut.",
+        "zh-CN": "请使用字母、数字、Space、Enter 或 F1-F24，或手动输入快捷键。"
+      },
+      {
+        "en": "Cannot draw Settings: {e}",
+        "zh-CN": "无法绘制设置界面：{e}"
+      },
+      {
+        "en": "  QuItS  ",
+        "zh-CN": "  退出  "
+      },
+      {
+        "en": "FiLeS",
+        "zh-CN": "文件"
+      },
+      {
+        "en": "update",
+        "zh-CN": "更新"
+      },
+      {
+        "en": "SHORTCUT",
+        "zh-CN": "快捷键"
+      }
+    ],
+    "src/native_settings/pages.rs": [
+      {
+        "en": "left",
+        "zh-CN": "左侧"
+      },
+      {
+        "en": "right",
+        "zh-CN": "右侧"
+      },
+      {
+        "en": "bottom",
+        "zh-CN": "底部"
+      },
+      {
+        "en": "Move the pointer to the {edge_name} edge of the screen to see the dock. Press the shortcut, type a few letters of an app or file, and press Enter.",
+        "zh-CN": "将鼠标移到屏幕{edge_name}，唤出程序坞。按快捷键，输入应用或文件的名称，再按 Enter。"
+      },
+      {
+        "en": "Start with Windows",
+        "zh-CN": "开机自启"
+      },
+      {
+        "en": "To change settings later, right-click the Wisp icon in the notification area and select Settings. With the dock, the icon is behind the ⌄ button.",
+        "zh-CN": "如需更改设置，右键单击通知区域的 Wisp 图标并选择设置。在程序坞中，图标位于 ⌄ 按钮内。"
+      },
+      {
+        "en": "Back",
+        "zh-CN": "返回"
+      },
+      {
+        "en": "Done",
+        "zh-CN": "完成"
+      },
+      {
+        "en": "Next",
+        "zh-CN": "下一步"
+      },
+      {
+        "en": "Use Win key",
+        "zh-CN": "使用 Win 键"
+      },
+      {
+        "en": "Tap Win alone to open Wisp instead of Start.",
+        "zh-CN": "单按 Win 键打开 Wisp，而非开始菜单。"
+      },
+      {
+        "en": "Shortcut",
+        "zh-CN": "快捷键"
+      },
+      {
+        "en": "Turn off Use Win key to choose a shortcut.",
+        "zh-CN": "关闭「使用 Win 键」后可自定义快捷键。"
+      },
+      {
+        "en": "Press a shortcut...",
+        "zh-CN": "请按下快捷键…"
+      },
+      {
+        "en": "Record",
+        "zh-CN": "录制"
+      },
+      {
+        "en": "PowerToys Run also uses Alt+Space.",
+        "zh-CN": "PowerToys Run 也使用 Alt+Space。"
+      },
+      {
+        "en": "Choose another shortcut or turn off PowerToys Run.",
+        "zh-CN": "请选择其他快捷键，或关闭 PowerToys Run。"
+      },
+      {
+        "en": "shortcut",
+        "zh-CN": "快捷键"
+      },
+      {
+        "en": "startup",
+        "zh-CN": "启动"
+      },
+      {
+        "en": "updates",
+        "zh-CN": "更新"
+      },
+      {
+        "en": "Check automatically",
+        "zh-CN": "自动检查更新"
+      },
+      {
+        "en": "Nightly builds skip checks.",
+        "zh-CN": "每日构建版本不检查更新。"
+      },
+      {
+        "en": "Daily, except on metered connections.",
+        "zh-CN": "每天检查，按流量计费网络除外。"
+      },
+      {
+        "en": "config",
+        "zh-CN": "配置"
+      },
+      {
+        "en": "Config file",
+        "zh-CN": "配置文件"
+      },
+      {
+        "en": "Open",
+        "zh-CN": "打开"
+      },
+      {
+        "en": "Reload config",
+        "zh-CN": "重新加载配置"
+      },
+      {
+        "en": "position",
+        "zh-CN": "位置"
+      },
+      {
+        "en": "Show the dock",
+        "zh-CN": "显示程序坞"
+      },
+      {
+        "en": "Bottom",
+        "zh-CN": "底部"
+      },
+      {
+        "en": "Left",
+        "zh-CN": "左侧"
+      },
+      {
+        "en": "Right",
+        "zh-CN": "右侧"
+      },
+      {
+        "en": "Edge",
+        "zh-CN": "屏幕边缘"
+      },
+      {
+        "en": "Follow the pointer",
+        "zh-CN": "跟随鼠标"
+      },
+      {
+        "en": "Main screen",
+        "zh-CN": "主屏幕"
+      },
+      {
+        "en": "A screen that isn't connected",
+        "zh-CN": "未连接的屏幕"
+      },
+      {
+        "en": "Screen",
+        "zh-CN": "屏幕"
+      },
+      {
+        "en": "Uses the main screen when the dock stays visible.",
+        "zh-CN": "程序坞常驻时使用主屏幕。"
+      },
+      {
+        "en": "Hide the taskbar",
+        "zh-CN": "隐藏系统任务栏"
+      },
+      {
+        "en": "It comes back when Wisp quits.",
+        "zh-CN": "退出 Wisp 后恢复任务栏。"
+      },
+      {
+        "en": "visibility",
+        "zh-CN": "可见性"
+      },
+      {
+        "en": "Keep the dock visible",
+        "zh-CN": "程序坞常驻"
+      },
+      {
+        "en": "Windows won't cover the dock.",
+        "zh-CN": "窗口不会遮挡程序坞。"
+      },
+      {
+        "en": "Hide only when windows overlap",
+        "zh-CN": "仅在窗口重叠时隐藏"
+      },
+      {
+        "en": "Show over fullscreen apps",
+        "zh-CN": "在全屏应用上显示"
+      },
+      {
+        "en": "Dock lock shortcut",
+        "zh-CN": "锁定程序坞快捷键"
+      },
+      {
+        "en": "Press again to unlock. Leave blank to turn off.",
+        "zh-CN": "再次按下解锁，留空则关闭。"
+      },
+      {
+        "en": "apps",
+        "zh-CN": "应用"
+      },
+      {
+        "en": "Search button",
+        "zh-CN": "搜索按钮"
+      },
+      {
+        "en": "Previews",
+        "zh-CN": "窗口预览"
+      },
+      {
+        "en": "Titles, for multiple windows",
+        "zh-CN": "仅多窗口时显示标题"
+      },
+      {
+        "en": "Titles, always",
+        "zh-CN": "始终显示标题"
+      },
+      {
+        "en": "Off",
+        "zh-CN": "关闭"
+      },
+      {
+        "en": "App window list",
+        "zh-CN": "应用窗口列表"
+      },
+      {
+        "en": "Shown when you hover an app.",
+        "zh-CN": "悬停于应用图标时显示。"
+      },
+      {
+        "en": "Win+number opens dock apps",
+        "zh-CN": "Win+数字打开程序坞应用"
+      },
+      {
+        "en": "Add Shift to open a new window.",
+        "zh-CN": "同时按 Shift 打开新窗口。"
+      },
+      {
+        "en": "Pinned apps",
+        "zh-CN": "固定的应用"
+      },
+      {
+        "en": "{pins} pinned",
+        "zh-CN": "已固定 {pins} 个"
+      },
+      {
+        "en": "Unpin all",
+        "zh-CN": "全部取消固定"
+      },
+      {
+        "en": "status",
+        "zh-CN": "状态"
+      },
+      {
+        "en": "Group status icons",
+        "zh-CN": "组合状态图标"
+      },
+      {
+        "en": "Sound",
+        "zh-CN": "声音"
+      },
+      {
+        "en": "Battery",
+        "zh-CN": "电池"
+      },
+      {
+        "en": "Bluetooth",
+        "zh-CN": "蓝牙"
+      },
+      {
+        "en": "In group",
+        "zh-CN": "组合显示"
+      },
+      {
+        "en": "Own icon",
+        "zh-CN": "独立图标"
+      },
+      {
+        "en": "Hidden",
+        "zh-CN": "隐藏"
+      },
+      {
+        "en": "theme",
+        "zh-CN": "主题"
+      },
+      {
+        "en": "Theme",
+        "zh-CN": "主题"
+      },
+      {
+        "en": "System",
+        "zh-CN": "跟随系统"
+      },
+      {
+        "en": "Dark",
+        "zh-CN": "深色"
+      },
+      {
+        "en": "Light",
+        "zh-CN": "浅色"
+      },
+      {
+        "en": "Backdrop",
+        "zh-CN": "背景材质"
+      },
+      {
+        "en": "Acrylic",
+        "zh-CN": "亚克力"
+      },
+      {
+        "en": "Mica",
+        "zh-CN": "云母"
+      },
+      {
+        "en": "Solid",
+        "zh-CN": "纯色"
+      },
+      {
+        "en": "Transparency",
+        "zh-CN": "透明度"
+      },
+      {
+        "en": "Applies to Acrylic and Mica.",
+        "zh-CN": "适用于亚克力和云母材质。"
+      },
+      {
+        "en": "color",
+        "zh-CN": "颜色"
+      },
+      {
+        "en": "Windows accent",
+        "zh-CN": "Windows 强调色"
+      },
+      {
+        "en": "Custom {current}",
+        "zh-CN": "自定义 {current}"
+      },
+      {
+        "en": "Highlight color",
+        "zh-CN": "高亮颜色"
+      },
+      {
+        "en": "Selections and matches in the launcher.",
+        "zh-CN": "启动器中选中项和匹配文字的颜色。"
+      },
+      {
+        "en": "Tint dock and launcher",
+        "zh-CN": "为程序坞和启动器着色"
+      },
+      {
+        "en": "Dock color",
+        "zh-CN": "程序坞颜色"
+      },
+      {
+        "en": "Custom color",
+        "zh-CN": "自定义颜色"
+      },
+      {
+        "en": "Opacity applies to Acrylic.",
+        "zh-CN": "不透明度仅适用于亚克力材质。"
+      },
+      {
+        "en": "Hex",
+        "zh-CN": "十六进制"
+      },
+      {
+        "en": "Red",
+        "zh-CN": "红色"
+      },
+      {
+        "en": "Green",
+        "zh-CN": "绿色"
+      },
+      {
+        "en": "Blue",
+        "zh-CN": "蓝色"
+      },
+      {
+        "en": "Opacity",
+        "zh-CN": "不透明度"
+      },
+      {
+        "en": "size",
+        "zh-CN": "大小"
+      },
+      {
+        "en": "App icon size",
+        "zh-CN": "应用图标大小"
+      },
+      {
+        "en": "Dock margin",
+        "zh-CN": "程序坞边距"
+      },
+      {
+        "en": "results",
+        "zh-CN": "结果"
+      },
+      {
+        "en": "Visible results",
+        "zh-CN": "显示结果数量"
+      },
+      {
+        "en": "Recent apps",
+        "zh-CN": "最近使用的应用"
+      },
+      {
+        "en": "Shown before you type.",
+        "zh-CN": "输入前显示。"
+      },
+      {
+        "en": "Clear search after opening",
+        "zh-CN": "打开后清空搜索"
+      },
+      {
+        "en": "Launcher at the bottom",
+        "zh-CN": "启动器显示在底部"
+      },
+      {
+        "en": "web",
+        "zh-CN": "网页"
+      },
+      {
+        "en": "Web search URL",
+        "zh-CN": "网页搜索网址"
+      },
+      {
+        "en": "Use {query} for the search text.",
+        "zh-CN": "使用 {query} 作为搜索词占位符。"
+      },
+      {
+        "en": "files",
+        "zh-CN": "文件"
+      },
+      {
+        "en": "File search",
+        "zh-CN": "文件搜索"
+      },
+      {
+        "en": "Use Everything",
+        "zh-CN": "使用 Everything"
+      },
+      {
+        "en": "Search every drive while Everything runs.",
+        "zh-CN": "Everything 运行时搜索所有驱动器。"
+      },
+      {
+        "en": "Skipped folders",
+        "zh-CN": "排除的文件夹"
+      },
+      {
+        "en": "Folders starting with a dot are always skipped.",
+        "zh-CN": "始终跳过以点开头的文件夹。"
+      },
+      {
+        "en": "Add",
+        "zh-CN": "添加"
+      },
+      {
+        "en": "Remove",
+        "zh-CN": "移除"
+      },
+      {
+        "en": "project",
+        "zh-CN": "项目"
+      },
+      {
+        "en": "Version {}",
+        "zh-CN": "版本 {}"
+      },
+      {
+        "en": "Source code",
+        "zh-CN": "源代码"
+      },
+      {
+        "en": "Install Wisp",
+        "zh-CN": "安装 Wisp"
+      },
+      {
+        "en": "Adds Wisp to the Start menu and Settings → Apps.",
+        "zh-CN": "将 Wisp 添加到开始菜单及设置 → 应用。"
+      },
+      {
+        "en": "Install",
+        "zh-CN": "安装"
+      },
+      {
+        "en": "Check for updates",
+        "zh-CN": "检查更新"
+      },
+      {
+        "en": "Checking for updates...",
+        "zh-CN": "正在检查更新…"
+      },
+      {
+        "en": "Checking...",
+        "zh-CN": "检查中…"
+      },
+      {
+        "en": "Up to date.",
+        "zh-CN": "已是最新版本。"
+      },
+      {
+        "en": "Check again",
+        "zh-CN": "再次检查"
+      },
+      {
+        "en": "Wisp {} is available.",
+        "zh-CN": "Wisp {} 已发布。"
+      },
+      {
+        "en": "Install and restart",
+        "zh-CN": "安装并重启"
+      },
+      {
+        "en": "Installing and restarting...",
+        "zh-CN": "正在安装并重启…"
+      },
+      {
+        "en": "Installing...",
+        "zh-CN": "安装中…"
+      },
+      {
+        "en": "Try again",
+        "zh-CN": "重试"
+      },
+      {
+        "en": "Update status",
+        "zh-CN": "更新状态"
+      },
+      {
+        "en": "What's new",
+        "zh-CN": "更新内容"
+      },
+      {
+        "en": "Enter a whole number from 0 to 255.",
+        "zh-CN": "请输入 0 到 255 的整数。"
+      },
+      {
+        "en": "Use #RRGGBB or #RRGGBBAA.",
+        "zh-CN": "使用 #RRGGBB 或 #RRGGBBAA 格式。"
+      },
+      {
+        "en": "Enter a folder name, such as node_modules.",
+        "zh-CN": "请输入文件夹名称，例如 node_modules。"
+      },
+      {
+        "en": "This folder name is already in the list.",
+        "zh-CN": "该文件夹名称已在列表中。"
+      },
+      {
+        "en": "Violet",
+        "zh-CN": "紫色"
+      },
+      {
+        "en": "Teal",
+        "zh-CN": "青色"
+      },
+      {
+        "en": "Orange",
+        "zh-CN": "橙色"
+      },
+      {
+        "en": "Pink",
+        "zh-CN": "粉色"
+      },
+      {
+        "en": "Graphite",
+        "zh-CN": "石墨灰"
+      }
+    ],
+    "src/native_settings/visuals.rs": [
+      {
+        "en": "welcome.",
+        "zh-CN": "欢迎"
+      },
+      {
+        "en": "shortcut.",
+        "zh-CN": "快捷键"
+      },
+      {
+        "en": "startup.",
+        "zh-CN": "启动"
+      },
+      {
+        "en": "find.",
+        "zh-CN": "搜索"
+      },
+      {
+        "en": "No matching settings.",
+        "zh-CN": "没有匹配的设置。"
+      },
+      {
+        "en": "find a setting",
+        "zh-CN": "搜索设置"
+      },
+      {
+        "en": "Folder name",
+        "zh-CN": "文件夹名称"
+      }
+    ],
+    "src/render.rs": [
+      {
+        "en": "Actions",
+        "zh-CN": "操作"
+      },
+      {
+        "en": "↑↓ move    ←→ adjust    Esc close",
+        "zh-CN": "↑↓ 移动    ←→ 调节    Esc 关闭"
+      },
+      {
+        "en": "↑↓ move    Ctrl+Y preview    Esc close",
+        "zh-CN": "↑↓ 移动    Ctrl+Y 预览    Esc 关闭"
+      },
+      {
+        "en": "↑↓ move    Esc close",
+        "zh-CN": "↑↓ 移动    Esc 关闭"
+      },
+      {
+        "en": "Nothing matches",
+        "zh-CN": "没有匹配的结果"
+      },
+      {
+        "en": "{} · Muted",
+        "zh-CN": "{} · 已静音"
+      }
+    ],
+    "src/search.rs": [
+      {
+        "en": "Apps",
+        "zh-CN": "应用"
+      },
+      {
+        "en": "Commands",
+        "zh-CN": "命令"
+      },
+      {
+        "en": "Files and folders",
+        "zh-CN": "文件与文件夹"
+      },
+      {
+        "en": "Calculator",
+        "zh-CN": "计算器"
+      },
+      {
+        "en": "Links",
+        "zh-CN": "链接"
+      },
+      {
+        "en": "Run",
+        "zh-CN": "运行"
+      },
+      {
+        "en": "Web",
+        "zh-CN": "网页"
+      },
+      {
+        "en": "Open",
+        "zh-CN": "打开"
+      },
+      {
+        "en": "Copy",
+        "zh-CN": "复制"
+      },
+      {
+        "en": "Search",
+        "zh-CN": "搜索"
+      },
+      {
+        "en": "Networks",
+        "zh-CN": "网络"
+      },
+      {
+        "en": "Devices",
+        "zh-CN": "设备"
+      },
+      {
+        "en": "Output devices",
+        "zh-CN": "输出设备"
+      },
+      {
+        "en": "Run as administrator",
+        "zh-CN": "以管理员身份运行"
+      },
+      {
+        "en": "Switch to",
+        "zh-CN": "切换到"
+      },
+      {
+        "en": "Switch",
+        "zh-CN": "切换"
+      },
+      {
+        "en": "Close window",
+        "zh-CN": "关闭窗口"
+      },
+      {
+        "en": "Close",
+        "zh-CN": "关闭"
+      },
+      {
+        "en": "Open file location",
+        "zh-CN": "打开文件位置"
+      },
+      {
+        "en": "Copy path",
+        "zh-CN": "复制路径"
+      },
+      {
+        "en": "Unpin from dock",
+        "zh-CN": "从程序坞取消固定"
+      },
+      {
+        "en": "Pin to dock",
+        "zh-CN": "固定到程序坞"
+      },
+      {
+        "en": "Unpin",
+        "zh-CN": "取消固定"
+      },
+      {
+        "en": "Pin",
+        "zh-CN": "固定"
+      },
+      {
+        "en": "Type a command to run",
+        "zh-CN": "输入要运行的命令"
+      },
+      {
+        "en": "Open in browser",
+        "zh-CN": "在浏览器中打开"
+      },
+      {
+        "en": "Search the web for “{query}”",
+        "zh-CN": "在网上搜索「{query}」"
+      },
+      {
+        "en": "Web search",
+        "zh-CN": "网页搜索"
+      },
+      {
+        "en": "Open {}",
+        "zh-CN": "打开 {}"
+      },
+      {
+        "en": "Search {} for “{query}”",
+        "zh-CN": "在 {} 中搜索「{query}」"
+      },
+      {
+        "en": "Search YouTube for “cats”",
+        "zh-CN": "在 YouTube 中搜索「cats」"
+      },
+      {
+        "en": "Open Google",
+        "zh-CN": "打开 Google"
+      },
+      {
+        "en": "Open Yahoo!",
+        "zh-CN": "打开 Yahoo!"
+      },
+      {
+        "en": "Open YouTube",
+        "zh-CN": "打开 YouTube"
+      },
+      {
+        "en": "Open Google Maps",
+        "zh-CN": "打开 Google Maps"
+      },
+      {
+        "en": "Open GitHub",
+        "zh-CN": "打开 GitHub"
+      }
+    ],
+    "src/surface/bluetooth.toml": [
+      {
+        "en": "Paired devices and Bluetooth power",
+        "zh-CN": "已配对设备和蓝牙开关"
+      }
+    ],
+    "src/surface/mod.rs": [
+      {
+        "en": "Now",
+        "zh-CN": "快捷设置"
+      },
+      {
+        "en": "Sound",
+        "zh-CN": "声音"
+      },
+      {
+        "en": "Bluetooth",
+        "zh-CN": "蓝牙"
+      },
+      {
+        "en": "Wisp panel",
+        "zh-CN": "Wisp 面板"
+      },
+      {
+        "en": "Wisp panel · {}",
+        "zh-CN": "Wisp 面板 · {}"
+      },
+      {
+        "en": "Open",
+        "zh-CN": "打开"
+      },
+      {
+        "en": "Back to Now",
+        "zh-CN": "返回快捷设置"
+      },
+      {
+        "en": "Checking…",
+        "zh-CN": "检查中…"
+      },
+      {
+        "en": "Battery",
+        "zh-CN": "电池"
+      },
+      {
+        "en": "Plugged in",
+        "zh-CN": "已接通电源"
+      },
+      {
+        "en": "Battery saver",
+        "zh-CN": "节能模式"
+      },
+      {
+        "en": "On battery",
+        "zh-CN": "电池供电"
+      },
+      {
+        "en": "Not connected",
+        "zh-CN": "未连接"
+      },
+      {
+        "en": "Off",
+        "zh-CN": "关闭"
+      },
+      {
+        "en": "No devices connected",
+        "zh-CN": "无已连接设备"
+      },
+      {
+        "en": "{first} and {} more",
+        "zh-CN": "{first} 等 {} 台其他设备"
+      },
+      {
+        "en": "Muted",
+        "zh-CN": "已静音"
+      },
+      {
+        "en": "No output device",
+        "zh-CN": "无输出设备"
+      },
+      {
+        "en": "Volume",
+        "zh-CN": "音量"
+      },
+      {
+        "en": "Brightness",
+        "zh-CN": "亮度"
+      },
+      {
+        "en": "Output",
+        "zh-CN": "输出"
+      },
+      {
+        "en": "Local time",
+        "zh-CN": "本地时间"
+      },
+      {
+        "en": "Unknown city",
+        "zh-CN": "未知城市"
+      }
+    ],
+    "src/surface/now.toml": [
+      {
+        "en": "Time, battery, Wi-Fi, Bluetooth, volume and what is playing",
+        "zh-CN": "时间、电池、Wi-Fi、蓝牙、音量和媒体播放"
+      }
+    ],
+    "src/surface/quick.rs": [
+      {
+        "en": "Battery",
+        "zh-CN": "电池"
+      },
+      {
+        "en": " · charging",
+        "zh-CN": " · 充电中"
+      },
+      {
+        "en": "Off",
+        "zh-CN": "关闭"
+      },
+      {
+        "en": "No devices connected",
+        "zh-CN": "无已连接设备"
+      },
+      {
+        "en": "Not connected",
+        "zh-CN": "未连接"
+      },
+      {
+        "en": "More",
+        "zh-CN": "更多"
+      },
+      {
+        "en": "Nothing playing",
+        "zh-CN": "未播放媒体"
+      },
+      {
+        "en": "Night light",
+        "zh-CN": "夜间模式"
+      },
+      {
+        "en": "Dark mode",
+        "zh-CN": "深色模式"
+      },
+      {
+        "en": "Mute",
+        "zh-CN": "静音"
+      },
+      {
+        "en": "Power saver",
+        "zh-CN": "节能模式"
+      },
+      {
+        "en": "Plugged in",
+        "zh-CN": "已接通电源"
+      },
+      {
+        "en": "Unavailable",
+        "zh-CN": "不可用"
+      },
+      {
+        "en": "No output",
+        "zh-CN": "无输出设备"
+      },
+      {
+        "en": "Lock",
+        "zh-CN": "锁定"
+      },
+      {
+        "en": "Sleep",
+        "zh-CN": "睡眠"
+      },
+      {
+        "en": "Restart",
+        "zh-CN": "重启"
+      },
+      {
+        "en": "Shut down",
+        "zh-CN": "关机"
+      },
+      {
+        "en": "Wisp Settings",
+        "zh-CN": "Wisp 设置"
+      },
+      {
+        "en": "Bluetooth",
+        "zh-CN": "蓝牙"
+      }
+    ],
+    "src/surface/radios.rs": [
+      {
+        "en": "Windows could not read the radio.",
+        "zh-CN": "Windows 无法读取无线设备。"
+      },
+      {
+        "en": "Bluetooth",
+        "zh-CN": "蓝牙"
+      },
+      {
+        "en": "Could not start the radio worker.",
+        "zh-CN": "无法启动无线设备线程。"
+      },
+      {
+        "en": "Windows did not respond. Reopen this view to retry.",
+        "zh-CN": "Windows 未响应。请重新打开此面板重试。"
+      },
+      {
+        "en": "Windows did not respond in time.",
+        "zh-CN": "Windows 响应超时。"
+      },
+      {
+        "en": "Radio worker stopped. Try again.",
+        "zh-CN": "无线设备线程已停止，请重试。"
+      },
+      {
+        "en": "Changing…",
+        "zh-CN": "正在更改…"
+      },
+      {
+        "en": "Checking…",
+        "zh-CN": "检查中…"
+      },
+      {
+        "en": "Off",
+        "zh-CN": "关闭"
+      },
+      {
+        "en": "Disconnecting…",
+        "zh-CN": "正在断开…"
+      },
+      {
+        "en": "Connecting…",
+        "zh-CN": "正在连接…"
+      },
+      {
+        "en": "Failed · Select to try again",
+        "zh-CN": "失败 · 选择以重试"
+      },
+      {
+        "en": "Connected",
+        "zh-CN": "已连接"
+      },
+      {
+        "en": "Saved",
+        "zh-CN": "已保存"
+      },
+      {
+        "en": "Location is off · Turn on",
+        "zh-CN": "定位已关闭 · 开启"
+      },
+      {
+        "en": "Try again in a moment",
+        "zh-CN": "请稍后重试"
+      },
+      {
+        "en": "Failed · Use Bluetooth settings",
+        "zh-CN": "失败 · 请使用蓝牙设置"
+      },
+      {
+        "en": "Connected · Opens Bluetooth settings",
+        "zh-CN": "已连接 · 打开蓝牙设置"
+      },
+      {
+        "en": "Connect in Bluetooth settings",
+        "zh-CN": "在蓝牙设置中连接"
+      },
+      {
+        "en": "Paired",
+        "zh-CN": "已配对"
+      },
+      {
+        "en": "Add a device below",
+        "zh-CN": "在下方添加设备"
+      },
+      {
+        "en": "Open settings",
+        "zh-CN": "打开设置"
+      },
+      {
+        "en": "Add device",
+        "zh-CN": "添加设备"
+      },
+      {
+        "en": "Password  {}  ·  Enter to connect · Esc to cancel",
+        "zh-CN": "密码  {}  · Enter 连接 · Esc 取消"
+      }
+    ],
+    "src/surface/sound.toml": [
+      {
+        "en": "Volume, output device and each app's volume",
+        "zh-CN": "音量、输出设备及各应用音量"
+      }
+    ],
+    "src/surface/wifi.toml": [
+      {
+        "en": "Nearby networks and Wi-Fi power",
+        "zh-CN": "附近网络和 Wi-Fi 开关"
+      }
+    ],
+    "src/tray.rs": [
+      {
+        "en": "Wisp update",
+        "zh-CN": "Wisp 更新"
+      },
+      {
+        "en": "Wisp {version} is available. Click to see what's new and update.",
+        "zh-CN": "Wisp {version} 已发布。点击查看更新内容并更新。"
+      },
+      {
+        "en": "Open {}\t{hotkey}",
+        "zh-CN": "打开 {}\t{hotkey}"
+      },
+      {
+        "en": "Rescan apps",
+        "zh-CN": "重新扫描应用"
+      },
+      {
+        "en": "Settings",
+        "zh-CN": "设置"
+      },
+      {
+        "en": "Edit config file",
+        "zh-CN": "编辑配置文件"
+      },
+      {
+        "en": "Start with Windows",
+        "zh-CN": "开机自启"
+      },
+      {
+        "en": "Quit",
+        "zh-CN": "退出"
+      }
+    ],
+    "src/update.rs": [
+      {
+        "en": "Cannot check for updates: {error}",
+        "zh-CN": "无法检查更新：{error}"
+      },
+      {
+        "en": "Cannot read the release from GitHub: {error}",
+        "zh-CN": "无法读取 GitHub 发行版本：{error}"
+      },
+      {
+        "en": "The release from GitHub has no version.",
+        "zh-CN": "GitHub 发行版本缺少版本号。"
+      }
+    ],
+    "src/update_notice.rs": [
+      {
+        "en": "updater didn't start",
+        "zh-CN": "更新程序未启动"
+      },
+      {
+        "en": "update status couldn't be saved",
+        "zh-CN": "无法保存更新状态"
+      },
+      {
+        "en": "Couldn't check: {reason}",
+        "zh-CN": "无法检查：{reason}"
+      },
+      {
+        "en": "Checked just now",
+        "zh-CN": "刚刚检查"
+      },
+      {
+        "en": "minute",
+        "zh-CN": "分钟"
+      },
+      {
+        "en": "hour",
+        "zh-CN": "小时"
+      },
+      {
+        "en": "day",
+        "zh-CN": "天"
+      },
+      {
+        "en": "Checked {count} {unit}{plural} ago",
+        "zh-CN": "{count} {unit}前检查"
+      },
+      {
+        "en": "Checked 1 hour ago",
+        "zh-CN": "1 小时前检查"
+      }
+    ]
+  }
+}
