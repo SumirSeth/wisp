@@ -36,6 +36,7 @@ User-facing changes in each release. Each release on GitHub lists these notes an
 ### Fixes
 
 - **Start with Windows** keeps working after you move or rename a portable copy. Open Wisp once from its new place. (#193)
+- Wisp lists your paired Bluetooth devices again. Now connects and disconnects headphones and speakers, and shows the battery of connected devices. (fixes #265, reported by @Sgloda)
 
 ## 0.11.4 - 2026-12-25
 

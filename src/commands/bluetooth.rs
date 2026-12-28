@@ -1,10 +1,25 @@
 //! Bluetooth: radio state and paired devices.
 
-use windows::Devices::{
-    Bluetooth::{BluetoothConnectionStatus, BluetoothDevice, BluetoothLEDevice},
-    Enumeration::DeviceInformation,
-    Radios::RadioKind,
+use windows::{
+    Devices::{
+        Bluetooth::{BluetoothDevice, BluetoothLEDevice},
+        Enumeration::DeviceInformation,
+        Radios::RadioKind,
+    },
+    Foundation::IPropertyValue,
+    Win32::{
+        Devices::{
+            DeviceAndDriverInstallation::{
+                DIGCF_ALLCLASSES, DIGCF_PRESENT, GUID_DEVCLASS_BLUETOOTH, HDEVINFO, SP_DEVINFO_DATA,
+                SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInfo, SetupDiGetClassDevsW, SetupDiGetDevicePropertyW,
+            },
+            Properties::{DEVPKEY_Device_ContainerId, DEVPROP_TYPE_BYTE, DEVPROP_TYPE_GUID, DEVPROPTYPE},
+        },
+        Foundation::DEVPROPKEY,
+    },
+    core::{GUID, HSTRING, Interface, PCWSTR, w},
 };
+use windows_collections::IIterable;
 
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -58,7 +73,7 @@ pub struct Device {
     pub name: String,
     pub connected: bool,
     pub battery: Option<u32>,
-    pub container: Option<windows::core::GUID>,
+    pub container: Option<GUID>,
     pub audio_id: Option<String>,
 }
 
@@ -115,45 +130,80 @@ fn version_of_lmp(lmp: u8) -> Option<&'static str> {
 /// The LMP version on the adapter's own device node. The property is not in
 /// Windows' headers; it is the one Device Manager reads.
 fn lmp_version() -> Option<u8> {
-    use windows::{
-        Win32::{
-            Devices::{
-                DeviceAndDriverInstallation::{
-                    DIGCF_PRESENT, GUID_DEVCLASS_BLUETOOTH, SP_DEVINFO_DATA, SetupDiDestroyDeviceInfoList,
-                    SetupDiEnumDeviceInfo, SetupDiGetClassDevsW, SetupDiGetDevicePropertyW,
-                },
-                Properties::{DEVPROP_TYPE_BYTE, DEVPROPTYPE},
-            },
-            Foundation::DEVPROPKEY,
-        },
-        core::{GUID, PCWSTR},
-    };
     const LMP_VERSION: DEVPROPKEY = DEVPROPKEY {
         fmtid: GUID::from_u128(0xa92f26ca_eda7_4b1d_9db2_27b68aa5a2eb),
         pid: 4,
     };
+    let mut found = None;
+    each_node(Some(&GUID_DEVCLASS_BLUETOOTH), PCWSTR::null(), |set, node| {
+        found = found.or(node_property::<1>(set, node, &LMP_VERSION, DEVPROP_TYPE_BYTE));
+    });
+    found.map(|[version]| version)
+}
+
+/// Battery levels by container. Windows keeps them on the device nodes, for
+/// headsets and for Low Energy devices, and the last one stays after a device
+/// disconnects. This property is not in its headers either.
+fn batteries() -> Vec<(GUID, u32)> {
+    const BATTERY: DEVPROPKEY = DEVPROPKEY {
+        fmtid: GUID::from_u128(0x104ea319_6ee2_4701_bd47_8ddbf425bbe5),
+        pid: 2,
+    };
+    let mut found = Vec::new();
+    for enumerator in [w!("BTHENUM"), w!("BTHLE")] {
+        each_node(None, enumerator, |set, node| {
+            if let Some([level @ 0..=100]) = node_property(set, node, &BATTERY, DEVPROP_TYPE_BYTE)
+                && let Some(container) = node_property(set, node, &DEVPKEY_Device_ContainerId, DEVPROP_TYPE_GUID)
+            {
+                // The bytes of a GUID as Windows lays it out.
+                let container = unsafe { std::mem::transmute::<[u8; 16], GUID>(container) };
+                found.push((container, u32::from(level)));
+            }
+        });
+    }
+    found
+}
+
+/// Calls `visit` for each device node that is present, of a class or of an
+/// enumerator.
+fn each_node(class: Option<&GUID>, enumerator: PCWSTR, mut visit: impl FnMut(HDEVINFO, &SP_DEVINFO_DATA)) {
+    let every_class = if class.is_none() {
+        DIGCF_ALLCLASSES
+    } else {
+        Default::default()
+    };
     unsafe {
-        let set = SetupDiGetClassDevsW(Some(&GUID_DEVCLASS_BLUETOOTH), PCWSTR::null(), None, DIGCF_PRESENT).ok()?;
-        let mut found = None;
+        let Ok(set) = SetupDiGetClassDevsW(
+            class.map(std::ptr::from_ref),
+            enumerator,
+            None,
+            DIGCF_PRESENT | every_class,
+        ) else {
+            return;
+        };
         for index in 0.. {
-            let mut device = SP_DEVINFO_DATA {
+            let mut node = SP_DEVINFO_DATA {
                 cbSize: size_of::<SP_DEVINFO_DATA>() as u32,
                 ..Default::default()
             };
-            if SetupDiEnumDeviceInfo(set, index, &mut device).is_err() {
+            if SetupDiEnumDeviceInfo(set, index, &mut node).is_err() {
                 break;
             }
-            let (mut kind, mut value) = (DEVPROPTYPE::default(), [0u8; 1]);
-            if SetupDiGetDevicePropertyW(set, &device, &LMP_VERSION, &mut kind, Some(&mut value), None, 0).is_ok()
-                && kind == DEVPROP_TYPE_BYTE
-            {
-                found = Some(value[0]);
-                break;
-            }
+            visit(set, &node);
         }
         let _ = SetupDiDestroyDeviceInfoList(set);
-        found
     }
+}
+
+fn node_property<const N: usize>(
+    set: HDEVINFO,
+    node: &SP_DEVINFO_DATA,
+    key: &DEVPROPKEY,
+    wanted: DEVPROPTYPE,
+) -> Option<[u8; N]> {
+    let (mut kind, mut value) = (DEVPROPTYPE::default(), [0; N]);
+    unsafe { SetupDiGetDevicePropertyW(set, node, key, &mut kind, Some(&mut value), None, 0) }.ok()?;
+    (kind == wanted).then_some(value)
 }
 
 pub fn set_power(on: bool) -> Result<(), String> {
@@ -171,53 +221,60 @@ pub fn forget_connected() {
 /// Paired devices, classic and Low Energy, connected ones first. Always asks
 /// Windows, and `state` reuses the answer for a few seconds.
 pub fn devices() -> Vec<Device> {
-    let mut devices = Vec::new();
-    let classic = BluetoothDevice::GetDeviceSelectorFromPairingState(true);
-    if let Ok(found) =
-        classic.and_then(|s| DeviceInformation::FindAllAsyncAqsFilterAndAdditionalProperties(&s, &properties())?.join())
-    {
-        for info in found {
-            let Ok(id) = info.Id() else { continue };
-            let connected = BluetoothDevice::FromIdAsync(&id)
-                .and_then(|op| op.join())
-                .and_then(|d| d.ConnectionStatus())
-                .is_ok_and(|s| s == BluetoothConnectionStatus::Connected);
-            devices.push(Device {
-                id: id.to_string(),
-                battery: battery(&info),
-                container: container(&info),
-                audio_id: None,
-                name: info.Name().map(|n| n.to_string()).unwrap_or_default(),
-                connected,
-            });
-        }
+    let selectors = [
+        BluetoothDevice::GetDeviceSelectorFromPairingState(true),
+        BluetoothLEDevice::GetDeviceSelectorFromPairingState(true),
+    ];
+    let devices = selectors
+        .into_iter()
+        .filter_map(|selector| find(&selector.ok()?).ok())
+        .flatten()
+        .collect();
+    let mut devices = model(devices);
+    if devices.iter().any(|device| device.connected) {
+        add_batteries(&mut devices, &batteries());
     }
-    let low_energy = BluetoothLEDevice::GetDeviceSelectorFromPairingState(true);
-    if let Ok(found) = low_energy
-        .and_then(|s| DeviceInformation::FindAllAsyncAqsFilterAndAdditionalProperties(&s, &properties())?.join())
-    {
-        for info in found {
-            let Ok(id) = info.Id() else { continue };
-            let connected = BluetoothLEDevice::FromIdAsync(&id)
-                .and_then(|op| op.join())
-                .and_then(|d| d.ConnectionStatus())
-                .is_ok_and(|s| s == BluetoothConnectionStatus::Connected);
-            let name = info.Name().map(|n| n.to_string()).unwrap_or_default();
-            // Windows names some LE halves of dual-mode devices "LE-<name>".
-            let name = name.strip_prefix("LE-").map(str::to_owned).unwrap_or(name);
-            devices.push(Device {
-                id: id.to_string(),
-                name,
-                connected,
-                battery: battery(&info),
-                container: container(&info),
-                audio_id: None,
-            });
-        }
-    }
-    let devices = model(devices);
     connected_cache().put(Instant::now(), names_of_connected(&devices));
     devices
+}
+
+fn add_batteries(devices: &mut [Device], levels: &[(GUID, u32)]) {
+    for device in devices.iter_mut().filter(|device| device.connected) {
+        let level = levels
+            .iter()
+            .find(|(container, _)| device.container == Some(*container));
+        device.battery = level.map(|(_, level)| *level);
+    }
+}
+
+const IS_CONNECTED: &str = "System.Devices.Aep.IsConnected";
+/// `System.Devices.ContainerId` is empty for paired devices.
+const CONTAINER: &str = "System.Devices.Aep.ContainerId";
+
+/// The devices a selector matches. The properties come with the list, so
+/// Windows is not asked about each device. One unknown name fails the lot.
+fn find(selector: &HSTRING) -> windows::core::Result<Vec<Device>> {
+    let properties: IIterable<HSTRING> = Vec::from([IS_CONNECTED, CONTAINER].map(HSTRING::from)).into();
+    let found = DeviceInformation::FindAllAsyncAqsFilterAndAdditionalProperties(selector, &properties)?.join()?;
+    let devices = found.into_iter().filter_map(|info| {
+        let name = info.Name().map(|n| n.to_string()).unwrap_or_default();
+        Some(Device {
+            id: info.Id().ok()?.to_string(),
+            // Windows names some LE halves of dual-mode devices "LE-<name>".
+            name: name.strip_prefix("LE-").map(str::to_owned).unwrap_or(name),
+            connected: value(&info, IS_CONNECTED).is_some_and(|v| v.GetBoolean().unwrap_or(false)),
+            battery: None,
+            container: value(&info, CONTAINER)
+                .and_then(|v| v.GetGuid().ok())
+                .filter(|id| *id != GUID::zeroed()),
+            audio_id: None,
+        })
+    });
+    Ok(devices.collect())
+}
+
+fn value(info: &DeviceInformation, key: &str) -> Option<IPropertyValue> {
+    info.Properties().ok()?.Lookup(&HSTRING::from(key)).ok()?.cast().ok()
 }
 
 /// Merge dual-mode halves by physical identity, preserving distinct same-named devices.
@@ -245,48 +302,6 @@ pub fn model(devices: Vec<Device>) -> Vec<Device> {
     devices
 }
 
-fn battery(info: &DeviceInformation) -> Option<u32> {
-    use windows::{Foundation::IPropertyValue, core::Interface};
-    let properties = info.Properties().ok()?;
-    ["System.Devices.BatteryLifePercent", "System.Devices.BatteryLife"]
-        .into_iter()
-        .find_map(|key| {
-            let value = properties
-                .Lookup(&windows::core::HSTRING::from(key))
-                .ok()?
-                .cast::<IPropertyValue>()
-                .ok()?;
-            value
-                .GetUInt32()
-                .ok()
-                .or_else(|| value.GetUInt8().ok().map(u32::from))
-                .filter(|v| *v <= 100)
-        })
-}
-
-fn properties() -> windows_collections::IIterable<windows::core::HSTRING> {
-    [
-        "System.Devices.BatteryLifePercent",
-        "System.Devices.BatteryLife",
-        "System.Devices.ContainerId",
-    ]
-    .into_iter()
-    .map(windows::core::HSTRING::from)
-    .collect::<Vec<_>>()
-    .into()
-}
-fn container(info: &DeviceInformation) -> Option<windows::core::GUID> {
-    use windows::{Foundation::IPropertyValue, core::Interface};
-    info.Properties()
-        .ok()?
-        .Lookup(&windows::core::HSTRING::from("System.Devices.ContainerId"))
-        .ok()?
-        .cast::<IPropertyValue>()
-        .ok()?
-        .GetGuid()
-        .ok()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -296,8 +311,46 @@ mod tests {
             name: "Headphones".into(),
             connected,
             battery: None,
-            container: Some(windows::core::GUID::from_u128(container)),
+            container: Some(GUID::from_u128(container)),
             audio_id: None,
+        }
+    }
+    /// Windows refuses the whole list for one name it does not know. (#265)
+    #[test]
+    fn windows_knows_the_properties() {
+        let selector = BluetoothDevice::GetDeviceSelectorFromPairingState(true).unwrap();
+        find(&selector).unwrap();
+    }
+    #[test]
+    fn only_connected_devices_show_a_battery() {
+        let mut devices = [device("a", 1, true), device("b", 2, false), device("c", 3, true)];
+        let levels = [(GUID::from_u128(2), 80), (GUID::from_u128(1), 60)];
+        add_batteries(&mut devices, &levels);
+        assert_eq!(devices.map(|device| device.battery), [Some(60), None, None]);
+    }
+    #[test]
+    #[ignore = "reads this PC's devices"]
+    fn devices_of_this_pc() {
+        let start = Instant::now();
+        let mut devices = devices();
+        println!("{} devices in {:?}", devices.len(), start.elapsed());
+        let start = Instant::now();
+        let levels = batteries();
+        println!(
+            "{} batteries in {:?}, version {:?}",
+            levels.len(),
+            start.elapsed(),
+            version()
+        );
+        super::super::bluetooth_audio::identify(&mut devices);
+        for d in &mut devices {
+            let connected = std::mem::replace(&mut d.connected, true);
+            add_batteries(std::slice::from_mut(d), &levels);
+            println!(
+                "connected {connected}, sound {}, battery {:?}",
+                d.audio_id.is_some(),
+                d.battery
+            );
         }
     }
     #[test]
