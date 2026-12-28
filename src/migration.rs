@@ -96,6 +96,8 @@ pub fn dispatch(args: &[String]) -> Result<bool, String> {
     command.arg("--settings");
     if args.iter().any(|a| a == "--welcome") {
         command.arg("--welcome");
+    } else if args.iter().any(|a| a == "--whats-new") {
+        command.arg("--whats-new");
     } else if let Some(page) = args.iter().position(|a| a == "--page").and_then(|i| args.get(i + 1)) {
         command.args(["--page", page]);
     }

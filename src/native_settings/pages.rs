@@ -1,5 +1,4 @@
 use super::*;
-use windows::Win32::UI::Shell::*;
 const PRESETS: [&str; 9] = [
     "#000000FF",
     "#0F172ABF",
@@ -10,6 +9,16 @@ const PRESETS: [&str; 9] = [
     "#9F1239BF",
     "#B45309BF",
     "#475569BF",
+];
+/// The search engines offered by name. Any other URL is Custom.
+const ENGINES: [(&str, &str); 7] = [
+    ("https://www.google.com/search?q={query}", "Google"),
+    ("https://www.bing.com/search?q={query}", "Bing"),
+    ("https://duckduckgo.com/?q={query}", "DuckDuckGo"),
+    ("https://search.brave.com/search?q={query}", "Brave"),
+    ("https://kagi.com/search?q={query}", "Kagi"),
+    ("https://yandex.com/search/?text={query}", "Yandex"),
+    ("https://www.baidu.com/s?wd={query}", "Baidu"),
 ];
 impl Settings {
     pub(super) fn page_rows(&self, page: usize, rows: &mut Vec<Control>) {
@@ -32,22 +41,25 @@ impl Settings {
         let mut add =
             |id: &str, label: &str, hint: &str, kind: Kind| rows.push(Control::new(id, label, hint, kind, true));
         if step == 0 {
-            add(
-                "intro",
-                &format!(
-                    "Move the pointer to the {edge_name} edge of the screen to see the dock. Press the shortcut, type a few letters of an app or file, and press Enter."
-                ),
-                "",
-                Kind::Heading,
-            );
-        }
-        if step < 2 {
+            let launcher = "Press the shortcut, type a few letters of an app or file, and press Enter.";
+            let intro = if self.config.dock {
+                format!("Move the pointer to the {edge_name} edge of the screen to see the dock. {launcher}")
+            } else {
+                launcher.into()
+            };
+            add("intro", &intro, "", Kind::Heading);
+            rows.push(self.layout_row());
+        } else if step == 1 {
             self.shortcut_rows(rows, true);
         } else {
             add("autostart", "Start with Windows", "", Kind::Toggle(self.autostart));
             add(
                 "tray-hint",
-                "To change settings later, right-click the Wisp icon in the notification area and select Settings. With the dock, the icon is behind the \u{2304} button.",
+                if self.config.dock {
+                    "To change settings later, right-click the Wisp icon in the notification area and select Settings. With the dock, the icon is behind the \u{2304} button."
+                } else {
+                    "To change settings later, right-click the Wisp icon in the notification area and select Settings."
+                },
                 "",
                 Kind::Heading,
             );
@@ -62,6 +74,22 @@ impl Settings {
             Kind::Button(if step == 2 { "Done" } else { "Next" }.into()),
             self.error.is_none(),
         ));
+    }
+
+    fn layout_row(&self) -> Control {
+        Control::new(
+            "layout",
+            "Show",
+            "",
+            Kind::Select {
+                choices: vec![
+                    ("dock".into(), "Dock and launcher".into()),
+                    ("launcher".into(), "Launcher only".into()),
+                ],
+                selected: usize::from(!self.config.dock),
+            },
+            true,
+        )
     }
 
     fn shortcut_rows(&self, rows: &mut Vec<Control>, welcome: bool) {
@@ -92,7 +120,7 @@ impl Settings {
             "",
             "",
             Kind::Button(
-                if self.recording == Some("hotkey") {
+                if self.recording.as_deref() == Some("hotkey") {
                     "Press a shortcut..."
                 } else {
                     "Record"
@@ -115,6 +143,8 @@ impl Settings {
     fn general_rows(&self, rows: &mut Vec<Control>) {
         rows.push(Control::new("group:shortcut", "shortcut", "", Kind::Heading, true));
         self.shortcut_rows(rows, false);
+        rows.push(Control::new("group:layout", "layout", "", Kind::Heading, true));
+        rows.push(self.layout_row());
         let c = &self.config;
         let mut add_enabled = |id: &str, label: &str, hint: &str, kind, enabled| {
             rows.push(Control::new(id, label, hint, kind, enabled));
@@ -256,7 +286,7 @@ impl Settings {
             "",
             "",
             Kind::Button(
-                if self.recording == Some("dock_hotkey") {
+                if self.recording.as_deref() == Some("dock_hotkey") {
                     "Press a shortcut..."
                 } else {
                     "Record"
@@ -522,13 +552,31 @@ impl Settings {
             !c.dock || !edge.vertical(),
         );
         add("group:web", "web", "", Kind::Heading, true);
+        let engine = ENGINES
+            .iter()
+            .position(|(url, _)| !self.custom_search && *url == c.search_url)
+            .unwrap_or(ENGINES.len());
+        let mut engines: Vec<_> = ENGINES.map(|(url, name)| (url.into(), name.into())).into();
+        engines.push((String::new(), "Custom".into()));
         add(
-            "search_url",
-            "Web search URL",
-            "Use {query} for the search text.",
-            Kind::Text(c.search_url.clone()),
+            "search_engine",
+            "Search engine",
+            "",
+            Kind::Select {
+                choices: engines,
+                selected: engine,
+            },
             true,
         );
+        if engine == ENGINES.len() {
+            add(
+                "search_url",
+                "Web search URL",
+                "Use {query} for the search text.",
+                Kind::Text(c.search_url.clone()),
+                true,
+            );
+        }
         add("group:files", "files", "", Kind::Heading, true);
         add("file_search", "File search", "", Kind::Toggle(c.file_search), true);
         add(
@@ -563,6 +611,7 @@ impl Settings {
         add("group:project", "project", "", Kind::Heading);
         let version = format!("Version {}", env!("CARGO_PKG_VERSION"));
         add("version", "Wisp", &version, Kind::Heading);
+        add("whats-new", "What's new", "", Kind::Button("Open".into()));
         add(
             "source",
             "Source code",
@@ -757,6 +806,29 @@ impl Settings {
                     self.queue_color(choices[i].0.clone());
                 }
             }
+            "layout" => {
+                if let Kind::Select { choices, selected } = &c.kind
+                    && let Some(i) = self.choose(&c.rect, choices, *selected, delta, popup, choice)
+                {
+                    let dock = i == 0;
+                    // Choosing the dock again keeps a taskbar shown beside it.
+                    if !dock || !self.config.dock {
+                        self.flush_slider();
+                        let saved = self.store.set_layout(dock);
+                        self.finish_save(saved);
+                    }
+                }
+            }
+            "search_engine" => {
+                if let Kind::Select { choices, selected } = &c.kind
+                    && let Some(i) = self.choose(&c.rect, choices, *selected, delta, popup, choice)
+                {
+                    self.custom_search = i == ENGINES.len();
+                    if !self.custom_search {
+                        self.save("search_url", choices[i].0.as_str().into());
+                    }
+                }
+            }
             "add-folder" => {
                 self.add_folder(&self.folder.clone());
             }
@@ -773,20 +845,14 @@ impl Settings {
                 }
             }
             "source" | "release-notes" => {
-                let url = windows::core::HSTRING::from(if c.id == "source" {
+                let url = if c.id == "source" {
                     "https://github.com/SumirSeth/wisp"
                 } else {
                     "https://github.com/SumirSeth/wisp/releases/latest"
-                });
-                unsafe {
-                    ShellExecuteW(
-                        Some(self.hwnd),
-                        windows::core::w!("open"),
-                        PCWSTR(url.as_ptr()),
-                        None,
-                        None,
-                        SW_SHOWNORMAL,
-                    );
+                };
+                if let Err(error) = system::open_link(self.hwnd, url) {
+                    self.error = Some(error);
+                    self.rebuild();
                 }
             }
             "back" | "next" => {
@@ -832,6 +898,11 @@ impl Settings {
             .and_then(|i| self.controls.get(i))
             .map(|c| c.id.clone())
             .unwrap_or_default();
+        if id == controls::STORE_SEARCH {
+            self.scroll = 0.;
+            self.layout_rows();
+            return;
+        }
         let text = self.editor.text().to_owned();
         match id.as_str() {
             "hotkey" => {
@@ -855,18 +926,18 @@ impl Settings {
         self.rebuild();
     }
     pub(super) fn hit(&self, lp: LPARAM) -> Option<usize> {
+        let (x, y) = self.pointer(lp);
+        self.controls.iter().enumerate().rposition(|(i, c)| {
+            let yy = y + if i >= SIDEBAR_COUNT { self.moves.scroll() } else { 0. };
+            c.focusable() && (i < SIDEBAR_COUNT || y >= self.content_top()) && controls::contains(c.rect, x, yy)
+        })
+    }
+
+    pub(super) fn pointer(&self, lp: LPARAM) -> (f32, f32) {
         let scale = self.dpi() as f32 / 96.;
         let x = (lp.0 as u16 as i16) as f32 / scale;
         let y = ((lp.0 >> 16) as u16 as i16) as f32 / scale;
-        self.controls.iter().enumerate().rposition(|(i, c)| {
-            let yy = y + if i >= SIDEBAR_COUNT { self.scroll } else { 0. };
-            c.focusable()
-                && (i < SIDEBAR_COUNT || y >= controls::HEADER)
-                && x >= c.rect.left
-                && x < c.rect.right
-                && yy >= c.rect.top
-                && yy < c.rect.bottom
-        })
+        (x, y)
     }
 }
 pub(super) fn rgba(text: &str) -> [u8; 4] {

@@ -23,10 +23,37 @@ fn append(path: &Path, entry: &str) -> std::io::Result<()> {
         .write_all(entry.as_bytes())
 }
 
+/// Adds a line for something that went wrong without a crash.
+pub fn note(message: &str) {
+    eprintln!("{message}");
+    if cfg!(test) {
+        return;
+    }
+    let entry = format!("{} {}\n", stamp(), message.replace(['\r', '\n'], " "));
+    let _ = append(&crate::util::data_dir().join("wisp.log"), &entry);
+}
+
+/// The time and which Wisp this is, as every entry starts.
+fn stamp() -> String {
+    let time = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+    let channel = if crate::channel::NIGHTLY { "nightly" } else { "stable" };
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:03} Wisp {} {}",
+        time.wYear,
+        time.wMonth,
+        time.wDay,
+        time.wHour,
+        time.wMinute,
+        time.wSecond,
+        time.wMilliseconds,
+        env!("CARGO_PKG_VERSION"),
+        channel
+    )
+}
+
 pub fn install() {
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        let time = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
         let thread = std::thread::current();
         let message = info
             .payload()
@@ -38,19 +65,10 @@ pub fn install() {
             .location()
             .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
             .unwrap_or_default();
-        let channel = if crate::channel::NIGHTLY { "nightly" } else { "stable" };
         // Escape newlines so each panic is one searchable log record.
         let entry = format!(
-            "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:03} Wisp {} {} thread={} panic={} at={} backtrace={}\n",
-            time.wYear,
-            time.wMonth,
-            time.wDay,
-            time.wHour,
-            time.wMinute,
-            time.wSecond,
-            time.wMilliseconds,
-            env!("CARGO_PKG_VERSION"),
-            channel,
+            "{} thread={} panic={} at={} backtrace={}\n",
+            stamp(),
             thread.name().unwrap_or("unnamed").replace(['\r', '\n'], " "),
             message.replace(['\r', '\n'], " "),
             location.replace(['\r', '\n'], " "),

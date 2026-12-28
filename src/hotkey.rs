@@ -2,7 +2,7 @@
 
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Hotkey {
     pub modifiers: HOT_KEY_MODIFIERS,
     pub vk: u32,
@@ -48,7 +48,7 @@ pub fn dock_clash(dock: &str, launcher: &str, win_number_keys: bool) -> Option<S
 }
 
 /// Win with a top-row digit, and Shift or nothing else, as Win+number takes it.
-fn opens_dock_app(hotkey: &Hotkey) -> bool {
+pub(crate) fn opens_dock_app(hotkey: &Hotkey) -> bool {
     hotkey.modifiers.contains(MOD_WIN)
         && !hotkey.modifiers.contains(MOD_CONTROL)
         && !hotkey.modifiers.contains(MOD_ALT)

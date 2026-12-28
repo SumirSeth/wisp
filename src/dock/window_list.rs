@@ -10,26 +10,93 @@ impl State {
             let _ = KillTimer(Some(self.hwnd), WINDOWS_HIDE_TIMER);
         }
         let slot = slot.filter(|&slot| {
-            self.window_list_mode != WindowListMode::Off
-                && self
-                    .item_at(slot)
-                    .is_some_and(|item| logic::show_window_list(self.window_list_mode, item.windows.len()))
+            self.button_at(slot)
+                .is_some_and(|button| self.show_button_windows(button))
         });
-        if self.windows_slot == slot {
+        let now = Instant::now();
+        let over = slot.is_some() || self.hover.is_some() || self.hover_part.is_some();
+        let entry = self.hover_entry(now, over);
+        if self.windows_slot == slot && self.windows_pending.is_none_or(|pending| Some(pending) == slot) {
             // Returning to the same icon during a fade out should keep it open.
             if slot.is_some() {
                 self.cancel_thumb_hide();
             }
             return;
         }
-        let shown = self.windows_slot.is_some();
-        self.hide_windows();
-        self.windows_slot = slot;
-        if slot.is_some() {
+        let Some(slot) = slot else {
+            self.windows_pending = None;
+            if entry.wait || over {
+                self.hide_windows();
+            } else if self.windows_showing(now) {
+                // Keep it through the grace period, so a gap or a divider
+                // between items does not cool the hover.
+                if let Some(ms) = self.hover_warmth.remaining_ms(now) {
+                    unsafe {
+                        let _ = SetTimer(Some(self.hwnd), WINDOWS_HIDE_TIMER, ms, None);
+                    }
+                }
+            }
+            return;
+        };
+        if entry.wait {
+            let shown = self.windows_slot.is_some();
+            self.hide_windows();
+            self.windows_slot = Some(slot);
             self.hide_tip();
             unsafe {
                 let _ = SetTimer(Some(self.hwnd), WINDOWS_TIMER, if shown { 0 } else { TIP_MS }, None);
             }
+            return;
+        }
+        // Warm: let the pointer rest a moment, so sweeping across the dock
+        // does not flash a list for every icon. The shown list stays put.
+        if entry.dwell && self.windows_pending != Some(slot) {
+            self.windows_pending = Some(slot);
+            unsafe {
+                let _ = SetTimer(Some(self.hwnd), WINDOWS_TIMER, warmth::WARM_MS, None);
+            }
+        }
+    }
+
+    /// Fires the window list timer: finishes a warm pause or a cold wait.
+    pub(super) fn windows_timer(&mut self) {
+        self.prefetch_jump_list();
+        if let Some(slot) = self.windows_pending.take() {
+            // Any pointer move would have re-armed or cleared the pause, so
+            // the pointer still rests on the icon.
+            self.windows_slot = Some(slot);
+            self.show_windows(true);
+        } else {
+            self.show_windows(false);
+        }
+    }
+
+    pub(super) fn sync_name_hook(&mut self) {
+        if self.presenter.is_none() && self.windows_slot.is_none() {
+            self.remove_name_hook();
+            return;
+        }
+        if self.name_hook.is_invalid() {
+            self.name_hook = unsafe {
+                SetWinEventHook(
+                    EVENT_OBJECT_NAMECHANGE,
+                    EVENT_OBJECT_NAMECHANGE,
+                    None,
+                    Some(window_event),
+                    0,
+                    0,
+                    WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+                )
+            };
+        }
+    }
+
+    fn remove_name_hook(&mut self) {
+        if !self.name_hook.is_invalid() {
+            unsafe {
+                let _ = UnhookWinEvent(self.name_hook);
+            }
+            self.name_hook = HWINEVENTHOOK::default();
         }
     }
 
@@ -45,35 +112,47 @@ impl State {
         }
     }
 
-    /// Applies the current fade to the previews and the popup.
-    fn place_thumbnails(&mut self, amount: f32) {
-        self.thumbnails.place(self.windows, self.dpi, amount);
+    /// Positions the previews; the popup reveal owns the fade.
+    fn place_thumbnails(&mut self) {
+        self.thumbnails.place(self.dpi);
     }
 
-    /// Advances the fade, closing the popup when a hide finishes.
-    pub(super) fn step_thumb_anim(&mut self) {
-        if self.thumbnails.step(self.hwnd, self.windows, self.dpi) {
-            self.hide_windows();
-        }
-    }
-
-    /// Starts the fade in when the previews first appear.
+    /// Starts the fade in when the popup first appears.
     fn show_thumb_anim(&mut self) {
-        if self.animations_enabled {
-            self.thumbnails.begin_show(self.hwnd, self.windows, self.dpi);
+        let now = Instant::now();
+        let Some(rest) = self.windows_reveal.rest() else {
+            return;
+        };
+        self.windows_reveal.show(now, rest);
+        if !self.animations_enabled {
+            self.windows_reveal.snap();
+        }
+        self.windows_reveal.apply(self.windows, self.dpi, now);
+        if self.windows_reveal.active() {
+            self.request_frame();
         }
     }
 
     /// Starts the fade out, closing at once when there is nothing to animate.
     pub(super) fn hide_thumb_anim(&mut self) {
-        if !self.animations_enabled || !self.thumbnails.begin_hide(self.hwnd) {
+        if !self.animations_enabled {
             self.hide_windows();
+            return;
+        }
+        let now = Instant::now();
+        self.windows_reveal.hide(now);
+        if !self.windows_reveal.active() {
+            self.hide_windows();
+        } else {
+            self.request_frame();
         }
     }
 
     /// Reverses a fade out if the pointer came back before it finished.
     pub(super) fn cancel_thumb_hide(&mut self) {
-        self.thumbnails.cancel_hide();
+        if self.windows_reveal.cancel_hide(Instant::now()) {
+            self.request_frame();
+        }
     }
 
     /// Hides the window list and forgets its windows.
@@ -83,27 +162,30 @@ impl State {
             let _ = ShowWindow(self.windows, SW_HIDE);
         }
         self.clear_thumbnails();
-        if !self.name_hook.is_invalid() {
-            unsafe {
-                let _ = UnhookWinEvent(self.name_hook);
-            }
-            self.name_hook = HWINEVENTHOOK::default();
+        if self.presenter.is_none() {
+            self.remove_name_hook();
         }
         self.windows_slot = None;
+        self.windows_pending = None;
         self.windows_hover = None;
         self.windows_close_hover = None;
         self.windows_rows.clear();
         self.windows_targets.clear();
         self.windows_aim.clear();
+        self.windows_reveal.reset(self.windows);
         unsafe {
             let _ = KillTimer(Some(self.hwnd), WINDOWS_TIMER);
             let _ = KillTimer(Some(self.hwnd), WINDOWS_HIDE_TIMER);
-            let _ = KillTimer(Some(self.hwnd), thumbnails::TIMER);
         }
     }
 
     /// Keeps the list a moment while the pointer crosses to it, then hides it.
     pub(super) fn leave_windows(&mut self) {
+        if self.windows_pending.take().is_some() {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), WINDOWS_TIMER);
+            }
+        }
         if self.windows_slot.is_none() {
             return;
         }
@@ -118,47 +200,34 @@ impl State {
         }
     }
 
-    /// Draws the hovered app's windows above its icon.
-    pub(super) fn show_windows(&mut self) {
+    /// Draws the hovered app's windows above its icon, swapping a shown list
+    /// at full opacity when `swap`.
+    pub(super) fn show_windows(&mut self, swap: bool) {
         unsafe {
-            let _ = KillTimer(Some(self.hwnd), WINDOWS_TIMER);
+            // A warm pause still owns the timer until it fires.
+            if self.windows_pending.is_none() {
+                let _ = KillTimer(Some(self.hwnd), WINDOWS_TIMER);
+            }
         }
         if !self.visible || self.suspended || self.fullscreen || !self.revealed || self.slide_to > 0.5 {
             self.hide_windows();
             return;
         }
         let Some(slot) = self.windows_slot else { return };
-        let count = self.item_at(slot).map_or(0, |item| item.windows.len());
-        if !logic::show_window_list(self.window_list_mode, count) {
-            self.hide_windows();
-            return;
-        }
-        let Some(item) = self.item_at(slot) else {
+        let Some(button) = self.button_at(slot).filter(|&button| self.show_button_windows(button)) else {
             self.hide_windows();
             return;
         };
-        let rows = item.window_rows();
-        let targets: Vec<isize> = item.windows.iter().map(|window| window.hwnd).collect();
+        let rows = button.window_rows();
+        let targets: Vec<isize> = button.windows().iter().map(|window| window.hwnd).collect();
         if rows.is_empty() {
             self.hide_windows();
             return;
         }
         self.windows_hover = None;
         self.windows_close_hover = None;
-        if self.name_hook.is_invalid() {
-            self.name_hook = unsafe {
-                SetWinEventHook(
-                    EVENT_OBJECT_NAMECHANGE,
-                    EVENT_OBJECT_NAMECHANGE,
-                    None,
-                    Some(window_event),
-                    0,
-                    0,
-                    WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
-                )
-            };
-        }
-        self.layout_windows(slot, rows, targets);
+        self.sync_name_hook();
+        self.layout_windows(slot, rows, targets, swap);
         self.windows_aim.clear();
         if let Some(cursor) = cursor_pos() {
             self.record_windows_aim(cursor, Instant::now());
@@ -179,7 +248,7 @@ impl State {
         let Some(slot) = self.windows_slot else {
             return false;
         };
-        if self.thumbnails.animating_out() || !unsafe { IsWindowVisible(self.windows) }.as_bool() {
+        if self.windows_reveal.hiding() || !unsafe { IsWindowVisible(self.windows) }.as_bool() {
             return false;
         }
         let mut popup = RECT::default();
@@ -196,29 +265,30 @@ impl State {
         let Some(slot) = self.windows_slot.filter(|_| !self.windows_rows.is_empty()) else {
             return;
         };
-        let Some(item) = self.item_at(slot) else { return };
+        let Some(button) = self.button_at(slot) else { return };
         if self.window_list_mode != WindowListMode::Thumbnails {
             let mut rows = self.windows_rows.clone();
             for (row, target) in rows.iter_mut().zip(&self.windows_targets) {
-                let Some(window) = item.windows.iter().find(|window| window.hwnd == *target) else {
+                let Some(window) = button.windows().iter().find(|window| window.hwnd == *target) else {
                     self.hide_windows();
                     return;
                 };
-                *row = item.window_row(window);
+                *row = button.item.window_row(window);
             }
             if rows != self.windows_rows {
-                self.layout_windows(slot, rows, self.windows_targets.clone());
+                self.layout_windows(slot, rows, self.windows_targets.clone(), false);
             }
             return;
         }
-        let targets: Vec<_> = item.windows.iter().map(|window| window.hwnd).collect();
-        let rows = item.window_rows();
+        let targets: Vec<_> = button.windows().iter().map(|window| window.hwnd).collect();
+        let rows = button.window_rows();
         // Re-layout cached registrations as sources resize or become minimized.
-        self.layout_windows(slot, rows, targets);
+        self.layout_windows(slot, rows, targets, false);
     }
 
-    /// Measures and places the list after its row text changes.
-    fn layout_windows(&mut self, slot: usize, mut rows: Vec<String>, mut targets: Vec<isize>) {
+    /// Measures and places the list after its row text changes. A `swap`
+    /// replaces a shown list at full opacity instead of revealing it.
+    fn layout_windows(&mut self, slot: usize, mut rows: Vec<String>, mut targets: Vec<isize>, swap: bool) {
         let scale = self.scale();
         let thumbnails = self.window_list_mode == WindowListMode::Thumbnails;
         let Some(info) = self.window_monitor_info() else {
@@ -246,17 +316,15 @@ impl State {
             return;
         }
         if thumbnails {
-            unsafe {
-                let style = GetWindowLongPtrW(self.windows, GWL_EXSTYLE);
-                SetWindowLongPtrW(self.windows, GWL_EXSTYLE, style | WS_EX_LAYERED.0 as isize);
-            }
             self.thumbnails.sync(self.windows, &targets, self.dpi);
         } else {
             self.clear_thumbnails();
         }
         // Keep the first (most recently used) windows. The last place only
         // reports the rest and has no target or hover highlight.
-        let total = self.item_at(slot).map_or(targets.len(), |item| item.windows.len());
+        let total = self
+            .button_at(slot)
+            .map_or(targets.len(), |button| button.windows().len());
         let (width, height) = if thumbnails {
             let Some((tiles, grid)) = logic::thumbnail_fit(&self.thumbnails.widths, wide, available, scale) else {
                 self.hide_windows();
@@ -309,15 +377,28 @@ impl State {
         } else {
             anchor.top - gap - height
         };
-        let amount = self.thumbnails.amount();
-        let (popup_x, popup_y) = if thumbnails {
-            self.thumbnails.set_base(x, rest_top, self.edge);
-            let (dx, dy) = thumbnails::rise_offset(amount, self.dpi, self.edge);
-            (x + dx, rest_top + dy)
+        let now = Instant::now();
+        if swap {
+            let animate = self.animations_enabled;
+            self.windows_reveal.swap(
+                self.windows,
+                (x, rest_top, self.edge),
+                (width, height),
+                self.dpi,
+                now,
+                animate,
+            );
         } else {
-            (x, rest_top)
-        };
-        show_popup(self.windows, popup_x, popup_y, width, height);
+            let animate = self.animations_enabled;
+            self.windows_reveal.present(
+                self.windows,
+                (x, rest_top, self.edge),
+                (width, height),
+                self.dpi,
+                now,
+                animate,
+            );
+        }
         if thumbnails {
             // A resize can move tiles beneath a stationary pointer.
             if self.windows_hover.is_some()
@@ -329,8 +410,8 @@ impl State {
                 self.windows_close_hover = self.windows_close_hit(lp);
             }
             self.thumbnails.visible = self.windows_targets.len();
-            self.place_thumbnails(amount);
         }
+        self.place_thumbnails();
     }
 
     /// The window row or preview tile under a popup pointer position.

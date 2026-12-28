@@ -2,7 +2,6 @@
 
 use super::logic;
 use std::sync::Once;
-use std::time::Instant;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DWM_THUMBNAIL_PROPERTIES, DWM_TNP_OPACITY, DWM_TNP_RECTDESTINATION, DWM_TNP_SOURCECLIENTAREAONLY, DWM_TNP_VISIBLE,
@@ -10,20 +9,12 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, IsIconic, KillTimer, LWA_ALPHA, RegisterClassExW, SW_HIDE,
-    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetLayeredWindowAttributes, SetTimer, SetWindowPos,
-    ShowWindow, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, IsIconic, LWA_ALPHA, RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE,
+    SetLayeredWindowAttributes, ShowWindow, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::{BOOL, PCWSTR, w};
 
-/// Dock timer used for the popup fade.
-pub const TIMER: usize = 111;
-
-const SHOW_MS: u32 = 180;
-const HIDE_MS: u32 = 90;
-/// The previews rise into place as they fade in: enough travel to read as a
-/// settle without the popup appearing to fly up from below.
-const RISE: f32 = 10.0;
 /// Physical height below which a minimized source is only its caption stub.
 const MIN_ICONIC_FRAME: usize = 96;
 const SIGNAL_CLASS: PCWSTR = w!("TaskListThumbnailWnd");
@@ -34,43 +25,13 @@ struct Preview {
     size: (usize, usize),
 }
 
-/// A reversible fade measured from a monotonic clock.
-#[derive(Clone, Copy)]
-struct Anim {
-    started: Instant,
-    from: f32,
-    to: f32,
-}
-
-impl Anim {
-    fn sample(self, now: Instant) -> (f32, bool) {
-        let duration = if self.to == 1.0 { SHOW_MS } else { HIDE_MS };
-        let progress = now.duration_since(self.started).as_secs_f32() / (duration as f32 / 1000.0);
-        (
-            // Showing settles into place; hiding stays even at both ends.
-            self.from
-                + (self.to - self.from)
-                    * if self.to == 1.0 {
-                        crate::ease::out_cubic(progress)
-                    } else {
-                        crate::ease::smoothstep(progress)
-                    },
-            progress >= 1.0,
-        )
-    }
-}
-
-/// Popup-owned registrations and fade lifetime.
+/// Popup-owned DWM registrations.
 #[derive(Default)]
 pub struct Thumbnails {
     previews: Vec<Option<Preview>>,
     signal: HWND,
-    anim: Option<Anim>,
     targets: Vec<isize>,
     dpi: u32,
-    owner: HWND,
-    /// Popup position at rest, so the rise never drifts from the layout.
-    base: Option<(i32, i32, logic::Edge)>,
     /// Aspect-derived tile widths, in DIPs.
     pub widths: Vec<f32>,
     /// Number of sources with room in the popup.
@@ -90,17 +51,7 @@ impl Thumbnails {
         self.targets.is_empty()
     }
 
-    /// How far the previews are currently faded in.
-    pub fn amount(&self) -> f32 {
-        self.anim.map_or(1.0, |anim| anim.sample(Instant::now()).0)
-    }
-
-    /// Whether the popup is fading towards hidden.
-    pub fn animating_out(&self) -> bool {
-        self.anim.is_some_and(|anim| anim.to == 0.0)
-    }
-
-    /// Releases registrations, the signal window and the animation timer.
+    /// Releases registrations and the signal window.
     pub fn close(&mut self) {
         for preview in self.previews.drain(..).flatten() {
             unsafe {
@@ -114,14 +65,8 @@ impl Thumbnails {
             }
             self.signal = HWND::default();
         }
-        if !self.owner.is_invalid() {
-            unsafe {
-                let _ = KillTimer(Some(self.owner), TIMER);
-            }
-        }
         self.targets.clear();
         self.widths.clear();
-        self.anim = None;
         self.visible = 0;
     }
 
@@ -138,14 +83,7 @@ impl Thumbnails {
             self.refresh_sizes();
             return;
         }
-        let anim = self.anim;
         self.close();
-        self.anim = anim;
-        if anim.is_some() {
-            unsafe {
-                let _ = SetTimer(Some(self.owner), TIMER, 16, None);
-            }
-        }
         self.targets = targets.to_vec();
         self.dpi = dpi;
         if targets.is_empty() {
@@ -222,19 +160,8 @@ impl Thumbnails {
         changed
     }
 
-    /// Positions live images; the popup's layered alpha alone controls fading.
-    pub fn place(&mut self, popup: HWND, dpi: u32, amount: f32) {
-        // Fade the existing popup surface and its DWM images on the same tick.
-        if !self.targets.is_empty() {
-            unsafe {
-                let _ = SetLayeredWindowAttributes(
-                    popup,
-                    COLORREF(0),
-                    (255.0 * amount).round().clamp(0.0, 255.0) as u8,
-                    LWA_ALPHA,
-                );
-            }
-        }
+    /// Positions live images; the popup's layered alpha controls the reveal.
+    pub fn place(&mut self, dpi: u32) {
         let scale = dpi as f32 / 96.0;
         for (column, preview) in self.previews.iter().enumerate() {
             let Some(preview) = preview else { continue };
@@ -260,106 +187,6 @@ impl Thumbnails {
             let _ = unsafe { DwmUpdateThumbnailProperties(preview.id, &properties) };
         }
     }
-
-    /// Records the popup's rest position for the rise to settle back to.
-    pub fn set_base(&mut self, left: i32, top: i32, edge: logic::Edge) {
-        self.base = Some((left, top, edge));
-    }
-
-    /// The entire popup, labels included, rises into place with the fade.
-    fn rise(&self, popup: HWND, dpi: u32, amount: f32) {
-        let Some((left, top, edge)) = self.base else { return };
-        let (dx, dy) = rise_offset(amount, dpi, edge);
-        unsafe {
-            let _ = SetWindowPos(
-                popup,
-                None,
-                left + dx,
-                top + dy,
-                0,
-                0,
-                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-            );
-        }
-    }
-
-    /// Finishes a preview fade immediately when animation effects are disabled.
-    pub fn snap_shown(&mut self, popup: HWND, dpi: u32) {
-        if self.anim.take().is_some() && !self.owner.is_invalid() {
-            unsafe {
-                let _ = KillTimer(Some(self.owner), TIMER);
-            }
-        }
-        self.rise(popup, dpi, 1.0);
-        self.place(popup, dpi, 1.0);
-    }
-
-    /// Starts the fade in when the previews first appear.
-    pub fn begin_show(&mut self, owner: HWND, popup: HWND, dpi: u32) {
-        self.owner = owner;
-        if self.targets.is_empty() {
-            return;
-        }
-        self.anim = Some(Anim {
-            started: Instant::now(),
-            from: 0.0,
-            to: 1.0,
-        });
-        self.place(popup, dpi, 0.0);
-        self.rise(popup, dpi, 0.0);
-        unsafe {
-            let _ = SetTimer(Some(owner), TIMER, 16, None);
-        }
-    }
-
-    /// Starts the fade out from wherever the fade in currently is. Returns
-    /// false when there is nothing to animate and the caller should close now.
-    pub fn begin_hide(&mut self, owner: HWND) -> bool {
-        self.owner = owner;
-        if self.is_empty() {
-            return false;
-        }
-        if self.animating_out() {
-            return true;
-        }
-        self.anim = Some(Anim {
-            started: Instant::now(),
-            from: self.amount(),
-            to: 0.0,
-        });
-        unsafe {
-            let _ = SetTimer(Some(owner), TIMER, 16, None);
-        }
-        true
-    }
-
-    /// Reverses a fade out if the pointer came back before it finished.
-    pub fn cancel_hide(&mut self) {
-        if self.animating_out() {
-            self.anim = Some(Anim {
-                started: Instant::now(),
-                from: self.amount(),
-                to: 1.0,
-            });
-        }
-    }
-
-    /// Advances the fade. Returns true when a hide finished and the popup
-    /// should be closed by the caller.
-    pub fn step(&mut self, owner: HWND, popup: HWND, dpi: u32) -> bool {
-        let Some(anim) = self.anim else { return false };
-        let (amount, done) = anim.sample(Instant::now());
-        self.rise(popup, dpi, amount);
-        self.place(popup, dpi, amount);
-        if !done {
-            return false;
-        }
-        unsafe {
-            let _ = KillTimer(Some(owner), TIMER);
-        }
-        self.anim = None;
-        anim.to == 0.0
-    }
 }
 
 impl Drop for Thumbnails {
@@ -368,55 +195,7 @@ impl Drop for Thumbnails {
     }
 }
 
-/// How far the popup sits from its rest position for the current fade amount.
-pub(super) fn rise(amount: f32, dpi: u32) -> i32 {
-    ((1.0 - amount.clamp(0.0, 1.0)) * RISE * (dpi as f32 / 96.0)).round() as i32
-}
-
-pub(super) fn rise_offset(amount: f32, dpi: u32, edge: logic::Edge) -> (i32, i32) {
-    let distance = rise(amount, dpi);
-    match edge {
-        logic::Edge::Bottom => (0, distance),
-        logic::Edge::Left => (-distance, 0),
-        logic::Edge::Right => (distance, 0),
-    }
-}
-
 /// The transparent Chromium signal has no rendering or input of its own.
 unsafe extern "system" fn signal_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{rise, rise_offset};
-    use crate::dock::logic::Edge;
-
-    #[test]
-    fn preview_rise_settles_at_rest_and_scales_with_dpi() {
-        assert_eq!(rise(1.0, 96), 0);
-        assert_eq!(rise(0.0, 96), 10);
-        assert_eq!(rise(0.0, 192), 20);
-        // An overshooting ease never lifts the popup past its rest position.
-        assert_eq!(rise(2.0, 96), 0);
-        assert_eq!(rise(-1.0, 96), 10);
-    }
-
-    #[test]
-    fn preview_rise_covers_its_travel_across_the_show() {
-        // Half-way through the show, smoothstep leaves about half the rise
-        // still to cover, so the popup is visibly on its way rather than
-        // already at rest.
-        assert!(rise(0.5, 96) > 4);
-        assert!(rise(0.5, 96) < rise(0.0, 96));
-    }
-
-    #[test]
-    fn preview_rise_stays_on_the_icon_centerline_for_side_docks() {
-        assert_eq!(rise_offset(0.0, 96, Edge::Bottom), (0, 10));
-        assert_eq!(rise_offset(0.0, 96, Edge::Left), (-10, 0));
-        assert_eq!(rise_offset(0.0, 96, Edge::Right), (10, 0));
-        assert_eq!(rise_offset(1.0, 96, Edge::Left), (0, 0));
-        assert_eq!(rise_offset(0.0, 192, Edge::Right), (20, 0));
-    }
 }

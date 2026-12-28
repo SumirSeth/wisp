@@ -11,6 +11,8 @@ mod commands;
 mod config;
 #[path = "../src/config_write.rs"]
 mod config_write;
+#[path = "../src/image_decode.rs"]
+mod image_decode;
 #[path = "../src/native_settings.rs"]
 mod native_settings;
 #[path = "../src/settings_config.rs"]
@@ -24,14 +26,20 @@ mod status_options;
 mod deferred;
 #[path = "../src/dock.rs"]
 mod dock;
+#[path = "../src/download.rs"]
+mod download;
 #[path = "../src/drag.rs"]
 mod drag;
-#[path = "../src/ease.rs"]
-mod ease;
+#[path = "../src/draw_guard.rs"]
+mod draw_guard;
 #[path = "../src/editor.rs"]
 mod editor;
 #[path = "../src/files.rs"]
 mod files;
+#[path = "../src/flicker_log.rs"]
+mod flicker_log;
+#[path = "../src/frame.rs"]
+mod frame;
 #[path = "../src/history.rs"]
 mod history;
 #[path = "../src/hotkey.rs"]
@@ -50,6 +58,13 @@ mod migration;
 mod minimize;
 #[path = "../src/morph.rs"]
 mod morph;
+#[path = "../src/motion.rs"]
+mod motion;
+#[path = "../src/panic_log.rs"]
+#[allow(dead_code)]
+mod panic_log;
+#[path = "../src/plugins/mod.rs"]
+mod plugins;
 #[path = "../src/render.rs"]
 mod render;
 #[path = "../src/screens.rs"]
@@ -74,6 +89,8 @@ mod update;
 mod update_notice;
 #[path = "../src/util.rs"]
 mod util;
+#[path = "../src/whats_new_seen.rs"]
+mod whats_new_seen;
 #[path = "../src/win_key.rs"]
 mod win_key;
 mod channel {

@@ -24,6 +24,7 @@ fn app(name: &str, path: &str) -> AppEntry {
         aliases,
         id: format!("apps:{name}"),
         path: Some(path.into()),
+        shortcut: None,
         location: None,
     }
 }
@@ -47,6 +48,7 @@ fn store(name: &str, family: &str) -> AppEntry {
         aliases,
         id,
         path: None,
+        shortcut: None,
         location: Some(format!(r"C:\Program Files\WindowsApps\{package}")),
     }
 }
@@ -229,6 +231,7 @@ fn ready_state() -> State {
             title: "Song".into(),
             artist: "Band".into(),
             app: "Spotify".into(),
+            source_id: "Spotify.exe".into(),
             playing: true,
             art: None,
             logo: false,

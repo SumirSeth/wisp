@@ -4,15 +4,15 @@
 use std::sync::{Arc, Mutex};
 
 use windows::Graphics::Imaging::{
-    BitmapAlphaMode, BitmapBounds, BitmapDecoder, BitmapInterpolationMode, BitmapPixelFormat, BitmapTransform,
-    ColorManagementMode, ExifOrientationMode,
+    BitmapAlphaMode, BitmapBounds, BitmapInterpolationMode, BitmapPixelFormat, BitmapTransform, ColorManagementMode,
+    ExifOrientationMode,
 };
 use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSession as Session, GlobalSystemMediaTransportControlsSessionManager as Manager,
     GlobalSystemMediaTransportControlsSessionMediaProperties as Properties,
     GlobalSystemMediaTransportControlsSessionPlaybackStatus as Status,
 };
-use windows::Storage::Streams::{Buffer, DataReader, DataWriter, InMemoryRandomAccessStream, InputStreamOptions};
+use windows::Storage::Streams::{Buffer, DataReader, InputStreamOptions};
 
 use crate::indexer::IconPixels;
 
@@ -30,6 +30,8 @@ pub struct State {
     pub artist: String,
     /// The app that plays, such as "Spotify".
     pub app: String,
+    /// The raw SourceAppUserModelId, such as "Spotify.exe" or a package AUMID.
+    pub source_id: String,
     pub playing: bool,
     /// Key into the icon map for the track's art, cropped to a square.
     pub art: Option<String>,
@@ -56,10 +58,12 @@ pub fn state() -> Option<State> {
     let properties = session.TryGetMediaPropertiesAsync().and_then(|op| op.join()).ok();
     let text = |value: windows::core::Result<windows::core::HSTRING>| value.map(|v| v.to_string()).unwrap_or_default();
     let (art, logo) = picture(properties.as_ref());
+    let source_id = text(session.SourceAppUserModelId());
     Some(State {
         title: properties.as_ref().map(|p| text(p.Title())).unwrap_or_default(),
         artist: properties.as_ref().map(|p| text(p.Artist())).unwrap_or_default(),
-        app: app_name(&text(session.SourceAppUserModelId())),
+        app: app_name(&source_id),
+        source_id,
         playing: session
             .GetPlaybackInfo()
             .and_then(|info| info.PlaybackStatus())
@@ -172,13 +176,7 @@ fn hash(bytes: &[u8]) -> u64 {
 /// which browsers send while the art loads and when a site has none: its
 /// corners are see-through, and art is opaque.
 fn decode(bytes: &[u8]) -> windows::core::Result<Option<IconPixels>> {
-    let stream = InMemoryRandomAccessStream::new()?;
-    let writer = DataWriter::CreateDataWriter(&stream)?;
-    writer.WriteBytes(bytes)?;
-    writer.StoreAsync()?.join()?;
-    writer.DetachStream()?;
-    stream.Seek(0)?;
-    let decoder = BitmapDecoder::CreateAsync(&stream)?.join()?;
+    let decoder = crate::image_decode::decoder(bytes, None)?;
     let (width, height) = (decoder.OrientedPixelWidth()?, decoder.OrientedPixelHeight()?);
     if width == 0 || height == 0 {
         return Err(windows::core::Error::empty());

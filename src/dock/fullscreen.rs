@@ -29,6 +29,15 @@ pub(super) fn is_fullscreen_on_monitor(monitor: HMONITOR, dock: HWND) -> bool {
     fullscreen_window_on_monitor(monitor, dock, hwnd, previous == hwnd)
 }
 
+/// A startup window waits for fullscreen on any monitor.
+pub(crate) fn blocks_startup_window() -> bool {
+    let hwnd = unsafe { GetForegroundWindow() };
+    let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    is_switcher(hwnd)
+        || fullscreen_window_on_monitor(monitor, HWND::default(), hwnd, LAST_FULLSCREEN.with(Cell::get) == hwnd)
+        || monitor_info(monitor).is_some_and(|info| edge_blocked_by_fullscreen(info.rcMonitor))
+}
+
 pub(super) fn sample_fullscreen_foreground(dock: HWND) -> bool {
     let hwnd = unsafe { GetForegroundWindow() };
     if is_switcher(hwnd) {
@@ -127,65 +136,29 @@ fn fullscreen_window_on_monitor(monitor: HMONITOR, dock: HWND, hwnd: HWND, was_f
     }
 }
 
-/// Follows the foreground app's window moves, and only that app's: a video
-/// that goes fullscreen (F11) moves its window without a foreground change.
-/// Every other app's moves stay unhooked.
+/// Follows the foreground app's window moves: a video that goes fullscreen
+/// (F11) moves its window without a foreground change.
 pub(super) fn track_foreground() {
-    unsafe {
-        let foreground = GetForegroundWindow();
-        let mut pid = 0;
-        GetWindowThreadProcessId(foreground, Some(&mut pid));
-        let pid = if pid == std::process::id() { 0 } else { pid };
-        let (hook, hooked) = FOREGROUND_HOOK.with(Cell::get);
-        if pid != hooked || hook.is_invalid() != (pid == 0) {
-            if !hook.is_invalid() {
-                let _ = UnhookWinEvent(hook);
-            }
-            let hook = if pid == 0 {
-                HWINEVENTHOOK::default()
-            } else {
-                SetWinEventHook(
-                    EVENT_OBJECT_LOCATIONCHANGE,
-                    EVENT_OBJECT_LOCATIONCHANGE,
-                    None,
-                    Some(foreground_moved),
-                    pid,
-                    0,
-                    WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
-                )
-            };
-            FOREGROUND_HOOK.with(|cell| cell.set((hook, pid)));
-        }
-        let target = EVENT_TARGET.with(Cell::get);
-        if !target.is_invalid() {
-            FOREGROUND_FULLSCREEN.with(|cell| cell.set(sample_fullscreen_foreground(target)));
-        }
+    moves::follow();
+    let target = EVENT_TARGET.with(Cell::get);
+    if !target.is_invalid() {
+        FOREGROUND_FULLSCREEN.with(|cell| cell.set(sample_fullscreen_foreground(target)));
     }
 }
 
 pub(super) fn untrack_foreground() {
-    let (hook, _) = FOREGROUND_HOOK.with(|cell| cell.replace((HWINEVENTHOOK::default(), 0)));
-    if !hook.is_invalid() {
-        unsafe {
-            let _ = UnhookWinEvent(hook);
-        }
-    }
+    FOREGROUND_FULLSCREEN.set(false);
+    LAST_FULLSCREEN.set(HWND::default());
+    moves::stop();
 }
 
 /// Refreshes the dock only when the foreground window starts or stops
 /// covering its screen, not on every move of it.
-unsafe extern "system" fn foreground_moved(
-    _: HWINEVENTHOOK,
-    _: u32,
-    hwnd: HWND,
-    object: i32,
-    child: i32,
-    _: u32,
-    _: u32,
-) {
-    if object != OBJID_WINDOW.0 || child != 0 || hwnd != unsafe { GetForegroundWindow() } {
+pub(super) fn foreground_moved(hwnd: HWND) {
+    if hwnd != unsafe { GetForegroundWindow() } {
         return;
     }
+    super::schedule_strip();
     let target = EVENT_TARGET.with(Cell::get);
     if target.is_invalid() {
         return;

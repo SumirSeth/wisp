@@ -12,6 +12,29 @@ pub struct Pin {
     pub path: Option<String>,
 }
 
+impl Pin {
+    pub(super) fn from_file(file: String) -> Option<Self> {
+        use crate::launch::has_extension;
+        let path = Path::new(&file);
+        if !(has_extension(&file, "lnk") || has_extension(&file, "exe")) || !path.is_file() {
+            return None;
+        }
+        let name = path.file_stem()?.to_str()?.to_owned();
+        Some(Self {
+            id: file.clone(),
+            name,
+            path: Some(file),
+        })
+    }
+
+    pub(crate) fn matches(&self, id: &str, path: Option<&str>) -> bool {
+        self.id.eq_ignore_ascii_case(id)
+            || crate::launch::shortcut_file(&self.id, self.path.as_deref())
+                .zip(crate::launch::shortcut_file(id, path))
+                .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+    }
+}
+
 #[derive(Default, Serialize, Deserialize)]
 struct File {
     #[serde(default)]
@@ -33,23 +56,16 @@ fn parse(text: &str) -> Vec<Pin> {
 
 fn render<'a>(apps: impl IntoIterator<Item = &'a Pin>) -> Option<String> {
     let file = File {
-        pin: apps
-            .into_iter()
-            .map(|app| Pin {
-                id: app.id.clone(),
-                name: app.name.clone(),
-                path: app.path.clone(),
-            })
-            .collect(),
+        pin: apps.into_iter().cloned().collect(),
     };
     toml::to_string(&file).ok()
 }
 
-/// Sets a pin without moving existing pins or adding duplicate app IDs.
+/// Sets a pin without moving existing pins or adding the same shortcut twice.
 pub fn set(pins: &mut Vec<Pin>, app: Pin, pinned: bool) {
     if !pinned {
-        pins.retain(|pin| !pin.id.eq_ignore_ascii_case(&app.id));
-    } else if !pins.iter().any(|pin| pin.id.eq_ignore_ascii_case(&app.id)) {
+        pins.retain(|pin| !pin.matches(&app.id, app.path.as_deref()));
+    } else if !pins.iter().any(|pin| pin.matches(&app.id, app.path.as_deref())) {
         pins.push(app);
     }
 }
@@ -133,6 +149,33 @@ name = 'Store app'
             (loaded[1].name.as_str(), loaded[1].path.as_deref()),
             ("Store app", None)
         );
+    }
+
+    #[test]
+    fn different_shortcuts_keep_separate_slots_in_the_existing_format() {
+        let dir = tempfile::tempdir().unwrap();
+        let make_pin = |name| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, []).unwrap();
+            Pin::from_file(path.to_str().unwrap().into()).unwrap()
+        };
+        let work = make_pin("Work profile.LNK");
+        let home = make_pin("Home profile.lnk");
+        let indexed_work = Pin {
+            id: "Indexed.Work".into(),
+            ..work.clone()
+        };
+        let mut pins = vec![work.clone(), home.clone()];
+        set(&mut pins, indexed_work.clone(), true);
+        let text = render(&pins).unwrap();
+        let loaded = parse(&text);
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[0].name, "Work profile");
+        assert_eq!(loaded[0].path, work.path);
+        assert_eq!(loaded[1].path, home.path);
+        set(&mut pins, indexed_work, false);
+        assert_eq!(pins.len(), 1);
+        assert_eq!(pins[0].id, home.id);
     }
 
     #[test]

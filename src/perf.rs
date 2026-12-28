@@ -17,6 +17,7 @@ mod enabled {
         pending: Option<(&'static str, i64)>,
     }
     thread_local! { static TRACE: RefCell<Trace> = RefCell::new(Trace::default()); }
+    static BACKGROUND: std::sync::Mutex<Vec<(&'static str, i64)>> = std::sync::Mutex::new(Vec::new());
     pub struct Session(i64);
     impl Session {
         pub fn new() -> Self {
@@ -46,6 +47,10 @@ mod enabled {
                     );
                 }
             });
+            use std::fmt::Write;
+            for (name, start) in BACKGROUND.lock().unwrap().drain(..) {
+                let _ = writeln!(output, "{name},{:.6},0", (start - self.0) as f64 * scale);
+            }
             let _ = std::fs::write(path, output);
         }
     }
@@ -58,6 +63,13 @@ mod enabled {
     impl Drop for Span {
         fn drop(&mut self) {
             TRACE.with(|t| t.borrow_mut().rows.push((self.0, self.1, ticks())));
+        }
+    }
+    pub fn background_event(name: &'static str) {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *ENABLED.get_or_init(|| hook_on("WISP_PERF_TRACE")) {
+            let now = ticks();
+            BACKGROUND.lock().unwrap().push((name, now));
         }
     }
     pub fn event(name: &'static str) {
@@ -119,6 +131,8 @@ mod disabled {
             Self
         }
     }
+    #[inline(always)]
+    pub fn background_event(_: &'static str) {}
     #[inline(always)]
     pub fn event(_: &'static str) {}
     #[inline(always)]

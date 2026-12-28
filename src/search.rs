@@ -31,6 +31,8 @@ pub enum Kind {
     Bang,
     /// A built-in command, such as Wi-Fi.
     Command,
+    /// A row from a launcher plugin.
+    Plugin,
 }
 
 impl Kind {
@@ -45,6 +47,7 @@ impl Kind {
             Kind::Url => 5,
             Kind::Shell => 6,
             Kind::Web | Kind::Bang => 7,
+            Kind::Plugin => 8,
         }
     }
 
@@ -57,7 +60,8 @@ impl Kind {
             4 => "Calculator",
             5 => "Links",
             6 => "Run",
-            _ => "Web",
+            7 => "Web",
+            _ => "Plugins",
         }
     }
 
@@ -69,6 +73,7 @@ impl Kind {
             Kind::Shell => "Run",
             Kind::Web | Kind::Bang => "Search",
             Kind::Command => "Run",
+            Kind::Plugin => "Open",
         }
     }
 }
@@ -99,6 +104,15 @@ pub enum Action {
     Command(Command),
     /// Opens the surface at this index in the surface library.
     Surface(usize),
+    /// A launcher result from a plugin, opened with the query that listed it.
+    Plugin {
+        plugin: crate::plugins::Id,
+        query: wisp_plugin_api::Number,
+        action: u16,
+        after: PluginAfter,
+    },
+    /// Starts a plugin's keyword mode, as typing its keyword and a space does.
+    PluginMode(crate::plugins::Id),
     /// A row that only shows information, such as "Looking for networks…".
     None,
 }
@@ -145,6 +159,18 @@ pub struct ResultItem {
     /// The Enter label. Without one, the kind's verb is used.
     pub verb: Option<&'static str>,
     pub drill: Option<Drill>,
+    /// A plugin row's extra actions, listed on Tab.
+    pub more: Vec<ResultItem>,
+}
+
+/// What the launcher does once a plugin result's action is sent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PluginAfter {
+    Close,
+    /// Stays open and asks the plugin again.
+    Stay,
+    /// Stays open with this text after the keyword.
+    Fill(String),
 }
 
 impl ResultItem {
@@ -159,6 +185,7 @@ impl ResultItem {
             glyph: None,
             verb: None,
             drill: None,
+            more: Vec::new(),
         }
     }
 
@@ -179,7 +206,8 @@ impl ResultItem {
 
     /// Whether Tab can open a list for this result.
     pub fn has_more(&self) -> bool {
-        self.drill.is_some()
+        !self.more.is_empty()
+            || self.drill.is_some()
             || matches!(
                 self.action,
                 Action::Surface(_) | Action::Launch { .. } | Action::Command(Command::FocusWindow(_))
@@ -190,6 +218,9 @@ impl ResultItem {
 
     /// The list Tab opens: the result's actions. Empty if it has none.
     pub fn actions(&self) -> Vec<ResultItem> {
+        if !self.more.is_empty() {
+            return self.more.clone();
+        }
         let mut actions = Vec::new();
         let item = |title: &str, action: Action| ResultItem::new(self.kind, title, self.title.clone(), action);
         match &self.action {
@@ -236,20 +267,28 @@ impl ResultItem {
         actions
     }
 
-    /// Pinning is offered only for apps, including apps without an exe path.
+    /// IDs and files the dock can pin from the launcher's actions.
+    pub fn dock_pin_target(&self) -> Option<(&str, Option<&str>)> {
+        match &self.action {
+            Action::Launch { id, path, .. } => Some((id, path.as_deref())),
+            Action::Open(path) if self.kind == Kind::File && crate::launch::has_extension(path, "lnk") => {
+                Some((path, Some(path)))
+            }
+            _ => None,
+        }
+    }
+
     pub fn dock_action(&self, pinned: bool) -> Option<ResultItem> {
-        let Action::Launch { id, path, .. } = &self.action else {
-            return None;
-        };
+        let (id, path) = self.dock_pin_target()?;
         Some(
             ResultItem::new(
                 Kind::App,
                 if pinned { "Unpin from dock" } else { "Pin to dock" },
                 self.title.clone(),
                 Action::DockPin {
-                    id: id.clone(),
+                    id: id.into(),
                     name: self.title.clone(),
-                    path: path.clone(),
+                    path: path.map(str::to_owned),
                     pinned: !pinned,
                 },
             )
@@ -851,6 +890,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_plugin_rows_extra_actions_are_its_tab_list() {
+        let plugin = crate::plugins::Id::parse("notes@wisp").unwrap();
+        let open = |action, after| Action::Plugin {
+            plugin,
+            query: wisp_plugin_api::Number::MIN,
+            action,
+            after,
+        };
+        let mut row = ResultItem::new(Kind::Plugin, "buy milk", "Copy", open(1, PluginAfter::Close));
+        assert!(!row.has_more());
+        row.more = vec![
+            ResultItem::new(
+                Kind::Plugin,
+                "Edit",
+                "buy milk",
+                open(2, PluginAfter::Fill("buy milk".into())),
+            ),
+            ResultItem::new(Kind::Plugin, "Delete", "buy milk", open(3, PluginAfter::Stay)),
+        ];
+        assert!(row.has_more());
+        let titles: Vec<_> = row.actions().into_iter().map(|action| action.title).collect();
+        assert_eq!(titles, ["Edit", "Delete"]);
+    }
+
+    #[test]
     fn apps_show_a_short_place() {
         for (path, place) in [
             ("::{52205FD8-5DFB-447D-801A-D0B52F2E83E1}", "Windows"),
@@ -888,6 +952,7 @@ mod tests {
 
     fn app(name: &str) -> AppEntry {
         AppEntry {
+            shortcut: None,
             location: None,
             aliases: Vec::new(),
             name: name.into(),
@@ -1326,6 +1391,22 @@ mod dock_action_tests {
             ResultItem::new(Kind::File, "File", "", Action::Open("file".into()))
                 .dock_action(false)
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn shortcut_file_results_pin_the_actual_link() {
+        let path = r"C:\Work\XYplorer.lnk";
+        let shortcut = ResultItem::new(Kind::File, "XYplorer", "", Action::Open(path.into()));
+        assert_eq!(shortcut.dock_pin_target(), Some((path, Some(path))));
+        assert_eq!(
+            shortcut.dock_action(false).unwrap().action,
+            Action::DockPin {
+                id: path.into(),
+                name: "XYplorer".into(),
+                path: Some(path.into()),
+                pinned: true,
+            }
         );
     }
 }

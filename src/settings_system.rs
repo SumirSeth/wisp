@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use windows::{
     Win32::{
-        Foundation::{LPARAM, WPARAM},
+        Foundation::{HWND, LPARAM, WPARAM},
         System::Diagnostics::ToolHelp::*,
         UI::{Shell::ShellExecuteW, WindowsAndMessaging::*},
     },
@@ -30,9 +30,19 @@ pub fn set_autostart(enabled: bool) -> Result<(), String> {
 }
 
 pub fn notify_launcher() {
+    post_reload(0);
+}
+
+pub(crate) const PLUGIN_PACKAGES_CHANGED: usize = 1;
+
+pub fn notify_plugin_packages_changed() {
+    post_reload(PLUGIN_PACKAGES_CHANGED);
+}
+
+fn post_reload(reason: usize) {
     unsafe {
         if let Ok(hwnd) = FindWindowW(crate::channel::LAUNCHER_CLASS, None) {
-            let _ = PostMessageW(Some(hwnd), crate::messages::WM_APP_RELOAD, WPARAM(0), LPARAM(0));
+            let _ = PostMessageW(Some(hwnd), crate::messages::WM_APP_RELOAD, WPARAM(reason), LPARAM(0));
         }
     }
 }
@@ -88,6 +98,38 @@ fn powerlauncher_process_running() -> Result<bool, String> {
 
 pub fn has_shortcut_conflict(shortcut: &str, powertoys_enabled: bool) -> bool {
     powertoys_enabled && crate::hotkey::parse(shortcut).ok() == crate::hotkey::parse("Alt+Space").ok()
+}
+
+pub fn open_plugins_folder(data: &Path) -> Result<(), String> {
+    let path =
+        crate::plugins::create_plugins_dir(data).map_err(|error| format!("Cannot open the plugins folder: {error}"))?;
+    let path_wide = wide(path);
+    let result = unsafe {
+        ShellExecuteW(
+            None,
+            w!("explore"),
+            PCWSTR(path_wide.as_ptr()),
+            None,
+            None,
+            SW_SHOWNORMAL,
+        )
+    };
+    if result.0 as isize <= 32 {
+        return Err("Cannot open the plugins folder.".into());
+    }
+    Ok(())
+}
+
+pub fn open_link(hwnd: HWND, url: &str) -> Result<(), String> {
+    if !(url.starts_with("https://") || url.starts_with("http://")) || url.contains(char::is_control) {
+        return Err("Invalid homepage address.".into());
+    }
+    let url = windows::core::HSTRING::from(url);
+    let result = unsafe { ShellExecuteW(Some(hwnd), w!("open"), PCWSTR(url.as_ptr()), None, None, SW_SHOWNORMAL) };
+    if result.0 as isize <= 32 {
+        return Err("Couldn't open the link.".into());
+    }
+    Ok(())
 }
 
 pub fn open_config(path: &Path) -> Result<(), String> {

@@ -13,3 +13,4 @@ dock_status_icons = []
 # Keep the old values when an existing config omits these settings.
 dock_dodge_windows = false
 transparency = 70
+dock_order = ["launcher", "apps", "tray", "status", "sound", "battery", "wifi", "bluetooth", "clock"]

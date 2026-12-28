@@ -76,6 +76,10 @@ pub mod glyph {
     pub const LOCK: &str = "\u{E72E}";
     pub const OPEN: &str = "\u{E785}";
     pub const LOCATION: &str = "\u{E81D}";
+    pub const COPY: &str = "\u{E8C8}";
+    pub const EDIT: &str = "\u{E70F}";
+    pub const DELETE: &str = "\u{E74D}";
+    pub const PLUGIN: &str = "\u{EA86}";
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -109,6 +113,12 @@ pub enum Command {
     Quit,
     /// Opens Wisp's own Settings. The launcher handles it too.
     WispSettings,
+    /// A Now tile click. The launcher sends it to the plugin host.
+    PluginTile {
+        plugin: crate::plugins::Id,
+        tile: u8,
+        action: u16,
+    },
 }
 
 impl Command {
@@ -336,9 +346,11 @@ fn worker(
                             Command::FocusWindow(hwnd) => open_windows::focus(*hwnd),
                             Command::CloseWindow(hwnd) => open_windows::close(*hwnd),
                             Command::Power(power) => power::run(*power),
-                            Command::Quit | Command::WispSettings | Command::RadioView(_) | Command::RadioSelect(_) => {
-                                Ok(())
-                            }
+                            Command::Quit
+                            | Command::WispSettings
+                            | Command::RadioView(_)
+                            | Command::RadioSelect(_)
+                            | Command::PluginTile { .. } => Ok(()),
                         }
                     };
                     if let Err(error) = result {
@@ -468,6 +480,7 @@ fn read_state() -> State {
                 title: "Midnight City".into(),
                 artist: "M83".into(),
                 app: "Spotify".into(),
+                source_id: "Spotify.exe".into(),
                 playing: true,
                 art: media::mock_art(),
                 logo: false,
@@ -1251,6 +1264,7 @@ mod tests {
                 title: "Song".into(),
                 artist: "Band".into(),
                 app: "Spotify".into(),
+                source_id: "Spotify.exe".into(),
                 playing: true,
                 art: None,
                 logo: false,

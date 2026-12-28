@@ -7,7 +7,7 @@ use windows::{
         Media::{Audio::*, KernelStreaming::*},
         System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree, STGM_READ, StructuredStorage::PropVariantToGUID},
     },
-    core::{HSTRING, Interface, Result},
+    core::{GUID, HSTRING, Interface, Result},
 };
 
 unsafe fn control(endpoint: &IMMDevice, enumerator: &IMMDeviceEnumerator) -> Result<IKsControl> {
@@ -60,6 +60,31 @@ unsafe fn property(control: &IKsControl, id: KSPROPERTY_BTAUDIO, flags: u32, buf
     }
 }
 
+/// The physical device an endpoint belongs to.
+unsafe fn container(endpoint: &IMMDevice) -> Result<GUID> {
+    unsafe {
+        let value = endpoint
+            .OpenPropertyStore(STGM_READ)?
+            .GetValue(&PKEY_Device_ContainerId)?;
+        PropVariantToGUID(&value)
+    }
+}
+
+/// Whether any sound output of the device is active. Some audio drivers add
+/// their own endpoint when a device connects and drop the unplugged one, so
+/// watching a single endpoint misses the connection.
+unsafe fn active(enumerator: &IMMDeviceEnumerator, device: GUID) -> Result<bool> {
+    unsafe {
+        let endpoints = enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)?;
+        for index in 0..endpoints.GetCount()? {
+            if endpoints.Item(index).and_then(|e| container(&e)) == Ok(device) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
 /// Read-only discovery, performed only for an open Bluetooth view.
 pub fn identify(devices: &mut [Device]) {
     unsafe {
@@ -73,11 +98,7 @@ pub fn identify(devices: &mut [Device]) {
         };
         for index in 0..endpoints.GetCount().unwrap_or(0) {
             let Ok(endpoint) = endpoints.Item(index) else { continue };
-            let container = endpoint
-                .OpenPropertyStore(STGM_READ)
-                .and_then(|s| s.GetValue(&PKEY_Device_ContainerId))
-                .and_then(|v| PropVariantToGUID(&v));
-            let Ok(container) = container else { continue };
+            let Ok(container) = container(&endpoint) else { continue };
             let Some(device) = devices.iter_mut().find(|d| d.container == Some(container)) else {
                 continue;
             };
@@ -111,6 +132,7 @@ pub fn set(id: &str, on: bool) -> std::result::Result<(), String> {
         let run = || -> Result<()> {
             let enumerator: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
             let endpoint = enumerator.GetDevice(&HSTRING::from(id))?;
+            let device = container(&endpoint)?;
             let ks = control(&endpoint, &enumerator)?;
             property(
                 &ks,
@@ -122,9 +144,9 @@ pub fn set(id: &str, on: bool) -> std::result::Result<(), String> {
                 KSPROPERTY_TYPE_GET,
                 &mut [],
             )?;
-            // Acceptance is not connection. Confirm the endpoint state with a bounded wait.
+            // Acceptance is not connection. Confirm the device's state with a bounded wait.
             for _ in 0..20 {
-                if endpoint.GetState().is_ok_and(|s| (s == DEVICE_STATE_ACTIVE) == on) {
+                if active(&enumerator, device).is_ok_and(|active| active == on) {
                     return Ok(());
                 }
                 std::thread::sleep(std::time::Duration::from_millis(500));

@@ -658,8 +658,9 @@ fn a_second_installer_exits_quietly() {
     std::thread::sleep(Duration::from_secs(1));
     let log = test.log();
     // The second one finds Wisp installed and only asks it to check for updates.
+    // On a slow computer it stops waiting for the first and opens Wisp, as above.
     assert!(
-        log == ["start"] || log == ["start", "check"] || log == ["check", "start"],
+        log == ["start"] || log == ["start", "check"] || log == ["check", "start"] || log == ["start", "start"],
         "{log:?}"
     );
     assert_eq!(fs::read(&test.installed).unwrap(), fs::read(&test.download).unwrap());

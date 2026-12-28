@@ -40,6 +40,13 @@ impl Editor {
         &self.text[self.selection()]
     }
 
+    /// Keeps the caret and the selection at or after byte `start`.
+    pub fn keep_after(&mut self, start: usize) {
+        let start = start.min(self.text.len());
+        self.caret = self.caret.max(start);
+        self.anchor = self.anchor.max(start);
+    }
+
     pub fn select_all(&mut self) {
         self.anchor = 0;
         self.caret = self.text.len();
@@ -58,35 +65,56 @@ impl Editor {
         self.insert(s);
     }
 
-    /// Buffers UTF-16 surrogate pairs from separate `WM_CHAR` messages.
-    /// Returns true when a complete character changes the text.
+    /// Keeps at most `max` UTF-8 bytes of printable text after `start`.
+    pub fn limit_suffix(&mut self, start: usize, max: usize) {
+        let suffix = &self.text[start..];
+        if !suffix.chars().any(char::is_control) {
+            let end = start + suffix.floor_char_boundary(max.min(suffix.len()));
+            self.text.truncate(end);
+            self.caret = self.caret.min(end);
+            self.anchor = self.anchor.min(end);
+            return;
+        }
+        let mut text = String::new();
+        let (mut caret, mut anchor) = (self.caret.min(start), self.anchor.min(start));
+        for (offset, ch) in suffix.char_indices().filter(|(_, ch)| !ch.is_control()) {
+            if text.len() + ch.len_utf8() > max {
+                break;
+            }
+            text.push(ch);
+            if start + offset < self.caret {
+                caret = start + text.len();
+            }
+            if start + offset < self.anchor {
+                anchor = start + text.len();
+            }
+        }
+        self.text.replace_range(start.., &text);
+        (self.caret, self.anchor) = (caret, anchor);
+    }
+
     pub fn push_utf16(&mut self, unit: u16) -> bool {
+        let Some(ch) = self.decode_utf16(unit) else {
+            return false;
+        };
+        self.insert(ch.encode_utf8(&mut [0; 4]));
+        true
+    }
+
+    /// Buffers UTF-16 surrogate pairs from separate `WM_CHAR` messages.
+    pub fn decode_utf16(&mut self, unit: u16) -> Option<char> {
         match unit {
             0xD800..=0xDBFF => {
                 self.high_surrogate = Some(unit);
-                false
+                None
             }
             0xDC00..=0xDFFF => {
-                let Some(high) = self.high_surrogate.take() else {
-                    return false;
-                };
-                match char::decode_utf16([high, unit]).next() {
-                    Some(Ok(c)) => {
-                        self.insert(c.encode_utf8(&mut [0; 4]));
-                        true
-                    }
-                    _ => false,
-                }
+                let high = self.high_surrogate.take()?;
+                char::decode_utf16([high, unit]).next()?.ok()
             }
             _ => {
                 self.high_surrogate = None;
-                match char::from_u32(unit as u32) {
-                    Some(c) if !c.is_control() => {
-                        self.insert(c.encode_utf8(&mut [0; 4]));
-                        true
-                    }
-                    _ => false,
-                }
+                char::from_u32(unit as u32).filter(|c| !c.is_control())
             }
         }
     }
@@ -210,6 +238,24 @@ impl Editor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keep_after_holds_the_caret_out_of_a_folded_keyword() {
+        let mut editor = Editor::default();
+        editor.set_text("note buy milk");
+        editor.home(false);
+        editor.keep_after(5);
+        assert_eq!((editor.caret(), editor.anchor()), (5, 5));
+        editor.select_all();
+        editor.keep_after(5);
+        assert_eq!(editor.selected_text(), "buy milk");
+        editor.insert("");
+        assert_eq!(editor.text(), "note ");
+        // Backspace at the start of the shown text removes the space, which
+        // leaves keyword mode and so removes the chip.
+        assert!(editor.backspace(false));
+        assert_eq!(editor.text(), "note");
+    }
 
     fn typed(s: &str) -> Editor {
         let mut e = Editor::default();

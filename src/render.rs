@@ -268,6 +268,14 @@ const TEXT_X: f32 = ICON_X + ICON + 14.0;
 const HINT_W: f32 = 112.0;
 const INPUT_TEXT_X: f32 = 52.0;
 
+/// What the dock draws on the launcher's glass during a morph.
+pub enum DockPart {
+    /// The light on the glass, beneath the rim.
+    Light,
+    /// Its row of icons, and the rest.
+    Row,
+}
+
 pub struct Frame<'a> {
     pub palette: &'a Palette,
     pub width: f32,
@@ -279,8 +287,16 @@ pub struct Frame<'a> {
     pub placeholder: &'a str,
     /// The open list's name, shown before the query, as in "Wi-Fi ›".
     pub chip: Option<&'a str>,
+    /// A list or surface is open, so rows offer no Tab list of their own.
+    pub scoped: bool,
     pub results: &'a [ResultItem],
     pub selected: usize,
+    /// How far the highlight is from the selected row's place, in DIPs.
+    pub highlight: f32,
+    /// How far the rows are from their places, in DIPs.
+    pub rows_shift: f32,
+    /// How far what is below the query box has come in, 0 to 1.
+    pub arrival: f32,
     pub scroll: usize,
     pub rows: usize,
     /// Each visible row's section, for the headers; see `layout::header_at`.
@@ -294,6 +310,8 @@ pub struct Frame<'a> {
     pub edge: Edge,
     pub opacity: f32,
     pub dock_opacity: f32,
+    /// How much of the dock's light is left on the glass.
+    pub dock_light: f32,
     pub content_size: Option<(f32, f32)>,
     /// The launcher is turning into a preview's frame.
     pub cover: Option<Cover>,
@@ -573,6 +591,10 @@ impl Renderer {
         }
     }
 
+    pub(crate) fn text_factory(&self) -> &IDWriteFactory {
+        &self.dwrite
+    }
+
     /// An independent, on-demand target for the retained Settings window.
     pub fn settings_canvas(
         &mut self,
@@ -590,6 +612,10 @@ impl Renderer {
         let result = draw(&rt, &self.dwrite);
         let end = unsafe { rt.EndDraw(None, None) };
         if end.as_ref().is_err_and(|e| e.code() == D2DERR_RECREATE_TARGET) {
+            crate::flicker_log::note(
+                crate::flicker_log::Event::TargetLost,
+                [crate::flicker_log::LAUNCHER, 0, 0, 0, 0],
+            );
             self.target = None;
         }
         result.and(end)
@@ -629,7 +655,7 @@ impl Renderer {
         &mut self,
         hwnd: HWND,
         frame: &Frame,
-        dock: impl FnOnce(&ID2D1HwndRenderTarget) -> Result<()>,
+        mut dock: impl FnMut(&ID2D1HwndRenderTarget, DockPart) -> Result<()>,
     ) -> Result<()> {
         if self.target.is_none() {
             self.target = Some(self.create_target(hwnd)?);
@@ -640,7 +666,13 @@ impl Renderer {
         let result = unsafe {
             rt.BeginDraw();
             self.stops.clear();
-            crate::theme::paint_background_with(&rt, &target.brush, frame.palette, &mut target.rim);
+            rt.Clear(Some(&frame.palette.background));
+            let lit = if frame.dock_light > 0.0 {
+                dock(&rt, DockPart::Light)
+            } else {
+                Ok(())
+            };
+            crate::theme::paint_rim_with(&rt, &target.brush, frame.palette, &mut target.rim);
             let size = rt.GetSize();
             let (width, height) = frame.content_size.unwrap_or((size.width, size.height));
             let (x, y) = match &frame.cover {
@@ -657,7 +689,11 @@ impl Renderer {
             if frame.dock_opacity > 0.0 && frame.dock_opacity < 1.0 {
                 rt.PushLayer(&layer(frame.dock_opacity), None);
             }
-            let dock_result = if frame.dock_opacity > 0.0 { dock(&rt) } else { Ok(()) };
+            let dock_result = if frame.dock_opacity > 0.0 {
+                lit.and_then(|()| dock(&rt, DockPart::Row))
+            } else {
+                lit
+            };
             if frame.dock_opacity > 0.0 && frame.dock_opacity < 1.0 {
                 rt.PopLayer();
             }
@@ -675,17 +711,34 @@ impl Renderer {
                     frame,
                     content,
                 )
-                .and_then(|()| match &frame.surface {
-                    Some(surface) => draw_surface(
-                        &self.dwrite,
-                        &self.formats,
-                        target,
-                        frame,
-                        surface,
-                        content.height,
-                        &mut self.stops,
-                    ),
-                    None => Ok(()),
+                .and_then(|()| {
+                    // The query box stays as it is while a panel comes in.
+                    let fresh = frame.surface.is_some() && frame.arrival < 1.0;
+                    if fresh {
+                        let mut below = layer(frame.arrival);
+                        below.contentBounds = if frame.bottom {
+                            rect(0.0, 0.0, width, height - INPUT_H - 1.0)
+                        } else {
+                            rect(0.0, INPUT_H + 1.0, width, height)
+                        };
+                        rt.PushLayer(&below, None);
+                    }
+                    let drawn = match &frame.surface {
+                        Some(surface) => draw_surface(
+                            &self.dwrite,
+                            &self.formats,
+                            target,
+                            frame,
+                            surface,
+                            content.height,
+                            &mut self.stops,
+                        ),
+                        None => Ok(()),
+                    };
+                    if fresh {
+                        rt.PopLayer();
+                    }
+                    drawn
                 })
             } else {
                 Ok(())
@@ -700,7 +753,12 @@ impl Renderer {
             }
             let ended = {
                 let _span = crate::util::perf::Span::new("present");
-                rt.EndDraw(None, None)
+                let mut tag = 0;
+                rt.EndDraw(Some(&mut tag), None).inspect_err(|error| {
+                    if error.code() != D2DERR_RECREATE_TARGET {
+                        crate::draw_guard::failed(tag, error);
+                    }
+                })
             };
             if ended.is_ok() && drawn.is_ok() && frame.opacity > 0.0 {
                 crate::util::perf::present();
@@ -710,6 +768,10 @@ impl Renderer {
         if let Err(e) = &result
             && e.code() == D2DERR_RECREATE_TARGET
         {
+            crate::flicker_log::note(
+                crate::flicker_log::Event::TargetLost,
+                [crate::flicker_log::LAUNCHER, 0, 0, 0, 0],
+            );
             self.target = None;
             return Ok(());
         }
@@ -736,6 +798,9 @@ impl Renderer {
                     format: DXGI_FORMAT_B8G8R8A8_UNORM,
                     alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
                 },
+                // Lets a debug build copy the Settings picture to a file.
+                #[cfg(debug_assertions)]
+                usage: D2D1_RENDER_TARGET_USAGE_GDI_COMPATIBLE,
                 ..Default::default()
             };
             let hwnd_props = D2D1_HWND_RENDER_TARGET_PROPERTIES {
@@ -746,6 +811,11 @@ impl Renderer {
                 },
                 presentOptions: D2D1_PRESENT_OPTIONS_IMMEDIATELY,
             };
+            crate::util::perf::event("launcher_target_create");
+            crate::flicker_log::note(
+                crate::flicker_log::Event::TargetMade,
+                [crate::flicker_log::LAUNCHER, rc.right, rc.bottom, 0, 0],
+            );
             let rt = self.d2d.CreateHwndRenderTarget(&props, &hwnd_props)?;
             rt.SetDpi(self.dpi, self.dpi);
             // Use grayscale text antialiasing because ClearType needs an opaque background.
@@ -1091,35 +1161,85 @@ unsafe fn draw_frame(
             let _span = crate::util::perf::Span::new("draw_rows");
             brush.SetColor(&p.divider);
             rt.FillRectangle(&rect(0.0, divider, width, divider + 1.0), brush);
-            if t.rows.len() < f.rows {
-                t.rows.resize_with(f.rows, RowText::default);
+            let fresh = f.arrival < 1.0;
+            if fresh {
+                rt.PushLayer(
+                    &D2D1_LAYER_PARAMETERS {
+                        contentBounds: if f.bottom {
+                            rect(0.0, 0.0, width, divider)
+                        } else {
+                            rect(0.0, divider + 1.0, width, window_h)
+                        },
+                        opacity: f.arrival,
+                        maskTransform: Matrix3x2::identity(),
+                        ..Default::default()
+                    },
+                    None,
+                );
+            }
+            // One more at either end, for a row on its way out or in.
+            if t.rows.len() < f.rows + 2 {
+                t.rows.resize_with(f.rows + 2, RowText::default);
             }
 
-            for (row, (index, item)) in f.results.iter().enumerate().skip(f.scroll).take(f.rows).enumerate() {
-                let top = row_top(row, &f.sections, window_h, f.bottom);
-                if header_at(&f.sections, row, f.bottom) {
-                    // The section's title, as quiet as a hint, over its first row.
-                    brush.SetColor(&p.subtext);
-                    draw_text(
-                        rt,
-                        crate::search::Kind::section_title(f.sections[row]),
-                        &fm.section,
-                        rect(ICON_X, top - HEADER_H + 6.0, width - PAD, top),
-                        brush,
-                    );
-                }
+            // Beneath every row, as it may be on its way between two.
+            if let Some(row) = f.selected.checked_sub(f.scroll).filter(|&row| row < f.rows) {
+                let top = row_top(row, &f.sections, window_h, f.bottom) + f.highlight;
+                let mid = top + ROW_H / 2.0;
+                brush.SetColor(&p.row_selected);
+                rt.FillRoundedRectangle(
+                    &rounded(rect(PAD, top + 1.0, width - PAD, top + ROW_H - 1.0), 6.0),
+                    brush,
+                );
+                // Inside the row, clear of its rounded corners.
+                rt.FillRoundedRectangle(&rounded(rect(PAD + 3.0, mid - 8.0, PAD + 6.0, mid + 8.0), 1.5), accent);
+            }
+
+            // A list on the move goes as one, beneath the title at its top.
+            let shifted = f.rows_shift != 0.0;
+            let place = |row: usize| row_top(row, &f.sections, window_h, f.bottom) + f.rows_shift;
+            let highest = if f.bottom { f.rows - 1 } else { 0 };
+            let title = |row: usize, top: f32| {
+                // As quiet as a hint, over its section's first row.
+                brush.SetColor(&p.subtext);
+                draw_text(
+                    rt,
+                    crate::search::Kind::section_title(f.sections[row]),
+                    &fm.section,
+                    rect(ICON_X, top - HEADER_H + 6.0, width - PAD, top),
+                    brush,
+                );
+            };
+            if header_at(&f.sections, highest, f.bottom) {
+                title(highest, place(highest) - f.rows_shift);
+            }
+            if shifted {
+                let [a, b] = [0, f.rows - 1].map(|row| place(row) - f.rows_shift);
+                rt.PushAxisAlignedClip(
+                    &rect(0.0, a.min(b), width, a.max(b) + ROW_H),
+                    D2D1_ANTIALIAS_MODE_ALIASED,
+                );
+            }
+            for row in (0..f.rows).filter(|&row| row != highest && header_at(&f.sections, row, f.bottom)) {
+                title(row, place(row));
+            }
+
+            for slot in if shifted { 0..f.rows + 2 } else { 1..f.rows + 1 } {
+                // `row` is the visible row this is, or the one it is next to.
+                let row = slot.saturating_sub(1).min(f.rows - 1);
+                let Some(index) = (f.scroll + slot).checked_sub(1) else {
+                    continue;
+                };
+                let Some(item) = f.results.get(index) else { break };
+                let step = if f.sections[row] != 0 && item.kind.section() != f.sections[row] {
+                    ROW_H + HEADER_H
+                } else {
+                    ROW_H
+                };
+                let beside = slot as f32 - 1.0 - row as f32;
+                let top = place(row) + beside * if f.bottom { -step } else { step };
                 let mid = top + ROW_H / 2.0;
                 let selected = index == f.selected;
-
-                if selected {
-                    brush.SetColor(&p.row_selected);
-                    rt.FillRoundedRectangle(
-                        &rounded(rect(PAD, top + 1.0, width - PAD, top + ROW_H - 1.0), 6.0),
-                        brush,
-                    );
-                    // Inside the row, clear of its rounded corners.
-                    rt.FillRoundedRectangle(&rounded(rect(PAD + 3.0, mid - 8.0, PAD + 6.0, mid + 8.0), 1.5), accent);
-                }
 
                 let icon_rect = rect(ICON_X, mid - ICON / 2.0, ICON_X + ICON, mid + ICON / 2.0);
                 let icon = item
@@ -1191,7 +1311,7 @@ unsafe fn draw_frame(
                     }
                 }
 
-                let more = f.chip.is_none() && item.has_more();
+                let more = !f.scoped && item.has_more();
                 let hint_w = if selected && more {
                     HINT_W + 44.0 + search.actions.width
                 } else {
@@ -1199,7 +1319,7 @@ unsafe fn draw_frame(
                 };
                 let text_right = width - PAD - hint_w;
                 let title_width = text_right - TEXT_X;
-                if t.rows[row]
+                if t.rows[slot]
                     .title
                     .as_ref()
                     .is_none_or(|c| c.text != item.title || c.width != title_width || c.highlights != item.highlights)
@@ -1217,14 +1337,14 @@ unsafe fn draw_frame(
                             let _ = layout.SetFontAxisValues(&[weight_axis(650.0)], range);
                         }
                     }
-                    t.rows[row].title = Some(CachedTitle {
+                    t.rows[slot].title = Some(CachedTitle {
                         text: item.title.clone(),
                         width: title_width,
                         highlights: item.highlights.clone(),
                         layout: title,
                     });
                 }
-                let title = &t.rows[row].title.as_ref().unwrap().layout;
+                let title = &t.rows[slot].title.as_ref().unwrap().layout;
                 let title_top = if item.subtitle.is_empty() {
                     mid - 10.0
                 } else {
@@ -1244,7 +1364,7 @@ unsafe fn draw_frame(
                     // Kept like the title: a path is long, and cutting it
                     // short with an ellipsis is the row's costliest text.
                     let subtitle = cached_layout(
-                        &mut t.rows[row].subtitle,
+                        &mut t.rows[slot].subtitle,
                         dw,
                         &fm.subtitle,
                         &item.subtitle,
@@ -1282,6 +1402,9 @@ unsafe fn draw_frame(
                     );
                 }
             }
+            if shifted {
+                rt.PopAxisAlignedClip();
+            }
 
             if f.results.len() > f.rows {
                 // Rows run upward at the bottom, so the track does too.
@@ -1300,7 +1423,8 @@ unsafe fn draw_frame(
                 };
                 let thumb_h = (track_h * f.rows as f32 / f.results.len() as f32).max(24.0);
                 let max_scroll = (f.results.len() - f.rows) as f32;
-                let progress = f.scroll as f32 / max_scroll;
+                let behind = f.rows_shift / if f.bottom { ROW_H } else { -ROW_H };
+                let progress = ((f.scroll as f32 + behind) / max_scroll).clamp(0.0, 1.0);
                 let progress = if f.bottom { 1.0 - progress } else { progress };
                 let thumb_top = track_top + (track_h - thumb_h) * progress;
                 brush.SetColor(&p.scrollbar);
@@ -1308,6 +1432,9 @@ unsafe fn draw_frame(
                     &rounded(rect(width - 5.0, thumb_top, width - 2.5, thumb_top + thumb_h), 1.25),
                     brush,
                 );
+            }
+            if fresh {
+                rt.PopLayer();
             }
         }
 
@@ -1902,6 +2029,16 @@ unsafe fn bitmap(
     if let Some(bitmap) = cache.get(key) {
         return Some(bitmap.clone());
     }
+    let bitmap = bitmap_from_pixels(rt, px)?;
+    // A long search session can see thousands of distinct file icons.
+    if cache.len() >= 2048 {
+        cache.clear();
+    }
+    cache.insert(key.to_string(), bitmap.clone());
+    Some(bitmap)
+}
+
+pub(crate) fn bitmap_from_pixels(rt: &ID2D1RenderTarget, px: &IconPixels) -> Option<ID2D1Bitmap> {
     // CreateBitmap reads `width * height` BGRA pixels from `bgra`, however
     // many are there.
     if px.bgra.len() < px.width as usize * px.height as usize * 4 {
@@ -1915,7 +2052,7 @@ unsafe fn bitmap(
         dpiX: 96.0,
         dpiY: 96.0,
     };
-    let bitmap = unsafe {
+    unsafe {
         rt.CreateBitmap(
             D2D_SIZE_U {
                 width: px.width,
@@ -1925,12 +2062,6 @@ unsafe fn bitmap(
             px.width * 4,
             &props,
         )
-        .ok()?
-    };
-    // A long search session can see thousands of distinct file icons.
-    if cache.len() >= 2048 {
-        cache.clear();
+        .ok()
     }
-    cache.insert(key.to_string(), bitmap.clone());
-    Some(bitmap)
 }

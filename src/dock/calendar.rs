@@ -1,16 +1,11 @@
-//! The clock's hover card, a month and the time elsewhere, and its focus timer.
+//! The clock's hover card, a month and the time elsewhere.
 
 use windows::Win32::Foundation::SYSTEMTIME;
 use windows::Win32::Globalization::{
-    GetDateFormatEx, GetLocaleInfoEx, LOCALE_IFIRSTDAYOFWEEK, LOCALE_SSHORTESTDAYNAME1, TIME_NOSECONDS,
+    GetDateFormatEx, GetLocaleInfoEx, LOCALE_IFIRSTDAYOFWEEK, LOCALE_SSHORTESTDAYNAME1,
 };
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::core::{PCWSTR, w};
-
-/// Each scroll notch on the clock adds or takes away this many minutes.
-pub const TIMER_STEP_MINUTES: u64 = 5;
-/// The longest timer, in minutes.
-pub const TIMER_MAX_MINUTES: u64 = 180;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Day {
@@ -33,12 +28,10 @@ pub struct Card {
     pub days: Vec<Day>,
     /// The city as written in the config, its time, and how far it is from here.
     pub zones: Vec<(String, String, String)>,
-    /// "Focus timer" and when it ends, while one runs.
-    pub timer: Option<(String, String)>,
 }
 
 /// The card for now, with `zones` looked up by city.
-pub fn card(zones: &[String], timer_end: Option<SYSTEMTIME>) -> Card {
+pub fn card(zones: &[String]) -> Card {
     let now = unsafe { GetLocalTime() };
     let first = first_weekday();
     let weekdays = std::array::from_fn(|column| weekday_name((first as usize + column) % 7));
@@ -55,7 +48,6 @@ pub fn card(zones: &[String], timer_end: Option<SYSTEMTIME>) -> Card {
                 Some((name.trim().to_string(), clock.time(), offset(clock.ahead)))
             })
             .collect(),
-        timer: timer_end.map(|end| ("Focus timer".to_string(), format!("ends {}", time_text(&end)))),
     }
 }
 
@@ -135,29 +127,6 @@ pub fn offset(ahead: i64) -> String {
     format!("{sign}{}:{:02}", minutes / 60, minutes % 60)
 }
 
-/// The time left after `notches` of the wheel: each moves the end by one
-/// step, so a running timer keeps the time already done. Zero ends it.
-pub fn step_timer(remaining_secs: u64, notches: i32) -> u64 {
-    let step = (TIMER_STEP_MINUTES * 60) as i64;
-    let max = (TIMER_MAX_MINUTES * 60) as i64;
-    (remaining_secs as i64 + notches as i64 * step).clamp(0, max) as u64
-}
-
-/// Seconds left, shown as "24:12", or "1:05:00" from an hour up.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Countdown(pub u64);
-
-impl std::fmt::Display for Countdown {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let (h, m, s) = (self.0 / 3600, self.0 / 60 % 60, self.0 % 60);
-        if h > 0 {
-            write!(f, "{h}:{m:02}:{s:02}")
-        } else {
-            write!(f, "{m:02}:{s:02}")
-        }
-    }
-}
-
 /// The first day of the week in the user's settings, as in `SYSTEMTIME`.
 fn first_weekday() -> u16 {
     let mut buffer = [0u16; 4];
@@ -196,24 +165,6 @@ fn date_text(time: &SYSTEMTIME, format: PCWSTR) -> Option<String> {
         )
     };
     (len > 1).then(|| String::from_utf16_lossy(&buffer[..len as usize - 1]))
-}
-
-fn time_text(time: &SYSTEMTIME) -> String {
-    let mut buffer = [0u16; 64];
-    let len = unsafe {
-        windows::Win32::Globalization::GetTimeFormatEx(
-            PCWSTR::null(),
-            TIME_NOSECONDS,
-            Some(time),
-            PCWSTR::null(),
-            Some(&mut buffer),
-        )
-    };
-    if len > 1 {
-        String::from_utf16_lossy(&buffer[..len as usize - 1])
-    } else {
-        format!("{:02}:{:02}", time.wHour, time.wMinute)
-    }
 }
 
 #[cfg(test)]
@@ -282,24 +233,5 @@ mod tests {
         assert_eq!(offset(210), "+3:30");
         assert_eq!(offset(-630), "\u{2212}10:30");
         assert_eq!(offset(0), "same time");
-    }
-
-    #[test]
-    fn moves_the_timer_in_five_minutes() {
-        assert_eq!(step_timer(0, 1), 300);
-        assert_eq!(step_timer(0, 5), 1500);
-        // A running timer moves by whole steps and keeps its seconds.
-        assert_eq!(step_timer(24 * 60 + 12, 1), 29 * 60 + 12);
-        assert_eq!(step_timer(24 * 60 + 12, -1), 19 * 60 + 12);
-        assert_eq!(step_timer(200, -1), 0);
-        assert_eq!(step_timer(0, -3), 0);
-        assert_eq!(step_timer(0, 100), TIMER_MAX_MINUTES * 60);
-    }
-
-    #[test]
-    fn counts_down_in_minutes_then_hours() {
-        assert_eq!(Countdown(24 * 60 + 12).to_string(), "24:12");
-        assert_eq!(Countdown(59).to_string(), "00:59");
-        assert_eq!(Countdown(3900).to_string(), "1:05:00");
     }
 }

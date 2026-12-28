@@ -73,6 +73,8 @@ pub struct Panel {
     pub devices: Vec<bluetooth::Device>,
     pub on: bool,
     pub phase: Phase,
+    /// Whether the last Bluetooth choice was to connect.
+    connecting: bool,
     // Kept apart from the search editor, history, clipboard and debug output.
     pub password: Vec<u16>,
     pending: Option<Receiver<Reading>>,
@@ -182,6 +184,9 @@ impl Panel {
             return;
         }
         let Some(wifi_view) = self.wifi else { return };
+        if let Job::Audio(_, on) = &job {
+            self.connecting = *on;
+        }
         if matches!(job, Job::Scan | Job::Power(true, _)) {
             self.last_scan = Some(Instant::now());
         }
@@ -353,6 +358,16 @@ impl Panel {
                 self.phase.finish(Some(&error));
                 self.error = Some(error);
             }
+        }
+        // A device can connect or disconnect after the wait for it ended.
+        if let Phase::Failed(id, _) = &self.phase
+            && self
+                .devices
+                .iter()
+                .any(|d| d.id == *id && d.connected == self.connecting)
+        {
+            self.phase = Phase::Idle;
+            self.error = None;
         }
     }
     /// Waiting for Windows; a scan behind a shown list does not count.
@@ -637,6 +652,41 @@ mod tests {
         assert_eq!(panel.phase, Phase::Idle);
     }
     #[test]
+    fn a_failed_bluetooth_choice_clears_once_the_device_gets_there() {
+        for connecting in [true, false] {
+            let mut panel = Panel::default();
+            panel.wifi = Some(false);
+            panel.connecting = connecting;
+            panel.phase = Phase::Pending("headphones".into());
+            let mut read = |connected, result| {
+                let (tx, rx) = mpsc::channel();
+                panel.pending = Some(rx);
+                tx.send(Reading {
+                    on: true,
+                    networks: None,
+                    devices: vec![bluetooth::Device {
+                        id: "headphones".into(),
+                        name: "Headphones".into(),
+                        connected,
+                        battery: None,
+                        container: None,
+                        audio_id: Some("endpoint".into()),
+                    }],
+                    result,
+                    more: false,
+                })
+                .unwrap();
+                panel.take();
+                (panel.widgets("")[1].detail.clone(), panel.error.is_some())
+            };
+            let failed = ("Failed · Use Bluetooth settings".to_owned(), true);
+            assert_eq!(read(!connecting, Err("Timed out".into())), failed);
+            assert_eq!(read(!connecting, Ok(())), (failed.0, false));
+            let state = if connecting { "Connected" } else { "Paired" };
+            assert_eq!(read(connecting, Ok(())), (state.to_owned(), false));
+        }
+    }
+    #[test]
     fn new_secured_network_requires_password_and_pending_blocks_selection() {
         let mut phase = Phase::Idle;
         assert!(!phase.select(&network()));
@@ -686,6 +736,7 @@ mod tests {
                 location_off: false,
             }),
             phase: Phase::Password("Home".into()),
+            connecting: false,
             password: "secret".encode_utf16().collect(),
             devices: Vec::new(),
             pending: None,

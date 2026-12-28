@@ -1,5 +1,24 @@
 ﻿# Benchmark results
 
+## Wisp 1.0.0 (whole-word queries, Wisp only)
+
+2026-12-25 · same machine as below · feat/plugins at efb3a76, release profile with the Nightly channel's name and folders · 30 trials · queries: notepad, paint, terminal, settings, calculator.
+Wisp ran with its own settings folder, only `hotkey = "Ctrl+Alt+F9"` set and no plugins added. PowerToys Run was not running; the README compares with its October numbers (0.94.1).
+
+| wisp | first run, median / p90 | second run, median / p90 |
+| --- | --- | --- |
+| Shortcut → launcher drawn | 18 / 27 ms | 18 / 26 ms |
+| Shortcut → launcher settled | 22 / 34 ms | 26 / 39 ms |
+| Shortcut → keyboard focus | 22 / 30 ms | 24 / 30 ms |
+| Typing → first results | 14 / 17 ms | 9 / 22 ms |
+| Typing → results settled | 147 / 203 ms | 181 / 231 ms |
+| Private memory | 25.4 MB | 26.2 MB |
+| Working set | 80.9 MB | 81.3 MB |
+| Threads | 33 | 32 |
+| CPU time while idle (10 s) | 0 ms | 0 ms |
+
+The README uses the first run. The release `wisp.exe` is 5,213,696 bytes; 0.11.3 was 3,745,792 bytes. Most of the difference is the plugin system. Plugins that run their own program add its memory on top.
+
 ## Wisp from main (whole-word queries, Wisp only)
 
 2026-12-16 · same machine as below · main at 2b556dc, release build with the C runtime linked in · 30 trials · queries: notepad, paint, terminal, settings, calculator.
